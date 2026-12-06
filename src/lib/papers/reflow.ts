@@ -15,7 +15,7 @@
 export type Region = [number, number, number, number];
 /** Inline style ranges within a block's text: [start, end, 'b' | 'i' | 'bi']. */
 export type Style = [number, number, 'b' | 'i' | 'bi'];
-export interface Block { type: 'h' | 'p' | 'caption' | 'figure'; text: string; level?: 1 | 2 | 3; styles?: Style[]; region?: Region }
+export interface Block { type: 'h' | 'p' | 'caption' | 'figure' | 'note'; text: string; level?: 1 | 2 | 3; styles?: Style[]; region?: Region }
 
 interface Run { text: string; b: boolean; i: boolean }
 interface Item { x: number; y: number; w: number; size: number; text: string; b: boolean; i: boolean; font: string }
@@ -324,6 +324,10 @@ export async function reflowPage(page: PageLike, ops?: OpsLike): Promise<Block[]
     if (styles.length) blk.styles = styles;
   };
 
+  // Footnotes and copyright blocks: smaller type near the bottom of the page. They gather into one note at the end
+  // of the page instead of breaking into the text.
+  const footnote = (l: Line) => l.size < body * 0.9 && l.y > H * 0.7 && !captionLines.has(l) && !inFigure(l);
+  const notes: Line[] = [];
   let prev: Line | null = null;
   const placed = new Set<Region>();
   for (const l of ordered) {
@@ -332,6 +336,7 @@ export async function reflowPage(page: PageLike, ops?: OpsLike): Promise<Block[]
     for (const r of looseFigs) if (!placed.has(r) && r[1] <= l.y && r[0] < sx1 && r[2] > sx0) { blocks.push({ type: 'figure', text: '', region: r }); placed.add(r); prev = null; }
     const text = l.text.replace(/\s+/g, ' ').trim();
     if (!text || (inFigure(l) && !captionLines.has(l))) continue;
+    if (footnote(l)) { notes.push(l); continue; }
 
     if (captionLines.has(l)) {
       const last = blocks[blocks.length - 1];
@@ -371,6 +376,7 @@ export async function reflowPage(page: PageLike, ops?: OpsLike): Promise<Block[]
     prev = l;
   }
   for (const r of looseFigs) if (!placed.has(r)) blocks.push({ type: 'figure', text: '', region: r });
+  if (notes.length) { const n: Block = { type: 'note', text: '' }; for (const l of notes) pushRuns(n, l.runs); blocks.push(n); }
   return blocks.filter((b) => b.type === 'figure' || b.text.trim().length > 1);
 }
 

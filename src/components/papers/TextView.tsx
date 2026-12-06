@@ -116,6 +116,7 @@ export function TextView({ doc, pages, marks, anns, showGuide, dark, prefs, flas
                 );
               }
               const afterBreak = bi === 0 || state.blocks[bi - 1].type !== 'p';
+              if (b.type === 'note') return <p key={bi} style={{ margin: '1em 0', paddingTop: 8, borderTop: `1px solid ${theme.line}`, fontSize: 13 * scale, lineHeight: 1.5, color: theme.ink2, textAlign: 'left' }}>{content}</p>;
               return <p key={bi} style={{ ...para, ...(afterBreak && prefs.paragraphs === 'indented' ? { textIndent: 0 } : {}) }}>{content}</p>;
             })}
           </section>
