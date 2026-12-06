@@ -22,7 +22,7 @@ test('catalog: unique ids, known topics, PDF sources are web addresses (the work
   assert.ok(onlyPapers.filter((p) => p.pdfSource).length / onlyPapers.length > 0.9, 'most papers have a PDF');
   for (const b of catalog.papers.filter((p) => (p as { kind?: string }).kind === 'book') as Record<string, unknown>[]) {
     assert.ok(b.pdfSource || b.readUrl, `${b.id} can be read somewhere`);
-    if (b.redistributable) assert.match(String(b.licence), /^(CC|Creative Commons|MIT|Apache|GFDL|GNU|public domain|Open Publication)/i, `${b.id} licence allows copies`);
+    if (b.redistributable) assert.match(String(b.licence), /^(CC|Creative Commons|MIT|Apache|ISC|GFDL|GNU|public domain|Open Publication|Open Software)/i, `${b.id} licence allows copies`);
   }
 });
 

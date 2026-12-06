@@ -133,7 +133,7 @@ const OPEN_TOPICS = {
   'software-engineering': 'Software engineering', 'sre-operations': 'Reliability and operations', security: 'Security',
   'ml-systems': 'Machine learning', mathematics: 'Mathematics', programming: 'Programming', architecture: 'Computer architecture',
 };
-const OPEN_LICENCE = /^(CC[ -]|Creative Commons|MIT|Apache|GFDL|GNU Free|public domain|Open Publication)/i;
+const OPEN_LICENCE = /^(CC[ -]|Creative Commons|MIT|Apache|ISC|GFDL|GNU Free|public domain|Open Publication|Open Software)/i;
 if (openBooksFile && existsSync(openBooksFile)) {
   for (const b of JSON.parse(readFileSync(openBooksFile, 'utf8'))) {
     const topicId = `ob-${b.topic in OPEN_TOPICS ? b.topic : 'programming'}`;
