@@ -81,8 +81,13 @@ critique pages plus a checked list of open PDF links:
 
 ```bash
 node scripts/build-papers-catalog.mjs --library <interview_prep_react>/private/domain/papers \
-  --links links.json [--meta semantic-scholar.json]
+  --links papers-sources/links.json --alternates papers-sources/alternates.json \
+  --abstracts papers-sources/abstracts.json --meta papers-sources/semantic-scholar.json
 ```
+
+`papers-sources/` keeps the inputs: the PDF links found per paper (each
+checked to serve `%PDF-`), extra copies for hosts that refuse Cloudflare,
+arXiv abstracts, and Semantic Scholar matches.
 
 It holds public facts only (titles, authors, venues, years, abstracts,
 links). PDFs are served same-origin by `GET /api/papers/:id/pdf`
