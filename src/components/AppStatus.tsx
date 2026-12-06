@@ -2,7 +2,8 @@
  * App-level status for the installed (PWA) version: a prompt when a new version is ready, a note when the device
  * is offline, and an Install button where the browser supports installing.
  */
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type CSSProperties } from 'react';
+import { useLocation } from 'react-router-dom';
 import { useRegisterSW } from 'virtual:pwa-register/react';
 import { I } from './icons';
 
@@ -42,21 +43,97 @@ export function AppStatus() {
 
 interface InstallEvent extends Event { prompt(): Promise<void>; userChoice: Promise<{ outcome: string }> }
 
-/** Shows an Install button when the browser offers installation (Chrome, Edge, Android); nothing otherwise. */
-export function InstallButton({ style }: { style?: React.CSSProperties }) {
-  const [event, setEvent] = useState<InstallEvent | null>(null);
-  useEffect(() => {
-    const grab = (e: Event) => { e.preventDefault(); setEvent(e as InstallEvent); };
-    const done = () => setEvent(null);
-    window.addEventListener('beforeinstallprompt', grab);
-    window.addEventListener('appinstalled', done);
-    return () => { window.removeEventListener('beforeinstallprompt', grab); window.removeEventListener('appinstalled', done); };
-  }, []);
-  if (!event) return null;
+/** iPhone, and iPad (which reports itself as a Mac with touch). */
+const isIOS = () => typeof navigator !== 'undefined' && (/iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1));
+const isInstalled = () => typeof window !== 'undefined' && (window.matchMedia('(display-mode: standalone)').matches || (navigator as Navigator & { standalone?: boolean }).standalone === true);
+
+/** The browser's install prompt, when it offers one (Chrome, Edge, Android). Captured once for the whole app. */
+let deferred: InstallEvent | null = null;
+const listeners = new Set<() => void>();
+if (typeof window !== 'undefined') {
+  window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); deferred = e as InstallEvent; listeners.forEach((f) => f()); });
+  window.addEventListener('appinstalled', () => { deferred = null; listeners.forEach((f) => f()); });
+}
+function useInstall() {
+  const [, bump] = useState(0);
+  useEffect(() => { const f = () => bump((x) => x + 1); listeners.add(f); return () => { listeners.delete(f); }; }, []);
+  const installed = isInstalled();
+  const mode: 'prompt' | 'ios' | null = installed ? null : deferred ? 'prompt' : isIOS() ? 'ios' : null;
+  const install = async () => { if (deferred) { await deferred.prompt(); await deferred.userChoice; deferred = null; listeners.forEach((f) => f()); } };
+  return { mode, install };
+}
+
+/**
+ * Install Grove: the browser's own prompt where there is one; on iPhone and iPad (Safari never offers one) a
+ * short guide to Share, then Add to Home Screen. Renders nothing when installed or not installable.
+ */
+export function InstallButton({ style, label = 'Install Grove' }: { style?: CSSProperties; label?: string }) {
+  const { mode, install } = useInstall();
+  const [guide, setGuide] = useState(false);
+  if (!mode) return null;
   return (
-    <button onClick={async () => { await event.prompt(); await event.userChoice; setEvent(null); }}
-      style={{ display: 'flex', alignItems: 'center', gap: 8, border: '1px solid var(--line-2)', borderRadius: 10, padding: '8px 12px', background: 'var(--surface)', color: 'var(--ink)', fontSize: 13, fontWeight: 600, cursor: 'pointer', ...style }}>
-      <I.upload size={15} style={{ transform: 'rotate(180deg)' }} /> Install Grove
-    </button>
+    <>
+      <button onClick={() => (mode === 'prompt' ? install() : setGuide(true))}
+        style={{ display: 'flex', alignItems: 'center', gap: 8, border: '1px solid var(--line-2)', borderRadius: 10, padding: '8px 12px', background: 'var(--surface)', color: 'var(--ink)', fontSize: 13, fontWeight: 600, cursor: 'pointer', ...style }}>
+        <I.upload size={15} style={{ transform: 'rotate(180deg)' }} /> {label}
+      </button>
+      {guide && <IosGuide onClose={() => setGuide(false)} />}
+    </>
+  );
+}
+
+/** Safari's Share icon, drawn the way iOS draws it, so the step is easy to follow. */
+const ShareIcon = () => (
+  <svg width="18" height="22" viewBox="0 0 18 22" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+    <path d="M9 1v13M5 5l4-4 4 4" /><path d="M6 8H3a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9a1 1 0 0 0-1-1h-3" />
+  </svg>
+);
+
+function IosGuide({ onClose }: { onClose: () => void }) {
+  return (
+    <>
+      <div onClick={onClose} style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.3)', zIndex: 120 }} />
+      <div role="dialog" aria-label="Install Grove on this device" style={{
+        position: 'fixed', left: 0, right: 0, bottom: 0, zIndex: 121, background: 'var(--surface)', borderRadius: '18px 18px 0 0',
+        padding: '18px 20px calc(env(safe-area-inset-bottom, 0px) + 22px)', boxShadow: '0 -12px 40px -12px rgba(0,0,0,0.4)',
+      }}>
+        <div style={{ display: 'flex', alignItems: 'center', marginBottom: 10 }}>
+          <span style={{ fontFamily: 'var(--read)', fontSize: 20, flex: 1 }}>Add Grove to your Home Screen</span>
+          <button aria-label="Close" onClick={onClose} style={{ border: 'none', background: 'none', color: 'var(--ink-2)', padding: 4 }}><I.close size={17} /></button>
+        </div>
+        <ol style={{ margin: 0, paddingLeft: 20, fontSize: 15, lineHeight: 1.7, color: 'var(--ink)' }}>
+          <li>Tap <span style={{ display: 'inline-flex', verticalAlign: 'middle', color: '#0A7AFF', margin: '0 2px' }}><ShareIcon /></span> <b>Share</b> in Safari's toolbar (at the bottom on iPhone, at the top on iPad).</li>
+          <li>Scroll down and tap <b>Add to Home Screen</b>.</li>
+          <li>Tap <b>Add</b>. Grove opens full screen from its icon, and the papers you've opened work offline.</li>
+        </ol>
+        <p style={{ fontSize: 12.5, color: 'var(--ink-3)', margin: '10px 0 0', lineHeight: 1.5 }}>In Chrome or another browser on iPhone, the same option is in its Share menu.</p>
+      </div>
+    </>
+  );
+}
+
+const CARD_KEY = 'grove.installCard.dismissed';
+/** On phones the sidebar is hidden: offer installing once, on Discover, until dismissed. */
+export function InstallCard() {
+  const { mode } = useInstall();
+  const { pathname } = useLocation();
+  const [dismissed, setDismissed] = useState(() => { try { return localStorage.getItem(CARD_KEY) === '1'; } catch { return false; } });
+  const phone = typeof window !== 'undefined' && window.innerWidth < 900;
+  if (!mode || dismissed || !phone || pathname !== '/discover') return null;
+  const close = () => { setDismissed(true); try { localStorage.setItem(CARD_KEY, '1'); } catch { /* storage blocked */ } };
+  return (
+    <div role="note" style={{
+      position: 'fixed', left: 12, right: 12, bottom: 'calc(env(safe-area-inset-bottom, 0px) + 78px)', zIndex: 90,
+      display: 'flex', alignItems: 'center', gap: 12, padding: '12px 14px', borderRadius: 16,
+      background: 'var(--surface)', border: '1px solid var(--line-2)', boxShadow: '0 14px 36px -14px rgba(0,0,0,0.45)',
+    }}>
+      <img src="/icons/icon-192.png" alt="" width={40} height={40} style={{ borderRadius: 10, flex: 'none' }} />
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{ fontSize: 14, fontWeight: 600 }}>Install Grove</div>
+        <div style={{ fontSize: 12.5, color: 'var(--ink-2)', lineHeight: 1.4 }}>Full screen, one tap away, and works offline.</div>
+      </div>
+      <InstallButton label="Install" style={{ padding: '7px 12px' }} />
+      <button aria-label="Not now" onClick={close} style={{ border: 'none', background: 'none', color: 'var(--ink-3)', padding: 2 }}><I.close size={15} /></button>
+    </div>
   );
 }

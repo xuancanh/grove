@@ -174,8 +174,9 @@ export default function PaperReader() {
         const own = await getFile(paper.id);
         if (!own && !paper.pdfSource) { setLoad({ kind: 'missing' }); return; }
         const task = own
-          ? pdfjs.getDocument({ data: new Uint8Array(await own.blob.arrayBuffer()) })
-          : pdfjs.getDocument({ url: pdfAddress(paper), disableRange: true, disableStream: true });
+          // fontExtraProperties keeps real font names (bold, italic) for the text view's reflow.
+          ? pdfjs.getDocument({ data: new Uint8Array(await own.blob.arrayBuffer()), fontExtraProperties: true })
+          : pdfjs.getDocument({ url: pdfAddress(paper), disableRange: true, disableStream: true, fontExtraProperties: true });
         doc = await task.promise;
         const sizes: { w: number; h: number }[] = [];
         for (let n = 1; n <= doc.numPages; n++) {

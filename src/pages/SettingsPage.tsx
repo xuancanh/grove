@@ -4,6 +4,7 @@ import { useStore } from '../lib/store';
 import { api, serverMode } from '../lib/data';
 import { loomAvailable, loomConnected, loomAccountEmail, connectLoom, disconnectLoom, syncCardsToLoom } from '../lib/loom';
 import { I } from '../components/icons';
+import { InstallButton } from '../components/AppStatus';
 import { ScreenHead, Toast, fieldStyle, primaryBtn, secondaryBtn, wrap } from '../components/ui';
 
 const THEME_META: [string, string, string, string][] = [
@@ -83,6 +84,7 @@ export default function SettingsPage() {
         eyebrow="Preferences"
         title="Settings"
         sub="Tune how Grove looks, reads, and thinks. Changes sync to your account."
+        right={<InstallButton />}
       />
 
       {/* Theme */}

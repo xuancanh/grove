@@ -15,7 +15,7 @@ import Study from './pages/Study';
 import SearchPage from './pages/SearchPage';
 import SettingsPage from './pages/SettingsPage';
 import CollectionRoute from './pages/Collection';
-import { AppStatus, InstallButton } from './components/AppStatus';
+import { AppStatus, InstallButton, InstallCard } from './components/AppStatus';
 import Glossary from './pages/Glossary';
 import { lazy, Suspense } from 'react';
 // pdf.js is large: load the paper reader only when a paper is opened.
@@ -98,6 +98,7 @@ export default function App() {
 
       {!inReader && <BottomTabs />}
       <AppStatus />
+      <InstallCard />
 
       {serverMode && (
         <AICompanion

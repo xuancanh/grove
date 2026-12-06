@@ -4,8 +4,8 @@
  * show here as well as on the page view; a scanned page (no text layer) is shown as an image instead.
  */
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import type { PDFDocumentProxy } from 'pdfjs-dist';
-import { reflowPage, hasText, type Block, type Region } from '../../lib/papers/reflow';
+import { OPS, type PDFDocumentProxy } from 'pdfjs-dist';
+import { reflowPage, hasText, type Block, type Region, type Style } from '../../lib/papers/reflow';
 import { GUIDE_KINDS, locateQuote, type GuideMark } from '../../lib/papers/guide';
 import { PAPER_TAGS, TAG_WASH, type Annotation } from '../../lib/papers/store';
 import { I } from '../icons';
@@ -51,7 +51,7 @@ export function TextView({ doc, pages, marks, anns, showGuide, dark, prefs, flas
       if (!p) {
         p = (async (): Promise<PageState> => {
           const page = await doc.getPage(n);
-          const blocks = await reflowPage(page);
+          const blocks = await reflowPage(page, OPS);
           if (hasText(blocks)) return { kind: 'text', blocks };
           // A scan: show the page itself, rendered once at a readable width.
           const vp = page.getViewport({ scale: 1.6 });
@@ -95,8 +95,15 @@ export function TextView({ doc, pages, marks, anns, showGuide, dark, prefs, flas
             {!state && <div style={{ color: 'var(--ink-3)', fontSize: 14 }}>…</div>}
             {state?.kind === 'scan' && <img src={state.src} alt={`Page ${n} (scanned)`} style={{ width: '100%', borderRadius: 4, filter: dark ? 'invert(0.9) hue-rotate(180deg)' : undefined }} />}
             {state?.kind === 'text' && state.blocks.map((b, bi) => {
-              const content = highlight(b.text, pageMarks, pageAnns, flash, onGuide, onAnn);
-              if (b.type === 'h') return <h3 key={bi} style={{ fontFamily: TEXT_FONTS[prefs.font].family, fontSize: 21 * scale, lineHeight: 1.3, fontWeight: 600, margin: '1.3em 0 0.5em', textAlign: 'left' }}>{content}</h3>;
+              if (b.type === 'figure') {
+                return b.region ? <div key={bi} style={{ margin: '1em 0' }}><FigureCrop doc={doc} page={n} region={b.region} dark={dark} label={`Figure on page ${n}`} onOpen={() => onViewPage(n)} /></div> : null;
+              }
+              const content = highlight(b.text, b.styles, pageMarks, pageAnns, flash, onGuide, onAnn);
+              if (b.type === 'h') {
+                const H = b.level === 1 ? 'h2' : b.level === 2 ? 'h3' : 'h4';
+                const size = b.level === 1 ? 25 : b.level === 2 ? 21 : 18.5;
+                return <H key={bi} style={{ fontFamily: TEXT_FONTS[prefs.font].family, fontSize: size * scale, lineHeight: 1.3, fontWeight: b.level === 3 ? 600 : 600, fontStyle: 'normal', margin: b.level === 3 ? '1.1em 0 0.35em' : '1.4em 0 0.5em', textAlign: 'left', letterSpacing: b.level === 1 ? '-0.01em' : undefined }}>{content}</H>;
+              }
               if (b.type === 'caption') {
                 return (
                   <figure key={bi} style={{ margin: '1em 0', padding: '10px 12px', borderRadius: 10, background: theme.line, fontSize: 14.5 * scale, lineHeight: 1.5, color: theme.ink2, textAlign: 'left' }}>
@@ -158,43 +165,56 @@ function FigureCrop({ doc, page, region, dark, label, onOpen }: { doc: PDFDocume
   );
 }
 
-/** Splits a block's text around guide notes and highlights found in it (by quote), as clickable marks. */
-function highlight(text: string, marks: GuideMark[], anns: Annotation[], flash: string | null,
+/**
+ * Renders a block's text with its bold and italic ranges, and with guide notes and highlights (found by their
+ * quotes) as clickable marks. The text is cut at every style and mark boundary; each piece gets its style and, when
+ * inside a mark, the mark's colour (a mark may span several pieces).
+ */
+function highlight(text: string, styles: Style[] | undefined, marks: GuideMark[], anns: Annotation[], flash: string | null,
   onGuide: (m: GuideMark, x: number, y: number) => void, onAnn: (a: Annotation, x: number, y: number) => void): ReactNode {
-  type Span = { from: number; to: number; key: string; render: (s: string) => ReactNode };
-  const spans: Span[] = [];
+  type Mark = { from: number; to: number; key: string; style: CSSProperties; onClick: (e: React.MouseEvent) => void; note?: ReactNode };
+  const found: Mark[] = [];
   for (const a of anns) {
     const at = locateQuote(text, a.text.slice(0, 400));
     if (!at) continue;
     const key = `a:${a.id}`;
-    spans.push({ from: at[0], to: at[1], key, render: (s) => (
-      <mark key={key} data-hl={key} data-popover onClick={(e) => onAnn(a, e.clientX, e.clientY + 10)}
-        style={{ background: TAG_WASH[a.tag], color: 'inherit', borderRadius: 3, cursor: 'pointer', outline: flash === a.id ? '2px solid rgba(0,0,0,0.35)' : 'none' }}>
-        {s}{a.note.trim() && <sup style={{ color: PAPER_TAGS[a.tag].color, marginLeft: 2 }}><I.note size={11} /></sup>}
-      </mark>
-    ) });
+    found.push({ from: at[0], to: at[1], key, onClick: (e) => onAnn(a, e.clientX, e.clientY + 10),
+      style: { background: TAG_WASH[a.tag], outline: flash === a.id ? '2px solid rgba(0,0,0,0.35)' : 'none' },
+      note: a.note.trim() ? <sup style={{ color: PAPER_TAGS[a.tag].color, marginLeft: 2 }}><I.note size={11} /></sup> : undefined });
   }
   for (const m of marks) {
     const at = locateQuote(text, m.quote);
     if (!at) continue;
     const key = `g:${m.key}`;
-    spans.push({ from: at[0], to: at[1], key, render: (s) => (
-      <mark key={key} data-hl={key} data-popover onClick={(e) => onGuide(m, e.clientX, e.clientY + 10)}
-        style={{ background: GUIDE_KINDS[m.kind].wash, color: 'inherit', borderBottom: `2px solid ${GUIDE_KINDS[m.kind].color}`, cursor: 'pointer', outline: flash === key ? '2px solid rgba(0,0,0,0.35)' : 'none' }}>
-        {s}
-      </mark>
-    ) });
+    found.push({ from: at[0], to: at[1], key, onClick: (e) => onGuide(m, e.clientX, e.clientY + 10),
+      style: { background: GUIDE_KINDS[m.kind].wash, borderBottom: `2px solid ${GUIDE_KINDS[m.kind].color}`, outline: flash === key ? '2px solid rgba(0,0,0,0.35)' : 'none' } });
   }
-  if (!spans.length) return text;
-  spans.sort((p, q) => p.from - q.from);
+  // Overlapping marks: keep the first.
+  found.sort((p, q) => p.from - q.from);
+  const marksKept: Mark[] = [];
+  for (const m of found) if (!marksKept.length || m.from >= marksKept[marksKept.length - 1].to) marksKept.push(m);
+  const st = styles ?? [];
+  if (!marksKept.length && !st.length) return text;
+  const cuts = new Set([0, text.length]);
+  for (const [a, b] of st) { cuts.add(a); cuts.add(b); }
+  for (const m of marksKept) { cuts.add(m.from); cuts.add(m.to); }
+  const points = [...cuts].filter((x) => x >= 0 && x <= text.length).sort((a, b) => a - b);
   const out: ReactNode[] = [];
-  let at = 0;
-  for (const s of spans) {
-    if (s.from < at) continue; // overlapping marks: keep the first
-    if (s.from > at) out.push(text.slice(at, s.from));
-    out.push(s.render(text.slice(s.from, s.to)));
-    at = s.to;
+  for (let k = 0; k < points.length - 1; k++) {
+    const a = points[k], b = points[k + 1];
+    if (b <= a) continue;
+    const piece = text.slice(a, b);
+    const flag = st.find(([x, y]) => a >= x && b <= y)?.[2];
+    let node: ReactNode = flag === 'b' ? <strong key={`s${a}`}>{piece}</strong> : flag === 'i' ? <em key={`s${a}`}>{piece}</em> : flag === 'bi' ? <strong key={`s${a}`}><em>{piece}</em></strong> : piece;
+    const m = marksKept.find((x) => a >= x.from && b <= x.to);
+    if (m) {
+      node = (
+        <mark key={`m${a}`} data-hl={m.key} data-popover onClick={m.onClick} style={{ color: 'inherit', borderRadius: 3, cursor: 'pointer', ...m.style }}>
+          {node}{b === m.to ? m.note : null}
+        </mark>
+      );
+    } else if (typeof node === 'string') node = <span key={`t${a}`}>{node}</span>;
+    out.push(node);
   }
-  if (at < text.length) out.push(text.slice(at));
   return out;
 }
