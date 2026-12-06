@@ -23,6 +23,7 @@ import { GuidePanel, Refs } from '../components/papers/GuidePanel';
 import { AskPanel, type AskSeed } from '../components/papers/AskPanel';
 import { TextView } from '../components/papers/TextView';
 import { ReadingSheet, TEXT_THEMES, loadTextPrefs, saveTextPrefs, type TextPrefs } from '../components/papers/ReadingSheet';
+import { usePinchZoom } from '../components/papers/usePinchZoom';
 import { LookupCard, type LookupRequest } from '../components/LookupCard';
 import { AddToList } from '../components/AddToList';
 import { builtInFor } from '../lib/collections';
@@ -96,8 +97,38 @@ export default function PaperReader() {
   const viewRef = useRef(view);
   useEffect(() => { viewRef.current = view; }, [view]);
   const scroller = useRef<HTMLDivElement>(null);
+  const pagesBox = useRef<HTMLDivElement>(null);
   const restored = useRef(false);
   const textCache = useRef<{ doc: PDFDocumentProxy; text: Promise<string> } | null>(null);
+
+  // Pinch to zoom: printed pages scale around the fingers; in the text view, pinch sets the text size.
+  usePinchZoom({
+    scroller,
+    enabled: load.kind === 'ready',
+    target: () => (view === 'text' ? scroller.current?.querySelector<HTMLElement>('.paper-textview') ?? null : pagesBox.current),
+    zoom: view === 'text' ? textPrefs.size : zoom,
+    min: view === 'text' ? 0.75 : 0.5,
+    max: view === 'text' ? 2 : 3,
+    doubleTapZoom: view === 'page' ? 2 : undefined,
+    onZoom: (next, at) => {
+      const el = scroller.current;
+      if (!el) return;
+      if (view === 'page') {
+        // Keep the spot under the fingers where it was: pages scale with the zoom, so scroll by the same factor.
+        const f = next / zoom, cx = el.scrollLeft + at.x, cy = el.scrollTop + at.y;
+        setZoom(next);
+        requestAnimationFrame(() => requestAnimationFrame(() => { el.scrollLeft = cx * f - at.x; el.scrollTop = cy * f - at.y; }));
+      } else {
+        // Text reflows, so keep the paragraph under the fingers at the same height on screen.
+        const box = el.getBoundingClientRect();
+        const block = (document.elementFromPoint(box.left + at.x, box.top + at.y) as HTMLElement | null)?.closest<HTMLElement>('.paper-textview p, .paper-textview h2, .paper-textview h3, .paper-textview h4, .paper-textview figure');
+        const before = block?.getBoundingClientRect().top;
+        setTextPrefs({ ...textPrefs, size: next });
+        if (block && before != null) requestAnimationFrame(() => requestAnimationFrame(() => { el.scrollTop += block.getBoundingClientRect().top - before; }));
+      }
+    },
+  });
+
 
   const scrollToPage = (n: number, y = 0) => {
     const el = scroller.current;
@@ -287,9 +318,9 @@ export default function PaperReader() {
       if (e.key === 'Escape') { setPending(null); setEditing(null); setGuideOpen(null); setLookup(null); return; }
       if (typing) return;
       // In the text view, + and - change the text size; on the printed page, the zoom.
-      const sizeBy = (d: number) => setTextPrefsState((p) => { const n = { ...p, size: Math.min(1.6, Math.max(0.75, +(p.size + d).toFixed(2))) }; saveTextPrefs(n); return n; });
+      const sizeBy = (d: number) => setTextPrefsState((p) => { const n = { ...p, size: Math.min(2, Math.max(0.75, +(p.size + d).toFixed(2))) }; saveTextPrefs(n); return n; });
       const text = viewRef.current === 'text';
-      if (e.key === '+' || e.key === '=') { if (text) sizeBy(0.05); else setZoom((z) => Math.min(2.5, +(z + 0.1).toFixed(2))); }
+      if (e.key === '+' || e.key === '=') { if (text) sizeBy(0.05); else setZoom((z) => Math.min(3, +(z + 0.1).toFixed(2))); }
       if (e.key === '-') { if (text) sizeBy(-0.05); else setZoom((z) => Math.max(0.5, +(z - 0.1).toFixed(2))); }
       if (e.key === '0') { if (text) setTextPrefsState((p) => { const n = { ...p, size: 1 }; saveTextPrefs(n); return n; }); else setZoom(1); }
     };
@@ -405,7 +436,7 @@ export default function PaperReader() {
             <div className="paper-toolbar-extra" style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
               <button aria-label="Zoom out" title="Zoom out (-)" style={iconBtn} onClick={() => setZoom((z) => Math.max(0.5, +(z - 0.1).toFixed(2)))}><I.minus size={16} /></button>
               <button title="Fit width (0)" style={{ ...iconBtn, width: 'auto', padding: '0 6px', fontSize: 12, fontFamily: 'var(--mono)' }} onClick={() => setZoom(1)}>{Math.round(zoom * 100)}%</button>
-              <button aria-label="Zoom in" title="Zoom in (+)" style={iconBtn} onClick={() => setZoom((z) => Math.min(2.5, +(z + 0.1).toFixed(2)))}><I.plus size={16} /></button>
+              <button aria-label="Zoom in" title="Zoom in (+)" style={iconBtn} onClick={() => setZoom((z) => Math.min(3, +(z + 0.1).toFixed(2)))}><I.plus size={16} /></button>
             </div>
             <button aria-label="Reading options" title="Reading options: text size, font, theme and more" aria-expanded={sheet} onClick={() => setSheet((v) => !v)}
               style={{ ...iconBtn, width: 'auto', padding: '0 9px', fontFamily: 'var(--read)', fontSize: 16, fontWeight: 600, color: sheet ? 'var(--accent)' : 'var(--ink-2)' }}>Aa</button>
@@ -436,7 +467,7 @@ export default function PaperReader() {
 
       <div style={{ flex: 1, display: 'flex', minHeight: 0 }}>
         <div ref={scroller} className="grove-scroll paper-scroller" onPointerUp={onPointerUp}
-          style={{ flex: 1, overflow: 'auto', position: 'relative', background: view === 'text' && load.kind === 'ready' ? TEXT_THEMES[textPrefs.theme === 'app' && darkPages ? 'night' : textPrefs.theme].bg : 'var(--surface-2)' }}>
+          style={{ flex: 1, overflow: 'auto', position: 'relative', touchAction: 'pan-x pan-y', background: view === 'text' && load.kind === 'ready' ? TEXT_THEMES[textPrefs.theme === 'app' && darkPages ? 'night' : textPrefs.theme].bg : 'var(--surface-2)' }}>
           {load.kind === 'loading' && <Notice title="Opening the paper…" sub="Fetching the PDF. Large papers can take a few seconds." />}
           {(load.kind === 'missing' || load.kind === 'error') && (
             <Fallback paper={paper} error={load.kind === 'error' ? load.message : null} own={null}
@@ -450,7 +481,7 @@ export default function PaperReader() {
               onViewPage={(n) => { setView('page'); requestAnimationFrame(() => requestAnimationFrame(() => scrollToPage(n))); }} />
           )}
           {load.kind === 'ready' && view === 'page' && (
-            <div style={{ padding: '18px 44px 80px', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 16, minWidth: pageWidth + 88 }}>
+            <div ref={pagesBox} style={{ padding: '18px 44px 80px', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 16, minWidth: pageWidth + 88 }}>
               {load.sizes.map((size, i) => (
                 <PdfPage key={i} doc={load.doc} n={i + 1} width={pageWidth} size={size} dark={darkPages}
                   anns={byPage.get(i + 1) ?? []} flash={flash} active={editing?.id ?? guideOpen?.key ?? null}

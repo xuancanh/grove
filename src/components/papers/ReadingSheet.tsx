@@ -89,8 +89,8 @@ export function ReadingSheet({ prefs, onPrefs, actions, onClose }: { prefs: Text
             <Row label="Size">
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 1 }}>
                 <button aria-label="Smaller text" style={stepBtn} onClick={() => set('size', Math.max(0.75, +(prefs.size - 0.05).toFixed(2)))}><span style={{ fontSize: 13 }}>A</span></button>
-                <input aria-label="Text size" type="range" min={0.75} max={1.6} step={0.05} value={prefs.size} onChange={(e) => set('size', +e.target.value)} style={{ flex: 1, accentColor: 'var(--accent)' }} />
-                <button aria-label="Larger text" style={stepBtn} onClick={() => set('size', Math.min(1.6, +(prefs.size + 0.05).toFixed(2)))}><span style={{ fontSize: 19 }}>A</span></button>
+                <input aria-label="Text size" type="range" min={0.75} max={2} step={0.05} value={prefs.size} onChange={(e) => set('size', +e.target.value)} style={{ flex: 1, accentColor: 'var(--accent)' }} />
+                <button aria-label="Larger text" style={stepBtn} onClick={() => set('size', Math.min(2, +(prefs.size + 0.05).toFixed(2)))}><span style={{ fontSize: 19 }}>A</span></button>
               </div>
             </Row>
             <Row label="Font">
@@ -128,7 +128,7 @@ export function ReadingSheet({ prefs, onPrefs, actions, onClose }: { prefs: Text
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 1 }}>
                 <button aria-label="Zoom out" style={stepBtn} onClick={() => actions.onZoom(Math.max(0.5, +(actions.zoom - 0.1).toFixed(2)))}><I.minus size={15} /></button>
                 <button style={{ ...pill(false), flex: 1 }} onClick={() => actions.onZoom(1)}>{Math.round(actions.zoom * 100)}% (fit)</button>
-                <button aria-label="Zoom in" style={stepBtn} onClick={() => actions.onZoom(Math.min(2.5, +(actions.zoom + 0.1).toFixed(2)))}><I.plus size={15} /></button>
+                <button aria-label="Zoom in" style={stepBtn} onClick={() => actions.onZoom(Math.min(3, +(actions.zoom + 0.1).toFixed(2)))}><I.plus size={15} /></button>
               </div>
             </Row>
             <Row label="Dark pages">
