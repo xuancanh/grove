@@ -52,6 +52,50 @@ Supabase vars). Once connected:
 
 Grove data never leaves the device except for what you explicitly push.
 
+## Papers
+
+A second shelf for **systems papers**: the 392 papers critiqued in the
+interview library's papers section (GFS and Dynamo to vLLM and Mooncake),
+grouped by its 30 topics.
+
+- **Discover** (`/papers`): search by title, author, venue or year; filter
+  by topic and by your own shelves (reading list, reading, read,
+  annotated); continue-reading cards; abstracts and links to each paper's
+  critique in the library (login there) and to the original.
+- **Read** (`/paper/:id`): the PDF itself (pdf.js canvas and text layer,
+  pages rendered only near the viewport), zoom, page jump, dark pages.
+- **Annotate**: select text and tag it Key point, Question, Idea or Doubt;
+  add a note, which shows as a margin marker. Highlights are stored as page
+  fractions, so they stay put at any zoom. A side panel lists every
+  highlight (filter by tag, click to jump), holds your notes on the paper,
+  and exports both as Markdown.
+- **No open copy?** About 2% of papers have no open PDF. Open your own copy
+  from the device; it stays in IndexedDB beside the notes.
+
+Everything personal (status, highlights, notes, your PDFs) is on the
+device in its own IndexedDB database (`grove-papers`,
+`src/lib/papers/store.ts`), in both offline and server builds.
+
+The catalog (`src/assets/papers.json`) is generated from the library's
+critique pages plus a checked list of open PDF links:
+
+```bash
+node scripts/build-papers-catalog.mjs --library <interview_prep_react>/private/domain/papers \
+  --links links.json [--meta semantic-scholar.json]
+```
+
+It holds public facts only (titles, authors, venues, years, abstracts,
+links). PDFs are served same-origin by `GET /api/papers/:id/pdf`
+(`worker/index.ts`, Vite middleware in dev), which fetches only the
+catalog's source for that id and caches it at the edge.
+
+### Deploy (Cloudflare Workers)
+
+```bash
+VITE_GROVE_HOME=papers npm run build   # opens on /papers; books stay in the nav
+npx wrangler deploy                    # wrangler.jsonc: static assets + the PDF route
+```
+
 ## Develop
 
 ```bash

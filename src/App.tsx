@@ -1,6 +1,6 @@
 /** App shell: routing, sidebar / bottom tabs, theming, AI companion overlay. */
 import { useState } from 'react';
-import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
+import { Navigate, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { useStore } from './lib/store';
 import { serverMode } from './lib/data';
 import { Glyph, Logo } from './components/icons';
@@ -14,9 +14,18 @@ import Reader from './pages/Reader';
 import Study from './pages/Study';
 import SearchPage from './pages/SearchPage';
 import SettingsPage from './pages/SettingsPage';
+import Papers from './pages/Papers';
+import { lazy, Suspense } from 'react';
+// pdf.js is large: load the paper reader only when a paper is opened.
+const PaperReader = lazy(() => import('./pages/PaperReader'));
+
+// A build focused on papers (VITE_GROVE_HOME=papers) opens on the papers catalog; books stay one tab away.
+const papersHome = import.meta.env.VITE_GROVE_HOME === 'papers';
 
 const NAV: [string, string, string][] = [
-  ['/', 'Library', 'library'],
+  ...(papersHome ? [['/papers', 'Papers', 'doc'] as [string, string, string]] : []),
+  [papersHome ? '/library' : '/', 'Library', 'library'],
+  ...(papersHome ? [] : [['/papers', 'Papers', 'doc'] as [string, string, string]]),
   ['/browse', 'Browse', 'browse'],
   ['/discover', 'Discover', 'compass'],
   ['/study', 'Study', 'layers'],
@@ -34,7 +43,7 @@ export default function App() {
 
   const density = settings.density;
   const denseScale = density === 'compact' ? 0.94 : density === 'comfy' ? 1.06 : 1.0;
-  const inReader = location.pathname.startsWith('/read/');
+  const inReader = location.pathname.startsWith('/read/') || location.pathname.startsWith('/paper/');
 
   if (!authReady) return null;
 
@@ -52,18 +61,22 @@ export default function App() {
       data-theme={settings.theme}
       data-readfont={settings.readFont}
       data-uifont={settings.uiFont}
-      style={{ ['--accent' as string]: settings.accent, fontSize: `${denseScale * 16}px` }}
+      // Older offline profiles stored an accent name ('ember'), which is not a colour: keep the theme's accent then.
+      style={{ ...(/^#[0-9a-f]{3,8}$/i.test(settings.accent) ? { ['--accent' as string]: settings.accent } : {}), fontSize: `${denseScale * 16}px` }}
     >
       {inReader ? (
         <Routes>
           <Route path="/read/:bookId/:chapterNo?" element={<Reader openAI={openAI} />} />
+          <Route path="/paper/:id" element={<Suspense fallback={null}><PaperRoute /></Suspense>} />
         </Routes>
       ) : (
         <div style={{ display: 'flex', minHeight: '100vh' }}>
           <Sidebar />
           <main style={{ flex: 1, minWidth: 0, position: 'relative' }}>
             <Routes>
-              <Route path="/" element={<Library />} />
+              <Route path="/" element={papersHome ? <Navigate to="/papers" replace /> : <Library />} />
+              <Route path="/library" element={<Library />} />
+              <Route path="/papers" element={<Papers />} />
               <Route path="/browse" element={<Browse />} />
               <Route path="/discover" element={<Discover />} />
               <Route path="/study" element={<Study />} />
@@ -88,6 +101,12 @@ export default function App() {
       )}
     </div>
   );
+}
+
+/** Remount the reader per paper so its document, scroll and selection state start fresh. */
+function PaperRoute() {
+  const { id } = useParams();
+  return <PaperReader key={id} />;
 }
 
 function Sidebar() {
