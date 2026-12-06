@@ -1,0 +1,36 @@
+/** RemoteProvider — the hosted /api/grove backend, via the existing HTTP client. */
+import * as http from '../api';
+import type { DataProvider } from './provider';
+
+export const remoteProvider: DataProvider = {
+  fetchStatus: http.fetchStatus,
+  fetchCatalog: http.fetchCatalog,
+  fetchBook: http.fetchBook,
+  fetchChapter: http.fetchChapter,
+  importBook: http.importBook,
+  deleteBook: http.deleteBook,
+  fetchLibrary: http.fetchLibrary,
+  addToLibrary: http.addToLibrary,
+  updateLibraryBook: http.updateLibraryBook,
+  removeFromLibrary: http.removeFromLibrary,
+  createCollection: http.createCollection,
+  deleteCollection: http.deleteCollection,
+  setCollectionMembership: http.setCollectionMembership,
+  fetchHighlights: http.fetchHighlights,
+  createHighlight: http.createHighlight,
+  patchHighlight: http.patchHighlight,
+  deleteHighlight: http.deleteHighlight,
+  fetchCards: http.fetchCards,
+  createCard: http.createCard,
+  reviewCard: http.reviewCard,
+  deleteCard: http.deleteCard,
+  logSession: http.logSession,
+  fetchRhythm: http.fetchRhythm,
+  fetchSettings: http.fetchSettings,
+  patchSettings: http.patchSettings,
+  fetchAiStatus: http.fetchAiStatus,
+  aiThread: http.aiThread,
+  aiGenerateCards: http.aiGenerateCards,
+  aiSearch: http.aiSearch,
+  aiChatStream: http.aiChatStream,
+};
