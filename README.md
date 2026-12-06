@@ -94,6 +94,35 @@ links). PDFs are served same-origin by `GET /api/papers/:id/pdf`
 (`worker/index.ts`, Vite middleware in dev), which fetches only the
 catalog's source for that id and caches it at the edge.
 
+### Reading guides, AI and the graph
+
+- **Reading guides** (`public/guides/<id>.json`): a section-by-section walk through each paper with notes pinned to
+  passages. Each note names its page and a short quote; the reader finds the quote in the page's text layer and
+  highlights it, so no geometry is stored. Readers can keep any guide note as their own highlight.
+- **Ask AI**: questions about the open paper, sent from the browser straight to Anthropic with the reader's own API
+  key (kept in localStorage, never sent to Grove). The paper's text is a cached system block; scanned PDFs are sent
+  as a document instead.
+- **Graph** (`/papers/graph`): papers as nodes, edges from citations found in the PDFs
+  (`scripts/build-paper-citations.mjs` → `papers-sources/citations.json`) and from the guides' related papers.
+- **Two reading lists**: the interview library's systems papers, and Facundo Olano's
+  [software-papers](https://github.com/facundoolano/software-papers) list (MIT licence), in
+  `papers-sources/software-papers.json`.
+
+Rebuild everything with `npm run papers:catalog` (needs the interview library checked out next to Grove).
+
+### Books: the Project Gutenberg index
+
+The worker answers `/api/books/search` from a D1 database (`grove-catalog`) holding Gutenberg's catalogue with a
+full-text index, and serves each book's text and EPUB from R2 (`grove-files`), fetching from Gutenberg only the
+first time. Rebuild the index from Gutenberg's published catalogue feed:
+
+```bash
+curl -sSLO https://www.gutenberg.org/cache/epub/feeds/pg_catalog.csv.gz && gunzip pg_catalog.csv.gz
+curl -sSL -o top.html https://www.gutenberg.org/browse/scores/top
+node scripts/build-gutenberg-index.mjs --csv pg_catalog.csv --top top.html --out gutenberg.sql
+npx wrangler d1 execute grove-catalog --remote --file gutenberg.sql
+```
+
 ### Deploy (Cloudflare Workers)
 
 ```bash

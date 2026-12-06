@@ -27,15 +27,33 @@ export interface Paper {
   /** The library critique for this paper (login required there). */
   critique?: string;
   citations?: number;
+  /** Which reading lists the paper is on. */
+  collections: Collection[];
+  /** Other catalog papers this one cites (found in its reference list). */
+  cites?: string[];
+  /** Other catalog papers its reading guide connects it to. */
+  related?: string[];
+  /** A reading guide exists at /guides/<id>.json. */
+  guide?: boolean;
+  /** The reading list's own link, when no PDF copy was found. */
+  listLink?: string;
 }
 
-export interface Topic { id: string; label: string; count: number }
+/** `library`: the interview library's critiqued papers. `swp`: facundoolano/software-papers. */
+export type Collection = 'library' | 'swp';
+export const COLLECTIONS: Record<Collection, { label: string; long: string; source?: string }> = {
+  library: { label: 'Systems library', long: 'Systems papers critiqued in the interview library' },
+  swp: { label: 'Every developer', long: 'Papers every developer should read', source: 'https://github.com/facundoolano/software-papers' },
+};
 
-interface CatalogFile { generatedAt: string; libraryOrigin: string; topics: { id: string; label: string }[]; papers: Paper[] }
+export interface Topic { id: string; label: string; count: number; collection: Collection }
+
+interface CatalogFile { generatedAt: string; libraryOrigin: string; topics: Omit<Topic, 'count'>[]; papers: Paper[] }
 const file = data as CatalogFile;
 
 export const papers: Paper[] = file.papers;
-export const topics: Topic[] = file.topics.map((t) => ({ ...t, count: papers.filter((p) => p.topicId === t.id).length }));
+// Library topic names end in "papers" ("Stream processing papers"); the app shows them without it.
+export const topics: Topic[] = file.topics.map((t) => ({ ...t, label: t.label.replace(/\s+papers$/i, ''), count: papers.filter((p) => p.topicId === t.id).length }));
 export const libraryOrigin = file.libraryOrigin;
 
 const byId = new Map(papers.map((p) => [p.id, p]));
@@ -44,6 +62,11 @@ export const topicLabel = (id: string) => topics.find((t) => t.id === id)?.label
 
 /** Same-origin PDF address served by the Grove worker (or the Vite dev middleware). */
 export const pdfAddress = (p: Paper) => `/api/papers/${p.id}/pdf`;
+
+/** Papers in the catalog that cite each paper. */
+const citedBy = new Map<string, string[]>();
+for (const p of papers) for (const c of p.cites ?? []) citedBy.set(c, [...(citedBy.get(c) ?? []), p.id]);
+export const citedByOf = (id: string) => citedBy.get(id) ?? [];
 
 export const citeLine = (p: Paper) => [p.authors, [p.venue, p.year].filter(Boolean).join(' ')].filter(Boolean).join(' · ');
 

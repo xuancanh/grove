@@ -1,19 +1,24 @@
-/** Papers: discover the systems papers the interview library critiques, keep a reading list, pick up where you left off. */
+/**
+ * Papers: discover the systems papers the interview library critiques and the classic "papers every developer should
+ * read", keep a reading list, pick up where you left off, and jump to the graph of how they connect.
+ */
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { I } from '../components/icons';
 import { ScreenHead, card, chip, fieldStyle, wrap } from '../components/ui';
-import { citeLine, papers, searchText, topicLabel, topics, type Paper } from '../lib/papers/catalog';
+import { COLLECTIONS, citedByOf, citeLine, papers, searchText, topicLabel, topics, type Collection, type Paper } from '../lib/papers/catalog';
+import { loadGuide, type Guide } from '../lib/papers/guide';
 import {
   STATUS_LABEL, allAnnotations, allStates, onPapersChange, setStatus,
   type PaperState, type PaperStatus,
 } from '../lib/papers/store';
 
 type Shelf = 'all' | PaperStatus | 'annotated';
-type Sort = 'topic' | 'new' | 'old' | 'title' | 'recent';
+type Sort = 'topic' | 'new' | 'old' | 'title' | 'recent' | 'cited';
 const SHELVES: [Shelf, string][] = [['all', 'All papers'], ['want', 'Reading list'], ['reading', 'Reading'], ['read', 'Read'], ['annotated', 'Annotated']];
-const SORTS: [Sort, string][] = [['topic', 'By topic'], ['new', 'Newest'], ['old', 'Oldest'], ['title', 'Title'], ['recent', 'Recently read']];
+const SORTS: [Sort, string][] = [['topic', 'By topic'], ['cited', 'Most cited here'], ['new', 'Newest'], ['old', 'Oldest'], ['title', 'Title'], ['recent', 'Recently read']];
 const haystack = new Map(papers.map((p) => [p.id, searchText(p)]));
+const topicOrder = new Map(topics.map((t, i) => [t.id, i]));
 
 function usePaperShelves() {
   const [states, setStates] = useState<Map<string, PaperState>>(new Map());
@@ -38,6 +43,7 @@ export default function Papers() {
   const { states, counts } = usePaperShelves();
   const [query, setQuery] = useState(params.get('q') ?? '');
   const topic = params.get('topic') ?? '';
+  const collection = (params.get('list') ?? '') as Collection | '';
   const shelf = (params.get('shelf') ?? 'all') as Shelf;
   const sort = (params.get('sort') ?? 'topic') as Sort;
   const [open, setOpen] = useState<string | null>(null);
@@ -52,6 +58,7 @@ export default function Papers() {
     const words = query.toLowerCase().split(/\s+/).filter(Boolean);
     const rows = papers.filter((p) => {
       if (topic && p.topicId !== topic) return false;
+      if (collection && !p.collections.includes(collection)) return false;
       const st = states.get(p.id);
       if (shelf === 'annotated' ? !counts.get(p.id) : shelf !== 'all' && st?.status !== shelf) return false;
       const hay = haystack.get(p.id)!;
@@ -63,8 +70,10 @@ export default function Papers() {
     else if (sort === 'old') rows.sort((a, b) => year(a) - year(b));
     else if (sort === 'title') rows.sort((a, b) => a.title.localeCompare(b.title));
     else if (sort === 'recent') rows.sort((a, b) => last(b).localeCompare(last(a)));
+    else if (sort === 'cited') rows.sort((a, b) => citedByOf(b.id).length - citedByOf(a.id).length);
+    else rows.sort((a, b) => topicOrder.get(a.topicId)! - topicOrder.get(b.topicId)!);
     return rows;
-  }, [query, topic, shelf, sort, states, counts]);
+  }, [query, topic, collection, shelf, sort, states, counts]);
 
   const reading = useMemo(
     () => [...states.values()].filter((s) => s.status === 'reading').sort((a, b) => (b.lastReadAt ?? '').localeCompare(a.lastReadAt ?? '')).slice(0, 3),
@@ -76,8 +85,8 @@ export default function Papers() {
     <div className="grove-enter" style={{ ...wrap, maxWidth: 1240, paddingTop: 'clamp(22px, 4vw, 40px)' }}>
       <ScreenHead
         eyebrow="Papers"
-        title="Systems papers"
-        sub={`${papers.length} papers from the interview library's paper critiques, from GFS and Dynamo to vLLM and Mooncake. Read them here with your highlights and notes beside the text.`}
+        title="Papers worth reading"
+        sub={`${papers.length} papers: the systems papers the interview library critiques, from GFS and Dynamo to vLLM, and the classics every developer should read. Most come with a reading guide pinned to the text, and you can ask Claude about any of them.`}
       />
 
       {reading.length > 0 && shelf === 'all' && !query && !topic && (
@@ -111,12 +120,32 @@ export default function Papers() {
           />
         </div>
         <select aria-label="Topic" value={topic} onChange={(e) => set('topic', e.target.value)} style={{ ...fieldStyle, width: 'auto', maxWidth: '100%', minWidth: 0, padding: '9px 12px', fontSize: 14 }}>
-          <option value="">All topics ({papers.length})</option>
-          {topics.map((t) => <option key={t.id} value={t.id}>{t.label} ({t.count})</option>)}
+          <option value="">All topics</option>
+          {(Object.keys(COLLECTIONS) as Collection[]).filter((c) => !collection || c === collection).map((c) => (
+            <optgroup key={c} label={COLLECTIONS[c].label}>
+              {topics.filter((t) => t.collection === c).map((t) => <option key={t.id} value={t.id}>{t.label} ({t.count})</option>)}
+            </optgroup>
+          ))}
         </select>
         <select aria-label="Sort" value={sort} onChange={(e) => set('sort', e.target.value, 'topic')} style={{ ...fieldStyle, width: 'auto', maxWidth: '100%', minWidth: 0, padding: '9px 12px', fontSize: 14 }}>
           {SORTS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
         </select>
+        <button onClick={() => navigate(`/papers/graph${collection ? `?list=${collection}` : ''}`)}
+          style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '9px 14px', borderRadius: 10, border: '1px solid var(--line-2)', background: 'var(--surface)', color: 'var(--ink)', fontSize: 14, fontWeight: 600 }}>
+          <I.layers size={16} /> Graph
+        </button>
+      </div>
+      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 10, alignItems: 'center' }}>
+        <button style={{ ...chip(!collection), padding: '6px 13px', fontSize: 12.5 }} onClick={() => { set('list', ''); }}>Both lists</button>
+        {(Object.keys(COLLECTIONS) as Collection[]).map((c) => (
+          <button key={c} title={COLLECTIONS[c].long} style={{ ...chip(collection === c), padding: '6px 13px', fontSize: 12.5 }}
+            onClick={() => { const next = new URLSearchParams(params); next.set('list', c); next.delete('topic'); setParams(next, { replace: true }); }}>
+            {COLLECTIONS[c].label} <span style={{ opacity: 0.7, marginLeft: 3 }}>{papers.filter((p) => p.collections.includes(c)).length}</span>
+          </button>
+        ))}
+        {collection === 'swp' && (
+          <a href={COLLECTIONS.swp.source} target="_blank" rel="noreferrer" style={{ fontSize: 12, color: 'var(--ink-3)', marginLeft: 4 }}>List by Facundo Olano ↗</a>
+        )}
       </div>
       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 16 }}>
         {SHELVES.map(([s, l]) => (
@@ -174,6 +203,8 @@ function PaperRow({ paper: p, state, notes, showTopic, open, onToggle, onRead }:
           </div>
         </div>
         <div className="grove-browse-meta" style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 'none' }}>
+          {p.guide && <span title="Has a reading guide pinned to the text" style={{ fontSize: 10.5, fontWeight: 700, letterSpacing: '0.06em', color: 'var(--accent)', border: '1px solid var(--accent)', borderRadius: 5, padding: '1px 5px' }}>GUIDE</span>}
+          {citedByOf(p.id).length > 0 && <span title={`Cited by ${citedByOf(p.id).length} papers in this catalog`} style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: 12, color: 'var(--ink-3)' }}><I.link size={13} />{citedByOf(p.id).length}</span>}
           {notes > 0 && <span title={`${notes} highlights`} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, color: 'var(--ink-3)' }}><I.highlight size={14} />{notes}</span>}
           {!p.pdfSource && <span title="No open PDF found; you can open your own copy" style={{ fontSize: 11, color: 'var(--ink-3)', fontFamily: 'var(--mono)' }}>NO PDF</span>}
           <select
@@ -191,11 +222,13 @@ function PaperRow({ paper: p, state, notes, showTopic, open, onToggle, onRead }:
       </div>
       {open && (
         <div style={{ padding: '2px 16px 14px 47px', fontSize: 13.5, lineHeight: 1.55, color: 'var(--ink-2)' }}>
-          {p.abstract ? <p style={{ margin: '0 0 10px', maxWidth: 820 }}>{p.abstract}</p> : <p style={{ margin: '0 0 10px', color: 'var(--ink-3)' }}>No abstract on file.</p>}
+          <Summary paper={p} />
           <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', fontSize: 13 }}>
             {p.critique && <a href={p.critique} target="_blank" rel="noreferrer" style={{ color: 'var(--accent)', fontWeight: 600 }}>Critique in the interview library ↗</a>}
             {p.landing && <a href={p.landing} target="_blank" rel="noreferrer" style={{ color: 'var(--ink-2)' }}>Paper page ↗</a>}
             {p.pdfSource && <a href={p.pdfSource} target="_blank" rel="noreferrer" style={{ color: 'var(--ink-2)' }}>Original PDF ↗</a>}
+            {!p.pdfSource && p.listLink && <a href={p.listLink} target="_blank" rel="noreferrer" style={{ color: 'var(--ink-2)' }}>Where the list points ↗</a>}
+            {(p.cites?.length || citedByOf(p.id).length || p.related?.length) ? <a href={`/papers/graph?focus=${p.id}`} style={{ color: 'var(--ink-2)' }}>Its connections in the graph</a> : null}
             {p.citations != null && <span style={{ color: 'var(--ink-3)' }}>{p.citations.toLocaleString()} citations</span>}
             {state?.minutes ? <span style={{ color: 'var(--ink-3)' }}>{Math.round(state.minutes)} min read so far</span> : null}
           </div>
@@ -203,4 +236,24 @@ function PaperRow({ paper: p, state, notes, showTopic, open, onToggle, onRead }:
       )}
     </div>
   );
+}
+
+/** The guide's summary when there is one, else the abstract. */
+function Summary({ paper: p }: { paper: Paper }) {
+  const [guide, setGuide] = useState<Guide | null>(null);
+  useEffect(() => {
+    let live = true;
+    if (p.guide) loadGuide(p.id).then((g) => { if (live) setGuide(g); });
+    return () => { live = false; };
+  }, [p]);
+  if (guide) {
+    return (
+      <div style={{ margin: '0 0 10px', maxWidth: 820 }}>
+        <p style={{ margin: '0 0 6px', color: 'var(--ink)' }}>{guide.tldr}</p>
+        <p style={{ margin: 0 }}>{guide.why}</p>
+      </div>
+    );
+  }
+  if (p.abstract) return <p style={{ margin: '0 0 10px', maxWidth: 820 }}>{p.abstract}</p>;
+  return <p style={{ margin: '0 0 10px', color: 'var(--ink-3)' }}>{p.guide ? 'Loading the summary…' : 'No abstract on file.'}</p>;
 }

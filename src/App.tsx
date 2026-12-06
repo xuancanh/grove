@@ -18,6 +18,7 @@ import Papers from './pages/Papers';
 import { lazy, Suspense } from 'react';
 // pdf.js is large: load the paper reader only when a paper is opened.
 const PaperReader = lazy(() => import('./pages/PaperReader'));
+const PapersGraph = lazy(() => import('./pages/PapersGraph'));
 
 // A build focused on papers (VITE_GROVE_HOME=papers) opens on the papers catalog; books stay one tab away.
 const papersHome = import.meta.env.VITE_GROVE_HOME === 'papers';
@@ -43,7 +44,7 @@ export default function App() {
 
   const density = settings.density;
   const denseScale = density === 'compact' ? 0.94 : density === 'comfy' ? 1.06 : 1.0;
-  const inReader = location.pathname.startsWith('/read/') || location.pathname.startsWith('/paper/');
+  const inReader = location.pathname.startsWith('/read/') || location.pathname.startsWith('/paper/') || location.pathname === '/papers/graph';
 
   if (!authReady) return null;
 
@@ -68,6 +69,7 @@ export default function App() {
         <Routes>
           <Route path="/read/:bookId/:chapterNo?" element={<Reader openAI={openAI} />} />
           <Route path="/paper/:id" element={<Suspense fallback={null}><PaperRoute /></Suspense>} />
+          <Route path="/papers/graph" element={<Suspense fallback={null}><PapersGraph /></Suspense>} />
         </Routes>
       ) : (
         <div style={{ display: 'flex', minHeight: '100vh' }}>

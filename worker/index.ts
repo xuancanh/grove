@@ -1,43 +1,71 @@
 /**
- * Grove on Cloudflare Workers: serves the built app (static assets, SPA fallback) and one API route,
+ * Grove on Cloudflare Workers: serves the built app (static assets, SPA fallback) and the reading API.
  *
- *   GET /api/papers/:id/pdf  → the paper's PDF, fetched from its catalog source and cached at the edge.
+ *   GET /api/papers/:id/pdf            a catalog document's PDF (papers and open books). Fetched from the catalog's
+ *                                      own sources only; openly licensed files are kept in R2, others are cached at
+ *                                      the edge. ?download=1 sends it as an attachment.
+ *   GET /api/books/search?q=&lang=&shelf=&page=
+ *                                      search the server's index of Project Gutenberg (D1, full-text).
+ *   GET /api/books/:pg                 one book's catalogue entry.
+ *   GET /api/books/:pg/text            the book's plain text (for the in-app reader), kept in R2 after first use.
+ *   GET /api/books/:pg/epub            the EPUB, kept in R2 after first use, sent as a download.
  *
- * It only ever fetches addresses listed in the bundled catalog (src/assets/papers.json), so it is not an open proxy.
- * Same origin as the app, so pdf.js can read the bytes without CORS. Reading state and notes stay in the browser.
+ * It never fetches an address a visitor supplies: PDFs come from the bundled catalog and book files from
+ * gutenberg.org's own cache paths for a numeric id, so it is not an open proxy. Gutenberg's texts are public domain
+ * in the US and may be redistributed; keeping them in R2 means each file is fetched from Gutenberg once, not once
+ * per reader. Reading state and notes stay in the browser.
  */
 import catalog from '../src/assets/papers.json';
 
-interface Env { ASSETS: { fetch(request: Request): Promise<Response> } }
+interface R2Object { body: ReadableStream; httpMetadata?: { contentType?: string } }
+interface R2Bucket {
+  get(key: string): Promise<R2Object | null>;
+  put(key: string, value: ArrayBuffer | string, options?: { httpMetadata?: { contentType?: string } }): Promise<unknown>;
+}
+interface D1Statement { bind(...values: unknown[]): D1Statement; all<T>(): Promise<{ results: T[] }>; first<T>(): Promise<T | null> }
+interface D1Database { prepare(sql: string): D1Statement }
+interface Env { ASSETS: { fetch(request: Request): Promise<Response> }; FILES?: R2Bucket; CATALOG?: D1Database }
 interface Ctx { waitUntil(promise: Promise<unknown>): void }
 
-const sources = new Map<string, string[]>(
-  (catalog.papers as { id: string; pdfSource?: string; pdfAlternates?: string[] }[])
-    .filter((p) => p.pdfSource)
-    .map((p) => [p.id, [p.pdfSource!, ...(p.pdfAlternates ?? [])]]),
-);
+interface Doc { id: string; pdfSource?: string; pdfAlternates?: string[]; redistributable?: boolean }
+const docs = new Map((catalog.papers as Doc[]).filter((p) => p.pdfSource).map((p) => [p.id, p]));
 const MAX_BYTES = 80 * 1024 * 1024;
 const DAY = 86_400;
+const UA = 'Mozilla/5.0 (compatible; GroveReader/1.0; reading app)';
 
 export default {
   async fetch(request: Request, env: Env, ctx: Ctx): Promise<Response> {
     const url = new URL(request.url);
-    const m = /^\/api\/papers\/([a-z0-9-]{1,80})\/pdf$/.exec(url.pathname);
-    if (m) return paperPdf(m[1], request, ctx);
-    if (url.pathname.startsWith('/api/')) return text(404, 'Not found');
+    const path = url.pathname;
+    if (path.startsWith('/api/') && request.method !== 'GET' && request.method !== 'HEAD') return text(405, 'Method not allowed');
+    let m = /^\/api\/papers\/([a-z0-9-]{1,80})\/pdf$/.exec(path);
+    if (m) return docPdf(m[1], url.searchParams.has('download'), env, ctx);
+    if (path === '/api/books/search') return bookSearch(url, env);
+    m = /^\/api\/books\/(\d{1,6})(?:\/(text|epub))?$/.exec(path);
+    if (m) return m[2] ? bookFile(+m[1], m[2] as 'text' | 'epub', env, ctx) : bookInfo(+m[1], env);
+    if (path.startsWith('/api/')) return text(404, 'Not found');
     return env.ASSETS.fetch(request);
   },
 };
 
-async function paperPdf(id: string, request: Request, ctx: Ctx): Promise<Response> {
-  if (request.method !== 'GET' && request.method !== 'HEAD') return text(405, 'Method not allowed');
-  const list = sources.get(id);
-  if (!list) return text(404, 'No PDF for this paper');
+// ── catalog PDFs (papers and open books) ──
 
+async function docPdf(id: string, download: boolean, env: Env, ctx: Ctx): Promise<Response> {
+  const doc = docs.get(id);
+  if (!doc) return text(404, 'No PDF for this document');
+  const list = [doc.pdfSource!, ...(doc.pdfAlternates ?? [])];
+  const headers = pdfHeaders(id, download);
+
+  // Openly licensed files live in R2 for good; everything else is cached at the edge.
+  const r2Key = `docs/${id}.pdf`;
+  if (doc.redistributable && env.FILES) {
+    const stored = await env.FILES.get(r2Key);
+    if (stored) return new Response(stored.body, { headers });
+  }
   const cache = (caches as unknown as { default: Cache }).default;
   const key = new Request(`https://grove-cache.internal/papers/${id}.pdf?src=${encodeURIComponent(list.join(' '))}`);
   const hit = await cache.match(key);
-  if (hit) return hit;
+  if (hit) return download ? new Response(hit.body, { headers }) : hit;
 
   // Try each copy in turn; some hosts refuse fetches from Cloudflare (526/530) or rate-limit them.
   let body: ArrayBuffer | null = null;
@@ -49,36 +77,112 @@ async function paperPdf(id: string, request: Request, ctx: Ctx): Promise<Respons
   }
   if (!body) return text(502, problem);
 
-  const response = new Response(body, {
-    headers: {
-      'Content-Type': 'application/pdf',
-      'Content-Disposition': `inline; filename="${id}.pdf"`,
-      'Cache-Control': `public, max-age=${30 * DAY}`,
-      'X-Content-Type-Options': 'nosniff',
-    },
-  });
+  if (doc.redistributable && env.FILES) ctx.waitUntil(env.FILES.put(r2Key, body, { httpMetadata: { contentType: 'application/pdf' } }));
+  const response = new Response(body, { headers: pdfHeaders(id, false) });
   ctx.waitUntil(cache.put(key, response.clone()));
-  return response;
+  return download ? new Response(body, { headers }) : response;
 }
+
+const pdfHeaders = (id: string, download: boolean) => ({
+  'Content-Type': 'application/pdf',
+  'Content-Disposition': `${download ? 'attachment' : 'inline'}; filename="${id}.pdf"`,
+  'Cache-Control': `public, max-age=${30 * DAY}`,
+  'X-Content-Type-Options': 'nosniff',
+});
 
 async function fetchPdf(source: string): Promise<ArrayBuffer | string> {
   let upstream: Response;
   try {
-    upstream = await fetch(source, {
-      redirect: 'follow',
-      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; GroveReader/1.0; paper reader)', Accept: 'application/pdf,*/*;q=0.8' },
-    });
+    upstream = await fetch(source, { redirect: 'follow', headers: { 'User-Agent': UA, Accept: 'application/pdf,*/*;q=0.8' } });
   } catch {
-    return 'The paper host did not answer';
+    return 'The host did not answer';
   }
-  if (!upstream.ok) return `The paper host answered ${upstream.status}`;
+  if (!upstream.ok) return `The host answered ${upstream.status}`;
   if (Number(upstream.headers.get('content-length') ?? 0) > MAX_BYTES) return 'The PDF is too large';
   const body = await upstream.arrayBuffer();
   const head = new TextDecoder().decode(new Uint8Array(body, 0, Math.min(1024, body.byteLength)));
-  if (!head.includes('%PDF-')) return 'The paper host did not return a PDF';
+  if (!head.includes('%PDF-')) return 'The host did not return a PDF';
   if (body.byteLength > MAX_BYTES) return 'The PDF is too large';
   return body;
 }
 
+// ── Project Gutenberg: the server's own index, and book files kept in R2 ──
+
+interface BookRow { id: number; title: string; authors: string | null; language: string | null; subjects: string | null; shelves: string | null; issued: string | null; rank: number | null }
+
+/** Turns free text into a safe FTS5 query: every word must match, as a prefix. */
+const ftsQuery = (q: string) =>
+  q.normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean).slice(0, 8).map((w) => `"${w}"*`).join(' ');
+
+async function bookSearch(url: URL, env: Env): Promise<Response> {
+  if (!env.CATALOG) return text(503, 'The book index is not available here');
+  const q = ftsQuery(url.searchParams.get('q') ?? '');
+  const lang = (url.searchParams.get('lang') ?? 'en').slice(0, 5);
+  const shelf = (url.searchParams.get('shelf') ?? '').slice(0, 60);
+  const page = Math.max(0, Math.min(50, Number(url.searchParams.get('page') ?? 0) || 0));
+  const size = 30;
+  const langClause = lang === 'any' ? '' : 'AND b.language = ?';
+  const langArgs = lang === 'any' ? [] : [lang];
+  let rows: BookRow[];
+  if (q) {
+    rows = (await env.CATALOG.prepare(
+      `SELECT b.* FROM pg_fts JOIN pg_books b ON b.id = pg_fts.rowid WHERE pg_fts MATCH ? ${langClause}
+       ORDER BY (b.rank IS NULL), b.rank, bm25(pg_fts, 8.0, 4.0, 1.0, 1.0) LIMIT ? OFFSET ?`,
+    ).bind(q, ...langArgs, size + 1, page * size).all<BookRow>()).results;
+  } else if (shelf) {
+    rows = (await env.CATALOG.prepare(
+      `SELECT b.* FROM pg_books b WHERE (b.shelves LIKE ? OR b.subjects LIKE ?) ${langClause}
+       ORDER BY (b.rank IS NULL), b.rank, b.id LIMIT ? OFFSET ?`,
+    ).bind(`%${shelf}%`, `%${shelf}%`, ...langArgs, size + 1, page * size).all<BookRow>()).results;
+  } else {
+    rows = (await env.CATALOG.prepare(
+      `SELECT b.* FROM pg_books b WHERE b.rank IS NOT NULL ${langClause} ORDER BY b.rank LIMIT ? OFFSET ?`,
+    ).bind(...langArgs, size + 1, page * size).all<BookRow>()).results;
+  }
+  return json({ books: rows.slice(0, size), more: rows.length > size }, 300);
+}
+
+async function bookInfo(id: number, env: Env): Promise<Response> {
+  if (!env.CATALOG) return text(503, 'The book index is not available here');
+  const row = await env.CATALOG.prepare('SELECT * FROM pg_books WHERE id = ?').bind(id).first<BookRow>();
+  return row ? json(row, DAY) : text(404, 'No such book');
+}
+
+async function bookFile(id: number, kind: 'text' | 'epub', env: Env, ctx: Ctx): Promise<Response> {
+  if (!env.CATALOG) return text(503, 'The book index is not available here');
+  // Only books in the index: the id must be a real Gutenberg text, never an arbitrary path.
+  const row = await env.CATALOG.prepare('SELECT id, title FROM pg_books WHERE id = ?').bind(id).first<{ id: number; title: string }>();
+  if (!row) return text(404, 'No such book');
+  const type = kind === 'text' ? 'text/plain; charset=utf-8' : 'application/epub+zip';
+  const name = `${row.title.replace(/[^\w\- ]+/g, '').trim().slice(0, 60).replace(/\s+/g, '-') || `book-${id}`}.${kind === 'text' ? 'txt' : 'epub'}`;
+  const headers = {
+    'Content-Type': type,
+    'Content-Disposition': `${kind === 'epub' ? 'attachment' : 'inline'}; filename="${name}"`,
+    'Cache-Control': `public, max-age=${7 * DAY}`,
+    'X-Content-Type-Options': 'nosniff',
+  };
+  const key = `gutenberg/${id}.${kind === 'text' ? 'txt' : 'epub'}`;
+  const stored = await env.FILES?.get(key);
+  if (stored) return new Response(stored.body, { headers });
+
+  const sources = kind === 'text'
+    ? [`https://www.gutenberg.org/cache/epub/${id}/pg${id}.txt`, `https://www.gutenberg.org/ebooks/${id}.txt.utf-8`]
+    : [`https://www.gutenberg.org/cache/epub/${id}/pg${id}-images-3.epub`, `https://www.gutenberg.org/ebooks/${id}.epub3.images`];
+  for (const source of sources) {
+    try {
+      const upstream = await fetch(source, { redirect: 'follow', headers: { 'User-Agent': UA } });
+      if (!upstream.ok) continue;
+      const body = await upstream.arrayBuffer();
+      if (body.byteLength < 200 || body.byteLength > MAX_BYTES) continue;
+      if (kind === 'epub' && new Uint8Array(body, 0, 2).join() !== '80,75') continue; // a zip starts with "PK"
+      if (env.FILES) ctx.waitUntil(env.FILES.put(key, body, { httpMetadata: { contentType: type } }));
+      return new Response(body, { headers });
+    } catch { /* next source */ }
+  }
+  return text(502, 'Project Gutenberg did not return this book');
+}
+
+const json = (value: unknown, maxAge: number) =>
+  new Response(JSON.stringify(value), { headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': `public, max-age=${maxAge}` } });
 const text = (status: number, message: string) =>
   new Response(message, { status, headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' } });

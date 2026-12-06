@@ -8,6 +8,12 @@
 // --alternates optional [{id, alternates: [url]}]: more copies of a PDF, tried in order after the first.
 // --abstracts optional {id: abstract} (e.g. from the arXiv API for arXiv copies).
 // --meta     optional Semantic Scholar matches keyed "<file>|<short>" (authors, abstract, citations).
+// --swp      optional papers from facundoolano/software-papers ("Papers every developer should read", MIT licence):
+//            [{id, short, title, authors, venue, year, pdf, landing, doi, arxiv, group, groupTopics, dup}]. Rows with
+//            `dup` are already in the library catalog and only join the second collection.
+// --citations optional {id: [cited ids]} from scripts/build-paper-citations.mjs.
+// --guides   optional folder of reading guides (<id>.json, served from /guides/); marks papers that have one and
+//            takes each guide's related papers.
 // Only public facts go in: titles, authors, venues, years, abstracts, links. The critiques' own text stays in the
 // library, behind its login.
 import { readFileSync, readdirSync, writeFileSync, existsSync } from 'node:fs';
@@ -21,6 +27,9 @@ const linksFile = arg('links');
 const metaFile = arg('meta');
 const alternatesFile = arg('alternates');
 const abstractsFile = arg('abstracts');
+const swpFile = arg('swp');
+const citationsFile = arg('citations');
+const guidesDir = arg('guides');
 const origin = arg('origin', 'https://interview.xuancanh.dev');
 if (!libraryDir) throw new Error('--library is required');
 
@@ -42,7 +51,7 @@ const seen = new Map();
 for (const f of readdirSync(libraryDir).filter((f) => f.endsWith('.md') && f !== 'papers_overview.md').sort()) {
   const lines = readFileSync(`${libraryDir}/${f}`, 'utf8').split('\n');
   const topicId = f.replace(/\.md$/, '');
-  topics.push({ id: topicId, label: lines[0].replace(/^#\s*/, '').split(':')[0].trim() });
+  topics.push({ id: topicId, label: lines[0].replace(/^#\s*/, '').split(':')[0].trim(), collection: 'library' });
   const h2s = lines.filter((l) => /^## /.test(l)).map((l) => l.slice(3).trim()).filter((h) => /\(.*\d{4}\)\s*$/.test(h));
   const at = lines.findIndex((l) => /^## The papers at a glance/.test(l));
   let i = lines.findIndex((l, k) => k > at && l.startsWith('| Paper')) + 2;
@@ -84,7 +93,7 @@ for (const f of readdirSync(libraryDir).filter((f) => f.endsWith('.md') && f !==
     const doi = link.doi || (good ? hit.externalIds?.DOI : undefined);
     const arxiv = link.arxiv || (good ? hit.externalIds?.ArXiv : undefined);
     papers.push(Object.fromEntries(Object.entries({
-      id, short, title, authors, venue, year, topicId,
+      id, short, title, authors, venue, year, topicId, collections: ['library'],
       abstract: abstracts[id] || (good && hit.abstract ? hit.abstract.replace(/\s+/g, ' ').trim() : undefined),
       pdfSource: sources[0],
       pdfAlternates: sources.length > 1 ? sources.slice(1) : undefined,
@@ -96,7 +105,38 @@ for (const f of readdirSync(libraryDir).filter((f) => f.endsWith('.md') && f !==
   }
 }
 
+// The second collection: classic papers from the software-papers list, grouped as the list groups them.
+if (swpFile) {
+  const rows = JSON.parse(readFileSync(swpFile, 'utf8'));
+  for (const r of rows) {
+    const topicId = `swp-${String(r.group).padStart(2, '0')}`;
+    if (!topics.some((t) => t.id === topicId)) topics.push({ id: topicId, label: r.groupTopics.join(' & '), collection: 'swp' });
+    const known = r.dup && papers.find((p) => p.id === r.dup);
+    if (known) { if (!known.collections.includes('swp')) known.collections.push('swp'); continue; }
+    papers.push(Object.fromEntries(Object.entries({
+      id: r.id, short: r.short || r.title, title: r.title, authors: r.authors, venue: r.venue, year: r.year, topicId,
+      collections: ['swp'], pdfSource: r.pdf || undefined, pdfAlternates: r.alternates?.length ? r.alternates : undefined,
+      landing: r.landing || (r.doi ? `https://doi.org/${r.doi}` : undefined), doi: r.doi || undefined, arxiv: r.arxiv || undefined,
+      listLink: r.pdf ? undefined : r.link,
+    }).filter(([, v]) => v !== undefined && v !== '')));
+  }
+}
+
+// Links between papers: citations found in the PDFs, and the related papers each reading guide names.
+const ids = new Set(papers.map((p) => p.id));
+const citations = citationsFile && existsSync(citationsFile) ? JSON.parse(readFileSync(citationsFile, 'utf8')) : {};
+for (const p of papers) {
+  const cites = (citations[p.id] ?? []).filter((c) => ids.has(c) && c !== p.id);
+  if (cites.length) p.cites = cites;
+  const file = guidesDir && `${guidesDir}/${p.id}.json`;
+  if (file && existsSync(file)) {
+    p.guide = true;
+    const related = (JSON.parse(readFileSync(file, 'utf8')).related ?? []).map((r) => r.id).filter((r) => ids.has(r) && r !== p.id);
+    if (related.length) p.related = related;
+  }
+}
+
 const out = new URL('../src/assets/papers.json', import.meta.url);
 writeFileSync(out, JSON.stringify({ generatedAt: new Date().toISOString().slice(0, 10), libraryOrigin: origin, topics, papers }, null, 1) + '\n');
 const withPdf = papers.filter((p) => p.pdfSource).length;
-console.log(`${papers.length} papers in ${topics.length} topics; ${withPdf} with a PDF, ${papers.filter((p) => p.abstract).length} with an abstract.`);
+console.log(`${papers.length} papers in ${topics.length} topics; ${withPdf} with a PDF, ${papers.filter((p) => p.abstract).length} with an abstract, ${papers.filter((p) => p.guide).length} with a guide, ${papers.reduce((n, p) => n + (p.cites?.length ?? 0), 0)} citations.`);

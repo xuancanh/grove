@@ -16,6 +16,10 @@ import { I } from '../components/icons';
 import { chip, fieldStyle, linkBtn, primaryBtn, secondaryBtn } from '../components/ui';
 import { useStore } from '../lib/store';
 import { citeLine, paperById, pdfAddress, topicLabel, type Paper } from '../lib/papers/catalog';
+import { GUIDE_KINDS, anchorMarks, guideMarks, loadGuide, type Guide, type GuideMark } from '../lib/papers/guide';
+import { documentText } from '../lib/papers/ai';
+import { GuidePanel, Refs } from '../components/papers/GuidePanel';
+import { AskPanel, type AskSeed } from '../components/papers/AskPanel';
 import {
   PAPER_TAGS, STATUS_LABEL, TAG_WASH, addAnnotation, addMinutes, annotationsFor, deleteAnnotation, getFile, getNote,
   getState, notesMarkdown, onPapersChange, recordProgress, removeFile, saveFile, saveNote, setStatus, toPageRects,
@@ -29,6 +33,10 @@ const MAX_PAGE_WIDTH = 920;
 type Load = { kind: 'loading' } | { kind: 'ready'; doc: PDFDocumentProxy; sizes: { w: number; h: number }[]; own: string | null } | { kind: 'missing' } | { kind: 'error'; message: string };
 type Pending = { parts: { page: number; rects: Rect[]; text: string }[]; x: number; y: number };
 type Editing = { id: string; x: number; y: number };
+type PanelTab = 'guide' | 'marks' | 'ask' | 'paper';
+type Anchors = Map<string, { page: number; rects: Rect[] }>;
+const GUIDE_PREF = 'grove.papers.showGuide';
+const readGuidePref = () => { try { return localStorage.getItem(GUIDE_PREF) !== 'off'; } catch { return true; } };
 
 export default function PaperReader() {
   const { id = '' } = useParams();
@@ -48,8 +56,15 @@ export default function PaperReader() {
   const [editing, setEditing] = useState<Editing | null>(null);
   const [flash, setFlash] = useState<string | null>(null);
   const [width, setWidth] = useState(800);
+  const [guide, setGuide] = useState<Guide | null | undefined>(undefined);
+  const [showGuide, setShowGuide] = useState(readGuidePref);
+  const [anchors, setAnchors] = useState<Anchors>(() => new Map());
+  const [guideOpen, setGuideOpen] = useState<{ key: string; x: number; y: number } | null>(null);
+  const [tab, setTab] = useState<PanelTab>(paper?.guide ? 'guide' : 'marks');
+  const [askSeed, setAskSeed] = useState<AskSeed | null>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const restored = useRef(false);
+  const textCache = useRef<{ doc: PDFDocumentProxy; text: Promise<string> } | null>(null);
 
   const scrollToPage = (n: number, y = 0) => {
     const el = scroller.current;
@@ -57,7 +72,56 @@ export default function PaperReader() {
     if (!el || !node) return;
     el.scrollTo({ top: node.offsetTop - 16 + y * node.offsetHeight - (y ? el.clientHeight * 0.3 : 0), behavior: 'auto' });
   };
-  const reopen = () => { setLoad({ kind: 'loading' }); setReloadKey((k) => k + 1); };
+  const reopen = () => { setLoad({ kind: 'loading' }); setReloadKey((k) => k + 1); setAnchors(new Map()); };
+
+  // ── reading guide ──
+  useEffect(() => {
+    if (!paper?.guide) return;
+    let live = true;
+    loadGuide(paper.id).then((g) => { if (live) setGuide(g); });
+    return () => { live = false; };
+  }, [paper]);
+  const guideData = paper?.guide ? guide : null;
+  const marks = useMemo(() => (guideData ? guideMarks(guideData) : []), [guideData]);
+  const marksByPage = useMemo(() => {
+    const m = new Map<number, GuideMark[]>();
+    for (const g of marks) m.set(g.page, [...(m.get(g.page) ?? []), g]);
+    return m;
+  }, [marks]);
+  const onAnchors = (page: number, found: Map<string, Rect[]>) => setAnchors((prev) => {
+    const next = new Map(prev);
+    for (const [k, rects] of found) next.set(k, { page, rects });
+    return next;
+  });
+  const toggleGuide = () => setShowGuide((v) => { try { localStorage.setItem(GUIDE_PREF, v ? 'off' : 'on'); } catch { /* storage blocked */ } return !v; });
+
+  // ── AI: the PDF's text, extracted once per open document ──
+  const paperText = () => {
+    if (load.kind !== 'ready') return Promise.resolve('');
+    if (textCache.current?.doc !== load.doc) textCache.current = { doc: load.doc, text: documentText(load.doc) };
+    return textCache.current.text;
+  };
+  const paperPdf = async () => {
+    if (load.kind !== 'ready') return null;
+    const bytes = await load.doc.getData();
+    if (bytes.length > 24 * 1024 * 1024) return null;
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    return btoa(bin);
+  };
+  const guideSummary = guideData
+    ? [`Summary: ${guideData.tldr}`, ...guideData.sections.map((s) => `${s.title} (p. ${s.page}): ${s.summary}`)].join('\n')
+    : '';
+  const askAI = (question: string, effort: 'low' | 'medium' = 'medium') => {
+    setAskSeed({ id: Date.now(), question, effort });
+    setTab('ask');
+    setPanel(true);
+  };
+  const appendNote = async (text: string) => {
+    if (!paper) return;
+    const current = (await getNote(paper.id)).trim();
+    await saveNote(paper.id, `${current ? `${current}\n\n` : ''}${text.trim()}`);
+  };
 
   // ── data ──
   useEffect(() => {
@@ -122,6 +186,7 @@ export default function PaperReader() {
     const onScroll = () => {
       setPending(null);
       setEditing(null);
+      setGuideOpen(null);
       const mid = el.getBoundingClientRect().top + el.clientHeight * 0.35;
       let current = 1;
       for (const node of el.querySelectorAll<HTMLElement>('[data-page]')) {
@@ -150,6 +215,19 @@ export default function PaperReader() {
     return () => { clearInterval(tick); window.removeEventListener('pointermove', mark); window.removeEventListener('keydown', mark); window.removeEventListener('wheel', mark); };
   }, [paper, load.kind]);
 
+  const jumpToMark = (m: GuideMark) => {
+    const go = () => {
+      const at = anchors.get(m.key);
+      scrollToPage(m.page, at?.rects[0]?.[1] ?? 0);
+      return !!at;
+    };
+    if (!go()) window.setTimeout(go, 450);
+    setFlash(`g:${m.key}`);
+    window.setTimeout(() => setFlash((f) => (f === `g:${m.key}` ? null : f)), 1800);
+    if (!showGuide) toggleGuide();
+    if (window.innerWidth < 900) setPanel(false);
+  };
+
   const jumpTo = (a: Annotation) => {
     scrollToPage(a.page, a.rects[0]?.[1] ?? 0);
     setFlash(a.id);
@@ -161,7 +239,7 @@ export default function PaperReader() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const typing = (e.target as HTMLElement)?.closest('input, textarea, select');
-      if (e.key === 'Escape') { setPending(null); setEditing(null); return; }
+      if (e.key === 'Escape') { setPending(null); setEditing(null); setGuideOpen(null); return; }
       if (typing) return;
       if (e.key === '+' || e.key === '=') setZoom((z) => Math.min(2.5, +(z + 0.1).toFixed(2)));
       if (e.key === '-') setZoom((z) => Math.max(0.5, +(z - 0.1).toFixed(2)));
@@ -210,8 +288,11 @@ export default function PaperReader() {
       if (!node) { setEditing(null); return; }
       const box = node.getBoundingClientRect();
       const fx = (at.x - box.left) / box.width, fy = (at.y - box.top) / box.height;
-      const hit = anns.find((a) => a.page === +node.dataset.page! && a.rects.some(([x, y, w, h]) => fx >= x && fx <= x + w && fy >= y - 0.002 && fy <= y + h + 0.002));
+      const inside = (rects: Rect[]) => rects.some(([x, y, w, h]) => fx >= x && fx <= x + w && fy >= y - 0.002 && fy <= y + h + 0.002);
+      const hit = anns.find((a) => a.page === +node.dataset.page! && inside(a.rects));
       setEditing(hit ? { id: hit.id, x: at.x, y: at.y + 10 } : null);
+      const mark = !hit && showGuide ? [...anchors].find(([, v]) => v.page === +node.dataset.page! && inside(v.rects)) : undefined;
+      setGuideOpen(mark ? { key: mark[0], x: at.x, y: at.y + 10 } : null);
     }, 0);
   };
 
@@ -258,6 +339,12 @@ export default function PaperReader() {
               <button title="Fit width (0)" style={{ ...iconBtn, width: 'auto', padding: '0 6px', fontSize: 12, fontFamily: 'var(--mono)' }} onClick={() => setZoom(1)}>{Math.round(zoom * 100)}%</button>
               <button aria-label="Zoom in" title="Zoom in (+)" style={iconBtn} onClick={() => setZoom((z) => Math.min(2.5, +(z + 0.1).toFixed(2)))}><I.plus size={16} /></button>
             </div>
+            {marks.length > 0 && (
+              <button aria-label="Reading guide on the page" title="Show the reading guide's notes on the page" aria-pressed={showGuide} onClick={toggleGuide}
+                style={{ ...iconBtn, width: 'auto', gap: 5, padding: '0 9px', display: 'inline-flex', color: showGuide ? 'var(--accent)' : 'var(--ink-2)' }}>
+                <I.layers size={16} /><span className="paper-toolbar-extra" style={{ fontSize: 12.5, fontWeight: 600 }}>Guide</span>
+              </button>
+            )}
             <button aria-label="Dark pages" title="Dark pages" aria-pressed={darkPages} style={{ ...iconBtn, color: darkPages ? 'var(--accent)' : 'var(--ink-2)' }} onClick={() => setDarkPages((d) => !d)}><I.moon size={17} /></button>
           </>
         )}
@@ -279,8 +366,10 @@ export default function PaperReader() {
             <div style={{ padding: '18px 44px 80px', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 16, minWidth: pageWidth + 88 }}>
               {load.sizes.map((size, i) => (
                 <PdfPage key={i} doc={load.doc} n={i + 1} width={pageWidth} size={size} dark={darkPages}
-                  anns={byPage.get(i + 1) ?? []} flash={flash} active={editing?.id ?? null}
-                  onMarker={(a, x, y) => { setPending(null); setEditing({ id: a.id, x, y }); }} />
+                  anns={byPage.get(i + 1) ?? []} flash={flash} active={editing?.id ?? guideOpen?.key ?? null}
+                  marks={marksByPage.get(i + 1) ?? []} anchors={anchors} showGuide={showGuide} onAnchors={onAnchors}
+                  onMarker={(a, x, y) => { setPending(null); setGuideOpen(null); setEditing({ id: a.id, x, y }); }}
+                  onGuideMarker={(m, x, y) => { setPending(null); setEditing(null); setGuideOpen({ key: m.key, x, y }); }} />
               ))}
             </div>
           )}
@@ -288,6 +377,9 @@ export default function PaperReader() {
 
         {panel && (
           <SidePanel paper={paper} anns={anns} state={state} own={load.kind === 'ready' ? load.own : null}
+            tab={tab} onTab={setTab} guide={guideData} marks={marks} anchored={new Set(anchors.keys())} onJumpMark={jumpToMark}
+            onAsk={askAI} askSeed={askSeed} page={page} paperText={paperText} paperPdf={paperPdf} guideSummary={guideSummary} onSaveNote={appendNote}
+            ready={load.kind === 'ready'}
             onJump={jumpTo} onClose={() => setPanel(false)}
             onEdit={(a, x, y) => setEditing({ id: a.id, x, y })}
             onRemoveOwn={async () => { await removeFile(paper.id); reopen(); }}
@@ -295,7 +387,24 @@ export default function PaperReader() {
         )}
       </div>
 
-      {pending && <NewHighlight at={pending} onPick={create} onCancel={() => setPending(null)} />}
+      {pending && <NewHighlight at={pending} onPick={create} onCancel={() => setPending(null)}
+        onAsk={() => {
+          const text = pending.parts.map((p) => p.text).join(' ');
+          const pageNo = pending.parts[0]?.page;
+          window.getSelection()?.removeAllRanges();
+          setPending(null);
+          askAI(`Explain this passage from page ${pageNo} in plain words: what it says, why it matters in the paper, and anything a reader might miss.\n\n"${text}"`, 'low');
+        }} />}
+      {guideOpen && (() => {
+        const m = marks.find((x) => x.key === guideOpen.key);
+        return m ? <GuidePopover mark={m} at={guideOpen} onClose={() => setGuideOpen(null)}
+          onKeep={async () => {
+            const at = anchors.get(m.key);
+            if (at) await addAnnotation({ paperId: paper.id, page: at.page, rects: at.rects, text: m.quote, tag: m.kind === 'limitation' ? 'doubt' : 'key', note: m.note });
+            setGuideOpen(null);
+          }}
+          onAsk={() => { setGuideOpen(null); askAI(`On page ${m.page}, the reading guide notes this passage: "${m.quote}"\n\nGuide note: ${m.note}\n\nExplain this in more depth, with the reasoning from the paper.`); }} /> : null;
+      })()}
       {editing && editingAnn && <EditHighlight ann={editingAnn} at={editing} onClose={() => setEditing(null)} />}
     </div>
   );
@@ -338,10 +447,15 @@ function rangeText(range: Range, layer: HTMLElement) {
   return out.replace(/\s+/g, ' ').trim();
 }
 
-function PdfPage({ doc, n, width, size, dark, anns, flash, active, onMarker }: {
+function PdfPage({ doc, n, width, size, dark, anns, flash, active, onMarker, marks, anchors, showGuide, onAnchors, onGuideMarker }: {
   doc: PDFDocumentProxy; n: number; width: number; size: { w: number; h: number }; dark: boolean;
   anns: Annotation[]; flash: string | null; active: string | null; onMarker: (a: Annotation, x: number, y: number) => void;
+  marks: GuideMark[]; anchors: Anchors; showGuide: boolean; onAnchors: (page: number, found: Map<string, Rect[]>) => void;
+  onGuideMarker: (m: GuideMark, x: number, y: number) => void;
 }) {
+  const marksRef = useRef(marks);
+  const anchorsRef = useRef(onAnchors);
+  useEffect(() => { marksRef.current = marks; anchorsRef.current = onAnchors; });
   const box = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const text = useRef<HTMLDivElement>(null);
@@ -380,6 +494,8 @@ function PdfPage({ doc, n, width, size, dark, anns, flash, active, onMarker }: {
         const end = document.createElement('div');
         end.className = 'endOfContent';
         container.append(end);
+        // Pin the reading guide's notes for this page to their passages in the text layer.
+        if (marksRef.current.length && box.current) anchorsRef.current(n, anchorMarks(container, box.current, marksRef.current));
       } catch { /* cancelled */ }
     }, 60);
     return () => { cancelled = true; window.clearTimeout(t); task?.cancel(); layer?.cancel(); };
@@ -389,6 +505,13 @@ function PdfPage({ doc, n, width, size, dark, anns, flash, active, onMarker }: {
     <div ref={box} data-page={n} style={{ position: 'relative', width, height, flex: 'none', background: '#fff', boxShadow: '0 1px 3px rgba(0,0,0,0.12), 0 8px 24px -12px rgba(0,0,0,0.25)', borderRadius: 2 }}>
       {near && <canvas ref={canvas} style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', filter: dark ? 'invert(0.9) hue-rotate(180deg)' : undefined }} />}
       <div aria-hidden style={{ position: 'absolute', inset: 0, pointerEvents: 'none', mixBlendMode: dark ? 'screen' : 'multiply' }}>
+        {showGuide && marks.flatMap((m) => (anchors.get(m.key)?.rects ?? []).map((r, i) => (
+          <div key={`g${m.key}-${i}`} data-guide={m.key} style={{
+            position: 'absolute', left: `${r[0] * 100}%`, top: `${r[1] * 100}%`, width: `${r[2] * 100}%`, height: `${r[3] * 100}%`,
+            background: GUIDE_KINDS[m.kind].wash, borderBottom: `2px solid ${GUIDE_KINDS[m.kind].color}`,
+            outline: flash === `g:${m.key}` || active === m.key ? '2px solid rgba(0,0,0,0.35)' : 'none', transition: 'outline .2s',
+          }} />
+        )))}
         {anns.flatMap((a) => a.rects.map((r, i) => (
           <div key={`${a.id}-${i}`} style={{
             position: 'absolute', left: `${r[0] * 100}%`, top: `${r[1] * 100}%`, width: `${r[2] * 100}%`, height: `${r[3] * 100}%`,
@@ -409,6 +532,17 @@ function PdfPage({ doc, n, width, size, dark, anns, flash, active, onMarker }: {
           <I.note size={14} />
         </button>
       ))}
+      {showGuide && marks.map((m) => {
+        const r = anchors.get(m.key)?.rects[0];
+        if (!r) return null;
+        return (
+          <button key={`gm${m.key}`} data-popover title={`${GUIDE_KINDS[m.kind].label}: ${m.note}`} aria-label={`Guide note: ${GUIDE_KINDS[m.kind].label}`}
+            onClick={(e) => { const b = e.currentTarget.getBoundingClientRect(); onGuideMarker(m, b.right + 160, b.bottom + 6); }}
+            style={{ position: 'absolute', right: 'calc(100% + 8px)', top: `calc(${r[1] * 100}% + 1px)`, width: 18, height: 18, borderRadius: 9, border: 'none', padding: 0, display: 'grid', placeItems: 'center', background: 'var(--surface)', boxShadow: '0 1px 3px rgba(0,0,0,0.18)' }}>
+            <span style={{ width: 8, height: 8, borderRadius: 4, background: GUIDE_KINDS[m.kind].color }} />
+          </button>
+        );
+      })}
       <div style={{ position: 'absolute', right: 'calc(100% + 10px)', top: 4, fontSize: 10.5, color: 'var(--ink-3)', fontFamily: 'var(--mono)' }}>{n}</div>
     </div>
   );
@@ -432,9 +566,9 @@ const popoverStyle = (x: number, y: number, w: number): CSSProperties => ({
   animation: 'groveScaleIn .15s both',
 });
 
-function NewHighlight({ at, onPick, onCancel }: { at: Pending; onPick: (t: PaperTag, note?: boolean) => void; onCancel: () => void }) {
+function NewHighlight({ at, onPick, onCancel, onAsk }: { at: Pending; onPick: (t: PaperTag, note?: boolean) => void; onCancel: () => void; onAsk: () => void }) {
   return (
-    <div data-popover role="dialog" aria-label="Highlight selection" style={{ ...popoverStyle(at.x, at.y, 292), display: 'flex', flexWrap: 'wrap', gap: 4 }}
+    <div data-popover role="dialog" aria-label="Highlight selection" style={{ ...popoverStyle(at.x, at.y, 300), display: 'flex', flexWrap: 'wrap', gap: 4 }}
       onPointerDown={(e) => e.preventDefault()}>
       {TAGS.map((t) => (
         <button key={t} onClick={() => onPick(t)} style={tagBtn}>
@@ -442,6 +576,7 @@ function NewHighlight({ at, onPick, onCancel }: { at: Pending; onPick: (t: Paper
         </button>
       ))}
       <button onClick={() => onPick('key', true)} style={{ ...tagBtn, color: 'var(--accent)' }}><I.note size={14} />Add note</button>
+      <button onClick={onAsk} style={{ ...tagBtn, color: 'var(--accent)' }}><I.ask size={14} />Ask AI</button>
       <button onClick={onCancel} aria-label="Cancel" style={{ ...tagBtn, marginLeft: 'auto' }}><I.close size={14} /></button>
     </div>
   );
@@ -474,13 +609,92 @@ function EditHighlight({ ann, at, onClose }: { ann: Annotation; at: Editing; onC
   );
 }
 
-function SidePanel({ paper, anns, state, own, onJump, onEdit, onClose, onRemoveOwn, onOwnFile }: {
+function GuidePopover({ mark, at, onClose, onKeep, onAsk }: { mark: GuideMark; at: { x: number; y: number }; onClose: () => void; onKeep: () => void; onAsk: () => void }) {
+  const kind = GUIDE_KINDS[mark.kind];
+  return (
+    <div data-popover role="dialog" aria-label="Reading guide note" style={popoverStyle(at.x, at.y, 340)}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: 'var(--ink-3)', padding: '2px 4px 6px' }}>
+        <span style={{ width: 9, height: 9, borderRadius: 5, background: kind.color }} />
+        <b style={{ color: kind.color }}>{kind.label}</b> · {mark.section}
+        <button aria-label="Close" onClick={onClose} style={{ ...iconBtn, width: 24, height: 24, marginLeft: 'auto' }}><I.close size={13} /></button>
+      </div>
+      <div style={{ fontSize: 13.5, lineHeight: 1.55, padding: '0 4px', maxHeight: 220, overflow: 'auto' }}>{mark.note}</div>
+      {mark.refs?.length ? <div style={{ padding: '0 4px' }}><Refs ids={mark.refs} /></div> : null}
+      <div style={{ display: 'flex', gap: 6, marginTop: 10, flexWrap: 'wrap' }}>
+        <button style={{ ...tagBtn, background: 'var(--surface-2)' }} onClick={onKeep}><I.highlight size={14} />Keep as my highlight</button>
+        <button style={{ ...tagBtn, background: 'var(--surface-2)', color: 'var(--accent)' }} onClick={onAsk}><I.ask size={14} />Ask AI to go deeper</button>
+      </div>
+    </div>
+  );
+}
+
+function SidePanel({ paper, anns, state, own, onJump, onEdit, onClose, onRemoveOwn, onOwnFile, tab, onTab, guide, marks, anchored, onJumpMark, onAsk, askSeed, page, paperText, paperPdf, guideSummary, onSaveNote, ready }: {
   paper: Paper; anns: Annotation[]; state?: PaperState; own: string | null;
   onJump: (a: Annotation) => void; onEdit: (a: Annotation, x: number, y: number) => void; onClose: () => void;
   onRemoveOwn: () => void; onOwnFile: (f: File) => void;
+  tab: PanelTab; onTab: (t: PanelTab) => void;
+  guide: Guide | null | undefined; marks: GuideMark[]; anchored: Set<string>; onJumpMark: (m: GuideMark) => void;
+  onAsk: (q: string) => void; askSeed: AskSeed | null; page: number; paperText: () => Promise<string>; paperPdf: () => Promise<string | null>; guideSummary: string;
+  onSaveNote: (text: string) => Promise<void>; ready: boolean;
 }) {
-  const [tab, setTab] = useState<'marks' | 'paper'>('marks');
+  const tabs: [PanelTab, string][] = [['guide', 'Guide'], ['marks', `Highlights ${anns.length}`], ['ask', 'Ask AI'], ['paper', 'Notes']];
+  return (
+    <aside className="grove-scroll paper-panel" style={{ width: 380, flex: 'none', borderLeft: '1px solid var(--line)', background: 'var(--surface)', overflowY: 'auto', display: 'flex', flexDirection: 'column' }}>
+      <div role="tablist" style={{ display: 'flex', alignItems: 'center', gap: 4, padding: '10px 10px', borderBottom: '1px solid var(--line)', position: 'sticky', top: 0, background: 'var(--surface)', zIndex: 2 }}>
+        {tabs.map(([t, label]) => (
+          <button key={t} role="tab" aria-selected={tab === t} style={{ ...chip(tab === t), padding: '6px 10px', fontSize: 12.5 }} onClick={() => onTab(t)}>{label}</button>
+        ))}
+        <button aria-label="Close panel" style={{ ...iconBtn, marginLeft: 'auto' }} onClick={onClose}><I.close size={16} /></button>
+      </div>
+      {tab === 'guide' && <GuidePanel paper={paper} guide={guide} marks={marks} anchored={anchored} onJump={onJumpMark} onAsk={onAsk} />}
+      {tab === 'marks' && <MarksTab anns={anns} onJump={onJump} onEdit={onEdit} />}
+      {tab === 'ask' && (ready
+        ? <AskPanel paper={paper} page={page} seed={askSeed} paperText={paperText} paperPdf={paperPdf} guideSummary={guideSummary} onSaveNote={onSaveNote} />
+        : <p style={{ fontSize: 13.5, color: 'var(--ink-2)', lineHeight: 1.55, margin: 16 }}>The AI reads the open PDF, so it is available once the paper has loaded (or after you open your own copy).</p>)}
+      {tab === 'paper' && <NotesTab paper={paper} anns={anns} state={state} own={own} onRemoveOwn={onRemoveOwn} onOwnFile={onOwnFile} />}
+    </aside>
+  );
+}
+
+function MarksTab({ anns, onJump, onEdit }: { anns: Annotation[]; onJump: (a: Annotation) => void; onEdit: (a: Annotation, x: number, y: number) => void }) {
   const [filter, setFilter] = useState<PaperTag | ''>('');
+  const shown = filter ? anns.filter((a) => a.tag === filter) : anns;
+  return (
+    <div style={{ padding: 12 }}>
+      {anns.length > 0 && (
+        <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginBottom: 10 }}>
+          <button style={{ ...tagBtn, background: !filter ? 'var(--surface-2)' : 'transparent' }} onClick={() => setFilter('')}>All</button>
+          {TAGS.map((t) => (
+            <button key={t} style={{ ...tagBtn, background: filter === t ? 'var(--surface-2)' : 'transparent' }} onClick={() => setFilter(filter === t ? '' : t)}>
+              <span style={{ width: 9, height: 9, borderRadius: 5, background: PAPER_TAGS[t].color }} />{anns.filter((a) => a.tag === t).length}
+            </button>
+          ))}
+        </div>
+      )}
+      {anns.length === 0 && (
+        <p style={{ fontSize: 13.5, color: 'var(--ink-2)', lineHeight: 1.55, margin: '6px 4px' }}>
+          Select text on a page to highlight it as a key point, a question, an idea or a doubt, and add a note. You can also keep any of the guide's notes as your own. Your highlights stay on this device.
+        </p>
+      )}
+      {shown.map((a) => (
+        <div key={a.id} className="row-hover" style={{ padding: '9px 10px', borderRadius: 10, cursor: 'pointer', marginBottom: 2 }} onClick={() => onJump(a)}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: 'var(--ink-3)', marginBottom: 4 }}>
+            <span style={{ width: 9, height: 9, borderRadius: 5, background: PAPER_TAGS[a.tag].color }} />
+            {PAPER_TAGS[a.tag].label} · p. {a.page}
+            <button aria-label="Edit highlight" style={{ ...linkBtn, marginLeft: 'auto', fontSize: 12 }}
+              onClick={(e) => { e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); onJump(a); onEdit(a, r.left - 160, r.bottom); }}>Edit</button>
+          </div>
+          <div style={{ fontFamily: 'var(--read)', fontSize: 14, lineHeight: 1.4, color: 'var(--ink)', display: '-webkit-box', WebkitLineClamp: 4, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{a.text}</div>
+          {a.note.trim() && <div style={{ fontSize: 13, color: 'var(--ink-2)', marginTop: 5, lineHeight: 1.45, whiteSpace: 'pre-wrap' }}>{a.note}</div>}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function NotesTab({ paper, anns, state, own, onRemoveOwn, onOwnFile }: {
+  paper: Paper; anns: Annotation[]; state?: PaperState; own: string | null; onRemoveOwn: () => void; onOwnFile: (f: File) => void;
+}) {
   const [note, setNote] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   useEffect(() => { getNote(paper.id).then(setNote); }, [paper.id]);
@@ -489,7 +703,6 @@ function SidePanel({ paper, anns, state, own, onJump, onEdit, onClose, onRemoveO
     const t = window.setTimeout(() => saveNote(paper.id, note), 600);
     return () => window.clearTimeout(t);
   }, [note, paper.id]);
-  const shown = filter ? anns.filter((a) => a.tag === filter) : anns;
   const md = useMemo(() => notesMarkdown(paper, note ?? '', anns), [paper, note, anns]);
 
   const copy = async () => {
@@ -504,92 +717,50 @@ function SidePanel({ paper, anns, state, own, onJump, onEdit, onClose, onRemoveO
   };
 
   return (
-    <aside className="grove-scroll paper-panel" style={{ width: 360, flex: 'none', borderLeft: '1px solid var(--line)', background: 'var(--surface)', overflowY: 'auto', display: 'flex', flexDirection: 'column' }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '10px 12px', borderBottom: '1px solid var(--line)', position: 'sticky', top: 0, background: 'var(--surface)', zIndex: 1 }}>
-        <button style={{ ...chip(tab === 'marks'), padding: '6px 12px', fontSize: 12.5 }} onClick={() => setTab('marks')}>Highlights {anns.length}</button>
-        <button style={{ ...chip(tab === 'paper'), padding: '6px 12px', fontSize: 12.5 }} onClick={() => setTab('paper')}>Paper & notes</button>
-        <button aria-label="Close panel" style={{ ...iconBtn, marginLeft: 'auto' }} onClick={onClose}><I.close size={16} /></button>
+    <div style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 14 }}>
+      <div>
+        <div className="eyebrow" style={{ fontSize: 10, marginBottom: 6 }}>{topicLabel(paper.topicId)}</div>
+        <div style={{ fontFamily: 'var(--read)', fontSize: 18, lineHeight: 1.3 }}>{paper.title}</div>
+        <div style={{ fontSize: 12.5, color: 'var(--ink-3)', marginTop: 4 }}>{citeLine(paper)}</div>
       </div>
-
-      {tab === 'marks' && (
-        <div style={{ padding: 12 }}>
-          {anns.length > 0 && (
-            <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginBottom: 10 }}>
-              <button style={{ ...tagBtn, background: !filter ? 'var(--surface-2)' : 'transparent' }} onClick={() => setFilter('')}>All</button>
-              {TAGS.map((t) => (
-                <button key={t} style={{ ...tagBtn, background: filter === t ? 'var(--surface-2)' : 'transparent' }} onClick={() => setFilter(filter === t ? '' : t)}>
-                  <span style={{ width: 9, height: 9, borderRadius: 5, background: PAPER_TAGS[t].color }} />{anns.filter((a) => a.tag === t).length}
-                </button>
-              ))}
-            </div>
-          )}
-          {anns.length === 0 && (
-            <p style={{ fontSize: 13.5, color: 'var(--ink-2)', lineHeight: 1.55, margin: '6px 4px' }}>
-              Select text on a page to highlight it as a key point, a question, an idea or a doubt, and add a note. Your highlights stay on this device.
-            </p>
-          )}
-          {shown.map((a) => (
-            <div key={a.id} className="row-hover" style={{ padding: '9px 10px', borderRadius: 10, cursor: 'pointer', marginBottom: 2 }} onClick={() => onJump(a)}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: 'var(--ink-3)', marginBottom: 4 }}>
-                <span style={{ width: 9, height: 9, borderRadius: 5, background: PAPER_TAGS[a.tag].color }} />
-                {PAPER_TAGS[a.tag].label} · p. {a.page}
-                <button aria-label="Edit highlight" style={{ ...linkBtn, marginLeft: 'auto', fontSize: 12 }}
-                  onClick={(e) => { e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); onJump(a); onEdit(a, r.left - 160, r.bottom); }}>Edit</button>
-              </div>
-              <div style={{ fontFamily: 'var(--read)', fontSize: 14, lineHeight: 1.4, color: 'var(--ink)', display: '-webkit-box', WebkitLineClamp: 4, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{a.text}</div>
-              {a.note.trim() && <div style={{ fontSize: 13, color: 'var(--ink-2)', marginTop: 5, lineHeight: 1.45, whiteSpace: 'pre-wrap' }}>{a.note}</div>}
-            </div>
-          ))}
-        </div>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 13 }}>
+        {paper.critique && <a href={paper.critique} target="_blank" rel="noreferrer" style={{ color: 'var(--accent)', fontWeight: 600 }}>Read the critique in the interview library ↗</a>}
+        {paper.landing && <a href={paper.landing} target="_blank" rel="noreferrer" style={{ color: 'var(--ink-2)' }}>Paper page ↗</a>}
+        {paper.pdfSource && <a href={paper.pdfSource} target="_blank" rel="noreferrer" style={{ color: 'var(--ink-2)' }}>Original PDF ↗</a>}
+      </div>
+      <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, color: 'var(--ink-2)' }}>
+        Status
+        <select value={state?.status ?? ''} onChange={(e) => setStatus(paper.id, (e.target.value || null) as PaperStatus | null)}
+          style={{ ...fieldStyle, width: 'auto', padding: '5px 8px', fontSize: 13 }}>
+          <option value="">Not saved</option>
+          {(Object.keys(STATUS_LABEL) as PaperStatus[]).map((s) => <option key={s} value={s}>{STATUS_LABEL[s]}</option>)}
+        </select>
+        {state?.minutes ? <span style={{ color: 'var(--ink-3)', fontSize: 12 }}>{Math.round(state.minutes)} min</span> : null}
+      </label>
+      {paper.abstract && (
+        <details>
+          <summary style={{ fontSize: 13, fontWeight: 600, cursor: 'pointer', color: 'var(--ink-2)' }}>Abstract</summary>
+          <p style={{ fontSize: 13, lineHeight: 1.55, color: 'var(--ink-2)', margin: '8px 0 0' }}>{paper.abstract}</p>
+        </details>
       )}
-
-      {tab === 'paper' && (
-        <div style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 14 }}>
-          <div>
-            <div className="eyebrow" style={{ fontSize: 10, marginBottom: 6 }}>{topicLabel(paper.topicId)}</div>
-            <div style={{ fontFamily: 'var(--read)', fontSize: 18, lineHeight: 1.3 }}>{paper.title}</div>
-            <div style={{ fontSize: 12.5, color: 'var(--ink-3)', marginTop: 4 }}>{citeLine(paper)}</div>
-          </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 13 }}>
-            {paper.critique && <a href={paper.critique} target="_blank" rel="noreferrer" style={{ color: 'var(--accent)', fontWeight: 600 }}>Read the critique in the interview library ↗</a>}
-            {paper.landing && <a href={paper.landing} target="_blank" rel="noreferrer" style={{ color: 'var(--ink-2)' }}>Paper page ↗</a>}
-            {paper.pdfSource && <a href={paper.pdfSource} target="_blank" rel="noreferrer" style={{ color: 'var(--ink-2)' }}>Original PDF ↗</a>}
-          </div>
-          <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, color: 'var(--ink-2)' }}>
-            Status
-            <select value={state?.status ?? ''} onChange={(e) => setStatus(paper.id, (e.target.value || null) as PaperStatus | null)}
-              style={{ ...fieldStyle, width: 'auto', padding: '5px 8px', fontSize: 13 }}>
-              <option value="">Not saved</option>
-              {(Object.keys(STATUS_LABEL) as PaperStatus[]).map((s) => <option key={s} value={s}>{STATUS_LABEL[s]}</option>)}
-            </select>
-            {state?.minutes ? <span style={{ color: 'var(--ink-3)', fontSize: 12 }}>{Math.round(state.minutes)} min</span> : null}
-          </label>
-          {paper.abstract && (
-            <details>
-              <summary style={{ fontSize: 13, fontWeight: 600, cursor: 'pointer', color: 'var(--ink-2)' }}>Abstract</summary>
-              <p style={{ fontSize: 13, lineHeight: 1.55, color: 'var(--ink-2)', margin: '8px 0 0' }}>{paper.abstract}</p>
-            </details>
-          )}
-          <div>
-            <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 6 }}>My notes</div>
-            <textarea aria-label="My notes on this paper" value={note ?? ''} onChange={(e) => setNote(e.target.value)} rows={9}
-              placeholder="The problem, the key idea, what you doubt, what you would ask the authors…"
-              style={{ ...fieldStyle, fontSize: 13.5, lineHeight: 1.5, resize: 'vertical' }} />
-          </div>
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            <button style={{ ...secondaryBtn, padding: '8px 12px', fontSize: 13 }} onClick={copy}><I.doc size={14} />{copied ? 'Copied' : 'Copy as Markdown'}</button>
-            <button style={{ ...secondaryBtn, padding: '8px 12px', fontSize: 13 }} onClick={download}>Download .md</button>
-          </div>
-          <div style={{ fontSize: 12.5, color: 'var(--ink-3)', lineHeight: 1.5, borderTop: '1px solid var(--line)', paddingTop: 12 }}>
-            {own ? (
-              <>Showing your own copy ({own}). <button style={{ ...linkBtn, fontSize: 12.5 }} onClick={onRemoveOwn}>Use the online PDF</button></>
-            ) : (
-              <>Have a better copy? <FilePick label="Open a PDF from this device" onFile={onOwnFile} small /></>
-            )}
-          </div>
-        </div>
-      )}
-    </aside>
+      <div>
+        <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 6 }}>My notes</div>
+        <textarea aria-label="My notes on this paper" value={note ?? ''} onChange={(e) => setNote(e.target.value)} rows={10}
+          placeholder="The problem, the key idea, what you doubt, what you would ask the authors…"
+          style={{ ...fieldStyle, fontSize: 13.5, lineHeight: 1.5, resize: 'vertical' }} />
+      </div>
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+        <button style={{ ...secondaryBtn, padding: '8px 12px', fontSize: 13 }} onClick={copy}><I.doc size={14} />{copied ? 'Copied' : 'Copy as Markdown'}</button>
+        <button style={{ ...secondaryBtn, padding: '8px 12px', fontSize: 13 }} onClick={download}>Download .md</button>
+      </div>
+      <div style={{ fontSize: 12.5, color: 'var(--ink-3)', lineHeight: 1.5, borderTop: '1px solid var(--line)', paddingTop: 12 }}>
+        {own ? (
+          <>Showing your own copy ({own}). <button style={{ ...linkBtn, fontSize: 12.5 }} onClick={onRemoveOwn}>Use the online PDF</button></>
+        ) : (
+          <>Have a better copy? <FilePick label="Open a PDF from this device" onFile={onOwnFile} small /></>
+        )}
+      </div>
+    </div>
   );
 }
 

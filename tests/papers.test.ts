@@ -8,14 +8,14 @@ import {
   notesMarkdown, recordProgress, saveNote, setStatus, toPageRects, updateAnnotation,
 } from '../src/lib/papers/store';
 
-test('catalog: unique ids, known topics, PDF sources are https and public facts only', () => {
+test('catalog: unique ids, known topics, PDF sources are web addresses (the worker fetches them server-side) and public facts only', () => {
   const ids = new Set(catalog.papers.map((p) => p.id));
   assert.equal(ids.size, catalog.papers.length);
   const topics = new Set(catalog.topics.map((t) => t.id));
   for (const p of catalog.papers as Record<string, unknown>[]) {
     assert.ok(topics.has(p.topicId as string), `${p.id} topic`);
     assert.ok(p.title && p.short, `${p.id} title`);
-    if (p.pdfSource) assert.match(p.pdfSource as string, /^https:\/\//, `${p.id} pdf`);
+    if (p.pdfSource) assert.match(p.pdfSource as string, /^https?:\/\//, `${p.id} pdf`);
     for (const key of ['problem', 'idea', 'stillTrue']) assert.equal(p[key], undefined, `${p.id} carries no critique text`);
   }
   assert.ok(catalog.papers.filter((p) => p.pdfSource).length / catalog.papers.length > 0.9, 'most papers have a PDF');
@@ -66,4 +66,25 @@ test('store: status, progress, highlights, notes and Markdown export', async () 
   assert.equal(await getNote(id), '');
   await setStatus(id, null);
   assert.equal((await allStates()).length, 0);
+});
+
+test('reading guides: every shipped guide is well formed and links only to catalog papers', async () => {
+  const { readdirSync, readFileSync } = await import('node:fs');
+  const dir = new URL('../public/guides/', import.meta.url);
+  const ids = new Set(catalog.papers.map((p) => p.id));
+  const kinds = new Set(['key', 'method', 'result', 'definition', 'limitation', 'context']);
+  const files = readdirSync(dir).filter((f) => f.endsWith('.json'));
+  for (const f of files) {
+    const g = JSON.parse(readFileSync(new URL(f, dir), 'utf8'));
+    assert.equal(`${g.id}.json`, f);
+    assert.ok(ids.has(g.id), `${g.id} is in the catalog`);
+    assert.ok(catalog.papers.find((p) => p.id === g.id)?.guide, `${g.id} is flagged as having a guide`);
+    assert.ok(g.tldr && g.why && g.sections.length >= 3 && g.questions.length >= 3, `${g.id} has its parts`);
+    for (const s of g.sections) for (const n of s.notes) {
+      assert.ok(kinds.has(n.kind), `${g.id} note kind ${n.kind}`);
+      assert.ok(n.quote && n.note && n.page >= 1, `${g.id} note complete`);
+      for (const r of n.refs ?? []) assert.ok(ids.has(r), `${g.id} ref ${r}`);
+    }
+    for (const r of g.related) assert.ok(ids.has(r.id), `${g.id} related ${r.id}`);
+  }
 });

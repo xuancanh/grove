@@ -1,0 +1,82 @@
+/**
+ * Reading guides: a pre-written walk through each paper, section by section, with notes pinned to passages.
+ *
+ * Guides are static files at /guides/<id>.json. Each note names its page and a short quote from that page; the
+ * reader finds the quote in the page's text layer at run time and highlights it, so no geometry is stored.
+ */
+import { toPageRects, type Rect } from './store';
+
+export type GuideKind = 'key' | 'method' | 'result' | 'definition' | 'limitation' | 'context';
+
+export interface GuideNote { page: number; quote: string; kind: GuideKind; note: string; refs?: string[] }
+export interface GuideSection { title: string; page: number; summary: string; notes: GuideNote[] }
+export interface Guide {
+  id: string;
+  tldr: string;
+  why: string;
+  contributions: string[];
+  sections: GuideSection[];
+  terms: { term: string; meaning: string }[];
+  questions: string[];
+  related: { id: string; why: string }[];
+}
+
+/** A note with its position in the guide, used as a stable key. */
+export interface GuideMark extends GuideNote { key: string; section: string }
+
+export const GUIDE_KINDS: Record<GuideKind, { label: string; color: string; wash: string }> = {
+  key: { label: 'Key idea', color: '#C98A00', wash: 'rgba(240, 180, 20, 0.22)' },
+  method: { label: 'How it works', color: '#2F6FCC', wash: 'rgba(60, 130, 230, 0.16)' },
+  result: { label: 'Result', color: '#23925A', wash: 'rgba(40, 170, 100, 0.17)' },
+  definition: { label: 'Definition', color: '#7D4FC9', wash: 'rgba(140, 90, 220, 0.15)' },
+  limitation: { label: 'Limitation', color: '#C9392F', wash: 'rgba(220, 70, 60, 0.14)' },
+  context: { label: 'Context', color: '#66737F', wash: 'rgba(110, 125, 140, 0.15)' },
+};
+
+const cache = new Map<string, Promise<Guide | null>>();
+export function loadGuide(id: string): Promise<Guide | null> {
+  if (!cache.has(id)) {
+    cache.set(id, fetch(`/guides/${id}.json`)
+      .then((r) => (r.ok && r.headers.get('content-type')?.includes('json') ? r.json() as Promise<Guide> : null))
+      .catch(() => { cache.delete(id); return null; }));
+  }
+  return cache.get(id)!;
+}
+
+export const guideMarks = (g: Guide): GuideMark[] =>
+  g.sections.flatMap((s, si) => s.notes.map((n, ni) => ({ ...n, key: `${si}.${ni}`, section: s.title })));
+
+/** Letters and digits only, lower case: spacing, hyphenation and ligatures differ between extractions. */
+const fold = (s: string) => s.normalize('NFKD').toLowerCase().replace(/[^a-z0-9]/g, '');
+
+/**
+ * Finds each quote in a rendered text layer and returns its line rectangles as page fractions. The text is folded
+ * the same way the guide checker folds it, with a map from each folded character back to its text node.
+ */
+export function anchorMarks(layer: HTMLElement, page: HTMLElement, marks: GuideMark[]): Map<string, Rect[]> {
+  const out = new Map<string, Rect[]>();
+  if (!marks.length) return out;
+  const walker = document.createTreeWalker(layer, NodeFilter.SHOW_TEXT);
+  let flat = '';
+  const nodes: Text[] = [];
+  const offsets: number[] = [];
+  for (let n = walker.nextNode() as Text | null; n; n = walker.nextNode() as Text | null) {
+    const v = n.nodeValue ?? '';
+    for (let i = 0; i < v.length; i++) {
+      for (const ch of fold(v[i])) { flat += ch; nodes.push(n); offsets.push(i); }
+    }
+  }
+  const box = page.getBoundingClientRect();
+  for (const m of marks) {
+    const q = fold(m.quote);
+    const at = q.length >= 8 ? flat.indexOf(q) : -1;
+    if (at < 0) continue;
+    const end = at + q.length - 1;
+    const range = document.createRange();
+    range.setStart(nodes[at], offsets[at]);
+    range.setEnd(nodes[end], offsets[end] + 1);
+    const rects = toPageRects([...range.getClientRects()], box);
+    if (rects.length) out.set(m.key, rects);
+  }
+  return out;
+}
