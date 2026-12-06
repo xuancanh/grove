@@ -5,7 +5,7 @@
  */
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
-import { reflowPage, hasText, type Block } from '../../lib/papers/reflow';
+import { reflowPage, hasText, type Block, type Region } from '../../lib/papers/reflow';
 import { GUIDE_KINDS, locateQuote, type GuideMark } from '../../lib/papers/guide';
 import { PAPER_TAGS, TAG_WASH, type Annotation } from '../../lib/papers/store';
 import { I } from '../icons';
@@ -89,9 +89,10 @@ export function TextView({ doc, pages, marks, anns, showGuide, dark, scale, flas
               if (b.type === 'caption') {
                 return (
                   <figure key={bi} style={{ margin: '1em 0', padding: '10px 12px', borderRadius: 10, background: 'var(--surface-2)', fontSize: 14.5 * scale, lineHeight: 1.5, color: 'var(--ink-2)' }}>
+                    {b.region && <FigureCrop doc={doc} page={n} region={b.region} dark={dark} label={b.text.slice(0, 60)} onOpen={() => onViewPage(n)} />}
                     <figcaption>{content}</figcaption>
                     <button data-popover onClick={() => onViewPage(n)} style={{ marginTop: 6, border: 'none', background: 'none', padding: 0, color: 'var(--accent)', fontSize: 13, fontWeight: 600, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                      <I.doc size={13} />See it on page {n}
+                      <I.doc size={13} />{b.region ? `Full page ${n}` : `See it on page ${n}`}
                     </button>
                   </figure>
                 );
@@ -102,6 +103,46 @@ export function TextView({ doc, pages, marks, anns, showGuide, dark, scale, flas
         );
       })}
     </div>
+  );
+}
+
+/**
+ * One figure or table, cut from the page and drawn sharp at the width it is shown. Rendered only once it is near
+ * the screen; tap it to see the whole page.
+ */
+function FigureCrop({ doc, page, region, dark, label, onOpen }: { doc: PDFDocumentProxy; page: number; region: Region; dark: boolean; label: string; onOpen: () => void }) {
+  const canvas = useRef<HTMLCanvasElement>(null);
+  const [visible, setVisible] = useState(false);
+  const [x0, y0, x1, y1] = region;
+  const w = x1 - x0, h = y1 - y0;
+  useEffect(() => {
+    const el = canvas.current;
+    if (!el) return;
+    const io = new IntersectionObserver(([e]) => { if (e.isIntersecting) setVisible(true); }, { rootMargin: '100% 0px' });
+    io.observe(el);
+    return () => io.disconnect();
+  }, []);
+  useEffect(() => {
+    const el = canvas.current;
+    if (!visible || !el) return;
+    let task: { cancel(): void; promise: Promise<void> } | null = null;
+    (async () => {
+      const p = await doc.getPage(page);
+      const shown = el.parentElement?.clientWidth || 340;
+      const scale = Math.min(4, Math.max(1.5, (shown * Math.min(window.devicePixelRatio || 1, 2.5)) / w));
+      el.width = Math.ceil(w * scale);
+      el.height = Math.ceil(h * scale);
+      const viewport = p.getViewport({ scale, offsetX: -x0 * scale, offsetY: -y0 * scale });
+      task = p.render({ canvas: el, viewport });
+      try { await task.promise; } catch { /* cancelled */ }
+    })();
+    return () => task?.cancel();
+  }, [visible, doc, page, x0, y0, w, h]);
+  return (
+    <button data-popover onClick={onOpen} aria-label={`${label} (tap for the full page)`} title="Tap for the full page"
+      style={{ display: 'block', width: '100%', padding: 0, border: 'none', background: '#fff', borderRadius: 6, overflow: 'hidden', marginBottom: 8, cursor: 'zoom-in' }}>
+      <canvas ref={canvas} style={{ display: 'block', width: '100%', aspectRatio: `${w} / ${h}`, filter: dark ? 'invert(0.9) hue-rotate(180deg)' : undefined }} />
+    </button>
   );
 }
 

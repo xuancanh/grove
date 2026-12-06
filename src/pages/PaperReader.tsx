@@ -22,6 +22,7 @@ import { documentText } from '../lib/papers/ai';
 import { GuidePanel, Refs } from '../components/papers/GuidePanel';
 import { AskPanel, type AskSeed } from '../components/papers/AskPanel';
 import { TextView } from '../components/papers/TextView';
+import { LookupCard, type LookupRequest } from '../components/LookupCard';
 import { AddToList } from '../components/AddToList';
 import { builtInFor } from '../lib/collections';
 import { goBack } from '../lib/nav';
@@ -84,6 +85,7 @@ export default function PaperReader() {
   const [guideOpen, setGuideOpen] = useState<{ key: string; x: number; y: number } | null>(null);
   const [tab, setTab] = useState<PanelTab>(paper?.guide ? 'guide' : 'marks');
   const [askSeed, setAskSeed] = useState<AskSeed | null>(null);
+  const [lookup, setLookup] = useState<LookupRequest | null>(null);
   const [view, setViewState] = useState<'page' | 'text'>(readViewPref);
   const setView = (v: 'page' | 'text') => { setViewState(v); try { localStorage.setItem(VIEW_PREF, v); } catch { /* storage blocked */ } };
   const scroller = useRef<HTMLDivElement>(null);
@@ -274,7 +276,7 @@ export default function PaperReader() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const typing = (e.target as HTMLElement)?.closest('input, textarea, select');
-      if (e.key === 'Escape') { setPending(null); setEditing(null); setGuideOpen(null); return; }
+      if (e.key === 'Escape') { setPending(null); setEditing(null); setGuideOpen(null); setLookup(null); return; }
       if (typing) return;
       if (e.key === '+' || e.key === '=') setZoom((z) => Math.min(2.5, +(z + 0.1).toFixed(2)));
       if (e.key === '-') setZoom((z) => Math.max(0.5, +(z - 0.1).toFixed(2)));
@@ -443,7 +445,7 @@ export default function PaperReader() {
         {panel && (
           <SidePanel paper={paper} anns={anns} state={state} own={load.kind === 'ready' ? load.own : null}
             tab={tab} onTab={setTab} guide={guideData} marks={marks} anchored={new Set(anchors.keys())} onJumpMark={jumpToMark}
-            onAsk={askAI} askSeed={askSeed} page={page} paperText={paperText} paperPdf={paperPdf} guideSummary={guideSummary} onSaveNote={appendNote}
+            onAsk={askAI} onLookup={(term, x, y) => setLookup({ term, x, y, paperId: paper.id, hint: 'computing' })} askSeed={askSeed} page={page} paperText={paperText} paperPdf={paperPdf} guideSummary={guideSummary} onSaveNote={appendNote}
             ready={load.kind === 'ready'}
             onJump={jumpTo} onClose={() => setPanel(false)}
             onEdit={(a, x, y) => setEditing({ id: a.id, x, y })}
@@ -452,7 +454,14 @@ export default function PaperReader() {
         )}
       </div>
 
+      {lookup && <LookupCard req={lookup} onClose={() => setLookup(null)} onAskAI={(q) => askAI(q, 'low')} />}
       {pending && <NewHighlight at={pending} onPick={create} onCancel={() => setPending(null)}
+        onLookup={() => {
+          const text = pending.parts.map((p) => p.text).join(' ');
+          window.getSelection()?.removeAllRanges();
+          setLookup({ term: text, x: pending.x, y: pending.y, paperId: paper.guide ? paper.id : undefined, hint: paper.kind === 'book' && !paper.collections.length ? '' : 'computing' });
+          setPending(null);
+        }}
         onAsk={() => {
           const text = pending.parts.map((p) => p.text).join(' ');
           const pageNo = pending.parts[0]?.page;
@@ -631,7 +640,8 @@ const popoverStyle = (x: number, y: number, w: number): CSSProperties => ({
   animation: 'groveScaleIn .15s both',
 });
 
-function NewHighlight({ at, onPick, onCancel, onAsk }: { at: Pending; onPick: (t: PaperTag, note?: boolean) => void; onCancel: () => void; onAsk: () => void }) {
+function NewHighlight({ at, onPick, onCancel, onAsk, onLookup }: { at: Pending; onPick: (t: PaperTag, note?: boolean) => void; onCancel: () => void; onAsk: () => void; onLookup: () => void }) {
+  const short = at.parts.map((p) => p.text).join(' ').split(/\s+/).length <= 6;
   return (
     <div data-popover role="dialog" aria-label="Highlight selection" style={{ ...popoverStyle(at.x, at.y, 300), display: 'flex', flexWrap: 'wrap', gap: 4 }}
       onPointerDown={(e) => e.preventDefault()}>
@@ -642,6 +652,7 @@ function NewHighlight({ at, onPick, onCancel, onAsk }: { at: Pending; onPick: (t
       ))}
       <button onClick={() => onPick('key', true)} style={{ ...tagBtn, color: 'var(--accent)' }}><I.note size={14} />Add note</button>
       <button onClick={onAsk} style={{ ...tagBtn, color: 'var(--accent)' }}><I.ask size={14} />Ask AI</button>
+      {short && <button onClick={onLookup} style={{ ...tagBtn, color: 'var(--accent)' }}><I.search size={14} />Look up</button>}
       <button onClick={onCancel} aria-label="Cancel" style={{ ...tagBtn, marginLeft: 'auto' }}><I.close size={14} /></button>
     </div>
   );
@@ -693,13 +704,13 @@ function GuidePopover({ mark, at, onClose, onKeep, onAsk }: { mark: GuideMark; a
   );
 }
 
-function SidePanel({ paper, anns, state, own, onJump, onEdit, onClose, onRemoveOwn, onOwnFile, tab, onTab, guide, marks, anchored, onJumpMark, onAsk, askSeed, page, paperText, paperPdf, guideSummary, onSaveNote, ready }: {
+function SidePanel({ paper, anns, state, own, onJump, onEdit, onClose, onRemoveOwn, onOwnFile, tab, onTab, guide, marks, anchored, onJumpMark, onAsk, onLookup, askSeed, page, paperText, paperPdf, guideSummary, onSaveNote, ready }: {
   paper: Paper; anns: Annotation[]; state?: PaperState; own: string | null;
   onJump: (a: Annotation) => void; onEdit: (a: Annotation, x: number, y: number) => void; onClose: () => void;
   onRemoveOwn: () => void; onOwnFile: (f: File) => void;
   tab: PanelTab; onTab: (t: PanelTab) => void;
   guide: Guide | null | undefined; marks: GuideMark[]; anchored: Set<string>; onJumpMark: (m: GuideMark) => void;
-  onAsk: (q: string) => void; askSeed: AskSeed | null; page: number; paperText: () => Promise<string>; paperPdf: () => Promise<string | null>; guideSummary: string;
+  onAsk: (q: string) => void; onLookup: (term: string, x: number, y: number) => void; askSeed: AskSeed | null; page: number; paperText: () => Promise<string>; paperPdf: () => Promise<string | null>; guideSummary: string;
   onSaveNote: (text: string) => Promise<void>; ready: boolean;
 }) {
   const tabs: [PanelTab, string][] = [['guide', 'Guide'], ['marks', `Highlights ${anns.length}`], ['ask', 'Ask AI'], ['paper', 'Notes']];
@@ -711,7 +722,7 @@ function SidePanel({ paper, anns, state, own, onJump, onEdit, onClose, onRemoveO
         ))}
         <button aria-label="Close panel" style={{ ...iconBtn, marginLeft: 'auto' }} onClick={onClose}><I.close size={16} /></button>
       </div>
-      {tab === 'guide' && <GuidePanel paper={paper} guide={guide} marks={marks} anchored={anchored} onJump={onJumpMark} onAsk={onAsk} />}
+      {tab === 'guide' && <GuidePanel paper={paper} guide={guide} marks={marks} anchored={anchored} onJump={onJumpMark} onAsk={onAsk} onLookup={onLookup} />}
       {tab === 'marks' && <MarksTab anns={anns} onJump={onJump} onEdit={onEdit} />}
       {tab === 'ask' && (ready
         ? <AskPanel paper={paper} page={page} seed={askSeed} paperText={paperText} paperPdf={paperPdf} guideSummary={guideSummary} onSaveNote={onSaveNote} />

@@ -10,13 +10,14 @@ import { linkBtn } from '../ui';
 import { citedByOf, paperById, type Paper } from '../../lib/papers/catalog';
 import { GUIDE_KINDS, type Guide, type GuideMark } from '../../lib/papers/guide';
 
-export function GuidePanel({ paper, guide, marks, anchored, onJump, onAsk }: {
+export function GuidePanel({ paper, guide, marks, anchored, onJump, onAsk, onLookup }: {
   paper: Paper;
   guide: Guide | null | undefined;
   marks: GuideMark[];
   anchored: Set<string>;
   onJump: (m: GuideMark) => void;
   onAsk: (question: string) => void;
+  onLookup?: (term: string, x: number, y: number) => void;
 }) {
   const [open, setOpen] = useState<number | null>(0);
   return (
@@ -82,7 +83,12 @@ export function GuidePanel({ paper, guide, marks, anchored, onJump, onAsk }: {
               <dl style={{ margin: 0 }}>
                 {guide.terms.map((t, i) => (
                   <div key={i} style={{ marginBottom: 8 }}>
-                    <dt style={{ fontSize: 13, fontWeight: 600 }}>{t.term}</dt>
+                    <dt style={{ fontSize: 13, fontWeight: 600 }}>
+                      {onLookup ? (
+                        <button onClick={(e) => onLookup(t.term, e.clientX, e.clientY)} title="Look it up: other papers, dictionary, Wikipedia"
+                          style={{ border: 'none', background: 'none', padding: 0, font: 'inherit', color: 'inherit', cursor: 'pointer', textDecoration: 'underline dotted', textUnderlineOffset: 3 }}>{t.term}</button>
+                      ) : t.term}
+                    </dt>
                     <dd style={{ ...body, margin: '2px 0 0' }}>{t.meaning}</dd>
                   </div>
                 ))}

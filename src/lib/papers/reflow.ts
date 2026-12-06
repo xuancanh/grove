@@ -7,7 +7,9 @@
  * numbering, splits paragraphs on vertical gaps and indents, and rejoins hyphenated words. Maths and tables come out
  * as plain text; each figure caption gets a link to the original page.
  */
-export interface Block { type: 'h' | 'p' | 'caption'; text: string }
+/** Figure regions are [x0, y0, x1, y1] in PDF units at scale 1, measured from the top-left of the page. */
+export type Region = [number, number, number, number];
+export interface Block { type: 'h' | 'p' | 'caption'; text: string; region?: Region }
 
 interface Item { x: number; y: number; w: number; size: number; text: string; bold: boolean }
 interface Line { x: number; x2: number; y: number; size: number; text: string; bold: boolean }
@@ -84,6 +86,53 @@ export async function reflowPage(page: PageLike): Promise<Block[]> {
     ];
   } else ordered = kept;
 
+  // Figures and tables: the space between a caption and the nearest body text above it (or below it, for tables
+  // captioned on top), across the caption's column. Text inside that space (axis labels, table cells) is the
+  // figure's own and stays out of the paragraphs; the region is drawn as an image instead.
+  const CAPTION = /^(Figure|Fig\.|Table|Listing|Algorithm)\s*\d+[.:]/i;
+  const isBody = (l: Line) => l.size >= body * 0.9 && l.size <= body * 1.35 && l.text.trim().length > 30 && !CAPTION.test(l.text.trim());
+  const minX = Math.min(...kept.map((l) => l.x)), maxX = Math.max(...kept.map((l) => l.x2));
+  const span = (l: Line): [number, number] => {
+    if (twoCol && l.x2 <= mid + W * 0.02) return [minX, mid];
+    if (twoCol && l.x >= mid - W * 0.02) return [mid, maxX];
+    return [minX, maxX];
+  };
+  const regions = new Map<Line, Region>();
+  const captions = kept.filter((l) => CAPTION.test(l.text.trim()));
+  // Each caption's last line: following lines in the same span that sit close together.
+  // A caption ends where the font size changes (captions are usually set smaller than body text) or the spacing jumps.
+  const captionEnd = new Map<Line, Line>();
+  const captionLines = new Set<Line>();
+  for (const c of captions) {
+    const [x0, x1] = span(c);
+    let last = c, step = 0;
+    captionLines.add(c);
+    for (const l of kept) {
+      if (!(l.x < x1 - 2 && l.x2 > x0 + 2 && l.y > last.y)) continue;
+      const gap = l.y - last.y;
+      if (gap > c.size * 1.6 || Math.abs(l.size - c.size) > c.size * 0.06 || (step && gap > step * 1.3)) break;
+      step = step || gap;
+      last = l;
+      captionLines.add(l);
+    }
+    captionEnd.set(c, last);
+  }
+  for (const c of captions) {
+    const [x0, x1] = span(c);
+    const across = (l: Line) => l.x < x1 - 2 && l.x2 > x0 + 2;
+    // The nearest thing above: body text, or the end of another figure's caption in the same column.
+    const barriers = [...kept.filter((l) => across(l) && isBody(l)), ...captions.filter((o) => o !== c && across(o)).map((o) => captionEnd.get(o)!)];
+    const above = barriers.filter((l) => l.y < c.y - c.size * 1.2).sort((a, b) => b.y - a.y)[0];
+    const top = above ? above.y + body * 0.5 : H * 0.055;
+    if (c.y - c.size - top > body * 4) { regions.set(c, [x0 - 4, top, x1 + 4, c.y - c.size * 1.05]); continue; }
+    // Caption on top (tables): the body text below it, after the caption's own lines.
+    const last = captionEnd.get(c)!;
+    const below = kept.filter((l) => across(l) && isBody(l) && l.y > last.y + c.size * 0.8).sort((a, b) => a.y - b.y)[0];
+    const bottom = below ? below.y - below.size * 1.1 : H * 0.95;
+    if (bottom - last.y > body * 4) regions.set(c, [x0 - 4, last.y + c.size * 0.4, x1 + 4, bottom]);
+  }
+  const inFigure = (l: Line) => [...regions.values()].some(([x0, y0, x1, y1]) => l.y - l.size / 2 > y0 && l.y - l.size / 2 < y1 && l.x >= x0 - 2 && l.x2 <= x1 + 2);
+
   // Blocks: headings by size or numbering, captions by their label, paragraphs split on gaps and indents.
   const colLeft = (l: Line) => (twoCol ? (l.x2 <= mid + W * 0.02 ? Math.min(...left.map((x) => x.x)) : l.x >= mid - W * 0.02 ? Math.min(...right.map((x) => x.x)) : 0) : median(kept.map((x) => x.x)));
   const lineGap = median(ordered.slice(1).map((l, i) => l.y - ordered[i].y).filter((g) => g > 0 && g < body * 3)) || body * 1.2;
@@ -91,7 +140,7 @@ export async function reflowPage(page: PageLike): Promise<Block[]> {
   let prev: Line | null = null;
   for (const l of ordered) {
     const text = l.text.replace(/\s+/g, ' ').trim();
-    if (!text) continue;
+    if (!text || (inFigure(l) && !regions.has(l))) continue;
     const big = l.size >= body * 1.18;
     const numbered = /^(\d+(\.\d+)*|[IVX]+\.|[A-Z]\.)\s+[A-Z][^.]{1,80}$/.test(text) && text.length < 90 && (l.bold || l.size >= body * 1.05);
     const boldShort = l.bold && text.length < 70 && !/[.,;:]$/.test(text) && l.size >= body * 0.98;
@@ -103,8 +152,8 @@ export async function reflowPage(page: PageLike): Promise<Block[]> {
       prev = l;
       continue;
     }
-    if (/^(Figure|Fig\.|Table|Listing|Algorithm)\s*\d+[.:]/i.test(text)) {
-      blocks.push({ type: 'caption', text });
+    if (CAPTION.test(text)) {
+      blocks.push({ type: 'caption', text, region: regions.get(l) });
       prev = l;
       continue;
     }
@@ -114,7 +163,7 @@ export async function reflowPage(page: PageLike): Promise<Block[]> {
     const indented = l.x - colLeft(l) > body * 0.8 && l.x - colLeft(l) < body * 4;
     const prevShort = prev ? prev.x2 - colLeft(prev) < (twoCol ? W * 0.36 : W * 0.6) && /[.!?:]["”)]?$/.test(prev.text.trim()) : false;
     const listItem = /^([•◦▪●‣–]|\(?\d{1,2}[.)]|\([a-z]\))\s/.test(text);
-    const continues = !listItem && last && (last.type === 'p' || (last.type === 'caption' && !jumped)) && !(jumped && /[.!?]["”)]?$/.test(last.text)) && !(indented && prevShort) && !(jumped && indented);
+    const continues = !listItem && last && (last.type === 'p' || (last.type === 'caption' && captionLines.has(l))) && !(jumped && /[.!?]["”)]?$/.test(last.text)) && !(indented && prevShort) && !(jumped && indented);
     if (continues && last) {
       last.text = /[A-Za-z]-$/.test(last.text) && /^[a-z]/.test(text) ? last.text.slice(0, -1) + text : `${last.text} ${text}`;
     } else blocks.push({ type: 'p', text });

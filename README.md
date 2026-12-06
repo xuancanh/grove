@@ -146,6 +146,15 @@ the publisher's site.
 headers dropped, hyphenation undone). The reader's Text view (default on phones) shows it at any width; guide notes and
 highlights are matched by quote, so a highlight made in either view shows in both.
 
+### Look up and glossary
+
+Select a word or short phrase in any reader and choose **Look up**: the reading guide's own definition for this paper,
+how other papers' guides define it (`public/glossary.json`, built from every guide's key terms by
+`npm run papers:catalog`), the dictionary (Open English WordNet, CC BY 4.0, served from D1 by `/api/define`; rebuild
+with `scripts/build-dictionary.mjs`) and Wikipedia's summary (fetched from the browser; only an article named after the
+term is shown). `/glossary` lists every term. In the text view, figures and tables are cut from the page and shown
+with their captions.
+
 ### Deploy (Cloudflare Workers)
 
 ```bash

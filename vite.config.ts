@@ -43,6 +43,7 @@ export default defineConfig({
       '/api/books': { target: process.env.GROVE_BOOKS_API ?? 'https://papers.xuancanh.dev', changeOrigin: true },
       '/api/se': { target: process.env.GROVE_BOOKS_API ?? 'https://papers.xuancanh.dev', changeOrigin: true },
       '/api/open': { target: process.env.GROVE_BOOKS_API ?? 'https://papers.xuancanh.dev', changeOrigin: true },
+      '/api/define': { target: process.env.GROVE_BOOKS_API ?? 'https://papers.xuancanh.dev', changeOrigin: true },
       '/api': apiTarget,
     },
   },

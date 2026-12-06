@@ -15,6 +15,7 @@ import Study from './pages/Study';
 import SearchPage from './pages/SearchPage';
 import SettingsPage from './pages/SettingsPage';
 import CollectionRoute from './pages/Collection';
+import Glossary from './pages/Glossary';
 import { lazy, Suspense } from 'react';
 // pdf.js is large: load the paper reader only when a paper is opened.
 const PaperReader = lazy(() => import('./pages/PaperReader'));
@@ -29,6 +30,7 @@ const NAV: [string, string, string][] = [
   [papersHome ? '/library' : '/', 'Library', 'library'],
   ...(papersHome ? [] : [['/discover', 'Discover', 'compass'] as [string, string, string]]),
   ['/browse', 'Browse', 'browse'],
+  ['/glossary', 'Glossary', 'tag'],
   ['/study', 'Study', 'layers'],
   // AI search over highlights is an account feature (backend only).
   ...(serverMode ? [['/search', 'Search', 'search'] as [string, string, string]] : []),
@@ -80,6 +82,7 @@ export default function App() {
               <Route path="/library" element={<Library />} />
               <Route path="/papers" element={<OldPapersLink />} />
               <Route path="/c/:id" element={<CollectionRoute />} />
+              <Route path="/glossary" element={<Glossary />} />
               <Route path="/browse" element={<Browse />} />
               <Route path="/discover" element={<Discover />} />
               <Route path="/study" element={<Study />} />

@@ -15,6 +15,7 @@
  *                                      fetch its /text and /downloads pages; readers download from their site.)
  *   GET /api/open/search?q=&kind=&page=  search open textbooks and open-access books (D1).
  *   GET /api/open/:id                  one open book's entry; /api/open/:id/pdf its PDF, kept in R2 (all open licences).
+ *   GET /api/define?word=              dictionary entry from Open English WordNet (CC BY 4.0), held in D1.
  *
  * It never fetches an address a visitor supplies: PDFs come from the bundled catalog and book files from
  * gutenberg.org's own cache paths for a numeric id, so it is not an open proxy. Gutenberg's texts are public domain
@@ -53,6 +54,7 @@ export default {
     if (path === '/api/se/search') return seSearch(url, env);
     if (path === '/api/se/text') return seText(url.searchParams.get('slug') ?? '', env, ctx);
     if (path === '/api/open/search') return openSearch(url, env);
+    if (path === '/api/define') return define(url.searchParams.get('word') ?? '', env);
     m = /^\/api\/open\/((?:otl|doab)-[a-z0-9-]{1,60})(\/pdf)?$/.exec(path);
     if (m) return m[2] ? openPdf(m[1], url.searchParams.has('download'), env, ctx) : openInfo(m[1], env);
     if (path.startsWith('/api/')) return text(404, 'Not found');
@@ -310,6 +312,42 @@ async function openPdf(id: string, download: boolean, env: Env, ctx: Ctx): Promi
   if (!new TextDecoder().decode(new Uint8Array(body, 0, Math.min(1024, body.byteLength))).includes('%PDF-')) return text(502, 'The publisher did not return a PDF');
   if (env.FILES) ctx.waitUntil(env.FILES.put(key, body, { httpMetadata: { contentType: 'application/pdf' } }));
   return new Response(body, { headers });
+}
+
+// ── dictionary ──
+
+/** The word as written, then likely base forms (replicas → replica, committed → commit, easier → easy). */
+function baseForms(raw: string): string[] {
+  const w = raw.toLowerCase().normalize('NFKC').replace(/[“”"'’‘()[\]{},.;:!?]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60);
+  if (!w) return [];
+  const out = [w, w.replace(/-/g, ' '), w.replace(/ /g, '-')];
+  const add = (s: string) => { if (s.length > 1) out.push(s); };
+  if (!w.includes(' ')) {
+    if (w.endsWith('ies')) add(`${w.slice(0, -3)}y`);
+    if (w.endsWith('es')) add(w.slice(0, -2));
+    if (w.endsWith('s') && !w.endsWith('ss')) add(w.slice(0, -1));
+    if (w.endsWith('ing')) { add(w.slice(0, -3)); add(`${w.slice(0, -3)}e`); add(w.slice(0, -4)); }
+    if (w.endsWith('ed')) { add(w.slice(0, -2)); add(w.slice(0, -1)); add(w.slice(0, -3)); if (w.endsWith('ied')) add(`${w.slice(0, -3)}y`); }
+    if (w.endsWith('er')) { add(w.slice(0, -2)); add(w.slice(0, -1)); if (w.endsWith('ier')) add(`${w.slice(0, -3)}y`); }
+    if (w.endsWith('est')) { add(w.slice(0, -3)); add(w.slice(0, -2)); }
+    if (w.endsWith('ly')) add(w.slice(0, -2));
+  } else {
+    // Phrases: also try the phrase with its last word reduced ("leader elections" → "leader election").
+    const parts = w.split(' ');
+    const last = parts.pop()!;
+    if (last.endsWith('s') && !last.endsWith('ss')) add(`${parts.join(' ')} ${last.slice(0, -1)}`);
+  }
+  return [...new Set(out)].slice(0, 12);
+}
+
+async function define(word: string, env: Env): Promise<Response> {
+  if (!env.CATALOG) return text(503, 'The dictionary is not available here');
+  const forms = baseForms(word);
+  if (!forms.length) return text(400, 'No word');
+  const rows = (await env.CATALOG.prepare(`SELECT word, data FROM wn_words WHERE word IN (${forms.map(() => '?').join(',')})`).bind(...forms).all<{ word: string; data: string }>()).results;
+  const best = forms.map((f) => rows.find((r) => r.word === f)).find(Boolean);
+  if (!best) return json({ found: false, tried: forms }, DAY);
+  return json({ found: true, ...JSON.parse(best.data) }, 7 * DAY);
 }
 
 const json = (value: unknown, maxAge: number) =>

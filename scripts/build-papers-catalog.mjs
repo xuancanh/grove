@@ -162,6 +162,24 @@ for (const p of papers) {
   }
 }
 
+// The glossary: every guide's key terms, grouped by term, so a term can be looked up across papers.
+if (guidesDir) {
+  const norm = (t) => t.toLowerCase().replace(/\([^)]*\)/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+  const byTerm = new Map();
+  for (const p of papers.filter((x) => x.guide)) {
+    for (const t of JSON.parse(readFileSync(`${guidesDir}/${p.id}.json`, 'utf8')).terms ?? []) {
+      const key = norm(t.term);
+      if (!key || !t.meaning) continue;
+      const row = byTerm.get(key) ?? { term: t.term, key, uses: [] };
+      row.uses.push({ id: p.id, meaning: t.meaning });
+      byTerm.set(key, row);
+    }
+  }
+  const glossary = [...byTerm.values()].sort((a, b) => a.key.localeCompare(b.key));
+  writeFileSync(new URL('../public/glossary.json', import.meta.url), JSON.stringify(glossary) + '\n');
+  console.log(`glossary: ${glossary.length} terms from ${papers.filter((x) => x.guide).length} guides`);
+}
+
 const out = new URL('../src/assets/papers.json', import.meta.url);
 writeFileSync(out, JSON.stringify({ generatedAt: new Date().toISOString().slice(0, 10), libraryOrigin: origin, topics, papers }, null, 1) + '\n');
 const withPdf = papers.filter((p) => p.pdfSource).length;

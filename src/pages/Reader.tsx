@@ -7,6 +7,7 @@ import { api, serverMode } from '../lib/data';
 import type { BookDetail, ChapterContent, Highlight } from '../lib/types';
 import { Glyph, I } from '../components/icons';
 import { useStore } from '../lib/store';
+import { LookupCard, type LookupRequest } from '../components/LookupCard';
 import type { AiInit } from '../components/AICompanion';
 
 /**
@@ -78,7 +79,9 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
   const [noteOpen, setNoteOpen] = useState(false);
   const [noteDraft, setNoteDraft] = useState('');
   const [toast, setToast] = useState<{ icon: string; msg: string } | null>(null);
-  const [lookup, setLookup] = useState<{ word: string; def: string; pos: string } | null>(null);
+  const [lookup, setLookup] = useState<LookupRequest | null>(null);
+  // The words actually selected (before the selection widens to whole sentences), for Look up.
+  const picked = useRef('');
   const scrollRef = useRef<HTMLDivElement>(null);
 
   const chapterNo = Number(chapterParam) || 1;
@@ -229,6 +232,8 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
     if (!a || !b) return;
     const [start, end] = a[0] < b[0] || (a[0] === b[0] && a[1] <= b[1]) ? [a, b] : [b, a];
     const rect = nativeSel.getRangeAt(0).getBoundingClientRect();
+    const words = nativeSel.toString().trim();
+    picked.current = words && words.split(/\s+/).length <= 5 ? words : '';
     nativeSel.removeAllRanges();
     suppressClick.current = true;
     setSel({ p: start[0], s: start[1], bottom: rect.bottom, endP: end[0], endS: end[1] });
@@ -277,28 +282,17 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
     closeSel();
   };
 
-  const doLookup = async () => {
+  const doLookup = () => {
     if (!sel || !content) return;
     const sentence = selText();
     const common = new Set('the a an and or but of to in on at for with as is are was were be been being i we you he she it they them this that these those not no so if then than when while which who whom whose our your their his her its my me us do did does have has had will would could should may might must can'.split(' '));
     const words = (sentence.toLowerCase().match(/[a-z]+/g) || []).filter((w) => !common.has(w));
-    const word = words.sort((a, b) => b.length - a.length)[0];
+    const term = picked.current || words.sort((a, b) => b.length - a.length)[0];
+    const y = sel.bottom;
     closeSel();
-    if (!word) return;
-    setLookup({ word, def: 'Looking up…', pos: '' });
-    try {
-      const res = await fetch(`https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(word)}`);
-      const data = await res.json();
-      const meaning = data?.[0]?.meanings?.[0];
-      setLookup({
-        word,
-        pos: meaning?.partOfSpeech ?? '',
-        def: meaning?.definitions?.[0]?.definition ?? 'No definition found.',
-      });
-    } catch {
-      setLookup({ word, pos: '', def: 'Definition unavailable offline.' });
-    }
+    if (term) setLookup({ term, x: window.innerWidth / 2, y: Math.min(y, window.innerHeight - 300) });
   };
+
 
   const openThread = async () => {
     setDigest('thread');
@@ -683,27 +677,7 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
       )}
 
       {/* LOOK UP SHEET */}
-      {lookup && (
-        <div
-          onClick={(e) => { e.stopPropagation(); setLookup(null); }}
-          style={{ position: 'fixed', inset: 0, zIndex: 60, background: 'rgba(0,0,0,0.3)', display: 'flex', alignItems: 'flex-end', justifyContent: 'center' }}
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            style={{
-              width: 'min(520px, 100%)', margin: 16, padding: 24, borderRadius: 18,
-              background: 'var(--surface)', color: 'var(--ink)', border: '1px solid var(--line)',
-              boxShadow: '0 20px 60px -20px rgba(0,0,0,0.5)', animation: 'groveSheetUp 0.28s both',
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'baseline', gap: 10 }}>
-              <span style={{ fontFamily: 'var(--read)', fontSize: 26 }}>{lookup.word}</span>
-              {lookup.pos && <span style={{ fontSize: 12.5, color: 'var(--ink-3)', fontStyle: 'italic' }}>{lookup.pos}</span>}
-            </div>
-            <div style={{ fontFamily: 'var(--read)', fontSize: 16, lineHeight: 1.55, marginTop: 12, color: 'var(--ink-2)' }}>{lookup.def}</div>
-          </div>
-        </div>
-      )}
+      {lookup && <LookupCard req={lookup} onClose={() => setLookup(null)} />}
 
       {/* TOAST */}
       {toast && (
