@@ -15,11 +15,12 @@
 export type Region = [number, number, number, number];
 /** Inline style ranges within a block's text: [start, end, 'b' | 'i' | 'bi']. */
 export type Style = [number, number, 'b' | 'i' | 'bi'];
-export interface Block { type: 'h' | 'p' | 'caption' | 'figure' | 'note' | 'byline'; text: string; level?: 1 | 2 | 3; styles?: Style[]; region?: Region }
+/** Heading levels: 1 the title, 2 a section ("3", "IV."), 3 a sub-section ("3.1", "A."), 4 deeper ("3.1.1") and run-in heads. */
+export interface Block { type: 'h' | 'p' | 'caption' | 'figure' | 'note' | 'byline'; text: string; level?: 1 | 2 | 3 | 4; styles?: Style[]; region?: Region }
 
 interface Run { text: string; b: boolean; i: boolean }
 interface Item { x: number; y: number; w: number; size: number; text: string; b: boolean; i: boolean; font: string }
-interface Line { x: number; x2: number; y: number; size: number; runs: Run[]; text: string; font: string }
+interface Line { x: number; x2: number; y: number; size: number; runs: Run[]; text: string; font: string; fonts: Map<string, number> }
 
 interface TextItemLike { str: string; transform: number[]; width: number; height: number; fontName: string }
 interface PageLike {
@@ -126,10 +127,13 @@ export async function reflowPage(page: PageLike, ops?: OpsLike): Promise<Block[]
       if (run.b === it.b && run.i === it.i) run.text += space + it.text; else { run.text += space; last.runs.push({ text: it.text, b: it.b, i: it.i }); }
       last.text += space + it.text;
       last.x2 = Math.max(last.x2, it.x + it.w);
+      // The line's font is the one most of its text is set in (a number or a symbol may use another).
+      last.fonts.set(it.font, (last.fonts.get(it.font) ?? 0) + it.text.length);
+      last.font = [...last.fonts.entries()].sort((p, q) => q[1] - p[1])[0][0];
       // A small run on the line (a superscript, a citation mark) does not change the line's size.
       if (it.text.trim().length > 2) last.size = Math.max(last.size, it.size);
     } else {
-      lines.push({ x: it.x, x2: it.x + it.w, y: it.y, size: it.size, runs: [{ text: it.text, b: it.b, i: it.i }], text: it.text, font: it.font });
+      lines.push({ x: it.x, x2: it.x + it.w, y: it.y, size: it.size, runs: [{ text: it.text, b: it.b, i: it.i }], text: it.text, font: it.font, fonts: new Map([[it.font, it.text.length]]) });
     }
   }
 
@@ -363,7 +367,10 @@ export async function reflowPage(page: PageLike, ops?: OpsLike): Promise<Block[]
     const otherFont = l.font !== bodyFont && Math.abs(l.size - body) < body * 0.25;
     const gapAbove = prev ? l.y - prev.y : Infinity;
     const startsBlock = !prev || gapAbove < 0 || gapAbove > lineGap * 1.25;
-    const numbered = /^(\d+(\.\d+)*\.?|[IVX]+\.|[A-Z]\.)\s+\S/.test(text) && text.length < 90 && !/[.:]$/.test(text.replace(/^\S+\s/, '')) && (allBold || otherFont || caps || l.size >= body * 1.05);
+    // A numbered heading is a title, not a list item that runs on into a sentence ("4. VP-tree. A general…").
+    const afterNumber = text.replace(/^\S+\s/, '');
+    const numbered = /^(\d+(\.\d+)*\.?|[IVX]+\.|[A-Z]\.)\s+\S/.test(text) && text.length < 90 && !/[.:]$/.test(afterNumber)
+      && !/[.;]\s+[A-Za-z]/.test(afterNumber) && (allBold || otherFont || caps || l.size >= body * 1.05);
     const big = l.size >= body * 1.15 && text.length < 160;
     const boldLine = allBold && text.length < 80 && startsBlock && !/[,;]$/.test(text) && !/\.\s\S/.test(text);
     // Under the title, before the abstract or first section: authors and affiliations, not headings.
@@ -377,10 +384,18 @@ export async function reflowPage(page: PageLike, ops?: OpsLike): Promise<Block[]
       continue;
     }
     if (big || numbered || (caps && startsBlock && !/[.,;]$/.test(text)) || boldLine) {
-      const level: 1 | 2 | 3 = l.size >= body * 1.6 ? 1 : l.size >= body * 1.15 ? 2 : 3;
+      // The numbering says how deep a heading is ("3" section, "3.1" sub-section, "3.1.1" deeper; "IV." and "A."
+      // for IEEE style); without numbering, size decides, and a body-size bold line is a sub-section.
+      const num = text.match(/^(\d+(?:\.\d+)*)\.?\s/)?.[1];
+      const level: 1 | 2 | 3 | 4 = l.size >= body * 1.6 ? 1
+        : num ? (Math.min(4, num.split('.').length + 1) as 2 | 3 | 4)
+        : /^[IVX]+\.\s/.test(text) ? 2 : /^[A-H]\.\s/.test(text) ? 3
+        : caps || l.size >= body * 1.15 ? 2 : 3;
       const last = blocks[blocks.length - 1];
       const sameSize = prev && Math.abs(prev.size - l.size) < body * 0.08;
-      if (last?.type === 'h' && prev && sameSize && l.y - prev.y < l.size * 1.8 && l.y > prev.y) last.text += ` ${text}`;
+      // A second line of the same heading continues it, unless it starts a new numbered heading.
+      const startsNew = /^(\d+(\.\d+)*\.?|[IVX]+\.|[A-H]\.)\s/.test(text);
+      if (last?.type === 'h' && prev && sameSize && !startsNew && l.y - prev.y < l.size * 1.8 && l.y > prev.y) last.text += ` ${text}`;
       else blocks.push({ type: 'h', text, level });
       prev = l;
       continue;
@@ -392,6 +407,20 @@ export async function reflowPage(page: PageLike, ops?: OpsLike): Promise<Block[]
     const indented = indent > body * 0.8 && indent < body * 4;
     const prevShort = prev ? prev.x2 - colLeftOf(prev) < (twoCol ? W * 0.36 : W * 0.6) && /[.!?:]["”)]?$/.test(prev.text.trim()) : false;
     const listItem = /^([•◦▪●‣–]|\(?\d{1,2}[.)]|\([a-z]\))\s/.test(text);
+    // A run-in head: a short bold or italic phrase ending in "." or ":" that opens a paragraph ("Leader election.
+    // Raft uses…"). It becomes a minor heading and the paragraph follows it.
+    const first = l.runs[0], lead = first.text.trim();
+    const runIn = (first.b || first.i) && l.runs.length > 1 && lead.length >= 3 && lead.length <= 70 && lead.split(/\s+/).length <= 9
+      && /[.:]$/.test(lead) && !/^(e\.g|i\.e|et al|cf|vs)\.?$/i.test(lead) && l.runs.slice(1).some((r) => !r.b && r.text.trim())
+      && (!prev || startsBlock || /[.!?:]["”)]?$/.test(prev.text.trim()));
+    if (runIn) {
+      blocks.push({ type: 'h', text: lead.replace(/[.:]$/, ''), level: 4 });
+      const b: Block = { type: 'p', text: '' };
+      pushRuns(b, l.runs.slice(1));
+      blocks.push(b);
+      prev = l;
+      continue;
+    }
     const continues = !listItem && last?.type === 'p' && !(jumped && /[.!?]["”)]?$/.test(last.text)) && !(indented && prevShort) && !(jumped && indented);
     if (continues) pushRuns(last, l.runs);
     else { const b: Block = { type: 'p', text: '' }; pushRuns(b, l.runs); blocks.push(b); }
