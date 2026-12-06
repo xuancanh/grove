@@ -15,7 +15,7 @@
 export type Region = [number, number, number, number];
 /** Inline style ranges within a block's text: [start, end, 'b' | 'i' | 'bi']. */
 export type Style = [number, number, 'b' | 'i' | 'bi'];
-export interface Block { type: 'h' | 'p' | 'caption' | 'figure' | 'note'; text: string; level?: 1 | 2 | 3; styles?: Style[]; region?: Region }
+export interface Block { type: 'h' | 'p' | 'caption' | 'figure' | 'note' | 'byline'; text: string; level?: 1 | 2 | 3; styles?: Style[]; region?: Region }
 
 interface Run { text: string; b: boolean; i: boolean }
 interface Item { x: number; y: number; w: number; size: number; text: string; b: boolean; i: boolean; font: string }
@@ -136,14 +136,20 @@ export async function reflowPage(page: PageLike, ops?: OpsLike): Promise<Block[]
   // Running headers, footers and page numbers: short lines in the top and bottom bands.
   const kept = lines.filter((l) => {
     const band = l.y < H * 0.055 || l.y > H * 0.95;
-    return !(band && (l.text.trim().length < 90 || /^\s*\d+\s*$/.test(l.text)));
+    const margin = l.y < H * 0.09 || l.y > H * 0.88;
+    // Running heads and footers in the outer bands; bare page numbers ("10", "Page 3", "- 4 -") anywhere in the margins.
+    return !(band && l.text.trim().length < 90) && !(margin && /^\s*(page\s*)?[-–]?\s*\d{1,4}\s*[-–]?\s*$/i.test(l.text));
   });
   if (!kept.length) return [];
 
   // Two columns: enough lines sit wholly in each half, with a gutter around the middle.
   const left = kept.filter((l) => l.x2 <= mid + W * 0.02);
   const right = kept.filter((l) => l.x >= mid - W * 0.02);
-  const twoCol = left.length > 6 && right.length > 6 && (left.length + right.length) / kept.length > 0.6;
+  // Real columns have column-width lines on both sides and few lines crossing the middle; table cells sitting in
+  // both halves of a single-column page do not count.
+  const longLeft = left.filter((l) => l.x2 - l.x > W * 0.28).length, longRight = right.filter((l) => l.x2 - l.x > W * 0.28).length;
+  const crossing = kept.filter((l) => l.x < mid - W * 0.05 && l.x2 > mid + W * 0.05 && l.text.length > 40).length;
+  const twoCol = longLeft >= 5 && longRight >= 5 && crossing < kept.length * 0.2 && (left.length + right.length) / kept.length > 0.6;
   const minX = Math.min(...kept.map((l) => l.x)), maxX = Math.max(...kept.map((l) => l.x2));
   const span = (x: number, x2: number): [number, number] => {
     if (twoCol && x2 <= mid + W * 0.02) return [minX, mid];
@@ -226,7 +232,9 @@ export async function reflowPage(page: PageLike, ops?: OpsLike): Promise<Block[]
     for (const l of kept) {
       if (!(l.x < x1 - 2 && l.x2 > x0 + 2 && l.y > last.y)) continue;
       const gap = l.y - last.y;
-      if (gap > c.size * 1.6 || Math.abs(l.size - c.size) > c.size * 0.06 || (step && gap > step * 1.3) || captions.includes(l)) break;
+      // A row with several cells side by side is a table, not more caption.
+      const tabular = kept.some((o) => o !== l && Math.abs(o.y - l.y) < l.size * 0.3 && o.x < x1 - 2 && o.x2 > x0 + 2);
+      if (gap > c.size * 1.6 || Math.abs(l.size - c.size) > c.size * 0.06 || (step && gap > step * 1.3) || captions.includes(l) || tabular) break;
       step = step || gap;
       last = l;
       captionLines.add(l);
@@ -285,7 +293,8 @@ export async function reflowPage(page: PageLike, ops?: OpsLike): Promise<Block[]
   }
   const looseFigs = figs.filter((_, k) => !usedFigs.has(k));
   const regions = [...captionRegion.values(), ...looseFigs];
-  const inFigure = (l: Line) => regions.some(([x0, y0, x1, y1]) => l.y - l.size / 2 > y0 && l.y - l.size / 2 < y1 && l.x >= x0 - 2 && l.x2 <= x1 + 2);
+  // Large type over a picture is a title on a banner, not a figure label: keep it.
+  const inFigure = (l: Line) => l.size < body * 1.4 && regions.some(([x0, y0, x1, y1]) => l.y - l.size / 2 > y0 && l.y - l.size / 2 < y1 && l.x >= x0 - 2 && l.x2 <= x1 + 2);
 
   // Reading order.
   let ordered: Line[];
@@ -336,6 +345,9 @@ export async function reflowPage(page: PageLike, ops?: OpsLike): Promise<Block[]
     for (const r of looseFigs) if (!placed.has(r) && r[1] <= l.y && r[0] < sx1 && r[2] > sx0) { blocks.push({ type: 'figure', text: '', region: r }); placed.add(r); prev = null; }
     const text = l.text.replace(/\s+/g, ' ').trim();
     if (!text || (inFigure(l) && !captionLines.has(l))) continue;
+    // Glyphs from fonts without a character map come out as symbols or replacement characters: unreadable, skip.
+    const readable = (text.match(/[\p{L}\p{N}]/gu) ?? []).length;
+    if (/\uFFFD/.test(text) || readable < text.replace(/\s/g, '').length * 0.45) continue;
     if (footnote(l)) { notes.push(l); continue; }
 
     if (captionLines.has(l)) {
@@ -354,6 +366,16 @@ export async function reflowPage(page: PageLike, ops?: OpsLike): Promise<Block[]
     const numbered = /^(\d+(\.\d+)*\.?|[IVX]+\.|[A-Z]\.)\s+\S/.test(text) && text.length < 90 && !/[.:]$/.test(text.replace(/^\S+\s/, '')) && (allBold || otherFont || caps || l.size >= body * 1.05);
     const big = l.size >= body * 1.15 && text.length < 160;
     const boldLine = allBold && text.length < 80 && startsBlock && !/[,;]$/.test(text) && !/\.\s\S/.test(text);
+    // Under the title, before the abstract or first section: authors and affiliations, not headings.
+    const titleSeen = blocks.some((b) => b.type === 'h' && (b.level ?? 3) <= 2);
+    const beforeBody = !blocks.some((b) => b.type === 'p' || (b.type === 'h' && /^(abstract|\d|[IVX]+\.)/i.test(b.text)));
+    if (titleSeen && beforeBody && l.y < H * 0.45 && !numbered && !/^abstract\b/i.test(text) && (big || boldLine || allBold || otherFont)) {
+      const last = blocks[blocks.length - 1];
+      if (last?.type === 'byline' && prev && l.y - prev.y < l.size * 2.2) last.text += ` · ${text}`;
+      else blocks.push({ type: 'byline', text });
+      prev = l;
+      continue;
+    }
     if (big || numbered || (caps && startsBlock && !/[.,;]$/.test(text)) || boldLine) {
       const level: 1 | 2 | 3 = l.size >= body * 1.6 ? 1 : l.size >= body * 1.15 ? 2 : 3;
       const last = blocks[blocks.length - 1];
