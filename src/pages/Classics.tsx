@@ -4,7 +4,8 @@
  */
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { I } from '../components/icons';
+import { BookThumb, I } from '../components/icons';
+import { pgCover } from '../lib/books/covers';
 import { AddToList } from '../components/AddToList';
 import { ScreenHead, card, chip, fieldStyle, wrap } from '../components/ui';
 import { LANGUAGES, SHELVES, byline, epubUrl, gutenbergPage, groveId, openInGrove, searchBooks, textUrl, type PgBook } from '../lib/books/gutenberg';
@@ -91,6 +92,7 @@ export default function Classics() {
           const inLibrary = owned.has(groveId(b.id));
           return (
             <div key={b.id} className="row-hover paper-row" style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '10px 16px', borderTop: i ? '1px solid var(--line)' : 'none' }}>
+              <BookThumb src={pgCover(b.id)} />
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div style={{ fontFamily: 'var(--read)', fontSize: 16, lineHeight: 1.3 }}>{b.title}</div>
                 <div style={{ fontSize: 12.5, color: 'var(--ink-3)', marginTop: 2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>

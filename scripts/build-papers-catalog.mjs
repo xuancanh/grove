@@ -12,8 +12,10 @@
 //            [{id, short, title, authors, venue, year, pdf, landing, doi, arxiv, group, groupTopics, dup}]. Rows with
 //            `dup` are already in the library catalog and only join the second collection.
 // --open-books optional free and open books: [{id, title, short, authors, year, publisher, topic, format, url, site,
-//            licence, licenceChecked, summary}]. PDFs are read in the app; web-only books link out. Books whose licence
-//            was checked and allows sharing copies are marked `redistributable`, so the worker may keep them in R2.
+//            licence, licenceChecked, summary, cover}]. PDFs are read in the app; web-only books link out. Books whose
+//            licence was checked and allows sharing copies are marked `redistributable`, so the worker may keep them in
+//            R2. `cover` is an official cover image (the book's own site, its publisher, or Open Library by ISBN); the
+//            worker fetches it once and serves it from R2 at /api/cover/doc/<id>.
 // --citations optional {id: [cited ids]} from scripts/build-paper-citations.mjs.
 // --guides   optional folder of reading guides (<id>.json, served from /guides/); marks papers that have one and
 //            takes each guide's related papers.
@@ -142,7 +144,7 @@ if (openBooksFile && existsSync(openBooksFile)) {
     papers.push(Object.fromEntries(Object.entries({
       id: `book-${b.id}`, short: b.short || b.title, title: b.title, authors: b.authors, venue: b.publisher || 'Open book',
       year: b.year ?? null, topicId, collections: ['open'], kind: 'book', abstract: b.summary,
-      pdfSource: pdf, readUrl: pdf ? undefined : b.url, landing: b.site || b.url, format: b.format,
+      pdfSource: pdf, readUrl: pdf ? undefined : b.url, landing: b.site || b.url, format: b.format, cover: b.cover,
       licence: b.licence, redistributable: !!(pdf && b.licenceChecked && OPEN_LICENCE.test(b.licence ?? '')) || undefined,
     }).filter(([, v]) => v !== undefined && v !== '')));
   }

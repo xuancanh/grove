@@ -4,7 +4,8 @@
  */
 import { useEffect, useState, type CSSProperties } from 'react';
 import { Navigate, useNavigate, useParams } from 'react-router-dom';
-import { I } from '../components/icons';
+import { BookThumb, I } from '../components/icons';
+import { refCover } from '../lib/books/covers';
 import { ScreenHead, card, fieldStyle, linkBtn, secondaryBtn, wrap } from '../components/ui';
 import { builtInById } from '../lib/collections';
 import { citeLine, paperById } from '../lib/papers/catalog';
@@ -125,6 +126,7 @@ function MyCollection({ id }: { id: string }) {
                 <button aria-label="Move up" disabled={i === 0} onClick={() => moveInList(id, item.ref, -1)} style={{ ...tiny, opacity: i === 0 ? 0.3 : 1 }}><I.chevron size={12} style={{ transform: 'rotate(-90deg)' }} /></button>
                 <button aria-label="Move down" disabled={i === list.items.length - 1} onClick={() => moveInList(id, item.ref, 1)} style={{ ...tiny, opacity: i === list.items.length - 1 ? 0.3 : 1 }}><I.chevronDown size={12} /></button>
               </div>
+              {(!paper || paper.kind === 'book') && <BookThumb src={refCover(item.ref, paper)} />}
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div style={{ fontFamily: 'var(--read)', fontSize: 16, lineHeight: 1.3 }}>{item.title}</div>
                 <div style={{ fontSize: 12.5, color: 'var(--ink-3)', marginTop: 2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>

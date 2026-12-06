@@ -1,5 +1,6 @@
 // Minimal stroke icons + small shared primitives — ported from design/grove-icons.jsx
-import type { CSSProperties, ReactNode } from 'react';
+import { useState, type CSSProperties, type ReactNode } from 'react';
+import { bookCoverUrl } from '../lib/books/covers';
 
 interface IconProps {
   size?: number;
@@ -89,7 +90,33 @@ export const Glyph = ({ name, ...p }: IconProps & { name: string }) => {
   return C ? <>{C(p)}</> : null;
 };
 
-/** Small spine-style book cover. */
+/**
+ * A real cover laid over whatever sits beneath it (a generated cover or a placeholder). It loads lazily and removes
+ * itself when the image fails, so the fallback underneath shows instead.
+ */
+export function CoverImage({ src, radius = 0 }: { src?: string; radius?: number }) {
+  const [failed, setFailed] = useState<string | null>(null);
+  if (!src || failed === src) return null;
+  return (
+    <img src={src} alt="" loading="lazy" decoding="async" onError={() => setFailed(src)}
+      style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'cover', borderRadius: radius, display: 'block' }} />
+  );
+}
+
+/** Small cover thumbnail for result rows: a neutral placeholder until (and unless) the real cover loads. */
+export function BookThumb({ src, w = 40, h = 60 }: { src?: string; w?: number; h?: number }) {
+  return (
+    <div aria-hidden="true" style={{
+      width: w, height: h, borderRadius: 4, flex: 'none', position: 'relative', overflow: 'hidden',
+      background: 'var(--surface-2)', border: '1px solid var(--line)', color: 'var(--ink-3)', display: 'grid', placeItems: 'center',
+    }}>
+      <I.book size={Math.round(w * 0.4)} style={{ opacity: 0.45 }} />
+      <CoverImage src={src} />
+    </div>
+  );
+}
+
+/** Small spine-style book cover; shows the book's real cover on top when it has one. */
 export function Cover({
   book,
   w = 96,
@@ -98,7 +125,7 @@ export function Cover({
   style,
   className,
 }: {
-  book: { title: string; author: string; coverBg: string; coverFg: string; coverAccent: string };
+  book: { id?: string; title: string; author: string; coverBg: string; coverFg: string; coverAccent: string; coverUrl?: string };
   w?: number;
   h?: number;
   radius?: number;
@@ -134,6 +161,7 @@ export function Cover({
           </div>
         </div>
       </div>
+      <CoverImage src={bookCoverUrl(book)} />
     </div>
   );
 }

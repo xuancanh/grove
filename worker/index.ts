@@ -16,6 +16,8 @@
  *   GET /api/open/search?q=&kind=&page=  search open textbooks and open-access books (D1).
  *   GET /api/open/:id                  one open book's entry; /api/open/:id/pdf its PDF, kept in R2 (all open licences).
  *   GET /api/define?word=              dictionary entry from Open English WordNet (CC BY 4.0), held in D1.
+ *   GET /api/cover/:kind/:id           a book's cover (kind pg | se | open | doc), fetched once from its own source and
+ *                                      kept in R2; a miss is remembered too, so the source is not asked again and again.
  *
  * It never fetches an address a visitor supplies: PDFs come from the bundled catalog and book files from
  * gutenberg.org's own cache paths for a numeric id, so it is not an open proxy. Gutenberg's texts are public domain
@@ -25,7 +27,7 @@
 import { unzipSync, strFromU8 } from 'fflate';
 import catalog from '../src/assets/papers.json';
 
-interface R2Object { body: ReadableStream; httpMetadata?: { contentType?: string } }
+interface R2Object { body: ReadableStream; uploaded: Date; httpMetadata?: { contentType?: string } }
 interface R2Bucket {
   get(key: string): Promise<R2Object | null>;
   put(key: string, value: ArrayBuffer | string, options?: { httpMetadata?: { contentType?: string } }): Promise<unknown>;
@@ -35,8 +37,9 @@ interface D1Database { prepare(sql: string): D1Statement }
 interface Env { ASSETS: { fetch(request: Request): Promise<Response> }; FILES?: R2Bucket; CATALOG?: D1Database }
 interface Ctx { waitUntil(promise: Promise<unknown>): void }
 
-interface Doc { id: string; pdfSource?: string; pdfAlternates?: string[]; redistributable?: boolean }
+interface Doc { id: string; pdfSource?: string; pdfAlternates?: string[]; redistributable?: boolean; cover?: string }
 const docs = new Map((catalog.papers as Doc[]).filter((p) => p.pdfSource).map((p) => [p.id, p]));
+const docCovers = new Map((catalog.papers as Doc[]).filter((p) => p.cover).map((p) => [p.id, p.cover!]));
 const MAX_BYTES = 80 * 1024 * 1024;
 const DAY = 86_400;
 const UA = 'Mozilla/5.0 (compatible; GroveReader/1.0; reading app)';
@@ -57,6 +60,8 @@ export default {
     if (path === '/api/define') return define(url.searchParams.get('word') ?? '', env);
     m = /^\/api\/open\/((?:otl|doab)-[a-z0-9-]{1,60})(\/pdf)?$/.exec(path);
     if (m) return m[2] ? openPdf(m[1], url.searchParams.has('download'), env, ctx) : openInfo(m[1], env);
+    m = /^\/api\/cover\/(pg|se|open|doc)\/([a-z0-9_-]{1,200})$/.exec(path);
+    if (m) return cover(m[1] as CoverKind, m[2], env, ctx);
     if (path.startsWith('/api/')) return text(404, 'Not found');
     return env.ASSETS.fetch(request);
   },
@@ -313,6 +318,101 @@ async function openPdf(id: string, download: boolean, env: Env, ctx: Ctx): Promi
   if (env.FILES) ctx.waitUntil(env.FILES.put(key, body, { httpMetadata: { contentType: 'application/pdf' } }));
   return new Response(body, { headers });
 }
+
+// ── covers ──
+
+type CoverKind = 'pg' | 'se' | 'open' | 'doc';
+const COVER_MAX = 2 * 1024 * 1024;
+/** How long a remembered miss stands before the source is asked again (a cover may be added later). */
+const COVER_RETRY = 30 * DAY * 1000;
+
+/**
+ * Where a book's cover may come from, worked out from Grove's own data only (the D1 row, the bundled catalog, or a
+ * fixed Gutenberg path for a numeric id), never from the request. An empty list means the book has no known cover.
+ */
+async function coverSources(kind: CoverKind, id: string, env: Env): Promise<string[] | null> {
+  if (kind === 'doc') {
+    const url = docCovers.get(id);
+    return url ? [url] : null;
+  }
+  if (!env.CATALOG) return null;
+  if (kind === 'pg') {
+    if (!/^\d{1,6}$/.test(id)) return null;
+    const row = await env.CATALOG.prepare('SELECT id FROM pg_books WHERE id = ?').bind(+id).first<{ id: number }>();
+    return row ? [`https://www.gutenberg.org/cache/epub/${row.id}/pg${row.id}.cover.medium.jpg`] : null;
+  }
+  if (kind === 'se') {
+    // Grove's ids for Standard Ebooks write the slug's slashes as underscores (no slug contains one).
+    const row = await env.CATALOG.prepare('SELECT cover FROM se_books WHERE slug = ?').bind(id.replace(/_/g, '/')).first<{ cover: string | null }>();
+    if (!row) return null;
+    return row.cover && /^\/images\/covers\/[a-z0-9_-]+\/[0-9a-f]+\/cover\.jpg$/.test(row.cover) ? [`https://standardebooks.org${row.cover}`] : [];
+  }
+  if (!/^(otl|doab)-[a-z0-9-]{1,60}$/.test(id)) return null;
+  const row = await env.CATALOG.prepare('SELECT isbn FROM open_books WHERE id = ?').bind(id).first<{ isbn: string | null }>();
+  if (!row) return null;
+  // Open Library asks for no bulk downloads: one lookup per ISBN, only when a reader first sees the book.
+  return (row.isbn ?? '').split(' ').filter((i) => /^\d{9}[\dX]$|^\d{13}$/.test(i)).slice(0, 3)
+    .map((i) => `https://covers.openlibrary.org/b/isbn/${i}-M.jpg?default=false`);
+}
+
+/** The image's type from its first bytes: JPEG, PNG, GIF, WebP or AVIF only (never SVG, which can carry script). */
+function imageType(body: ArrayBuffer): string | null {
+  const b = new Uint8Array(body, 0, Math.min(12, body.byteLength));
+  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'image/jpeg';
+  if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return 'image/png';
+  if (b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46) return 'image/gif';
+  if (String.fromCharCode(...b.slice(0, 4)) === 'RIFF' && String.fromCharCode(...b.slice(8, 12)) === 'WEBP') return 'image/webp';
+  if (String.fromCharCode(...b.slice(4, 8)) === 'ftyp' && /^avi[fs]$/.test(String.fromCharCode(...b.slice(8, 12)))) return 'image/avif';
+  return null;
+}
+
+/** One source: the image, `missing` when the host says it has none, or `failed` for errors worth retrying later. */
+async function fetchCover(source: string): Promise<{ body: ArrayBuffer; type: string } | 'missing' | 'failed'> {
+  let upstream: Response;
+  try {
+    upstream = await fetch(source, { redirect: 'follow', headers: { 'User-Agent': UA, Accept: 'image/*' } });
+  } catch {
+    return 'failed';
+  }
+  if (upstream.status === 404 || upstream.status === 410) return 'missing';
+  if (!upstream.ok) return 'failed';
+  if (!/^image\//i.test(upstream.headers.get('content-type') ?? '') || Number(upstream.headers.get('content-length') ?? 0) > COVER_MAX) return 'missing';
+  const body = await upstream.arrayBuffer();
+  const type = imageType(body);
+  // Under 1 KB is a placeholder pixel or a broken file, not a cover.
+  return type && body.byteLength >= 1024 && body.byteLength <= COVER_MAX ? { body, type } : 'missing';
+}
+
+async function cover(kind: CoverKind, id: string, env: Env, ctx: Ctx): Promise<Response> {
+  const key = `covers/${kind}/${id}`;
+  const stored = await env.FILES?.get(key);
+  if (stored) {
+    const type = stored.httpMetadata?.contentType ?? '';
+    if (type.startsWith('image/')) return coverResponse(stored.body, type);
+    if (Date.now() - stored.uploaded.getTime() < COVER_RETRY) return noCover();
+  }
+  const sources = await coverSources(kind, id, env);
+  if (!sources) return text(404, 'No such book');
+  if (!sources.length) return noCover();
+  let failed = false;
+  for (const source of sources) {
+    const got = await fetchCover(source);
+    if (got === 'failed') { failed = true; continue; }
+    if (got === 'missing') continue;
+    if (env.FILES) ctx.waitUntil(env.FILES.put(key, got.body, { httpMetadata: { contentType: got.type } }));
+    return coverResponse(got.body, got.type);
+  }
+  // Remember a miss only when every source answered that it has none, not when one was down or rate-limiting.
+  if (failed) return text(502, 'The cover source did not answer');
+  if (env.FILES) ctx.waitUntil(env.FILES.put(key, 'none', { httpMetadata: { contentType: 'text/plain' } }));
+  return noCover();
+}
+
+const coverResponse = (body: ReadableStream | ArrayBuffer, type: string) =>
+  new Response(body, { headers: { 'Content-Type': type, 'Cache-Control': `public, max-age=${30 * DAY}`, 'X-Content-Type-Options': 'nosniff' } });
+/** Browsers keep the miss for a day, so a page of results does not ask again on every visit. */
+const noCover = () =>
+  new Response('No cover', { status: 404, headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': `public, max-age=${DAY}` } });
 
 // ── dictionary ──
 

@@ -4,7 +4,8 @@ import { useNavigate } from 'react-router-dom';
 import { useStore } from '../lib/store';
 import { api } from '../lib/data';
 import type { Highlight, LibraryBook, Rhythm } from '../lib/types';
-import { Cover, Glyph, I } from '../components/icons';
+import { Cover, CoverImage, Glyph, I } from '../components/icons';
+import { bookCoverUrl } from '../lib/books/covers';
 import { ScreenHead, wrap, card, sectionH, shelfGrid, primaryBtn, secondaryBtn, linkBtn, Empty } from '../components/ui';
 
 export default function Library() {
@@ -237,6 +238,7 @@ function CoverFluid({ book }: { book: LibraryBook }) {
           <div style={{ fontFamily: "'Hanken Grotesk', sans-serif", fontSize: 10, opacity: 0.78, letterSpacing: '0.02em', textTransform: 'uppercase' }}>{book.author}</div>
         </div>
       </div>
+      <CoverImage src={bookCoverUrl(book)} />
     </div>
   );
 }

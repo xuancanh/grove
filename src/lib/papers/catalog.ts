@@ -45,6 +45,8 @@ export interface Paper {
   /** Open books published only as a website or EPUB (no PDF): where to read it. */
   readUrl?: string;
   format?: 'pdf' | 'epub' | 'html';
+  /** Curated open books: the official cover image; the worker fetches it once (/api/cover/doc/:id) and keeps it in R2. */
+  cover?: string;
   /** Documents from the server's open-book index: where the PDF is served (defaults to the catalog route). */
   pdfUrl?: string;
 }

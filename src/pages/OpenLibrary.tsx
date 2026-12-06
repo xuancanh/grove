@@ -4,7 +4,8 @@
  */
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { I } from '../components/icons';
+import { BookThumb, I } from '../components/icons';
+import { openCover } from '../lib/books/covers';
 import { AddToList } from '../components/AddToList';
 import { ScreenHead, card, chip, fieldStyle, wrap } from '../components/ui';
 import { OPEN_KINDS, OPEN_TOPICS, openPdfUrl, searchOpen, type OpenHit } from '../lib/books/open';
@@ -76,6 +77,7 @@ export default function OpenLibrary() {
                 style={{ border: 'none', background: 'none', padding: 2, color: 'var(--ink-3)', transform: open === b.id ? 'rotate(90deg)' : 'none', transition: 'transform .15s' }}>
                 <I.chevron size={15} />
               </button>
+              <BookThumb src={openCover(b.id)} />
               <div style={{ flex: 1, minWidth: 0, cursor: 'pointer' }} onClick={() => setOpen(open === b.id ? null : b.id)}>
                 <div style={{ fontFamily: 'var(--read)', fontSize: 16, lineHeight: 1.3 }}>{b.title}</div>
                 <div style={{ fontSize: 12.5, color: 'var(--ink-3)', marginTop: 2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
@@ -94,7 +96,7 @@ export default function OpenLibrary() {
               </div>
             </div>
             {open === b.id && (
-              <div style={{ padding: '0 16px 14px 47px', fontSize: 13.5, lineHeight: 1.55, color: 'var(--ink-2)' }}>
+              <div style={{ padding: '0 16px 14px 99px', fontSize: 13.5, lineHeight: 1.55, color: 'var(--ink-2)' }}>
                 {b.abstract && <p style={{ margin: '0 0 8px', maxWidth: 820 }}>{b.abstract}{b.abstract.length >= 318 ? '…' : ''}</p>}
                 <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', fontSize: 12.5, color: 'var(--ink-3)' }}>
                   {b.licence && <span>{b.licence}</span>}

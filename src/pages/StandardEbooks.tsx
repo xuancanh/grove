@@ -4,7 +4,8 @@
  */
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { I } from '../components/icons';
+import { BookThumb, I } from '../components/icons';
+import { seCover } from '../lib/books/covers';
 import { AddToList } from '../components/AddToList';
 import { ScreenHead, card, chip, fieldStyle, wrap } from '../components/ui';
 import { SE_SUBJECTS, openSeInGrove, readingTime, searchSe, seByline, seGroveId, sePage, seSubjectLabel, type SeBook } from '../lib/books/standard';
@@ -83,6 +84,7 @@ export default function StandardEbooks() {
         {state === 'ready' && books.length === 0 && <div style={{ padding: 30, textAlign: 'center', color: 'var(--ink-2)', fontSize: 14 }}>No book matches that search.</div>}
         {books.map((b, i) => (
           <div key={b.slug} className="row-hover paper-row" style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '10px 16px', borderTop: i ? '1px solid var(--line)' : 'none' }}>
+            <BookThumb src={seCover(b.slug)} />
             <div style={{ flex: 1, minWidth: 0 }}>
               <div style={{ fontFamily: 'var(--read)', fontSize: 16, lineHeight: 1.3 }}>{b.title}</div>
               <div style={{ fontSize: 12.5, color: 'var(--ink-3)', marginTop: 2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>

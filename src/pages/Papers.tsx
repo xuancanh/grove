@@ -4,7 +4,8 @@
  */
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { I } from '../components/icons';
+import { BookThumb, I } from '../components/icons';
+import { docCover } from '../lib/books/covers';
 import { ScreenHead, card, chip, fieldStyle, wrap } from '../components/ui';
 import { COLLECTIONS, citedByOf, citeLine, papers, searchText, topicLabel, topics, type Collection, type Paper } from '../lib/papers/catalog';
 import { loadGuide, type Guide } from '../lib/papers/guide';
@@ -206,6 +207,7 @@ function PaperRow({ paper: p, state, notes, showTopic, open, onToggle, onRead }:
           style={{ border: 'none', background: 'none', padding: 2, color: 'var(--ink-3)', transform: open ? 'rotate(90deg)' : 'none', transition: 'transform .15s' }}>
           <I.chevron size={15} />
         </button>
+        {p.kind === 'book' && <BookThumb src={docCover(p)} />}
         <div style={{ flex: 1, minWidth: 0, cursor: 'pointer' }} onClick={onToggle}>
           <div style={{ fontFamily: 'var(--read)', fontSize: 16, lineHeight: 1.3, color: 'var(--ink)' }}>{p.title}</div>
           <div style={{ fontSize: 12.5, color: 'var(--ink-3)', marginTop: 2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
@@ -238,7 +240,7 @@ function PaperRow({ paper: p, state, notes, showTopic, open, onToggle, onRead }:
         </div>
       </div>
       {open && (
-        <div style={{ padding: '2px 16px 14px 47px', fontSize: 13.5, lineHeight: 1.55, color: 'var(--ink-2)' }}>
+        <div style={{ padding: `2px 16px 14px ${p.kind === 'book' ? 99 : 47}px`, fontSize: 13.5, lineHeight: 1.55, color: 'var(--ink-2)' }}>
           <Summary paper={p} />
           <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', fontSize: 13 }}>
             {p.critique && <a href={p.critique} target="_blank" rel="noreferrer" style={{ color: 'var(--accent)', fontWeight: 600 }}>Critique in the interview library ↗</a>}

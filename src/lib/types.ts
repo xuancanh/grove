@@ -11,6 +11,8 @@ export interface Book {
   coverBg: string;
   coverFg: string;
   coverAccent: string;
+  /** A real cover (Grove's /api/cover route) for books imported from Gutenberg or Standard Ebooks. */
+  coverUrl?: string;
   summary: string;
   topics: string[];
   createdAt: string;

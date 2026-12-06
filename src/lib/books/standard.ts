@@ -3,6 +3,7 @@
  * the book's CC0 source repository on GitHub, kept in R2), and download from standardebooks.org itself.
  */
 import { api } from '../data';
+import { seCover } from './covers';
 
 export interface SeBook { slug: string; title: string; authors: string | null; words: number | null; subjects: string | null }
 
@@ -47,7 +48,7 @@ export async function openSeInGrove(b: SeBook): Promise<string> {
     const text = chapters.map((c, i) => chapterText(c.xhtml, `Part ${i + 1}`)).join('\n\n');
     await api.importBook({
       id, title: b.title, author: (b.authors ?? '').split('; ')[0] || 'Unknown', genre: (b.subjects ?? '').split('; ')[0] || 'Classic', text,
-      summary: 'Standard Ebooks edition (public domain; the production is dedicated to the public domain under CC0).',
+      summary: 'Standard Ebooks edition (public domain; the production is dedicated to the public domain under CC0).', coverUrl: seCover(b.slug),
     });
   }
   try { await api.addToLibrary(id); } catch { /* already in the library */ }
