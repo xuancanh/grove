@@ -9,7 +9,7 @@ export interface BuiltIn {
   title: string;
   blurb: string;
   /** `catalog`: documents from the bundled catalog (read in the PDF reader); `gutenberg`: the server's book index. */
-  kind: 'catalog' | 'gutenberg';
+  kind: 'catalog' | 'gutenberg' | 'standard' | 'open';
   collection?: Collection;
   count: string;
   source?: { label: string; url: string };
@@ -38,6 +38,20 @@ export const BUILT_IN: BuiltIn[] = [
     blurb: 'Textbooks and engineering books their authors give away: operating systems, networks, algorithms, SRE and more.',
     count: `${count('open')} books`,
   }] : []),
+  {
+    id: 'open-library', kind: 'open', accent: '#2F6FCC',
+    title: 'Open textbooks and academic books',
+    blurb: 'University textbooks and peer-reviewed books under open licences, from computer science to history. Read the PDFs here or download them.',
+    count: '75,000+ books',
+    source: { label: 'Open Textbook Library and DOAB', url: 'https://www.doabooks.org' },
+  },
+  {
+    id: 'standard-ebooks', kind: 'standard', accent: '#7D4FC9',
+    title: 'Classics, beautifully edited',
+    blurb: 'Standard Ebooks: public-domain books proofread and typeset with care. Read them here or download them from their site.',
+    count: '1,500+ books',
+    source: { label: 'Standard Ebooks', url: 'https://standardebooks.org' },
+  },
   {
     id: 'classics', kind: 'gutenberg', accent: '#C9764A',
     title: 'Public-domain classics',

@@ -22,6 +22,10 @@ const SAMPLES: Record<string, string[]> = {
   classics: [],
 };
 const CLASSIC_SAMPLES = ['Pride and Prejudice', 'Moby Dick', 'Frankenstein', 'The Odyssey', 'Meditations'];
+const OTHER_SAMPLES: Record<string, string[]> = {
+  standard: ['Middlemarch', 'The Brothers Karamazov', 'Meditations', 'Dracula', 'The Art of War'],
+  open: ['Introduction to Statistics', 'OpenStax Calculus', 'Linear Algebra', 'Open-access monographs'],
+};
 
 export default function Discover() {
   const { library, refreshLibrary } = useStore();
@@ -46,6 +50,7 @@ export default function Discover() {
   };
   const sample = (c: BuiltIn) => {
     if (c.kind === 'gutenberg') return CLASSIC_SAMPLES;
+    if (c.kind !== 'catalog') return OTHER_SAMPLES[c.kind] ?? [];
     const picked = SAMPLES[c.id]?.length ? SAMPLES[c.id].map((id) => papers.find((p) => p.id === id)).filter(Boolean) : [];
     const pool = picked.length ? picked : papers.filter((p) => c.collection && p.collections.includes(c.collection)).slice(0, 5);
     return pool.map((p) => p!.short);

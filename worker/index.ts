@@ -9,12 +9,19 @@
  *   GET /api/books/:pg                 one book's catalogue entry.
  *   GET /api/books/:pg/text            the book's plain text (for the in-app reader), kept in R2 after first use.
  *   GET /api/books/:pg/epub            the EPUB, kept in R2 after first use, sent as a download.
+ *   GET /api/se/search?q=&subject=&page=   search Standard Ebooks (D1).
+ *   GET /api/se/text?slug=             a Standard Ebooks book's chapters (XHTML), built once from its CC0 source
+ *                                      repository on GitHub and kept in R2. (Standard Ebooks asks AI agents not to
+ *                                      fetch its /text and /downloads pages; readers download from their site.)
+ *   GET /api/open/search?q=&kind=&page=  search open textbooks and open-access books (D1).
+ *   GET /api/open/:id                  one open book's entry; /api/open/:id/pdf its PDF, kept in R2 (all open licences).
  *
  * It never fetches an address a visitor supplies: PDFs come from the bundled catalog and book files from
  * gutenberg.org's own cache paths for a numeric id, so it is not an open proxy. Gutenberg's texts are public domain
  * in the US and may be redistributed; keeping them in R2 means each file is fetched from Gutenberg once, not once
  * per reader. Reading state and notes stay in the browser.
  */
+import { unzipSync, strFromU8 } from 'fflate';
 import catalog from '../src/assets/papers.json';
 
 interface R2Object { body: ReadableStream; httpMetadata?: { contentType?: string } }
@@ -43,6 +50,11 @@ export default {
     if (path === '/api/books/search') return bookSearch(url, env);
     m = /^\/api\/books\/(\d{1,6})(?:\/(text|epub))?$/.exec(path);
     if (m) return m[2] ? bookFile(+m[1], m[2] as 'text' | 'epub', env, ctx) : bookInfo(+m[1], env);
+    if (path === '/api/se/search') return seSearch(url, env);
+    if (path === '/api/se/text') return seText(url.searchParams.get('slug') ?? '', env, ctx);
+    if (path === '/api/open/search') return openSearch(url, env);
+    m = /^\/api\/open\/((?:otl|doab)-[a-z0-9-]{1,60})(\/pdf)?$/.exec(path);
+    if (m) return m[2] ? openPdf(m[1], url.searchParams.has('download'), env, ctx) : openInfo(m[1], env);
     if (path.startsWith('/api/')) return text(404, 'Not found');
     return env.ASSETS.fetch(request);
   },
@@ -180,6 +192,124 @@ async function bookFile(id: number, kind: 'text' | 'epub', env: Env, ctx: Ctx): 
     } catch { /* next source */ }
   }
   return text(502, 'Project Gutenberg did not return this book');
+}
+
+// ── Standard Ebooks ──
+
+interface SeRow { slug: string; title: string; authors: string | null; words: number | null; subjects: string | null }
+
+async function seSearch(url: URL, env: Env): Promise<Response> {
+  if (!env.CATALOG) return text(503, 'The book index is not available here');
+  const q = ftsQuery(url.searchParams.get('q') ?? '');
+  const subject = (url.searchParams.get('subject') ?? '').slice(0, 40);
+  const page = Math.max(0, Math.min(60, Number(url.searchParams.get('page') ?? 0) || 0));
+  const size = 30;
+  const rows = q
+    ? (await env.CATALOG.prepare('SELECT b.* FROM se_fts JOIN se_books b ON b.rowid = se_fts.rowid WHERE se_fts MATCH ? ORDER BY bm25(se_fts, 8.0, 4.0, 1.0) LIMIT ? OFFSET ?')
+      .bind(q, size + 1, page * size).all<SeRow>()).results
+    : (await env.CATALOG.prepare(`SELECT * FROM se_books ${subject ? 'WHERE subjects LIKE ?' : ''} ORDER BY rowid LIMIT ? OFFSET ?`)
+      .bind(...(subject ? [`%${subject}%`] : []), size + 1, page * size).all<SeRow>()).results;
+  return json({ books: rows.slice(0, size), more: rows.length > size }, 600);
+}
+
+/** The book's chapters in reading order, from its source repository (one zip from GitHub), kept in R2 as JSON. */
+async function seText(slug: string, env: Env, ctx: Ctx): Promise<Response> {
+  if (!env.CATALOG) return text(503, 'The book index is not available here');
+  if (!/^[a-z0-9-]+(\/[a-z0-9-]+){1,3}$/.test(slug)) return text(400, 'Bad book');
+  const row = await env.CATALOG.prepare('SELECT slug FROM se_books WHERE slug = ?').bind(slug).first<{ slug: string }>();
+  if (!row) return text(404, 'No such book');
+  const key = `se/${slug.replace(/\//g, '_')}.json`;
+  const headers = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': `public, max-age=${7 * DAY}` };
+  const stored = await env.FILES?.get(key);
+  if (stored) return new Response(stored.body, { headers });
+
+  const repo = slug.replace(/\//g, '_');
+  let zip: Uint8Array;
+  try {
+    const r = await fetch(`https://github.com/standardebooks/${repo}/archive/HEAD.zip`, { redirect: 'follow', headers: { 'User-Agent': UA } });
+    if (!r.ok) return text(502, `GitHub answered ${r.status}`);
+    zip = new Uint8Array(await r.arrayBuffer());
+  } catch {
+    return text(502, 'GitHub did not answer');
+  }
+  const files = unzipSync(zip, { filter: (f) => /\/src\/epub\/(content\.opf|text\/[^/]+\.xhtml)$/.test(f.name) });
+  const name = (end: string) => Object.keys(files).find((k) => k.endsWith(end));
+  const opfName = name('/src/epub/content.opf');
+  if (!opfName) return text(502, 'This book has no source package');
+  const opf = strFromU8(files[opfName]);
+  // Attribute order varies between packages: read id and href from each <item> separately.
+  const hrefs = new Map([...opf.matchAll(/<item\b[^>]*>/g)].map((m) => [m[0].match(/\bid="([^"]+)"/)?.[1] ?? '', m[0].match(/\bhref="([^"]+)"/)?.[1] ?? '']));
+  const skip = /^(titlepage|imprint|halftitlepage|colophon|uncopyright|toc|loi|endnotes)\b/;
+  const chapters = [...opf.matchAll(/<itemref [^>]*idref="([^"]+)"/g)]
+    .map((m) => hrefs.get(m[1]) ?? '')
+    .filter((h) => h.startsWith('text/') && !skip.test(h.slice(5)))
+    .map((h) => ({ file: h.slice(5), xhtml: files[name(`/src/epub/${h}`) ?? '']?.length ? strFromU8(files[name(`/src/epub/${h}`)!]) : '' }))
+    .filter((c) => c.xhtml);
+  if (!chapters.length) return text(502, 'Could not read this book\'s chapters');
+  const body = JSON.stringify({ slug, chapters });
+  if (env.FILES) ctx.waitUntil(env.FILES.put(key, body, { httpMetadata: { contentType: 'application/json' } }));
+  return new Response(body, { headers });
+}
+
+// ── open textbooks and open-access books ──
+
+interface OpenRow { id: string; kind: string; title: string; authors: string | null; publisher: string | null; year: number | null; language: string | null; subjects: string | null; licence: string | null; abstract: string | null; pdf_url: string | null; read_url: string | null; doi: string | null; in_app: number }
+
+async function openSearch(url: URL, env: Env): Promise<Response> {
+  if (!env.CATALOG) return text(503, 'The book index is not available here');
+  const q = ftsQuery(url.searchParams.get('q') ?? '');
+  const kind = url.searchParams.get('kind') === 'textbook' ? 'textbook' : url.searchParams.get('kind') === 'academic' ? 'academic' : '';
+  const lang = (url.searchParams.get('lang') ?? 'en').slice(0, 2);
+  const page = Math.max(0, Math.min(60, Number(url.searchParams.get('page') ?? 0) || 0));
+  const size = 30;
+  const where = [kind ? 'b.kind = ?' : '', lang !== 'an' ? 'b.language = ?' : ''].filter(Boolean);
+  const args = [...(kind ? [kind] : []), ...(lang !== 'an' ? [lang] : [])];
+  const cols = 'b.id, b.kind, b.title, b.authors, b.publisher, b.year, b.subjects, b.licence, substr(b.abstract, 1, 320) AS abstract, b.in_app AS pdf, b.pdf_url, b.read_url';
+  const rows = q
+    ? (await env.CATALOG.prepare(`SELECT ${cols} FROM open_fts JOIN open_books b ON b.rowid = open_fts.rowid WHERE open_fts MATCH ? ${where.map((w) => `AND ${w}`).join(' ')} ORDER BY bm25(open_fts, 8.0, 3.0, 2.0, 1.0) LIMIT ? OFFSET ?`)
+      .bind(q, ...args, size + 1, page * size).all()).results
+    : (await env.CATALOG.prepare(`SELECT ${cols} FROM open_books b ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY b.in_app DESC, (b.kind = 'textbook') DESC, b.year DESC LIMIT ? OFFSET ?`)
+      .bind(...args, size + 1, page * size).all()).results;
+  return json({ books: rows.slice(0, size), more: rows.length > size }, 600);
+}
+
+async function openInfo(id: string, env: Env): Promise<Response> {
+  if (!env.CATALOG) return text(503, 'The book index is not available here');
+  const row = await env.CATALOG.prepare('SELECT * FROM open_books WHERE id = ?').bind(id).first<OpenRow>();
+  return row ? json(row, DAY) : text(404, 'No such book');
+}
+
+/** Every book in this index carries an open licence, so its PDF is kept in R2 after the first fetch. */
+async function openPdf(id: string, download: boolean, env: Env, ctx: Ctx): Promise<Response> {
+  if (!env.CATALOG) return text(503, 'The book index is not available here');
+  const row = await env.CATALOG.prepare('SELECT id, pdf_url, in_app FROM open_books WHERE id = ?').bind(id).first<{ id: string; pdf_url: string | null; in_app: number }>();
+  if (!row?.pdf_url || !row.in_app) return text(404, 'This publisher does not let Grove fetch the PDF; open it on their site');
+  const headers = pdfHeaders(id, download);
+  const key = `open/${id}.pdf`;
+  const stored = await env.FILES?.get(key);
+  if (stored) return new Response(stored.body, { headers });
+  let upstream: Response;
+  try {
+    upstream = await fetch(row.pdf_url, { redirect: 'follow', headers: { 'User-Agent': UA, Accept: 'application/pdf,*/*;q=0.8' } });
+  } catch {
+    return text(502, 'The publisher did not answer');
+  }
+  if (!upstream.ok || !upstream.body) return text(502, `The publisher answered ${upstream.status}`);
+  const length = Number(upstream.headers.get('content-length') ?? 0);
+  if (length > 300 * 1024 * 1024) return text(502, 'The PDF is too large');
+  // Large books stream straight through; the copy for R2 streams alongside when the size is known.
+  const type = upstream.headers.get('content-type') ?? '';
+  if (length && env.FILES && /pdf|octet-stream/i.test(type)) {
+    const [toReader, toStore] = upstream.body.tee();
+    const fixed = new FixedLengthStream(length);
+    ctx.waitUntil(toStore.pipeTo(fixed.writable));
+    ctx.waitUntil(env.FILES.put(key, fixed.readable as unknown as ArrayBuffer, { httpMetadata: { contentType: 'application/pdf' } }).catch(() => undefined));
+    return new Response(toReader, { headers });
+  }
+  const body = await upstream.arrayBuffer();
+  if (!new TextDecoder().decode(new Uint8Array(body, 0, Math.min(1024, body.byteLength))).includes('%PDF-')) return text(502, 'The publisher did not return a PDF');
+  if (env.FILES) ctx.waitUntil(env.FILES.put(key, body, { httpMetadata: { contentType: 'application/pdf' } }));
+  return new Response(body, { headers });
 }
 
 const json = (value: unknown, maxAge: number) =>

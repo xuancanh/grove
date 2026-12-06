@@ -45,6 +45,8 @@ export interface Paper {
   /** Open books published only as a website or EPUB (no PDF): where to read it. */
   readUrl?: string;
   format?: 'pdf' | 'epub' | 'html';
+  /** Documents from the server's open-book index: where the PDF is served (defaults to the catalog route). */
+  pdfUrl?: string;
 }
 
 /** `library`: the interview library's critiqued papers. `swp`: facundoolano/software-papers. */
@@ -70,7 +72,8 @@ export const paperById = (id: string) => byId.get(id);
 export const topicLabel = (id: string) => topics.find((t) => t.id === id)?.label ?? id;
 
 /** Same-origin PDF address served by the Grove worker (or the Vite dev middleware). */
-export const pdfAddress = (p: Paper) => `/api/papers/${p.id}/pdf`;
+export const pdfAddress = (p: Paper) => p.pdfUrl ?? `/api/papers/${p.id}/pdf`;
+export const downloadAddress = (p: Paper) => `${pdfAddress(p)}?download=1`;
 
 /** Papers in the catalog that cite each paper. */
 const citedBy = new Map<string, string[]>();

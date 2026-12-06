@@ -13,12 +13,18 @@ import { epubUrl, gutenbergPage, openInGrove, type PgBook } from '../lib/books/g
 import { useStore } from '../lib/store';
 import Papers from './Papers';
 import Classics from './Classics';
+import StandardEbooks from './StandardEbooks';
+import OpenLibrary from './OpenLibrary';
+import { openSeInGrove, sePage } from '../lib/books/standard';
+import { isOpenId, openPdfUrl } from '../lib/books/open';
 
 export default function CollectionRoute() {
   const { id = '' } = useParams();
   const built = builtInById(id);
   if (built?.kind === 'catalog') return <Papers key={id} fixed={built.collection} />;
   if (built?.kind === 'gutenberg') return <Classics />;
+  if (built?.kind === 'standard') return <StandardEbooks />;
+  if (built?.kind === 'open') return <OpenLibrary />;
   return <MyCollection key={id} id={id} />;
 }
 
@@ -47,6 +53,7 @@ function MyCollection({ id }: { id: string }) {
         const p = paperById(i.ref.slice(6));
         return `- **${i.title}**${p ? ` (${citeLine(p)})` : ''}${p?.landing ? ` ${p.landing}` : ''}`;
       }
+      if (i.ref.startsWith('se:')) return `- **${i.title}**${i.by ? `, ${i.by}` : ''} ${sePage(i.ref.slice(3))}`;
       return `- **${i.title}**${i.by ? `, ${i.by}` : ''} ${gutenbergPage(+i.ref.slice(3))}`;
     }),
   ].join('\n');
@@ -61,6 +68,12 @@ function MyCollection({ id }: { id: string }) {
     setBusy(ref);
     setError('');
     try {
+      if (ref.startsWith('se:')) {
+        const groveBook = await openSeInGrove({ slug: ref.slice(3), title, authors: by ?? null, words: null, subjects: null });
+        await refreshLibrary();
+        navigate(`/read/${groveBook}/1`);
+        return;
+      }
       const pg = +ref.slice(3);
       const row: PgBook = await fetch(`/api/books/${pg}`).then((r) => (r.ok ? r.json() : { id: pg, title, authors: by ?? null, language: null, subjects: null, shelves: null, issued: null, rank: null }));
       const groveBook = await openInGrove(row);
@@ -115,11 +128,15 @@ function MyCollection({ id }: { id: string }) {
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div style={{ fontFamily: 'var(--read)', fontSize: 16, lineHeight: 1.3 }}>{item.title}</div>
                 <div style={{ fontSize: 12.5, color: 'var(--ink-3)', marginTop: 2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                  {paper ? `${paper.kind === 'book' ? 'Book' : 'Paper'} · ${citeLine(paper)}` : `Classic · ${item.by ?? ''}`}
+                  {paper ? `${paper.kind === 'book' ? 'Book' : 'Paper'} · ${citeLine(paper)}`
+                    : isOpenId(item.ref.slice(6)) ? `Open book · ${item.by ?? ''}`
+                    : item.ref.startsWith('se:') ? `Standard Ebooks · ${item.by ?? ''}` : `Classic · ${item.by ?? ''}`}
                 </div>
               </div>
               <div className="grove-browse-meta" style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 'none' }}>
                 {paper?.pdfSource && <a href={`/api/papers/${paper.id}/pdf?download=1`} download style={dl}>PDF</a>}
+                {!paper && item.ref.startsWith('paper:') && isOpenId(item.ref.slice(6)) && <a href={openPdfUrl(item.ref.slice(6), true)} download style={dl}>PDF</a>}
+                {item.ref.startsWith('se:') && <a href={sePage(item.ref.slice(3))} target="_blank" rel="noreferrer" style={dl}>Download ↗</a>}
                 {pg !== null && <a href={epubUrl(pg)} download style={dl}>EPUB</a>}
                 <button style={{ ...linkBtn, color: 'var(--ink-3)', fontSize: 12.5 }} onClick={() => setInList(id, item, false)}>Remove</button>
                 <button onClick={() => open(item.ref, item.title, item.by)} disabled={busy !== null}

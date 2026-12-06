@@ -53,7 +53,7 @@ const fold = (s: string) => s.normalize('NFKD').toLowerCase().replace(/[^a-z0-9]
  * Finds each quote in a rendered text layer and returns its line rectangles as page fractions. The text is folded
  * the same way the guide checker folds it, with a map from each folded character back to its text node.
  */
-export function anchorMarks(layer: HTMLElement, page: HTMLElement, marks: GuideMark[]): Map<string, Rect[]> {
+export function anchorMarks(layer: HTMLElement, page: HTMLElement, marks: { key: string; quote: string }[]): Map<string, Rect[]> {
   const out = new Map<string, Rect[]>();
   if (!marks.length) return out;
   const walker = document.createTreeWalker(layer, NodeFilter.SHOW_TEXT);
@@ -79,4 +79,19 @@ export function anchorMarks(layer: HTMLElement, page: HTMLElement, marks: GuideM
     if (rects.length) out.set(m.key, rects);
   }
   return out;
+}
+
+/**
+ * Where a quote sits in a string, ignoring spacing, punctuation and case: [start, end) in the original string, or
+ * null. Used by the text view to mark guide notes and highlights inside reflowed paragraphs.
+ */
+export function locateQuote(text: string, quote: string): [number, number] | null {
+  const q = fold(quote);
+  if (q.length < 8) return null;
+  let flat = '';
+  const at: number[] = [];
+  for (let i = 0; i < text.length; i++) for (const ch of fold(text[i])) { flat += ch; at.push(i); }
+  const i = flat.indexOf(q);
+  if (i < 0) return null;
+  return [at[i], at[i + q.length - 1] + 1];
 }

@@ -131,6 +131,21 @@ node scripts/build-gutenberg-index.mjs --csv pg_catalog.csv --top top.html --out
 npx wrangler d1 execute grove-catalog --remote --file gutenberg.sql
 ```
 
+### More open books: Standard Ebooks, open textbooks, DOAB
+
+`scripts/build-open-index.mjs` adds two more tables to the same D1 database: Standard Ebooks (built from their public
+listing pages; books are read from each title's CC0 source repository on GitHub, because their robots.txt asks AI
+agents not to fetch /text and /downloads, and downloads go to standardebooks.org) and open textbooks plus open-access
+academic books (Open Textbook Library catalogue and the DOAB export). Many publishers (OAPEN, MDPI, JSTOR, MUSE)
+refuse scripted requests, so a probe run decides which books Grove's server may fetch (`in_app`); the others open on
+the publisher's site.
+
+### Text view
+
+`src/lib/papers/reflow.ts` reflows a PDF page into headings, paragraphs and captions (two-column aware, running
+headers dropped, hyphenation undone). The reader's Text view (default on phones) shows it at any width; guide notes and
+highlights are matched by quote, so a highlight made in either view shows in both.
+
 ### Deploy (Cloudflare Workers)
 
 ```bash
