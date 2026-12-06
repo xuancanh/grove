@@ -101,6 +101,9 @@ VITE_GROVE_HOME=papers npm run build   # opens on /papers; books stay in the nav
 npx wrangler deploy                    # wrangler.jsonc: static assets + the PDF route
 ```
 
+It serves at https://papers.xuancanh.dev (a Worker custom domain in `wrangler.jsonc`) and on workers.dev. The
+edge cache for PDFs only works on the custom domain; workers.dev relies on the browser cache.
+
 ## Develop
 
 ```bash
