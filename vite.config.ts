@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { VitePWA } from 'vite-plugin-pwa';
 import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 
@@ -35,7 +36,80 @@ function papersPdf(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [react(), papersPdf()],
+  plugins: [react(), papersPdf(), VitePWA({
+    // Installable, and readable offline: the app shell is precached; papers, books, guides and lookups are cached
+    // as they are used. Updates wait for the reader to accept them (see src/components/UpdatePrompt.tsx).
+    registerType: 'prompt',
+    includeAssets: ['icons/favicon-32.png', 'icons/apple-touch-icon.png'],
+    manifest: {
+      name: 'Grove: papers and books',
+      short_name: 'Grove',
+      description: 'Read systems papers with reading guides, free books and the classics. Highlight, take notes, look up terms and ask Claude, online or offline.',
+      start_url: '/',
+      scope: '/',
+      display: 'standalone',
+      orientation: 'any',
+      background_color: '#F1EBDD',
+      theme_color: '#B5552F',
+      categories: ['books', 'education', 'productivity'],
+      icons: [
+        { src: '/icons/icon-192.png', sizes: '192x192', type: 'image/png' },
+        { src: '/icons/icon-512.png', sizes: '512x512', type: 'image/png' },
+        { src: '/icons/maskable-512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' },
+      ],
+      shortcuts: [
+        { name: 'Discover', url: '/discover', icons: [{ src: '/icons/icon-192.png', sizes: '192x192' }] },
+        { name: 'Library', url: '/library', icons: [{ src: '/icons/icon-192.png', sizes: '192x192' }] },
+        { name: 'Glossary', url: '/glossary', icons: [{ src: '/icons/icon-192.png', sizes: '192x192' }] },
+      ],
+    },
+    workbox: {
+      // The JS bundle carries the papers catalog and pdf.js; precache it whole.
+      maximumFileSizeToCacheInBytes: 8 * 1024 * 1024,
+      globPatterns: ['**/*.{js,mjs,css,html,svg,png,woff2}'],
+      // Guides and the glossary are many files: cache them on use instead of on install.
+      globIgnores: ['guides/**', 'glossary.json'],
+      navigateFallback: '/index.html',
+      navigateFallbackDenylist: [/^\/api\//],
+      cleanupOutdatedCaches: true,
+      runtimeCaching: [
+        {
+          // Papers and open books: a PDF opened once stays readable offline.
+          urlPattern: ({ url, sameOrigin }) => sameOrigin && /^\/api\/(papers|open)\/[^/]+\/pdf$/.test(url.pathname),
+          handler: 'CacheFirst',
+          options: { cacheName: 'grove-pdfs', expiration: { maxEntries: 80, maxAgeSeconds: 60 * 60 * 24 * 60 }, cacheableResponse: { statuses: [200] } },
+        },
+        {
+          urlPattern: ({ url, sameOrigin }) => sameOrigin && (url.pathname.startsWith('/guides/') || url.pathname === '/glossary.json'),
+          handler: 'StaleWhileRevalidate',
+          options: { cacheName: 'grove-guides', expiration: { maxEntries: 700 }, cacheableResponse: { statuses: [200] } },
+        },
+        {
+          // Book files and covers rarely change.
+          urlPattern: ({ url, sameOrigin }) => sameOrigin && /^\/api\/(books\/\d+\/(text|epub)|se\/text|cover\/)/.test(url.pathname),
+          handler: 'CacheFirst',
+          options: { cacheName: 'grove-books', expiration: { maxEntries: 300, maxAgeSeconds: 60 * 60 * 24 * 90 }, cacheableResponse: { statuses: [200] } },
+        },
+        {
+          // Searches, book entries and dictionary lookups: fresh when online, the last answer when not.
+          urlPattern: ({ url, sameOrigin }) => sameOrigin && /^\/api\/(books|se|open|define)/.test(url.pathname),
+          handler: 'NetworkFirst',
+          options: { cacheName: 'grove-api', networkTimeoutSeconds: 4, expiration: { maxEntries: 400, maxAgeSeconds: 60 * 60 * 24 * 30 }, cacheableResponse: { statuses: [200] } },
+        },
+        {
+          urlPattern: ({ url }) => url.origin === 'https://fonts.googleapis.com' || url.origin === 'https://fonts.gstatic.com',
+          handler: 'CacheFirst',
+          options: { cacheName: 'grove-fonts', expiration: { maxEntries: 40, maxAgeSeconds: 60 * 60 * 24 * 365 }, cacheableResponse: { statuses: [0, 200] } },
+        },
+        {
+          urlPattern: ({ url }) => url.hostname === 'en.wikipedia.org',
+          handler: 'NetworkFirst',
+          options: { cacheName: 'grove-wikipedia', networkTimeoutSeconds: 4, expiration: { maxEntries: 200, maxAgeSeconds: 60 * 60 * 24 * 14 }, cacheableResponse: { statuses: [0, 200] } },
+        },
+        // api.anthropic.com is never cached: questions and answers go straight through.
+      ],
+    },
+  })],
   server: {
     port: 5175,
     proxy: {

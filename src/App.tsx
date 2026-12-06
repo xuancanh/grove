@@ -15,6 +15,7 @@ import Study from './pages/Study';
 import SearchPage from './pages/SearchPage';
 import SettingsPage from './pages/SettingsPage';
 import CollectionRoute from './pages/Collection';
+import { AppStatus, InstallButton } from './components/AppStatus';
 import Glossary from './pages/Glossary';
 import { lazy, Suspense } from 'react';
 // pdf.js is large: load the paper reader only when a paper is opened.
@@ -96,6 +97,7 @@ export default function App() {
       )}
 
       {!inReader && <BottomTabs />}
+      <AppStatus />
 
       {serverMode && (
         <AICompanion
@@ -157,6 +159,7 @@ function Sidebar() {
           );
         })}
       </nav>
+      <InstallButton style={{ marginTop: 'auto', marginBottom: 10 }} />
       <div style={{ marginTop: 'auto', padding: '16px 14px', borderRadius: 14, background: 'var(--surface)', border: '1px solid var(--line)' }}>
         <div className="eyebrow" style={{ marginBottom: 8 }}>Today</div>
         <div style={{ fontFamily: 'var(--read)', fontSize: 15, lineHeight: 1.35 }}>
