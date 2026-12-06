@@ -11,6 +11,9 @@
 // --swp      optional papers from facundoolano/software-papers ("Papers every developer should read", MIT licence):
 //            [{id, short, title, authors, venue, year, pdf, landing, doi, arxiv, group, groupTopics, dup}]. Rows with
 //            `dup` are already in the library catalog and only join the second collection.
+// --open-books optional free and open books: [{id, title, short, authors, year, publisher, topic, format, url, site,
+//            licence, licenceChecked, summary}]. PDFs are read in the app; web-only books link out. Books whose licence
+//            was checked and allows sharing copies are marked `redistributable`, so the worker may keep them in R2.
 // --citations optional {id: [cited ids]} from scripts/build-paper-citations.mjs.
 // --guides   optional folder of reading guides (<id>.json, served from /guides/); marks papers that have one and
 //            takes each guide's related papers.
@@ -29,6 +32,7 @@ const alternatesFile = arg('alternates');
 const abstractsFile = arg('abstracts');
 const swpFile = arg('swp');
 const citationsFile = arg('citations');
+const openBooksFile = arg('open-books');
 const guidesDir = arg('guides');
 const origin = arg('origin', 'https://interview.xuancanh.dev');
 if (!libraryDir) throw new Error('--library is required');
@@ -118,6 +122,28 @@ if (swpFile) {
       collections: ['swp'], pdfSource: r.pdf || undefined, pdfAlternates: r.alternates?.length ? r.alternates : undefined,
       landing: r.landing || (r.doi ? `https://doi.org/${r.doi}` : undefined), doi: r.doi || undefined, arxiv: r.arxiv || undefined,
       listLink: r.pdf ? undefined : r.link,
+    }).filter(([, v]) => v !== undefined && v !== '')));
+  }
+}
+
+// The third collection: free and open books.
+const OPEN_TOPICS = {
+  'operating-systems': 'Operating systems', 'distributed-systems': 'Distributed systems', databases: 'Databases',
+  networking: 'Networking', algorithms: 'Algorithms and data structures', 'languages-compilers': 'Languages and compilers',
+  'software-engineering': 'Software engineering', 'sre-operations': 'Reliability and operations', security: 'Security',
+  'ml-systems': 'Machine learning', mathematics: 'Mathematics', programming: 'Programming', architecture: 'Computer architecture',
+};
+const OPEN_LICENCE = /^(CC[ -]|Creative Commons|MIT|Apache|GFDL|GNU Free|public domain|Open Publication)/i;
+if (openBooksFile && existsSync(openBooksFile)) {
+  for (const b of JSON.parse(readFileSync(openBooksFile, 'utf8'))) {
+    const topicId = `ob-${b.topic in OPEN_TOPICS ? b.topic : 'programming'}`;
+    if (!topics.some((t) => t.id === topicId)) topics.push({ id: topicId, label: OPEN_TOPICS[topicId.slice(3)], collection: 'open' });
+    const pdf = b.format === 'pdf' ? b.url : undefined;
+    papers.push(Object.fromEntries(Object.entries({
+      id: `book-${b.id}`, short: b.short || b.title, title: b.title, authors: b.authors, venue: b.publisher || 'Open book',
+      year: b.year ?? null, topicId, collections: ['open'], kind: 'book', abstract: b.summary,
+      pdfSource: pdf, readUrl: pdf ? undefined : b.url, landing: b.site || b.url, format: b.format,
+      licence: b.licence, redistributable: !!(pdf && b.licenceChecked && OPEN_LICENCE.test(b.licence ?? '')) || undefined,
     }).filter(([, v]) => v !== undefined && v !== '')));
   }
 }

@@ -51,6 +51,14 @@ export interface Annotation {
 }
 
 export interface PaperNote { paperId: string; text: string; updatedAt: string }
+
+/**
+ * A collection you make: any mix of catalog documents (papers, open books) and Gutenberg books. Items keep a small
+ * snapshot (title, byline) so the collection shows without fetching anything.
+ * Refs: `paper:<catalog id>` or `pg:<Gutenberg number>`.
+ */
+export interface ListItem { ref: string; title: string; by?: string; addedAt: string }
+export interface ReadingList { id: string; name: string; note: string; items: ListItem[]; createdAt: string; updatedAt: string }
 export interface PaperFile { paperId: string; name: string; blob: Blob; addedAt: string }
 
 class PapersDb extends Dexie {
@@ -58,6 +66,7 @@ class PapersDb extends Dexie {
   annotations!: Table<Annotation, string>;
   notes!: Table<PaperNote, string>;
   files!: Table<PaperFile, string>;
+  lists!: Table<ReadingList, string>;
   constructor() {
     super('grove-papers');
     this.version(1).stores({
@@ -66,6 +75,7 @@ class PapersDb extends Dexie {
       notes: 'paperId',
       files: 'paperId',
     });
+    this.version(2).stores({ lists: 'id, updatedAt' });
   }
 }
 
@@ -197,5 +207,50 @@ export function toPageRects(
 
 /** Reset everything (tests only). */
 export async function _resetPapersDb() {
-  await Promise.all([db.states.clear(), db.annotations.clear(), db.notes.clear(), db.files.clear()]);
+  await Promise.all([db.states.clear(), db.annotations.clear(), db.notes.clear(), db.files.clear(), db.lists.clear()]);
+}
+
+// ── your collections ──
+
+export const allLists = () => db.lists.orderBy('updatedAt').reverse().toArray();
+export const getList = (id: string) => db.lists.get(id);
+
+export async function createList(name: string, note = '') {
+  const row: ReadingList = { id: `list-${crypto.randomUUID().slice(0, 8)}`, name: name.trim() || 'Untitled collection', note, items: [], createdAt: now(), updatedAt: now() };
+  await db.lists.put(row);
+  changed();
+  return row;
+}
+
+export async function updateList(id: string, patch: Partial<Pick<ReadingList, 'name' | 'note'>>) {
+  await db.lists.update(id, { ...patch, updatedAt: now() });
+  changed();
+}
+
+export async function deleteList(id: string) {
+  await db.lists.delete(id);
+  changed();
+}
+
+/** Adds or removes one item; adding again keeps the original position. */
+export async function setInList(id: string, item: Omit<ListItem, 'addedAt'>, on: boolean) {
+  const list = await db.lists.get(id);
+  if (!list) return;
+  const has = list.items.some((i) => i.ref === item.ref);
+  if (on === has) return;
+  const items = on ? [...list.items, { ...item, addedAt: now() }] : list.items.filter((i) => i.ref !== item.ref);
+  await db.lists.update(id, { items, updatedAt: now() });
+  changed();
+}
+
+export async function moveInList(id: string, ref: string, by: -1 | 1) {
+  const list = await db.lists.get(id);
+  if (!list) return;
+  const i = list.items.findIndex((x) => x.ref === ref);
+  const j = i + by;
+  if (i < 0 || j < 0 || j >= list.items.length) return;
+  const items = [...list.items];
+  [items[i], items[j]] = [items[j], items[i]];
+  await db.lists.update(id, { items, updatedAt: now() });
+  changed();
 }

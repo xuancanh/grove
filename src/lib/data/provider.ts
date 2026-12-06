@@ -33,7 +33,8 @@ export interface DataProvider {
   fetchCatalog(): Promise<Book[]>;
   fetchBook(id: string): Promise<BookDetail>;
   fetchChapter(id: string, no: number): Promise<ChapterContent>;
-  importBook(payload: { title: string; author?: string; genre?: string; text: string }): Promise<BookDetail>;
+  /** `id` (e.g. `pg-1342` for a Gutenberg book) makes re-imports land on the same book. */
+  importBook(payload: { title: string; author?: string; genre?: string; text: string; id?: string; year?: number | null; summary?: string }): Promise<BookDetail>;
   deleteBook(id: string): Promise<{ deleted: string }>;
 
   fetchLibrary(): Promise<LibraryState>;

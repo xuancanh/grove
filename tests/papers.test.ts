@@ -18,7 +18,12 @@ test('catalog: unique ids, known topics, PDF sources are web addresses (the work
     if (p.pdfSource) assert.match(p.pdfSource as string, /^https?:\/\//, `${p.id} pdf`);
     for (const key of ['problem', 'idea', 'stillTrue']) assert.equal(p[key], undefined, `${p.id} carries no critique text`);
   }
-  assert.ok(catalog.papers.filter((p) => p.pdfSource).length / catalog.papers.length > 0.9, 'most papers have a PDF');
+  const onlyPapers = catalog.papers.filter((p) => (p as { kind?: string }).kind !== 'book');
+  assert.ok(onlyPapers.filter((p) => p.pdfSource).length / onlyPapers.length > 0.9, 'most papers have a PDF');
+  for (const b of catalog.papers.filter((p) => (p as { kind?: string }).kind === 'book') as Record<string, unknown>[]) {
+    assert.ok(b.pdfSource || b.readUrl, `${b.id} can be read somewhere`);
+    if (b.redistributable) assert.match(String(b.licence), /^(CC|Creative Commons|MIT|Apache|GFDL|GNU|public domain|Open Publication)/i, `${b.id} licence allows copies`);
+  }
 });
 
 test('toPageRects: merges a line, splits columns and lines, clips to the page', () => {

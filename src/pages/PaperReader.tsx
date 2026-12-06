@@ -20,6 +20,9 @@ import { GUIDE_KINDS, anchorMarks, guideMarks, loadGuide, type Guide, type Guide
 import { documentText } from '../lib/papers/ai';
 import { GuidePanel, Refs } from '../components/papers/GuidePanel';
 import { AskPanel, type AskSeed } from '../components/papers/AskPanel';
+import { AddToList } from '../components/AddToList';
+import { builtInFor } from '../lib/collections';
+import { goBack } from '../lib/nav';
 import {
   PAPER_TAGS, STATUS_LABEL, TAG_WASH, addAnnotation, addMinutes, annotationsFor, deleteAnnotation, getFile, getNote,
   getState, notesMarkdown, onPapersChange, recordProgress, removeFile, saveFile, saveNote, setStatus, toPageRects,
@@ -313,7 +316,7 @@ export default function PaperReader() {
     return (
       <div style={{ padding: 40 }}>
         <p>That paper isn't in the catalog.</p>
-        <button style={secondaryBtn} onClick={() => navigate('/papers')}>Back to papers</button>
+        <button style={secondaryBtn} onClick={() => navigate('/discover')}>Back to Discover</button>
       </div>
     );
   }
@@ -326,7 +329,7 @@ export default function PaperReader() {
     <div style={{ height: '100vh', display: 'flex', flexDirection: 'column', background: 'var(--bg)' }}>
       {/* toolbar */}
       <header style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '8px 14px', borderBottom: '1px solid var(--line)', background: 'var(--surface)', flex: 'none' }}>
-        <button aria-label="Back to papers" onClick={() => navigate('/papers')} style={iconBtn}><I.back size={18} /></button>
+        <button aria-label="Back" onClick={() => goBack(navigate, `/c/${builtInFor(paper.collections[0])?.id ?? 'systems-papers'}`)} style={iconBtn}><I.back size={18} /></button>
         <div style={{ minWidth: 0, flex: 1 }}>
           <div style={{ fontFamily: 'var(--read)', fontSize: 16, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{paper.title}</div>
           <div style={{ fontSize: 11.5, color: 'var(--ink-3)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{citeLine(paper)}</div>
@@ -347,6 +350,11 @@ export default function PaperReader() {
             )}
             <button aria-label="Dark pages" title="Dark pages" aria-pressed={darkPages} style={{ ...iconBtn, color: darkPages ? 'var(--accent)' : 'var(--ink-2)' }} onClick={() => setDarkPages((d) => !d)}><I.moon size={17} /></button>
           </>
+        )}
+        <AddToList compact item={{ ref: `paper:${paper.id}`, title: paper.title, by: paper.authors }} />
+        {paper.pdfSource && load.kind === 'ready' && !load.own && (
+          <a className="paper-toolbar-extra" href={`/api/papers/${paper.id}/pdf?download=1`} download aria-label="Download PDF" title="Download the PDF"
+            style={{ ...iconBtn, color: 'var(--ink-2)' }}><I.upload size={16} style={{ transform: 'rotate(180deg)' }} /></a>
         )}
         <button aria-label="Notes panel" title="Notes and highlights" aria-pressed={panel} onClick={() => setPanel((p) => !p)}
           style={{ ...iconBtn, width: 'auto', gap: 6, padding: '0 10px', color: panel ? 'var(--accent)' : 'var(--ink-2)', display: 'inline-flex' }}>

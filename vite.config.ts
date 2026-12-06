@@ -39,6 +39,8 @@ export default defineConfig({
   server: {
     port: 5175,
     proxy: {
+      // The book index lives in the deployed worker (D1 + R2); dev reads it from there.
+      '/api/books': { target: process.env.GROVE_BOOKS_API ?? 'https://papers.xuancanh.dev', changeOrigin: true },
       '/api': apiTarget,
     },
   },

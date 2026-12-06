@@ -26,17 +26,20 @@ export function importText(raw: string): ImportedChapter[] {
   const lines = raw.replace(/\r\n/g, '\n').split('\n');
   const chapters: { title: string; body: string[] }[] = [];
   let current: { title: string; body: string[] } | null = null;
+  let preamble = false;
 
   for (const line of lines) {
     if (CHAPTER_RE.test(line.trim()) && line.trim().length < 100) {
       if (current) chapters.push(current);
       current = { title: line.trim().replace(/^#+\s*/, ''), body: [] };
     } else {
-      if (!current) current = { title: 'Chapter 1', body: [] };
+      if (!current) { current = { title: 'Chapter 1', body: [] }; preamble = true; }
       current.body.push(line);
     }
   }
   if (current) chapters.push(current);
+  // Text before the first heading (title page, preface, contents) is not chapter 1 when real chapters follow.
+  if (chapters.length > 1 && preamble) chapters[0].title = 'Front matter';
 
   return chapters
     .map((ch) => ({

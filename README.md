@@ -110,6 +110,14 @@ catalog's source for that id and caches it at the edge.
 
 Rebuild everything with `npm run papers:catalog` (needs the interview library checked out next to Grove).
 
+### Discover and collections
+
+Discover (`/discover`, the home page of the papers build) gathers every collection: the systems papers, the
+software-papers list, free and open books (`papers-sources/open-books.json`, read in the PDF reader or linked when
+web-only), and Project Gutenberg's classics (searched on the server's index, read in Grove's book reader or
+downloaded as EPUB). Readers can make their own collections of papers and books (`Collect` on any row or in the
+reader); those stay in the browser (IndexedDB). `/papers` links still work and land on the matching collection.
+
 ### Books: the Project Gutenberg index
 
 The worker answers `/api/books/search` from a D1 database (`grove-catalog`) holding Gutenberg's catalogue with a

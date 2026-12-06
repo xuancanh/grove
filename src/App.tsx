@@ -14,7 +14,7 @@ import Reader from './pages/Reader';
 import Study from './pages/Study';
 import SearchPage from './pages/SearchPage';
 import SettingsPage from './pages/SettingsPage';
-import Papers from './pages/Papers';
+import CollectionRoute from './pages/Collection';
 import { lazy, Suspense } from 'react';
 // pdf.js is large: load the paper reader only when a paper is opened.
 const PaperReader = lazy(() => import('./pages/PaperReader'));
@@ -23,12 +23,12 @@ const PapersGraph = lazy(() => import('./pages/PapersGraph'));
 // A build focused on papers (VITE_GROVE_HOME=papers) opens on the papers catalog; books stay one tab away.
 const papersHome = import.meta.env.VITE_GROVE_HOME === 'papers';
 
+// Papers and books live in Discover's collections; the papers build opens there.
 const NAV: [string, string, string][] = [
-  ...(papersHome ? [['/papers', 'Papers', 'doc'] as [string, string, string]] : []),
+  ...(papersHome ? [['/discover', 'Discover', 'compass'] as [string, string, string]] : []),
   [papersHome ? '/library' : '/', 'Library', 'library'],
-  ...(papersHome ? [] : [['/papers', 'Papers', 'doc'] as [string, string, string]]),
+  ...(papersHome ? [] : [['/discover', 'Discover', 'compass'] as [string, string, string]]),
   ['/browse', 'Browse', 'browse'],
-  ['/discover', 'Discover', 'compass'],
   ['/study', 'Study', 'layers'],
   // AI search over highlights is an account feature (backend only).
   ...(serverMode ? [['/search', 'Search', 'search'] as [string, string, string]] : []),
@@ -76,9 +76,10 @@ export default function App() {
           <Sidebar />
           <main style={{ flex: 1, minWidth: 0, position: 'relative' }}>
             <Routes>
-              <Route path="/" element={papersHome ? <Navigate to="/papers" replace /> : <Library />} />
+              <Route path="/" element={papersHome ? <Navigate to="/discover" replace /> : <Library />} />
               <Route path="/library" element={<Library />} />
-              <Route path="/papers" element={<Papers />} />
+              <Route path="/papers" element={<OldPapersLink />} />
+              <Route path="/c/:id" element={<CollectionRoute />} />
               <Route path="/browse" element={<Browse />} />
               <Route path="/discover" element={<Discover />} />
               <Route path="/study" element={<Study />} />
@@ -193,4 +194,14 @@ function BottomTabs() {
       })}
     </nav>
   );
+}
+
+/** /papers was the papers list before collections: send old links to the collection they meant. */
+function OldPapersLink() {
+  const { search } = useLocation();
+  const params = new URLSearchParams(search);
+  const list = params.get('list');
+  params.delete('list');
+  const rest = params.toString();
+  return <Navigate to={`/c/${list === 'swp' ? 'software-papers' : 'systems-papers'}${rest ? `?${rest}` : ''}`} replace />;
 }

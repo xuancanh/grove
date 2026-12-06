@@ -14,6 +14,7 @@ import { I } from '../components/icons';
 import { chip, fieldStyle, primaryBtn, secondaryBtn } from '../components/ui';
 import { COLLECTIONS, citedByOf, citeLine, paperById, papers, topicLabel, topics, type Collection, type Paper } from '../lib/papers/catalog';
 import { loadGuide, type Guide } from '../lib/papers/guide';
+import { goBack } from '../lib/nav';
 
 type EdgeKind = 'cites' | 'related';
 interface Node extends SimulationNodeDatum { id: string; p: Paper; r: number; color: string }
@@ -154,7 +155,7 @@ export default function PapersGraph() {
   return (
     <div style={{ height: '100vh', display: 'flex', flexDirection: 'column', background: 'var(--bg)' }}>
       <header style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '8px 14px', borderBottom: '1px solid var(--line)', background: 'var(--surface)', flexWrap: 'wrap' }}>
-        <button aria-label="Back to papers" onClick={() => navigate('/papers')} style={iconBtn}><I.back size={18} /></button>
+        <button aria-label="Back" onClick={() => goBack(navigate, '/discover')} style={iconBtn}><I.back size={18} /></button>
         <div style={{ fontFamily: 'var(--read)', fontSize: 18, marginRight: 6 }}>Papers graph</div>
         <div style={{ position: 'relative' }}>
           <input aria-label="Find a paper" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Find a paper…"

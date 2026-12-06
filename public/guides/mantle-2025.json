@@ -1,0 +1,297 @@
+{
+ "id": "mantle-2025",
+ "tldr": "Mantle is the metadata service Baidu built for its object storage (COSS) to handle billion-entry namespaces with deep paths and hot directories. It pairs a sharded database (TafDB) holding all metadata with a small single-server IndexNode per namespace that holds only directory access data, so a path lookup is one RPC. Delta records and a local rename loop check remove the contention in directory updates.",
+ "why": "Object stores such as S3 added hierarchical namespaces for analytics and ML jobs, and stored the tree as a sharded table like Tectonic does. Resolving a deep path then costs one RPC per level, and concurrent mkdir and rename calls on a shared directory fight over the same rows and abort. Techniques from distributed file systems (client caches, speculative parallel lookup) need stateful clients and do not fit stateless proxies and narrow REST APIs. Mantle shows what works inside those constraints.",
+ "contributions": [
+  "A study of five real Baidu namespaces: over 2 billion entries each, average path depth near 11, maximum 95, and lookup taking up to about 90% of metadata latency.",
+  "A two-layer, inclusive design: TafDB stores everything at scale, while a per-namespace IndexNode holds about 80 bytes per directory for single-RPC lookup and rename coordination.",
+  "Scaling the single node: a TopDirPathCache that caches only path prefixes far from the leaves, a lock-free Invalidator, and path resolution on Raft followers and learners.",
+  "Contention fixes: out-of-place delta records for directory attributes, loop detection and locking for dirrename inside IndexNode, and batched Raft submissions.",
+  "Production results: 10 billion entries in one namespace, 1.8 million lookups per second, 58K mkdir per second under contention, deployed over two years."
+ ],
+ "sections": [
+  {
+   "title": "1 Introduction and 2 Background",
+   "page": 2,
+   "summary": "Object stores are now the main cloud storage and serve analytics and ML jobs. Hierarchical namespaces on top of them are stored as database tables, partitioned by parent directory id. The proxy layer is stateless and clients only see a REST API, which blocks many file-system tricks.",
+   "notes": [
+    {
+     "page": 2,
+     "quote": "Across all metadata requests, the path resolution (also known as lookup) dominates execution time",
+     "kind": "key",
+     "note": "Lookup is the first step of every metadata operation, so a slow lookup taxes everything. It accounted for over 89% of latency in some cases, so the first goal is cutting lookup round trips."
+    },
+    {
+     "page": 4,
+     "quote": "Notably, this proxy layer is stateless, which helps with load balancing.",
+     "kind": "context",
+     "note": "A request lands on any proxy, and clients use only the SDK. Per-client metadata caches, client-side hints or cooperative protocols cannot be assumed, which is the constraint that sets COSS apart from a distributed file system."
+    },
+    {
+     "page": 4,
+     "quote": "it further partitions the metadata table by pid to place the entries under the same directory within the same shard",
+     "kind": "method",
+     "note": "The DBtable design keys entries by (parent id, name). Children of a directory live together, which makes listing cheap, but each path component needs the previous component's id first, so resolution is a serial chain of RPCs.",
+     "refs": [
+      "tectonic-2021"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "3 Namespace behaviours",
+   "page": 4,
+   "summary": "Profiling five production namespaces shows two bottlenecks. Lookups are slow because paths are deep and each level costs an RPC. Directory updates collide because many tasks write to one shared directory, such as a Spark output directory, which triggers distributed transaction aborts.",
+   "notes": [
+    {
+     "page": 5,
+     "quote": "all five namespaces have over 2 billion entries, with objects making up 82.0% to 91.7%",
+     "kind": "result",
+     "note": "Namespaces are mostly small objects. Small objects served from SSD take roughly one RPC plus tens of microseconds, so metadata becomes the dominant cost, over 70% of time in one autonomous driving preprocessing job."
+    },
+    {
+     "page": 5,
+     "quote": "Figure 4a highlights that most of execution time is consumed by the lookup step",
+     "kind": "result",
+     "note": "Lookup is 89.9% of objstat time, 91.2% of dirstat and 63.1% of delete on the DBtable baseline with 512 threads. This quantifies the multi-RPC problem."
+    },
+    {
+     "page": 6,
+     "quote": "99.7% and 99.4% throughput reductions for the two metadata operations, respectively.",
+     "kind": "result",
+     "note": "With all 512 threads writing into one directory, mkdir and dirrename throughput collapses against the no-conflict case. Distributed two-phase commit under contention gives aborts and long lock waits."
+    },
+    {
+     "page": 6,
+     "quote": "Another technique, parallel resolving [26], speculatively predicts and queries metadata shards",
+     "kind": "context",
+     "note": "InfiniFS fires the lookups for all path levels in parallel. Under load the slowest call decides latency and threads are oversubscribed, so a 10-level path still averaged 7.4 round trips. This is why Mantle seeks a real single-RPC lookup instead.",
+     "refs": [
+      "ceph-2006"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "4 Overview of Mantle",
+   "page": 6,
+   "summary": "Mantle has a proxy layer, TafDB and IndexNode. TafDB keeps complete metadata for all namespaces. IndexNode keeps only directory access metadata (id, name, permission, lock bit) so it can resolve paths and check permissions in one RPC. Directory attributes and object metadata stay in TafDB, and IndexNode is replicated with Raft.",
+   "notes": [
+    {
+     "page": 7,
+     "quote": "Mantle employs an inclusive, two-layer architecture between IndexNode and TafDB with fine-grained metadata division.",
+     "kind": "key",
+     "note": "Unlike LocoFS, where a directory node owns all directory state and becomes the bottleneck, IndexNode holds only a small subset, about 80 bytes per directory. TafDB still has everything, so the index can be rebuilt and the heavy work (stat, readdir, object operations) scales out."
+    },
+    {
+     "page": 7,
+     "quote": "Additionally, IndexNode manages rename loop detection, a particularly challenging task for TafDB",
+     "kind": "method",
+     "note": "A cross-directory rename must not move a directory under its own descendant. Checking that across shards is distributed coordination, whereas with all access metadata in one node it is a local check."
+    },
+    {
+     "page": 7,
+     "quote": "Within the Raft group, all nodes maintain identical in-memory data structures",
+     "kind": "method",
+     "note": "Availability of IndexNode rests on Raft replication, while TafDB availability is the database's own. The cost is a single Raft group per namespace as the write ceiling.",
+     "refs": [
+      "raft-2014"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "5.1 Scaling single-RPC lookup",
+   "page": 7,
+   "summary": "One node doing all path resolutions would be CPU-bound, so Mantle caches path-prefix results in TopDirPathCache, invalidates them with a lock-free Invalidator, and serves lookups from Raft followers and learners.",
+   "notes": [
+    {
+     "page": 7,
+     "quote": "Caching every path is infeasible due to excessive memory requirements.",
+     "kind": "method",
+     "note": "A billion directory entries would need over 1 TB. Production traces show renames happen mostly near leaves, so only prefixes at least k levels above the leaf are cached, with k = 3."
+    },
+    {
+     "page": 8,
+     "quote": "Mantle introduces Invalidator, a lightweight mechanism for cache invalidation.",
+     "kind": "method",
+     "note": "A rename or setattr must remove every cached descendant. A lock-free radix tree (PrefixTree) lets the Invalidator find descendants by range, and a lock-free skiplist (RemovalList) tells lookups to bypass the cache for paths being changed."
+    },
+    {
+     "page": 8,
+     "quote": "A follower first queries the leader node for the latest commitIndex to ensure consistency and avoid stale read.",
+     "kind": "method",
+     "note": "A follower waits until its applyIndex passes the leader's commitIndex before resolving locally, which keeps reads linearizable. Batching these commitIndex queries limits the leader overhead, and learners add further read capacity."
+    },
+    {
+     "page": 9,
+     "quote": "cache invalidation is synchronized within the Raft group by replicating invalidation information through the Raft logs.",
+     "kind": "key",
+     "note": "A follower with a stale prefix would return wrong results. Putting the invalidation into the Raft log gives all replicas the same ordering for data and cache changes."
+    }
+   ]
+  },
+  {
+   "title": "5.2-5.3 Scaling directory modifications and fault tolerance",
+   "page": 9,
+   "summary": "Delta records turn contended attribute updates into conflict-free inserts that are merged later. IndexNode coordinates cross-directory renames through a lock bit and an ancestor check in one RPC, and batches Raft submissions to cut fsync cost. Request UUIDs make retries after a proxy crash idempotent.",
+   "notes": [
+    {
+     "page": 9,
+     "quote": "each operation simply inserts a distinct delta record.",
+     "kind": "key",
+     "note": "A mkdir adds a delta of +1 to the parent's link count and a concurrent rmdir adds -1, each under its own timestamp key, so nothing collides. A background task folds the deltas into the main record. This is the usual commutative-update idea, similar to counters that merge."
+    },
+    {
+     "page": 9,
+     "quote": "delta records are enabled selectively, activated only under sustained contention within a directory.",
+     "kind": "limitation",
+     "note": "The price is that dirstat must scan the pending deltas to compute the exact result. So deltas are switched on only for hot directories."
+    },
+    {
+     "page": 9,
+     "quote": "Mantle designates IndexNode as the coordinator for cross-directory dirrename.",
+     "kind": "method",
+     "note": "IndexNode locks the source directory, checks locks on the path from the common ancestor to the destination, and returns both in one RPC. The proxy then commits the metadata change as a distributed transaction. A conflicting rename aborts and retries."
+    },
+    {
+     "page": 10,
+     "quote": "Mantle employs a batched Raft submissions mechanism, aggregating multiple operations into a single submission.",
+     "kind": "method",
+     "note": "One fsync per Raft entry limits write throughput, so batching amortises it. Unique request IDs let a new proxy resume steps 1 to 7 of a rename without deadlocking on its own earlier lock."
+    }
+   ]
+  },
+  {
+   "title": "6 Evaluation",
+   "page": 10,
+   "summary": "Mantle is compared with re-implementations of Tectonic (DBtable), InfiniFS (parallel resolving) and LocoFS (tiering) on 53 servers, using Spark analytics, audio preprocessing and mdtest. Results cover applications, single operations, an optimisation breakdown and scalability.",
+   "notes": [
+    {
+     "page": 11,
+     "quote": "Mantle reduces the completion time by 73.2%, 93.3% and 63.3% compared to Tectonic, InfiniFS, LocoFS, respectively.",
+     "kind": "result",
+     "note": "For Spark analytics, which is metadata dominated and heavily contended. Audio preprocessing gains 38.5 to 47.7% instead, because data access takes up more of its time."
+    },
+    {
+     "page": 13,
+     "quote": "Mantle exhibits remarkable stability, with its lookup latency for a ten-level path being only 1.09 × higher",
+     "kind": "result",
+     "note": "Tectonic and InfiniFS are about 6.8x and 6.4x slower at ten levels than at one. Single-RPC lookup makes latency nearly independent of depth."
+    },
+    {
+     "page": 13,
+     "quote": "At k = 3, the value chosen in our system",
+     "kind": "result",
+     "note": "Caching all prefixes is 31% faster than k = 3 at lookup, but k = 3 uses 88% less memory than k = 1 and about 12% of the memory of caching everything. This is the main cache tuning trade-off."
+    },
+    {
+     "page": 14,
+     "quote": "Adding two learner replicas further enhances scalability, enabling objstat to achieve 1894.5 Kop/s at 2048 threads.",
+     "kind": "result",
+     "note": "A single leader saturates around 376 Kop/s for objstat. Two followers reach about 1288 Kop/s and two learners add more, giving the headline 1.8M lookups per second."
+    },
+    {
+     "page": 12,
+     "quote": "Mantle’ throughput is bound to a single Raft group and requires further optimizations to scale.",
+     "kind": "limitation",
+     "note": "Directory modifications all pass through one Raft group per namespace. The authors argue production peaks (9 to 24 Kop/s mkdir) are far below the limit."
+    }
+   ]
+  },
+  {
+   "title": "7 Mantle in production and 8 Related work",
+   "page": 14,
+   "summary": "Mantle replaces the DBtable metadata service in Baidu Object Storage across three clusters and 19 internal namespaces. Production namespaces are dominated by small objects, IndexNodes of small namespaces share servers, and CPU on IndexNode is the next limit.",
+   "notes": [
+    {
+     "page": 14,
+     "quote": "A key workload characteristic across these namespaces is the prevalence of small objects",
+     "kind": "context",
+     "note": "From 28% to over 60% of objects are 512 KB or smaller, so the workloads are metadata heavy. Peak production lookup is 175 to 400 Kop/s, well below capacity."
+    },
+    {
+     "page": 15,
+     "quote": "co-locating IndexNode from multiple namespaces on shared hardware to maximize resource utilization.",
+     "kind": "method",
+     "note": "A single IndexNode is fast enough that small namespaces can share a node, while large ones get an exclusive node and leaders are rebalanced dynamically."
+    },
+    {
+     "page": 15,
+     "quote": "a proof-of-concept implementation demonstrates that adopting RDMA in the RPC framework can boost per-node path resolution throughput",
+     "kind": "limitation",
+     "note": "IndexNode scalability is bounded by CPU, a single-node limit the design accepts. RDMA doubles it from 500K to 1M ops per second, with no change in architecture."
+    },
+    {
+     "page": 15,
+     "quote": "Sub-tree partition [27, 48, 50] is prone to load imbalance",
+     "kind": "context",
+     "note": "A map of metadata partitioning: subtree (imbalance), full-path hashing (many RPCs and no locality), range by parent id (what Mantle uses, but contended on updates). Mantle's contribution is fixing both lookup and update costs on top of the last choice."
+    }
+   ]
+  }
+ ],
+ "terms": [
+  {
+   "term": "COSS",
+   "meaning": "Cloud Object Storage Service: an object store reached through stateless proxies and a REST API, such as S3 or Baidu Object Storage."
+  },
+  {
+   "term": "TafDB",
+   "meaning": "Mantle's sharded database holding all metadata for all namespaces: directory attributes, object metadata and the copy of access metadata."
+  },
+  {
+   "term": "IndexNode",
+   "meaning": "A per-namespace single server (Raft replicated) with a compact index of directory access metadata, used for single-RPC lookup and rename coordination."
+  },
+  {
+   "term": "TopDirPathCache",
+   "meaning": "A static hash-table cache of path prefix results kept at least k levels above the leaves, since renames mostly happen near leaves."
+  },
+  {
+   "term": "Delta record",
+   "meaning": "An insert keyed by directory id, a special name and a transaction timestamp, recording a change (such as +1 link) so concurrent updates do not touch the same row."
+  },
+  {
+   "term": "Loop detection",
+   "meaning": "Checking that a rename does not move a directory beneath itself. Mantle does it with lock bits in IndexNode in one RPC."
+  },
+  {
+   "term": "Learner",
+   "meaning": "A non-voting Raft replica that receives the log and can serve reads, adding capacity without changing the quorum."
+  }
+ ],
+ "questions": [
+  "Why does the DBtable design need one RPC per path level, and how does keeping only access metadata on IndexNode make a lookup one RPC?",
+  "Why does TopDirPathCache skip the last k levels of a path, and what do the results for k = 3 show about the trade-off?",
+  "How do delta records remove contention on a shared directory, and what do they cost for dirstat?",
+  "Why do follower reads need the leader's commitIndex, and why must cache invalidations go through the Raft log?",
+  "What limits Mantle's write throughput, and why do the authors think this is acceptable in production?"
+ ],
+ "related": [
+  {
+   "id": "tectonic-2021",
+   "why": "The DBtable-based hierarchical metadata design Mantle uses as its baseline and improves on."
+  },
+  {
+   "id": "raft-2014",
+   "why": "The consensus protocol that replicates IndexNode, including follower and learner reads."
+  },
+  {
+   "id": "ceph-2006",
+   "why": "Subtree-partitioned metadata with server-side caching, one of the alternatives Mantle compares against."
+  },
+  {
+   "id": "gfs-2003",
+   "why": "The single metadata server model that Mantle revisits for one namespace, at much larger scale."
+  },
+  {
+   "id": "the-hadoop-distributed-file-system-2010",
+   "why": "A single namenode file system, the classic case of one node holding the namespace."
+  },
+  {
+   "id": "acos-2026",
+   "why": "Another recent object store paper that describes how metadata is organised for exabyte scale."
+  }
+ ]
+}

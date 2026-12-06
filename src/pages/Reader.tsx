@@ -37,7 +37,8 @@ function loadReadPrefs(fallbackSize: number): ReadPrefs {
     size: fallbackSize || 1.0, lineHeight: 1.65, dim: false, justify: false,
   };
   try {
-    return { ...defaults, ...JSON.parse(localStorage.getItem(PREFS_KEY) ?? '{}') };
+    const saved = { ...defaults, ...JSON.parse(localStorage.getItem(PREFS_KEY) ?? '{}') } as ReadPrefs;
+    return { ...saved, size: readerScale(saved.size) };
   } catch {
     return defaults;
   }
@@ -58,7 +59,7 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
   const [book, setBook] = useState<BookDetail | null>(null);
   const [content, setContent] = useState<ChapterContent | null>(null);
   const [error, setError] = useState('');
-  const [prefs, setPrefsState] = useState<ReadPrefs>(() => loadReadPrefs(settings.readerSize || 1.0));
+  const [prefs, setPrefsState] = useState<ReadPrefs>(() => loadReadPrefs(readerScale(settings.readerSize)));
   const setPref = <K extends keyof ReadPrefs>(key: K, value: ReadPrefs[K]) => {
     setPrefsState((prev) => {
       const next = { ...prev, [key]: value };
@@ -884,3 +885,9 @@ const barBtn = () => ({
   display: 'inline-flex', alignItems: 'center', gap: 6, padding: '8px 11px', borderRadius: 9,
   border: 'none', background: 'transparent', color: 'inherit', fontSize: 13, fontWeight: 500,
 } as const);
+
+/** The reader size is a multiplier (0.8–1.5). Early offline profiles stored a pixel size (19): read those as 1.0. */
+function readerScale(v: number | undefined) {
+  if (!v) return 1.0;
+  return v > 3 ? Math.min(1.5, Math.max(0.8, v / 19)) : v;
+}

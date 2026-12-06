@@ -37,13 +37,22 @@ export interface Paper {
   guide?: boolean;
   /** The reading list's own link, when no PDF copy was found. */
   listLink?: string;
+  /** `book` for the open books collection; papers otherwise. */
+  kind?: 'paper' | 'book';
+  /** Open books: the licence, and whether it lets Grove keep and serve a copy (the worker stores those in R2). */
+  licence?: string;
+  redistributable?: boolean;
+  /** Open books published only as a website or EPUB (no PDF): where to read it. */
+  readUrl?: string;
+  format?: 'pdf' | 'epub' | 'html';
 }
 
 /** `library`: the interview library's critiqued papers. `swp`: facundoolano/software-papers. */
-export type Collection = 'library' | 'swp';
+export type Collection = 'library' | 'swp' | 'open';
 export const COLLECTIONS: Record<Collection, { label: string; long: string; source?: string }> = {
   library: { label: 'Systems library', long: 'Systems papers critiqued in the interview library' },
   swp: { label: 'Every developer', long: 'Papers every developer should read', source: 'https://github.com/facundoolano/software-papers' },
+  open: { label: 'Open books', long: 'Free and open books' },
 };
 
 export interface Topic { id: string; label: string; count: number; collection: Collection }

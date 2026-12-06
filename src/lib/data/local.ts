@@ -67,7 +67,7 @@ const dayKey = (d: Date) => d.toISOString().slice(0, 10);
 const DEFAULT_SETTINGS_ROW: SettingsRow = {
   userId: 'local', displayName: 'Reader', theme: 'paper', accent: '#B5552F',
   readFont: 'newsreader', uiFont: 'inter', density: 'comfortable', aiSurface: 'panel',
-  readerSize: 19, dailyGoalMinutes: 30, aiProvider: 'none', aiModel: '', aiBaseUrl: '', aiApiKey: '',
+  readerSize: 1.0, dailyGoalMinutes: 30, aiProvider: 'none', aiModel: '', aiBaseUrl: '', aiApiKey: '',
 };
 
 // ── seed (bundled catalog, mirrors grove-server/src/database/seed.ts) ────────
@@ -168,15 +168,16 @@ export const localProvider: DataProvider = {
     return { chapter, paragraphs, highlights };
   },
 
-  async importBook({ title, author, genre, text }) {
+  async importBook({ title, author, genre, text, id: wanted, year, summary }) {
     await ensureSeeded();
+    if (wanted && (await db.books.get(wanted))) return this.fetchBook(wanted);
     const parsed = importText(text);
     if (parsed.length === 0) throw new Error('No readable text found');
-    const id = `upload-${uid().slice(0, 8)}`;
+    const id = wanted ?? `upload-${uid().slice(0, 8)}`;
     await db.books.add({
-      id, ownerId: 'local', title, subtitle: '', author: author || 'Unknown', year: null,
+      id, ownerId: 'local', title, subtitle: '', author: author || 'Unknown', year: year ?? null,
       genre: genre || 'Upload', coverBg: '#2E3B30', coverFg: '#E9E0CC', coverAccent: '#C9764A',
-      summary: '', topics: [], createdAt: nowIso(),
+      summary: summary ?? '', topics: [], createdAt: nowIso(),
     });
     for (let i = 0; i < parsed.length; i++) {
       const chapterId = `${id}-ch${i + 1}`;
