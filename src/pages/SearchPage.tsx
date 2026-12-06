@@ -5,7 +5,7 @@ import { useNavigate } from 'react-router-dom';
 import { api } from '../lib/data';
 import type { SearchResult } from '../lib/types';
 import { I } from '../components/icons';
-import { ScreenHead, card, fieldStyle, linkBtn, wrap } from '../components/ui';
+import { ScreenHead, Skeleton, card, fieldStyle, linkBtn, wrap } from '../components/ui';
 
 const RECENT_KEY = 'grove-recent-searches';
 
@@ -39,11 +39,12 @@ export default function SearchPage() {
   };
 
   return (
-    <div className="grove-enter" style={{ ...wrap, maxWidth: 820 }}>
+    <div className="grove-enter grove-page" style={{ ...wrap, maxWidth: 820 }}>
       <ScreenHead
+        bar
         eyebrow="Ask your library"
         title="Search your thinking"
-        sub="Ask a question and Grove answers from the passages you've marked — with sources."
+        sub="Ask a question and Grove answers from the passages you've marked, with sources."
       />
 
       <form onSubmit={(e) => { e.preventDefault(); run(); }} style={{ display: 'flex', gap: 10, marginBottom: 22 }}>
@@ -51,12 +52,15 @@ export default function SearchPage() {
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           placeholder="What do my books say about living deliberately?"
-          style={{ ...fieldStyle, padding: '14px 16px', fontSize: 15.5, fontFamily: 'var(--read)' }}
+          aria-label="Your question"
+          enterKeyHint="search"
+          style={{ ...fieldStyle, padding: '14px 16px', fontSize: 15.5, fontFamily: 'var(--read)', borderRadius: 12 }}
         />
         <button
           type="submit"
           disabled={busy || !query.trim()}
-          style={{ width: 52, borderRadius: 12, border: 'none', background: 'var(--accent)', color: 'var(--accent-ink)', display: 'flex', alignItems: 'center', justifyContent: 'center', opacity: busy || !query.trim() ? 0.5 : 1 }}
+          aria-label="Ask"
+          style={{ width: 52, flex: 'none', borderRadius: 12, border: 'none', background: 'var(--accent)', color: 'var(--accent-ink)', display: 'flex', alignItems: 'center', justifyContent: 'center', opacity: busy || !query.trim() ? 0.5 : 1 }}
         >
           <I.search size={20} />
         </button>
@@ -76,14 +80,17 @@ export default function SearchPage() {
       )}
 
       {busy && (
-        <div style={{ display: 'grid', gap: 12 }}>
-          {[0, 1, 2].map((i) => (
-            <div key={i} style={{ height: 20, borderRadius: 8, background: 'var(--surface-2)', animation: `groveShimmer 1.4s ${i * 0.15}s infinite` }} />
-          ))}
+        <div role="status" aria-label="Thinking" style={{ ...card, padding: 28, display: 'grid', gap: 12 }}>
+          {[100, 94, 97, 60].map((w, i) => <Skeleton key={i} w={`${w}%`} h={16} />)}
         </div>
       )}
 
-      {error && <div style={{ fontSize: 14, color: '#B5552F' }}>{error}</div>}
+      {error && (
+        <div role="alert" style={{ ...card, padding: 16, display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', fontSize: 14, color: 'var(--ink-2)' }}>
+          <span style={{ flex: 1, minWidth: 200 }}>{error}</span>
+          <button onClick={() => run()} style={{ ...linkBtn, minHeight: 40 }}><I.refresh size={14} /> Try again</button>
+        </div>
+      )}
 
       {result && (
         <div className="grove-enter">

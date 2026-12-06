@@ -6,16 +6,16 @@
  * or delete it. Highlights are stored as page fractions, so they stay put at any zoom. Pages render only near the
  * viewport, so long papers stay light.
  */
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import * as pdfjs from 'pdfjs-dist';
 import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist';
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import 'pdfjs-dist/web/pdf_viewer.css';
 import { I } from '../components/icons';
-import { chip, fieldStyle, linkBtn, primaryBtn, secondaryBtn } from '../components/ui';
+import { Skeleton, fieldStyle, linkBtn, primaryBtn, secondaryBtn, useIsPhone } from '../components/ui';
 import { useStore } from '../lib/store';
-import { citeLine, downloadAddress, paperById, pdfAddress, topicLabel, type Paper } from '../lib/papers/catalog';
+import { citeLine, citedByOf, downloadAddress, paperById, pdfAddress, topicLabel, type Paper } from '../lib/papers/catalog';
 import { isOpenId, openRowToPaper, type OpenRow } from '../lib/books/open';
 import { GUIDE_KINDS, anchorMarks, guideMarks, loadGuide, type Guide, type GuideMark } from '../lib/papers/guide';
 import { documentText } from '../lib/papers/ai';
@@ -38,9 +38,11 @@ pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
 
 const TAGS = Object.keys(PAPER_TAGS) as PaperTag[];
 const MAX_PAGE_WIDTH = 920;
-type Load = { kind: 'loading' } | { kind: 'ready'; doc: PDFDocumentProxy; sizes: { w: number; h: number }[]; own: string | null } | { kind: 'missing' } | { kind: 'error'; message: string };
-type Pending = { parts: { page: number; rects: Rect[]; text: string }[]; x: number; y: number };
-type Editing = { id: string; x: number; y: number };
+type Load = { kind: 'loading'; loaded?: number; total?: number; stage?: 'pages' } | { kind: 'ready'; doc: PDFDocumentProxy; sizes: { w: number; h: number }[]; own: string | null } | { kind: 'missing' } | { kind: 'error'; message: string };
+/** Where a popover points: x centre, y just below the target, top of the target (to flip above when there is no room). */
+type At = { x: number; y: number; top?: number };
+type Pending = { parts: { page: number; rects: Rect[]; text: string }[] } & At;
+type Editing = { id: string; focus?: boolean } & At;
 type PanelTab = 'guide' | 'marks' | 'ask' | 'paper';
 type Anchors = Map<string, { page: number; rects: Rect[] }>;
 const GUIDE_PREF = 'grove.papers.showGuide';
@@ -51,6 +53,56 @@ const readViewPref = (): 'page' | 'text' => {
   return window.innerWidth < 760 ? 'text' : 'page';
 };
 const readGuidePref = () => { try { return localStorage.getItem(GUIDE_PREF) !== 'off'; } catch { return true; } };
+
+/** Toolbar height (phones add the top safe area on top of this). */
+const BAR_H = 52;
+const NARROW_Q = '(max-width: 900px)';
+/** Follows a media query, so layouts switch when the window is resized or a tablet rotates. */
+function useMedia(query: string) {
+  const [on, setOn] = useState(() => typeof window !== 'undefined' && window.matchMedia(query).matches);
+  useEffect(() => {
+    const mq = window.matchMedia(query);
+    const change = () => setOn(mq.matches);
+    mq.addEventListener('change', change);
+    return () => mq.removeEventListener('change', change);
+  }, [query]);
+  return on;
+}
+
+/**
+ * The reader's own styles: app-like chrome (no selectable or flashing controls, pressed states, focus rings), the
+ * side panel as a column, a drawer on tablets and a bottom sheet on phones, and skeletons. Scoped to .paper-reader.
+ */
+const READER_CSS = `
+.paper-reader { --pr-bar-h: calc(${BAR_H}px + env(safe-area-inset-top, 0px)); }
+.paper-reader a.pr-btn { -webkit-user-select: none; user-select: none; }
+.paper-reader .pr-icon { transition: background .12s, color .12s; }
+.paper-reader .pr-icon:hover { background: var(--surface-2); }
+.paper-reader .pr-icon[aria-pressed="true"], .paper-reader .pr-icon[aria-expanded="true"] { background: var(--surface-2); color: var(--accent) !important; }
+.paper-reader .pr-row { transition: background .12s; }
+.paper-reader .pr-row:hover, .paper-reader .pr-row:active { background: var(--surface-2); }
+.paper-reader .pr-scroll { overscroll-behavior: contain; }
+.paper-reader .pr-bar { transition: transform .22s cubic-bezier(.2,.8,.2,1); }
+.paper-reader .pr-side { width: 380px; flex: none; border-left: 1px solid var(--line); background: var(--surface); overflow-y: auto; display: flex; flex-direction: column; overscroll-behavior: contain; }
+.paper-reader .pr-grab { display: none; }
+.paper-reader .pr-sheet { animation: groveSheetUp .26s cubic-bezier(.2,.8,.2,1) both; }
+.paper-reader .pr-pop { animation: groveScaleIn .14s both; }
+@media (max-width: 1080px) { .paper-reader .pr-mid { display: none !important; } }
+@media ${NARROW_Q} {
+  .paper-reader .pr-side { position: fixed; top: var(--pr-bar-h); right: 0; bottom: 0; width: min(380px, 100vw); z-index: 60; box-shadow: -18px 0 40px -20px rgba(0,0,0,0.4); animation: groveDrawerIn .24s cubic-bezier(.2,.8,.2,1) both; }
+}
+@media (max-width: 760px) {
+  .paper-reader .pr-wide { display: none !important; }
+  .paper-reader .grove-scroll::-webkit-scrollbar, .paper-reader .pr-scroll::-webkit-scrollbar { display: none; }
+}
+@media (max-width: 640px) {
+  .paper-reader .pr-side { top: auto; left: 0; right: 0; width: auto !important; height: 88dvh; border-left: none; border-top: 1px solid var(--line-2); border-radius: 18px 18px 0 0; box-shadow: 0 -18px 40px -20px rgba(0,0,0,0.45); animation: groveSheetUp .26s cubic-bezier(.2,.8,.2,1) both; }
+  .paper-reader .pr-grab { display: block; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .paper-reader *, .paper-reader *::before { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+}
+`;
 
 export default function PaperReader() {
   const { id = '' } = useParams();
@@ -84,7 +136,7 @@ export default function PaperReader() {
   const [guide, setGuide] = useState<Guide | null | undefined>(undefined);
   const [showGuide, setShowGuide] = useState(readGuidePref);
   const [anchors, setAnchors] = useState<Anchors>(() => new Map());
-  const [guideOpen, setGuideOpen] = useState<{ key: string; x: number; y: number } | null>(null);
+  const [guideOpen, setGuideOpen] = useState<({ key: string } & At) | null>(null);
   const [tab, setTab] = useState<PanelTab>(paper?.guide ? 'guide' : 'marks');
   const [askSeed, setAskSeed] = useState<AskSeed | null>(null);
   const [lookup, setLookup] = useState<LookupRequest | null>(null);
@@ -96,6 +148,15 @@ export default function PaperReader() {
   // Listeners that live for the whole visit read the current view through this ref.
   const viewRef = useRef(view);
   useEffect(() => { viewRef.current = view; }, [view]);
+  const phone = useIsPhone();
+  const narrow = useMedia(NARROW_Q);
+  const phoneRef = useRef(phone);
+  useEffect(() => { phoneRef.current = phone; }, [phone]);
+  // Phones: the toolbar slides away while reading and comes back on a tap or when scrolling up.
+  const [chrome, setChrome] = useState(true);
+  const barShown = !phone || chrome || sheet;
+  // Programmatic jumps scroll the reader too; popovers opened right after one must not close on that scroll.
+  const quietUntil = useRef(0);
   const scroller = useRef<HTMLDivElement>(null);
   const pagesBox = useRef<HTMLDivElement>(null);
   const restored = useRef(false);
@@ -134,7 +195,9 @@ export default function PaperReader() {
     const el = scroller.current;
     const node = el?.querySelector<HTMLElement>(`[data-page="${n}"]`);
     if (!el || !node) return;
-    el.scrollTo({ top: node.offsetTop - 16 + y * node.offsetHeight - (y ? el.clientHeight * 0.3 : 0), behavior: 'auto' });
+    quietUntil.current = Date.now() + 600;
+    const bar = phoneRef.current ? BAR_H : 0;
+    el.scrollTo({ top: node.offsetTop - 16 - bar + y * node.offsetHeight - (y ? el.clientHeight * 0.3 : 0), behavior: 'auto' });
   };
   const reopen = () => { setLoad({ kind: 'loading' }); setReloadKey((k) => k + 1); setAnchors(new Map()); };
 
@@ -208,7 +271,15 @@ export default function PaperReader() {
           // fontExtraProperties keeps real font names (bold, italic) for the text view's reflow.
           ? pdfjs.getDocument({ data: new Uint8Array(await own.blob.arrayBuffer()), fontExtraProperties: true })
           : pdfjs.getDocument({ url: pdfAddress(paper), disableRange: true, disableStream: true, fontExtraProperties: true });
+        // Show how much of the file has arrived (a few times a second at most).
+        let shown = 0;
+        task.onProgress = ({ loaded, total }: { loaded: number; total: number }) => {
+          if (cancelled || Date.now() - shown < 250) return;
+          shown = Date.now();
+          setLoad({ kind: 'loading', loaded, total });
+        };
         doc = await task.promise;
+        if (!cancelled && doc.numPages > 40) setLoad({ kind: 'loading', stage: 'pages' });
         const sizes: { w: number; h: number }[] = [];
         for (let n = 1; n <= doc.numPages; n++) {
           const vp = (await doc.getPage(n)).getViewport({ scale: 1 });
@@ -248,10 +319,20 @@ export default function PaperReader() {
     const el = scroller.current;
     if (!el || load.kind !== 'ready') return;
     let t: number | undefined;
+    let lastTop = el.scrollTop;
     const onScroll = () => {
-      setPending(null);
-      setEditing(null);
-      setGuideOpen(null);
+      const dy = el.scrollTop - lastTop;
+      lastTop = el.scrollTop;
+      if (Date.now() > quietUntil.current) {
+        setPending(null);
+        setEditing(null);
+        setGuideOpen(null);
+        // Phones: hide the toolbar when reading on, show it when the reader scrolls back or reaches the top.
+        if (phoneRef.current) {
+          if (el.scrollTop < 40 || dy < -8) setChrome(true);
+          else if (dy > 8) setChrome(false);
+        }
+      }
       const mid = el.getBoundingClientRect().top + el.clientHeight * 0.35;
       let current = 1;
       for (const node of el.querySelectorAll<HTMLElement>('[data-page]')) {
@@ -285,6 +366,7 @@ export default function PaperReader() {
   const scrollToMark = (key: string) => {
     const el = scroller.current?.querySelector<HTMLElement>(`[data-hl="${key}"]`);
     if (!el) return false;
+    quietUntil.current = Date.now() + 600;
     el.scrollIntoView({ block: 'center' });
     return true;
   };
@@ -315,7 +397,12 @@ export default function PaperReader() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const typing = (e.target as HTMLElement)?.closest('input, textarea, select');
-      if (e.key === 'Escape') { setPending(null); setEditing(null); setGuideOpen(null); setLookup(null); return; }
+      if (e.key === 'Escape') {
+        setPending(null); setEditing(null); setGuideOpen(null); setLookup(null);
+        // The panel is an overlay on narrow screens: Escape closes it too (but not while typing in it).
+        if (!typing && window.matchMedia(NARROW_Q).matches) setPanel(false);
+        return;
+      }
       if (typing) return;
       // In the text view, + and - change the text size; on the printed page, the zoom.
       const sizeBy = (d: number) => setTextPrefsState((p) => { const n = { ...p, size: Math.min(2, Math.max(0.75, +(p.size + d).toFixed(2))) }; saveTextPrefs(n); return n; });
@@ -343,11 +430,11 @@ export default function PaperReader() {
           // The text view has no PDF text layer: take the selected words and the page they sit on.
           const text = sel.toString().replace(/\s+/g, ' ').trim();
           const pageNo = +((sel.anchorNode?.parentElement?.closest('[data-page]') as HTMLElement | null)?.dataset.page ?? 1);
-          if (text.length > 2) setPending({ parts: [{ page: pageNo, rects: [], text }], x: Math.min(box.right, window.innerWidth - 150), y: box.bottom + 24 });
+          if (text.length > 2) setPending({ parts: [{ page: pageNo, rects: [], text }], x: box.left + box.width / 2, y: box.bottom + 24, top: box.top });
           return;
         }
         const parts = selectionParts(sel.getRangeAt(0), root);
-        if (parts.length) setPending({ parts, x: Math.min(box.right, window.innerWidth - 150), y: box.bottom + 24 });
+        if (parts.length) setPending({ parts, x: box.left + box.width / 2, y: box.bottom + 24, top: box.top });
       }, 450);
     };
     document.addEventListener('selectionchange', onChange);
@@ -358,6 +445,11 @@ export default function PaperReader() {
   const onPointerUp = (e: React.PointerEvent) => {
     if ((e.target as HTMLElement).closest('[data-popover]')) return;
     const at = { x: e.clientX, y: e.clientY };
+    // A plain tap on a phone (no selection, nothing under the finger) shows or hides the toolbar, the way reading
+    // apps do; when a popover is open, the tap only closes it.
+    const touchTap = e.pointerType === 'touch' && phone;
+    const hadPopover = !!(pending || editing || guideOpen);
+    const tapChrome = () => { if (touchTap && !hadPopover) setChrome((c) => !c); };
     window.setTimeout(() => {
       const sel = window.getSelection();
       if (view === 'text') {
@@ -365,30 +457,34 @@ export default function PaperReader() {
           const text = sel.toString().replace(/\s+/g, ' ').trim();
           const pageNo = +((sel.anchorNode?.parentElement?.closest('[data-page]') as HTMLElement | null)?.dataset.page ?? page);
           const box = sel.getRangeAt(0).getBoundingClientRect();
-          if (text.length > 2) { setEditing(null); setPending({ parts: [{ page: pageNo, rects: [], text }], x: Math.min(box.right, window.innerWidth - 150), y: box.bottom }); return; }
+          if (text.length > 2) { setEditing(null); setPending({ parts: [{ page: pageNo, rects: [], text }], x: box.left + box.width / 2, y: box.bottom, top: box.top }); return; }
         }
         setPending(null);
+        setEditing(null);
+        setGuideOpen(null);
+        tapChrome();
         return;
       }
       if (sel && !sel.isCollapsed && sel.rangeCount) {
         const parts = selectionParts(sel.getRangeAt(0), scroller.current!);
         if (parts.length) {
-          const last = sel.getRangeAt(0).getBoundingClientRect();
+          const box = sel.getRangeAt(0).getBoundingClientRect();
           setEditing(null);
-          setPending({ parts, x: Math.min(last.right, window.innerWidth - 150), y: last.bottom });
+          setPending({ parts, x: box.left + box.width / 2, y: box.bottom, top: box.top });
           return;
         }
       }
       setPending(null);
       const node = (document.elementFromPoint(at.x, at.y) as HTMLElement | null)?.closest<HTMLElement>('[data-page]');
-      if (!node) { setEditing(null); return; }
+      if (!node) { setEditing(null); setGuideOpen(null); tapChrome(); return; }
       const box = node.getBoundingClientRect();
       const fx = (at.x - box.left) / box.width, fy = (at.y - box.top) / box.height;
       const inside = (rects: Rect[]) => rects.some(([x, y, w, h]) => fx >= x && fx <= x + w && fy >= y - 0.002 && fy <= y + h + 0.002);
       const hit = annsView.find((a) => a.page === +node.dataset.page! && inside(a.rects));
-      setEditing(hit ? { id: hit.id, x: at.x, y: at.y + 10 } : null);
+      setEditing(hit ? { id: hit.id, x: at.x, y: at.y + 10, top: at.y - 14 } : null);
       const mark = !hit && showGuide ? [...anchors].find(([, v]) => v.page === +node.dataset.page! && inside(v.rects)) : undefined;
-      setGuideOpen(mark ? { key: mark[0], x: at.x, y: at.y + 10 } : null);
+      setGuideOpen(mark ? { key: mark[0], x: at.x, y: at.y + 10, top: at.y - 14 } : null);
+      if (!hit && !mark) tapChrome();
     }, 0);
   };
 
@@ -400,17 +496,31 @@ export default function PaperReader() {
       first ??= a;
     }
     window.getSelection()?.removeAllRanges();
-    const { x, y } = pending;
+    const { x, y, top } = pending;
     setPending(null);
-    if (withNote && first) setEditing({ id: first.id, x, y });
+    if (withNote && first) setEditing({ id: first.id, x, y, top, focus: true });
   };
 
-  if (!paper && isOpenId(id) && remote === undefined) return <Notice title="Opening the book…" sub="Looking it up in the open-book index." />;
   if (!paper) {
+    const looking = isOpenId(id) && remote === undefined;
     return (
-      <div style={{ padding: 40 }}>
-        <p>That paper isn't in the catalog.</p>
-        <button style={secondaryBtn} onClick={() => navigate('/discover')}>Back to Discover</button>
+      <div className="paper-reader" style={rootStyle}>
+        <style>{READER_CSS}</style>
+        <header className="grove-chrome" style={barStyle}>
+          <button className="pr-icon" aria-label="Back" onClick={() => goBack(navigate, '/discover')} style={iconBtn}><I.back size={19} /></button>
+          {looking
+            ? <div style={{ flex: 1, minWidth: 0 }}><Skeleton h={14} w="55%" style={{ marginBottom: 6 }} /><Skeleton h={10} w="35%" /></div>
+            : <div style={{ flex: 1, fontFamily: 'var(--read)', fontSize: 16 }}>Not found</div>}
+        </header>
+        <div className="pr-scroll" style={{ flex: 1, overflow: 'auto', background: 'var(--surface-2)' }}>
+          {looking
+            ? <ReaderSkeleton view={view} width={Math.min(MAX_PAGE_WIDTH, window.innerWidth - 88)} label="Opening the book" detail="Looking it up in the open-book index." />
+            : (
+              <StateCard title="This paper isn't in the catalogue" body="The link may be out of date, or the paper was renamed. Find it again in Discover.">
+                <button style={primaryBtn} onClick={() => navigate('/discover')}>Go to Discover</button>
+              </StateCard>
+            )}
+        </div>
       </div>
     );
   }
@@ -420,105 +530,139 @@ export default function PaperReader() {
   for (const a of annsView) byPage.set(a.page, [...(byPage.get(a.page) ?? []), a]);
   const quoteAnns = new Map<number, { key: string; quote: string }[]>();
   for (const a of anns) if (!a.rects.length) quoteAnns.set(a.page, [...(quoteAnns.get(a.page) ?? []), { key: `a:${a.id}`, quote: a.text.slice(0, 300) }]);
+  const ready = load.kind === 'ready';
+  const backTo = `/c/${builtInFor(paper.collections[0])?.id ?? (isOpenId(paper.id) ? 'open-library' : 'systems-papers')}`;
+  const downloadHref = paper.pdfSource && ready && !load.own ? downloadAddress(paper) : undefined;
+  // The minus/plus pair zooms the printed page, and sets the text size in the text view.
+  const sizeTo = (n: number) => setTextPrefs({ ...textPrefs, size: Math.min(2, Math.max(0.75, +n.toFixed(2))) });
+  const scaleBy = (d: number) => (view === 'text' ? sizeTo(textPrefs.size + d / 2) : setZoom((z) => Math.min(3, Math.max(0.5, +(z + d).toFixed(2)))));
+  const scalePct = Math.round((view === 'text' ? textPrefs.size : zoom) * 100);
+  const switchView = (v: 'page' | 'text') => { if (v === view) return; const at = page; setView(v); requestAnimationFrame(() => requestAnimationFrame(() => scrollToPage(at))); };
+  const collect = <AddToList compact item={{ ref: `paper:${paper.id}`, title: paper.title, by: paper.authors }} />;
 
   return (
-    <div style={{ height: '100vh', display: 'flex', flexDirection: 'column', background: 'var(--bg)' }}>
-      {/* toolbar */}
-      <header style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '8px 14px', borderBottom: '1px solid var(--line)', background: 'var(--surface)', flex: 'none' }}>
-        <button aria-label="Back" onClick={() => goBack(navigate, `/c/${builtInFor(paper.collections[0])?.id ?? (isOpenId(paper.id) ? 'open-library' : 'systems-papers')}`)} style={iconBtn}><I.back size={18} /></button>
-        <div style={{ minWidth: 0, flex: 1 }}>
-          <div style={{ fontFamily: 'var(--read)', fontSize: 16, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{paper.title}</div>
+    <div className="paper-reader" style={rootStyle}>
+      <style>{READER_CSS}</style>
+      {/* toolbar: on phones it overlays the reading area and slides away while reading */}
+      <header className="pr-bar grove-chrome" style={{
+        ...barStyle, position: phone ? 'absolute' : 'relative', top: 0, left: 0, right: 0, zIndex: 50,
+        transform: barShown ? 'none' : 'translateY(-100%)',
+      }}>
+        <button className="pr-icon" aria-label="Back" title="Back" onClick={() => goBack(navigate, backTo)} style={iconBtn}><I.back size={19} /></button>
+        <div style={{ minWidth: 0, flex: 1, paddingRight: 4 }}>
+          <div style={{ fontFamily: 'var(--read)', fontSize: phone ? 15.5 : 16, lineHeight: 1.25, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{paper.short && phone ? paper.short : paper.title}</div>
           <div style={{ fontSize: 11.5, color: 'var(--ink-3)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{citeLine(paper)}</div>
         </div>
-        {load.kind === 'ready' && (
+        {ready && (
           <>
             <PageJump page={page} pages={pages} onJump={(n) => scrollToPage(n)} />
-            <div className="paper-toolbar-extra" style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
-              <button aria-label="Zoom out" title="Zoom out (-)" style={iconBtn} onClick={() => setZoom((z) => Math.max(0.5, +(z - 0.1).toFixed(2)))}><I.minus size={16} /></button>
-              <button title="Fit width (0)" style={{ ...iconBtn, width: 'auto', padding: '0 6px', fontSize: 12, fontFamily: 'var(--mono)' }} onClick={() => setZoom(1)}>{Math.round(zoom * 100)}%</button>
-              <button aria-label="Zoom in" title="Zoom in (+)" style={iconBtn} onClick={() => setZoom((z) => Math.min(3, +(z + 0.1).toFixed(2)))}><I.plus size={16} /></button>
+            <Sep mid />
+            <div className="pr-wide pr-mid" role="group" aria-label={view === 'text' ? 'Text size' : 'Zoom'} style={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+              <button className="pr-icon" aria-label={view === 'text' ? 'Smaller text' : 'Zoom out'} title={view === 'text' ? 'Smaller text (-)' : 'Zoom out (-)'} style={iconBtn} onClick={() => scaleBy(-0.1)}><I.minus size={16} /></button>
+              <button className="pr-icon" title={view === 'text' ? 'Default text size (0)' : 'Fit width (0)'} aria-label={view === 'text' ? `Text size ${scalePct}%, reset` : `Zoom ${scalePct}%, fit width`}
+                style={{ ...iconBtn, width: 46, fontSize: 11.5, fontFamily: 'var(--mono)', color: 'var(--ink-2)' }} onClick={() => (view === 'text' ? sizeTo(1) : setZoom(1))}>{scalePct}%</button>
+              <button className="pr-icon" aria-label={view === 'text' ? 'Larger text' : 'Zoom in'} title={view === 'text' ? 'Larger text (+)' : 'Zoom in (+)'} style={iconBtn} onClick={() => scaleBy(0.1)}><I.plus size={16} /></button>
             </div>
-            <button aria-label="Reading options" title="Reading options: text size, font, theme and more" aria-expanded={sheet} onClick={() => setSheet((v) => !v)}
-              style={{ ...iconBtn, width: 'auto', padding: '0 9px', fontFamily: 'var(--read)', fontSize: 16, fontWeight: 600, color: sheet ? 'var(--accent)' : 'var(--ink-2)' }}>Aa</button>
-            <button className="paper-toolbar-extra" aria-label={view === 'text' ? 'Show the printed pages' : 'Show as text'} title={view === 'text' ? 'Printed pages' : 'Text view: reflowed for any screen'}
-              onClick={() => { const at = page; setView(view === 'text' ? 'page' : 'text'); requestAnimationFrame(() => scrollToPage(at)); }}
-              style={{ ...iconBtn, width: 'auto', gap: 5, padding: '0 9px', display: 'inline-flex', color: 'var(--ink-2)' }}>
-              {view === 'text' ? <I.doc size={16} /> : <I.type size={16} />}<span style={{ fontSize: 12.5, fontWeight: 600 }}>{view === 'text' ? 'Page' : 'Text'}</span>
-            </button>
+            <Sep />
+            <ViewSwitch view={view} onChange={switchView} />
+            <Sep />
             {marks.length > 0 && (
-              <button className="paper-toolbar-extra" aria-label="Reading guide on the page" title="Show the reading guide's notes on the page" aria-pressed={showGuide} onClick={toggleGuide}
-                style={{ ...iconBtn, width: 'auto', gap: 5, padding: '0 9px', display: 'inline-flex', color: showGuide ? 'var(--accent)' : 'var(--ink-2)' }}>
-                <I.layers size={16} /><span className="paper-toolbar-extra" style={{ fontSize: 12.5, fontWeight: 600 }}>Guide</span>
+              <button className="pr-icon pr-wide" aria-label="Reading guide notes in the text" title="Show the reading guide's notes in the text" aria-pressed={showGuide} onClick={toggleGuide}
+                style={{ ...iconBtn, width: 'auto', gap: 6, padding: '0 10px', display: 'inline-flex', alignItems: 'center' }}>
+                <I.layers size={16} /><span style={{ fontSize: 12.5, fontWeight: 600 }}>Guide</span>
               </button>
             )}
-            <button className="paper-toolbar-extra" aria-label="Dark pages" title="Dark pages" aria-pressed={darkPages} style={{ ...iconBtn, color: darkPages ? 'var(--accent)' : 'var(--ink-2)' }} onClick={() => setDarkPages((d) => !d)}><I.moon size={17} /></button>
+            <button className="pr-icon pr-wide" aria-label="Dark pages" title="Dark pages" aria-pressed={darkPages} style={iconBtn} onClick={() => setDarkPages((d) => !d)}><I.moon size={17} /></button>
+            <button className="pr-icon" aria-label="Reading options" title="Reading options: text, theme, view and more" aria-expanded={sheet} onClick={() => setSheet((v) => !v)}
+              style={{ ...iconBtn, fontFamily: 'var(--read)', fontSize: 17, fontWeight: 600 }}>Aa</button>
           </>
         )}
-        <span className="paper-toolbar-extra"><AddToList compact item={{ ref: `paper:${paper.id}`, title: paper.title, by: paper.authors }} /></span>
-        {paper.pdfSource && load.kind === 'ready' && !load.own && (
-          <a className="paper-toolbar-extra" href={downloadAddress(paper)} download aria-label="Download PDF" title="Download the PDF"
-            style={{ ...iconBtn, color: 'var(--ink-2)' }}><I.upload size={16} style={{ transform: 'rotate(180deg)' }} /></a>
+        <Sep />
+        <span className="pr-wide" style={{ display: 'inline-flex' }}>{collect}</span>
+        {downloadHref && (
+          <a className="pr-icon pr-wide pr-btn" href={downloadHref} download aria-label="Download PDF" title="Download the PDF"
+            style={iconBtn}><I.upload size={16} style={{ transform: 'rotate(180deg)' }} /></a>
         )}
-        <button aria-label="Notes panel" title="Notes and highlights" aria-pressed={panel} onClick={() => setPanel((p) => !p)}
-          style={{ ...iconBtn, width: 'auto', gap: 6, padding: '0 10px', color: panel ? 'var(--accent)' : 'var(--ink-2)', display: 'inline-flex' }}>
-          <I.notes size={17} /> <span style={{ fontSize: 12.5, fontWeight: 600 }}>{anns.length}</span>
+        <button className="pr-icon" aria-label="Side panel" title="Reading guide, highlights, Ask AI and notes" aria-pressed={panel} onClick={() => setPanel((p) => !p)}
+          style={{ ...iconBtn, position: 'relative' }}>
+          <PanelIcon />
+          {anns.length > 0 && <span aria-label={`${anns.length} highlights`} style={badge}>{anns.length}</span>}
         </button>
       </header>
 
-      <div style={{ flex: 1, display: 'flex', minHeight: 0 }}>
-        <div ref={scroller} className="grove-scroll paper-scroller" onPointerUp={onPointerUp}
-          style={{ flex: 1, overflow: 'auto', position: 'relative', touchAction: 'pan-x pan-y', background: view === 'text' && load.kind === 'ready' ? TEXT_THEMES[textPrefs.theme === 'app' && darkPages ? 'night' : textPrefs.theme].bg : 'var(--surface-2)' }}>
-          {load.kind === 'loading' && <Notice title="Opening the paper…" sub="Fetching the PDF. Large papers can take a few seconds." />}
+      <div style={{ flex: 1, display: 'flex', minHeight: 0, position: 'relative' }}>
+        <div ref={scroller} className="grove-scroll pr-scroll paper-scroller" onPointerUp={onPointerUp}
+          style={{ flex: 1, overflow: 'auto', position: 'relative', touchAction: 'pan-x pan-y', background: view === 'text' && ready ? TEXT_THEMES[textPrefs.theme === 'app' && darkPages ? 'night' : textPrefs.theme].bg : 'var(--surface-2)' }}>
+          {phone && <div aria-hidden style={{ height: 'var(--pr-bar-h)' }} />}
+          {load.kind === 'loading' && (
+            <ReaderSkeleton view={view} width={pageWidth}
+              label={load.stage === 'pages' ? 'Preparing the pages' : 'Opening the PDF'}
+              detail={load.stage === 'pages' ? 'A long document: laying out every page.' : load.total ? `${mb(load.loaded ?? 0)} of ${mb(load.total)}` : load.loaded ? `${mb(load.loaded)} downloaded` : 'Large papers and books can take a few seconds.'}
+              progress={load.total ? (load.loaded ?? 0) / load.total : undefined} />
+          )}
           {(load.kind === 'missing' || load.kind === 'error') && (
-            <Fallback paper={paper} error={load.kind === 'error' ? load.message : null} own={null}
+            <Fallback paper={paper} error={load.kind === 'error' ? load.message : null} onRetry={reopen}
               onFile={async (f) => { await saveFile(paper.id, f); reopen(); }} />
           )}
-          {load.kind === 'ready' && view === 'text' && (
+          {ready && view === 'text' && (
             <TextView doc={load.doc} pages={load.sizes.length} marks={marks} anns={anns} showGuide={showGuide} dark={darkPages} prefs={textPrefs}
-              flash={flash?.startsWith('g:') ? flash : flash ? flash : null}
-              onGuide={(m, x, y) => { setPending(null); setEditing(null); setGuideOpen({ key: m.key, x, y }); }}
-              onAnn={(a, x, y) => { setPending(null); setGuideOpen(null); setEditing({ id: a.id, x, y }); }}
+              flash={flash}
+              onGuide={(m, x, y) => { setPending(null); setEditing(null); setGuideOpen({ key: m.key, x, y, top: y - 24 }); }}
+              onAnn={(a, x, y) => { setPending(null); setGuideOpen(null); setEditing({ id: a.id, x, y, top: y - 24 }); }}
               onViewPage={(n) => { setView('page'); requestAnimationFrame(() => requestAnimationFrame(() => scrollToPage(n))); }} />
           )}
-          {load.kind === 'ready' && view === 'page' && (
-            <div ref={pagesBox} style={{ padding: '18px 44px 80px', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 16, minWidth: pageWidth + 88 }}>
+          {ready && view === 'page' && (
+            <div ref={pagesBox} style={{ padding: phone ? '14px 32px 96px' : '18px 44px 80px', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 16, minWidth: pageWidth + 88 }}>
               {load.sizes.map((size, i) => (
                 <PdfPage key={i} doc={load.doc} n={i + 1} width={pageWidth} size={size} dark={darkPages}
                   anns={byPage.get(i + 1) ?? []} flash={flash} active={editing?.id ?? guideOpen?.key ?? null}
                   marks={marksByPage.get(i + 1) ?? []} quoteAnns={quoteAnns.get(i + 1) ?? []} anchors={anchors} showGuide={showGuide} onAnchors={onAnchors}
-                  onMarker={(a, x, y) => { setPending(null); setGuideOpen(null); setEditing({ id: a.id, x, y }); }}
-                  onGuideMarker={(m, x, y) => { setPending(null); setEditing(null); setGuideOpen({ key: m.key, x, y }); }} />
+                  onMarker={(a, r) => { setPending(null); setGuideOpen(null); setEditing({ id: a.id, x: r.left + r.width / 2, y: r.bottom + 6, top: r.top }); }}
+                  onGuideMarker={(m, r) => { setPending(null); setEditing(null); setGuideOpen({ key: m.key, x: r.right + 170, y: r.bottom + 6, top: r.top }); }} />
               ))}
             </div>
           )}
         </div>
 
+        {panel && narrow && (
+          <div aria-hidden onClick={() => setPanel(false)}
+            style={{ position: 'fixed', left: 0, right: 0, bottom: 0, top: phone ? 0 : 'var(--pr-bar-h)', zIndex: 59, background: phone ? 'rgba(0,0,0,0.32)' : 'rgba(0,0,0,0.14)', animation: 'groveFadeIn .2s both' }} />
+        )}
         {panel && (
-          <SidePanel paper={paper} anns={anns} state={state} own={load.kind === 'ready' ? load.own : null}
+          <SidePanel paper={paper} anns={anns} state={state} own={ready ? load.own : null} phone={phone}
             tab={tab} onTab={setTab} guide={guideData} marks={marks} anchored={new Set(anchors.keys())} onJumpMark={jumpToMark}
             onAsk={askAI} onLookup={(term, x, y) => setLookup({ term, x, y, paperId: paper.id, hint: 'computing' })} askSeed={askSeed} page={page} paperText={paperText} paperPdf={paperPdf} guideSummary={guideSummary} onSaveNote={appendNote}
-            ready={load.kind === 'ready'}
+            ready={ready}
             onJump={jumpTo} onClose={() => setPanel(false)}
-            onEdit={(a, x, y) => setEditing({ id: a.id, x, y })}
+            // The editor opens beside the panel, next to the passage the list just scrolled to.
+            onEdit={(a, r) => { const side = document.querySelector('.pr-side')?.getBoundingClientRect().left ?? r.left; setEditing({ id: a.id, x: side - 196, y: r.top - 8, top: r.top }); }}
             onRemoveOwn={async () => { await removeFile(paper.id); reopen(); }}
             onOwnFile={async (f) => { await saveFile(paper.id, f); reopen(); }} />
         )}
       </div>
 
-      {sheet && load.kind === 'ready' && (
+      {/* Phones, toolbar hidden: a quiet page counter, like a reading app's footer. */}
+      {phone && ready && !barShown && !panel && (
+        <div aria-hidden className="grove-chrome" style={{ position: 'absolute', left: '50%', transform: 'translateX(-50%)', bottom: 'calc(10px + env(safe-area-inset-bottom, 0px))', zIndex: 40, pointerEvents: 'none',
+          padding: '4px 10px', borderRadius: 20, background: 'color-mix(in srgb, var(--surface) 88%, transparent)', border: '1px solid var(--line)', fontFamily: 'var(--mono)', fontSize: 11, color: 'var(--ink-2)', animation: 'groveFadeIn .2s both' }}>
+          {page} / {pages}
+        </div>
+      )}
+
+      {sheet && ready && (
         <ReadingSheet prefs={textPrefs} onPrefs={setTextPrefs} onClose={() => setSheet(false)}
           actions={{
-            view, onView: (v) => { const at = page; setView(v); requestAnimationFrame(() => scrollToPage(at)); },
+            view, onView: switchView,
             zoom, onZoom: setZoom, darkPages, onDarkPages: setDarkPages,
             hasGuide: marks.length > 0, showGuide, onShowGuide: toggleGuide,
             onPanel: (t) => { setTab(t); setPanel(true); setSheet(false); },
             highlights: anns.length,
-            downloadHref: paper.pdfSource && !load.own ? downloadAddress(paper) : undefined,
-            collect: <AddToList compact item={{ ref: `paper:${paper.id}`, title: paper.title, by: paper.authors }} />,
+            downloadHref,
+            collect,
           }} />
       )}
       {lookup && <LookupCard req={lookup} onClose={() => setLookup(null)} onAskAI={(q) => askAI(q, 'low')} />}
-      {pending && <NewHighlight at={pending} onPick={create} onCancel={() => setPending(null)}
+      {pending && <NewHighlight at={pending} phone={phone} onPick={create} onCancel={() => { window.getSelection()?.removeAllRanges(); setPending(null); }}
         onLookup={() => {
           const text = pending.parts.map((p) => p.text).join(' ');
           window.getSelection()?.removeAllRanges();
@@ -534,15 +678,15 @@ export default function PaperReader() {
         }} />}
       {guideOpen && (() => {
         const m = marks.find((x) => x.key === guideOpen.key);
-        return m ? <GuidePopover mark={m} at={guideOpen} onClose={() => setGuideOpen(null)}
+        return m ? <GuidePopover mark={m} at={guideOpen} phone={phone} onClose={() => setGuideOpen(null)}
           onKeep={async () => {
             const at = anchors.get(m.key);
-            if (at) await addAnnotation({ paperId: paper.id, page: at.page, rects: at.rects, text: m.quote, tag: m.kind === 'limitation' ? 'doubt' : 'key', note: m.note });
+            await addAnnotation({ paperId: paper.id, page: at?.page ?? m.page, rects: at?.rects ?? [], text: m.quote, tag: m.kind === 'limitation' ? 'doubt' : 'key', note: m.note });
             setGuideOpen(null);
           }}
           onAsk={() => { setGuideOpen(null); askAI(`On page ${m.page}, the reading guide notes this passage: "${m.quote}"\n\nGuide note: ${m.note}\n\nExplain this in more depth, with the reasoning from the paper.`); }} /> : null;
       })()}
-      {editing && editingAnn && <EditHighlight ann={editingAnn} at={editing} onClose={() => setEditing(null)} />}
+      {editing && editingAnn && <EditHighlight ann={editingAnn} at={editing} phone={phone} onClose={() => setEditing(null)} />}
     </div>
   );
 }
@@ -586,9 +730,9 @@ function rangeText(range: Range, layer: HTMLElement) {
 
 function PdfPage({ doc, n, width, size, dark, anns, flash, active, onMarker, marks, quoteAnns, anchors, showGuide, onAnchors, onGuideMarker }: {
   doc: PDFDocumentProxy; n: number; width: number; size: { w: number; h: number }; dark: boolean;
-  anns: Annotation[]; flash: string | null; active: string | null; onMarker: (a: Annotation, x: number, y: number) => void;
+  anns: Annotation[]; flash: string | null; active: string | null; onMarker: (a: Annotation, r: DOMRect) => void;
   marks: GuideMark[]; quoteAnns: { key: string; quote: string }[]; anchors: Anchors; showGuide: boolean; onAnchors: (page: number, found: Map<string, Rect[]>) => void;
-  onGuideMarker: (m: GuideMark, x: number, y: number) => void;
+  onGuideMarker: (m: GuideMark, r: DOMRect) => void;
 }) {
   const marksRef = useRef<{ key: string; quote: string }[]>([...marks, ...quoteAnns]);
   const anchorsRef = useRef(onAnchors);
@@ -664,8 +808,8 @@ function PdfPage({ doc, n, width, size, dark, anns, flash, active, onMarker, mar
       )}
       {anns.filter((a) => a.note.trim() && a.rects.length).map((a) => (
         <button key={a.id} data-popover title={a.note} aria-label="Open note"
-          onClick={(e) => { const r = e.currentTarget.getBoundingClientRect(); onMarker(a, r.left, r.bottom + 6); }}
-          style={{ position: 'absolute', left: 'calc(100% + 8px)', top: `calc(${a.rects[0][1] * 100}% - 2px)`, width: 24, height: 24, borderRadius: 7, border: 'none', display: 'grid', placeItems: 'center', background: 'var(--surface)', color: PAPER_TAGS[a.tag].color, boxShadow: '0 1px 4px rgba(0,0,0,0.18)', padding: 0 }}>
+          onClick={(e) => onMarker(a, e.currentTarget.getBoundingClientRect())}
+          style={{ position: 'absolute', left: 'calc(100% + 5px)', top: `calc(${a.rects[0][1] * 100}% - 3px)`, width: 26, height: 26, borderRadius: 7, border: 'none', display: 'grid', placeItems: 'center', background: 'var(--surface)', color: PAPER_TAGS[a.tag].color, boxShadow: '0 1px 4px rgba(0,0,0,0.18)', padding: 0 }}>
           <I.note size={14} />
         </button>
       ))}
@@ -674,13 +818,15 @@ function PdfPage({ doc, n, width, size, dark, anns, flash, active, onMarker, mar
         if (!r) return null;
         return (
           <button key={`gm${m.key}`} data-popover title={`${GUIDE_KINDS[m.kind].label}: ${m.note}`} aria-label={`Guide note: ${GUIDE_KINDS[m.kind].label}`}
-            onClick={(e) => { const b = e.currentTarget.getBoundingClientRect(); onGuideMarker(m, b.right + 160, b.bottom + 6); }}
-            style={{ position: 'absolute', right: 'calc(100% + 8px)', top: `calc(${r[1] * 100}% + 1px)`, width: 18, height: 18, borderRadius: 9, border: 'none', padding: 0, display: 'grid', placeItems: 'center', background: 'var(--surface)', boxShadow: '0 1px 3px rgba(0,0,0,0.18)' }}>
-            <span style={{ width: 8, height: 8, borderRadius: 4, background: GUIDE_KINDS[m.kind].color }} />
+            onClick={(e) => onGuideMarker(m, e.currentTarget.getBoundingClientRect())}
+            style={{ position: 'absolute', right: 'calc(100% + 3px)', top: `calc(${r[1] * 100}% - 4px)`, width: 28, height: 28, border: 'none', padding: 0, display: 'grid', placeItems: 'center', background: 'transparent' }}>
+            <span style={{ width: 18, height: 18, borderRadius: 9, display: 'grid', placeItems: 'center', background: 'var(--surface)', boxShadow: '0 1px 3px rgba(0,0,0,0.18)' }}>
+              <span style={{ width: 8, height: 8, borderRadius: 4, background: GUIDE_KINDS[m.kind].color }} />
+            </span>
           </button>
         );
       })}
-      <div style={{ position: 'absolute', right: 'calc(100% + 10px)', top: 4, fontSize: 10.5, color: 'var(--ink-3)', fontFamily: 'var(--mono)' }}>{n}</div>
+      <div aria-hidden className="grove-chrome" style={{ position: 'absolute', right: 'calc(100% + 10px)', top: 4, fontSize: 10.5, color: 'var(--ink-3)', fontFamily: 'var(--mono)' }}>{n}</div>
     </div>
   );
 }
@@ -688,142 +834,248 @@ function PdfPage({ doc, n, width, size, dark, anns, flash, active, onMarker, mar
 function PageJump({ page, pages, onJump }: { page: number; pages: number; onJump: (n: number) => void }) {
   const [v, setV] = useState('');
   return (
-    <form onSubmit={(e) => { e.preventDefault(); const n = Math.max(1, Math.min(pages, +v || page)); onJump(n); setV(''); }}
-      style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 12.5, color: 'var(--ink-3)' }}>
-      <input aria-label="Page" value={v} placeholder={String(page)} onChange={(e) => setV(e.target.value.replace(/\D/g, ''))}
-        style={{ ...fieldStyle, width: 44, padding: '4px 6px', fontSize: 12.5, textAlign: 'center' }} />
-      / {pages}
+    <form onSubmit={(e) => { e.preventDefault(); const n = Math.max(1, Math.min(pages, +v || page)); onJump(n); setV(''); (document.activeElement as HTMLElement | null)?.blur(); }}
+      className="grove-chrome" style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 12.5, color: 'var(--ink-3)', flex: 'none', fontVariantNumeric: 'tabular-nums' }}>
+      <input aria-label={`Page ${page} of ${pages}: go to page`} value={v} placeholder={String(page)} inputMode="numeric" enterKeyHint="go"
+        onChange={(e) => setV(e.target.value.replace(/\D/g, ''))} onBlur={() => setV('')}
+        style={{ ...fieldStyle, width: 42, height: 30, padding: '0 4px', fontSize: 12.5, textAlign: 'center', borderRadius: 8, background: 'var(--surface-2)', borderColor: 'transparent' }} />
+      <span aria-hidden>/ {pages}</span>
     </form>
   );
 }
 
-const popoverStyle = (x: number, y: number, w: number): CSSProperties => ({
-  position: 'fixed', left: Math.max(8, Math.min(x - w / 2, window.innerWidth - w - 8)), top: Math.min(y + 8, window.innerHeight - 220), width: w, zIndex: 70,
-  background: 'var(--surface)', border: '1px solid var(--line-2)', borderRadius: 12, boxShadow: '0 16px 40px -14px rgba(0,0,0,0.45)', padding: 8,
-  animation: 'groveScaleIn .15s both',
-});
+/** A thin divider between toolbar groups (wide screens only). */
+const Sep = ({ mid }: { mid?: boolean }) => <span aria-hidden className={mid ? 'pr-wide pr-mid' : 'pr-wide'} style={{ width: 1, height: 20, background: 'var(--line-2)', margin: '0 4px', flex: 'none' }} />;
 
-function NewHighlight({ at, onPick, onCancel, onAsk, onLookup }: { at: Pending; onPick: (t: PaperTag, note?: boolean) => void; onCancel: () => void; onAsk: () => void; onLookup: () => void }) {
-  const short = at.parts.map((p) => p.text).join(' ').split(/\s+/).length <= 6;
+/** Page or text: a segmented control that shows which view is on. */
+function ViewSwitch({ view, onChange }: { view: 'page' | 'text'; onChange: (v: 'page' | 'text') => void }) {
+  const opt = (v: 'page' | 'text', label: string, icon: ReactNode, tip: string) => (
+    <button role="radio" aria-checked={view === v} title={tip} onClick={() => onChange(v)}
+      style={{ display: 'inline-flex', alignItems: 'center', gap: 5, height: 26, padding: '0 9px', border: 'none', borderRadius: 7, fontSize: 12.5, fontWeight: 600,
+        background: view === v ? 'var(--surface)' : 'transparent', color: view === v ? 'var(--ink)' : 'var(--ink-3)', boxShadow: view === v ? '0 1px 2px rgba(0,0,0,0.14)' : 'none' }}>
+      {icon}{label}
+    </button>
+  );
   return (
-    <div data-popover role="dialog" aria-label="Highlight selection" style={{ ...popoverStyle(at.x, at.y, 300), display: 'flex', flexWrap: 'wrap', gap: 4 }}
-      onPointerDown={(e) => e.preventDefault()}>
-      {TAGS.map((t) => (
-        <button key={t} onClick={() => onPick(t)} style={tagBtn}>
-          <span style={{ width: 10, height: 10, borderRadius: 5, background: PAPER_TAGS[t].color }} />{PAPER_TAGS[t].label}
-        </button>
-      ))}
-      <button onClick={() => onPick('key', true)} style={{ ...tagBtn, color: 'var(--accent)' }}><I.note size={14} />Add note</button>
-      <button onClick={onAsk} style={{ ...tagBtn, color: 'var(--accent)' }}><I.ask size={14} />Ask AI</button>
-      {short && <button onClick={onLookup} style={{ ...tagBtn, color: 'var(--accent)' }}><I.search size={14} />Look up</button>}
-      <button onClick={onCancel} aria-label="Cancel" style={{ ...tagBtn, marginLeft: 'auto' }}><I.close size={14} /></button>
+    <div role="radiogroup" aria-label="View" className="pr-wide" style={{ display: 'inline-flex', padding: 2, borderRadius: 9, background: 'var(--surface-2)', flex: 'none' }}>
+      {opt('page', 'Page', <I.doc size={14} />, 'The printed pages')}
+      {opt('text', 'Text', <I.type size={14} />, 'Text view: reflowed for any screen')}
     </div>
   );
 }
 
-function EditHighlight({ ann, at, onClose }: { ann: Annotation; at: Editing; onClose: () => void }) {
+const PanelIcon = () => (
+  <svg width={18} height={18} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.6} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+    <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" /><path d="M14.5 4.5v15M17 8.5h1M17 11.5h1" />
+  </svg>
+);
+
+/**
+ * A popover that points at something in the reader. On wide screens it sits under its target, measured so it stays
+ * on screen (it flips above when there is no room below). On phones it is a bottom sheet; `modal` adds a backdrop
+ * that closes it (left out for the selection menu, so the selection and its handles stay usable).
+ */
+function Floating({ at, width, label, phone, modal = true, onClose, children, keepSelection }: {
+  at: At; width: number; label: string; phone: boolean; modal?: boolean; onClose: () => void; children: ReactNode; keepSelection?: boolean;
+}) {
+  const box = useRef<HTMLDivElement>(null);
+  const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
+  useLayoutEffect(() => {
+    const el = box.current;
+    if (phone || !el) return;
+    const place = () => {
+      const h = el.offsetHeight, vw = window.innerWidth, vh = window.innerHeight;
+      const left = Math.max(8, Math.min(at.x - width / 2, vw - width - 8));
+      let top = at.y + 8;
+      if (top + h > vh - 8) {
+        const above = (at.top ?? at.y - 24) - h - 8;
+        top = above >= 8 ? above : Math.max(8, vh - h - 8);
+      }
+      setPos((p) => (p && p.left === left && p.top === top ? p : { left, top }));
+    };
+    place();
+    const ro = new ResizeObserver(place);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [at.x, at.y, at.top, phone, width]);
+  const hold = keepSelection ? (e: React.PointerEvent) => e.preventDefault() : undefined;
+  if (phone) {
+    return (
+      <>
+        {modal && <div aria-hidden onClick={onClose} style={{ position: 'fixed', inset: 0, zIndex: 69, background: 'rgba(0,0,0,0.28)', animation: 'groveFadeIn .2s both' }} />}
+        <div data-popover role="dialog" aria-label={label} className="pr-sheet" onPointerDown={hold}
+          style={{ position: 'fixed', left: 0, right: 0, bottom: 0, zIndex: 70, maxHeight: '80dvh', overflowY: 'auto', overscrollBehavior: 'contain',
+            background: 'var(--surface)', borderTop: '1px solid var(--line-2)', borderRadius: '18px 18px 0 0', boxShadow: '0 -16px 40px -18px rgba(0,0,0,0.45)',
+            padding: '6px 14px calc(14px + env(safe-area-inset-bottom, 0px))' }}>
+          <Grabber />
+          {children}
+        </div>
+      </>
+    );
+  }
+  return (
+    <div ref={box} data-popover role="dialog" aria-label={label} className={pos ? 'pr-pop' : undefined} onPointerDown={hold}
+      style={{ position: 'fixed', left: pos?.left ?? 0, top: pos?.top ?? 0, opacity: pos ? 1 : 0, pointerEvents: pos ? undefined : 'none', width, zIndex: 70, maxHeight: 'calc(100vh - 16px)', overflowY: 'auto',
+        background: 'var(--surface)', border: '1px solid var(--line-2)', borderRadius: 12, boxShadow: '0 16px 40px -14px rgba(0,0,0,0.45)', padding: 8 }}>
+      {children}
+    </div>
+  );
+}
+
+const Grabber = () => <div aria-hidden style={{ width: 36, height: 5, borderRadius: 3, background: 'var(--line-2)', margin: '2px auto 10px' }} />;
+
+function NewHighlight({ at, phone, onPick, onCancel, onAsk, onLookup }: { at: Pending; phone: boolean; onPick: (t: PaperTag, note?: boolean) => void; onCancel: () => void; onAsk: () => void; onLookup: () => void }) {
+  const short = at.parts.map((p) => p.text).join(' ').split(/\s+/).length <= 6;
+  const big = phone ? { minHeight: 44, fontSize: 14 } : {};
+  return (
+    <Floating at={at} width={372} label="Highlight selection" phone={phone} modal={false} onClose={onCancel} keepSelection>
+      <div className="grove-chrome" style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 2 }}>
+        {TAGS.map((t) => (
+          <button key={t} onClick={() => onPick(t)} title={`Highlight as ${PAPER_TAGS[t].label.toLowerCase()}`}
+            style={{ ...tagBtn, ...big, justifyContent: 'center', whiteSpace: 'nowrap', flexDirection: phone ? 'column' : 'row', gap: phone ? 4 : 6, padding: phone ? '8px 2px' : '7px 4px' }}>
+            <span style={{ width: 12, height: 12, borderRadius: 6, background: PAPER_TAGS[t].color, flex: 'none' }} />{PAPER_TAGS[t].label}
+          </button>
+        ))}
+      </div>
+      <div className="grove-chrome" style={{ display: 'flex', alignItems: 'center', gap: 2, borderTop: '1px solid var(--line)', marginTop: 4, paddingTop: 4 }}>
+        <button onClick={() => onPick('key', true)} style={{ ...tagBtn, ...big, color: 'var(--accent)' }}><I.note size={15} />Note</button>
+        <button onClick={onAsk} style={{ ...tagBtn, ...big, color: 'var(--accent)' }}><I.ask size={15} />Ask AI</button>
+        {short && <button onClick={onLookup} style={{ ...tagBtn, ...big, color: 'var(--accent)' }}><I.search size={15} />Look up</button>}
+        <button onClick={onCancel} aria-label="Cancel" title="Cancel (Esc)" style={{ ...tagBtn, ...big, marginLeft: 'auto', color: 'var(--ink-3)', width: phone ? 44 : 32, justifyContent: 'center', padding: 0 }}><I.close size={15} /></button>
+      </div>
+    </Floating>
+  );
+}
+
+function EditHighlight({ ann, at, phone, onClose }: { ann: Annotation; at: Editing; phone: boolean; onClose: () => void }) {
   const [note, setNote] = useState(ann.note);
   const saved = useRef(ann.note);
   useEffect(() => () => { if (note !== saved.current) updateAnnotation(ann.id, { note }); });
   const save = () => { if (note !== saved.current) { saved.current = note; updateAnnotation(ann.id, { note }); } };
   return (
-    <div data-popover role="dialog" aria-label="Edit highlight" style={popoverStyle(at.x, at.y, 330)}>
-      <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginBottom: 8 }}>
+    <Floating at={at} width={372} label="Edit highlight" phone={phone} onClose={() => { save(); onClose(); }}>
+      <div className="grove-chrome" style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 2, marginBottom: 6 }}>
         {TAGS.map((t) => (
           <button key={t} onClick={() => updateAnnotation(ann.id, { tag: t })} aria-pressed={ann.tag === t}
-            style={{ ...tagBtn, background: ann.tag === t ? 'var(--surface-2)' : 'transparent', fontWeight: ann.tag === t ? 600 : 500 }}>
-            <span style={{ width: 10, height: 10, borderRadius: 5, background: PAPER_TAGS[t].color }} />{PAPER_TAGS[t].label}
+            style={{ ...tagBtn, justifyContent: 'center', whiteSpace: 'nowrap', padding: '6px 4px', minHeight: phone ? 40 : undefined, background: ann.tag === t ? 'var(--surface-2)' : 'transparent', fontWeight: ann.tag === t ? 650 : 500 }}>
+            <span style={{ width: 10, height: 10, borderRadius: 5, background: PAPER_TAGS[t].color, flex: 'none' }} />{PAPER_TAGS[t].label}
           </button>
         ))}
       </div>
-      <div style={{ fontFamily: 'var(--read)', fontSize: 13.5, color: 'var(--ink-2)', maxHeight: 72, overflow: 'auto', padding: '0 4px 8px', lineHeight: 1.4 }}>"{ann.text}"</div>
-      <textarea autoFocus aria-label="Note" value={note} placeholder="Your note on this passage…" rows={4}
+      <blockquote style={{ fontFamily: 'var(--read)', fontSize: 14, color: 'var(--ink-2)', maxHeight: 76, overflow: 'auto', margin: '0 0 8px', padding: '0 4px 0 10px', borderLeft: `3px solid ${PAPER_TAGS[ann.tag].color}`, lineHeight: 1.45 }}>{ann.text}</blockquote>
+      <textarea autoFocus={!phone || !!at.focus} aria-label="Note" value={note} placeholder="Your note on this passage" rows={phone ? 3 : 4}
         onChange={(e) => setNote(e.target.value)} onBlur={save}
-        style={{ ...fieldStyle, fontSize: 13.5, resize: 'vertical', lineHeight: 1.45 }} />
-      <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 8 }}>
-        <button style={{ ...linkBtn, color: 'var(--ink-3)' }} onClick={() => { deleteAnnotation(ann.id); onClose(); }}><I.trash size={14} />Delete</button>
-        <button style={{ ...primaryBtn, padding: '7px 14px', fontSize: 13 }} onClick={() => { save(); onClose(); }}>Done</button>
+        style={{ ...fieldStyle, fontSize: 13.5, resize: 'vertical', lineHeight: 1.45, padding: '9px 11px' }} />
+      <div className="grove-chrome" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 8 }}>
+        <button style={{ ...linkBtn, color: 'var(--ink-3)', fontWeight: 500, minHeight: 36, padding: '0 6px' }} onClick={() => { deleteAnnotation(ann.id); onClose(); }}><I.trash size={14} />Delete</button>
+        <button style={{ ...primaryBtn, padding: '8px 16px', fontSize: 13 }} onClick={() => { save(); onClose(); }}>Done</button>
       </div>
-    </div>
+    </Floating>
   );
 }
 
-function GuidePopover({ mark, at, onClose, onKeep, onAsk }: { mark: GuideMark; at: { x: number; y: number }; onClose: () => void; onKeep: () => void; onAsk: () => void }) {
+function GuidePopover({ mark, at, phone, onClose, onKeep, onAsk }: { mark: GuideMark; at: At; phone: boolean; onClose: () => void; onKeep: () => void; onAsk: () => void }) {
   const kind = GUIDE_KINDS[mark.kind];
   return (
-    <div data-popover role="dialog" aria-label="Reading guide note" style={popoverStyle(at.x, at.y, 340)}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: 'var(--ink-3)', padding: '2px 4px 6px' }}>
-        <span style={{ width: 9, height: 9, borderRadius: 5, background: kind.color }} />
-        <b style={{ color: kind.color }}>{kind.label}</b> · {mark.section}
-        <button aria-label="Close" onClick={onClose} style={{ ...iconBtn, width: 24, height: 24, marginLeft: 'auto' }}><I.close size={13} /></button>
+    <Floating at={at} width={360} label="Reading guide note" phone={phone} onClose={onClose}>
+      <div className="grove-chrome" style={{ display: 'flex', alignItems: 'flex-start', gap: 8, padding: '2px 2px 6px 4px' }}>
+        <div style={{ minWidth: 0, flex: 1 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 650, color: kind.color, whiteSpace: 'nowrap' }}>
+            <span style={{ width: 9, height: 9, borderRadius: 5, background: kind.color, flex: 'none' }} />{kind.label} · p. {mark.page}
+          </div>
+          <div style={{ fontSize: 11.5, color: 'var(--ink-3)', marginTop: 2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{mark.section}</div>
+        </div>
+        <button className="pr-icon" aria-label="Close" onClick={onClose} style={{ ...iconBtn, width: 28, height: 28 }}><I.close size={14} /></button>
       </div>
-      <div style={{ fontSize: 13.5, lineHeight: 1.55, padding: '0 4px', maxHeight: 220, overflow: 'auto' }}>{mark.note}</div>
+      <div style={{ fontSize: phone ? 15 : 13.5, lineHeight: 1.55, padding: '0 4px', maxHeight: phone ? undefined : 240, overflow: 'auto' }}>{mark.note}</div>
       {mark.refs?.length ? <div style={{ padding: '0 4px' }}><Refs ids={mark.refs} /></div> : null}
-      <div style={{ display: 'flex', gap: 6, marginTop: 10, flexWrap: 'wrap' }}>
-        <button style={{ ...tagBtn, background: 'var(--surface-2)' }} onClick={onKeep}><I.highlight size={14} />Keep as my highlight</button>
-        <button style={{ ...tagBtn, background: 'var(--surface-2)', color: 'var(--accent)' }} onClick={onAsk}><I.ask size={14} />Ask AI to go deeper</button>
+      <div className="grove-chrome" style={{ display: 'flex', gap: 6, marginTop: 10, flexWrap: 'wrap' }}>
+        <button style={{ ...tagBtn, background: 'var(--surface-2)', minHeight: phone ? 44 : 32, flex: phone ? 1 : undefined, justifyContent: 'center' }} onClick={onKeep}><I.highlight size={14} />Keep as my highlight</button>
+        <button style={{ ...tagBtn, background: 'var(--surface-2)', color: 'var(--accent)', minHeight: phone ? 44 : 32, flex: phone ? 1 : undefined, justifyContent: 'center' }} onClick={onAsk}><I.ask size={14} />Ask AI to go deeper</button>
       </div>
-    </div>
+    </Floating>
   );
 }
 
-function SidePanel({ paper, anns, state, own, onJump, onEdit, onClose, onRemoveOwn, onOwnFile, tab, onTab, guide, marks, anchored, onJumpMark, onAsk, onLookup, askSeed, page, paperText, paperPdf, guideSummary, onSaveNote, ready }: {
-  paper: Paper; anns: Annotation[]; state?: PaperState; own: string | null;
-  onJump: (a: Annotation) => void; onEdit: (a: Annotation, x: number, y: number) => void; onClose: () => void;
+function SidePanel({ paper, anns, state, own, phone, onJump, onEdit, onClose, onRemoveOwn, onOwnFile, tab, onTab, guide, marks, anchored, onJumpMark, onAsk, onLookup, askSeed, page, paperText, paperPdf, guideSummary, onSaveNote, ready }: {
+  paper: Paper; anns: Annotation[]; state?: PaperState; own: string | null; phone: boolean;
+  onJump: (a: Annotation) => void; onEdit: (a: Annotation, r: DOMRect) => void; onClose: () => void;
   onRemoveOwn: () => void; onOwnFile: (f: File) => void;
   tab: PanelTab; onTab: (t: PanelTab) => void;
   guide: Guide | null | undefined; marks: GuideMark[]; anchored: Set<string>; onJumpMark: (m: GuideMark) => void;
   onAsk: (q: string) => void; onLookup: (term: string, x: number, y: number) => void; askSeed: AskSeed | null; page: number; paperText: () => Promise<string>; paperPdf: () => Promise<string | null>; guideSummary: string;
   onSaveNote: (text: string) => Promise<void>; ready: boolean;
 }) {
-  const tabs: [PanelTab, string][] = [['guide', 'Guide'], ['marks', `Highlights ${anns.length}`], ['ask', 'Ask AI'], ['paper', 'Notes']];
+  // Books and documents with no guide and no links to other papers have nothing for a Guide tab to show.
+  const hasGuideTab = !!(paper.guide || paper.related?.length || paper.cites?.length || citedByOf(paper.id).length);
+  const tabs: [PanelTab, string, number?][] = [...(hasGuideTab ? [['guide', 'Guide'] as [PanelTab, string]] : []), ['marks', 'Highlights', anns.length], ['ask', 'Ask AI'], ['paper', 'Notes']];
+  const shownTab = tab === 'guide' && !hasGuideTab ? 'marks' : tab;
   return (
-    <aside className="grove-scroll paper-panel" style={{ width: 380, flex: 'none', borderLeft: '1px solid var(--line)', background: 'var(--surface)', overflowY: 'auto', display: 'flex', flexDirection: 'column' }}>
-      <div role="tablist" style={{ display: 'flex', alignItems: 'center', gap: 4, padding: '10px 10px', borderBottom: '1px solid var(--line)', position: 'sticky', top: 0, background: 'var(--surface)', zIndex: 2 }}>
-        {tabs.map(([t, label]) => (
-          <button key={t} role="tab" aria-selected={tab === t} style={{ ...chip(tab === t), padding: '6px 10px', fontSize: 12.5 }} onClick={() => onTab(t)}>{label}</button>
-        ))}
-        <button aria-label="Close panel" style={{ ...iconBtn, marginLeft: 'auto' }} onClick={onClose}><I.close size={16} /></button>
+    <aside className="grove-scroll pr-side" role={phone ? 'dialog' : 'complementary'} aria-label="Side panel">
+      <div className="grove-chrome" style={{ position: 'sticky', top: 0, background: 'var(--surface)', zIndex: 2, borderBottom: '1px solid var(--line)', padding: phone ? '6px 12px 10px' : '10px 10px 10px 12px' }}>
+        <div className="pr-grab"><Grabber /></div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <div role="tablist" aria-label="Side panel" style={{ display: 'flex', flex: 1, minWidth: 0, padding: 2, borderRadius: 10, background: 'var(--surface-2)' }}>
+            {tabs.map(([t, label, n]) => (
+              <button key={t} role="tab" aria-selected={shownTab === t} onClick={() => onTab(t)}
+                style={{ flex: 1, minWidth: 0, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 5, height: phone ? 36 : 30, padding: '0 6px', border: 'none', borderRadius: 8,
+                  fontSize: 12.5, fontWeight: 600, whiteSpace: 'nowrap', background: shownTab === t ? 'var(--surface)' : 'transparent', color: shownTab === t ? 'var(--ink)' : 'var(--ink-3)',
+                  boxShadow: shownTab === t ? '0 1px 2px rgba(0,0,0,0.14)' : 'none' }}>
+                {label}{n ? <span style={{ fontSize: 11, fontWeight: 600, color: shownTab === t ? 'var(--accent)' : 'var(--ink-3)', fontVariantNumeric: 'tabular-nums' }}>{n}</span> : null}
+              </button>
+            ))}
+          </div>
+          <button className="pr-icon" aria-label="Close panel" title="Close" style={iconBtn} onClick={onClose}><I.close size={16} /></button>
+        </div>
       </div>
-      {tab === 'guide' && <GuidePanel paper={paper} guide={guide} marks={marks} anchored={anchored} onJump={onJumpMark} onAsk={onAsk} onLookup={onLookup} />}
-      {tab === 'marks' && <MarksTab anns={anns} onJump={onJump} onEdit={onEdit} />}
-      {tab === 'ask' && (ready
+      {shownTab === 'guide' && <GuidePanel paper={paper} guide={guide} marks={marks} anchored={anchored} onJump={onJumpMark} onAsk={onAsk} onLookup={onLookup} />}
+      {shownTab === 'marks' && <MarksTab anns={anns} onJump={onJump} onEdit={onEdit} />}
+      {shownTab === 'ask' && (ready
         ? <AskPanel paper={paper} page={page} seed={askSeed} paperText={paperText} paperPdf={paperPdf} guideSummary={guideSummary} onSaveNote={onSaveNote} />
-        : <p style={{ fontSize: 13.5, color: 'var(--ink-2)', lineHeight: 1.55, margin: 16 }}>The AI reads the open PDF, so it is available once the paper has loaded (or after you open your own copy).</p>)}
-      {tab === 'paper' && <NotesTab paper={paper} anns={anns} state={state} own={own} onRemoveOwn={onRemoveOwn} onOwnFile={onOwnFile} />}
+        : <p style={{ fontSize: 13.5, color: 'var(--ink-2)', lineHeight: 1.55, margin: 16 }}>Ask AI reads the open PDF, so it is ready once the paper has opened (or once you open your own copy).</p>)}
+      {shownTab === 'paper' && <NotesTab paper={paper} anns={anns} state={state} own={own} onRemoveOwn={onRemoveOwn} onOwnFile={onOwnFile} />}
     </aside>
   );
 }
 
-function MarksTab({ anns, onJump, onEdit }: { anns: Annotation[]; onJump: (a: Annotation) => void; onEdit: (a: Annotation, x: number, y: number) => void }) {
+function MarksTab({ anns, onJump, onEdit }: { anns: Annotation[]; onJump: (a: Annotation) => void; onEdit: (a: Annotation, r: DOMRect) => void }) {
   const [filter, setFilter] = useState<PaperTag | ''>('');
-  const shown = filter ? anns.filter((a) => a.tag === filter) : anns;
+  const shown = (filter ? anns.filter((a) => a.tag === filter) : anns).slice().sort((a, b) => a.page - b.page);
+  const used = TAGS.filter((t) => anns.some((a) => a.tag === t));
+  const pill = (on: boolean): CSSProperties => ({ ...tagBtn, height: 30, padding: '0 10px', borderRadius: 15, border: `1px solid ${on ? 'var(--ink-3)' : 'var(--line)'}`, background: on ? 'var(--surface-2)' : 'transparent', fontWeight: on ? 600 : 500 });
+  if (!anns.length) {
+    return (
+      <div style={{ padding: '28px 22px', textAlign: 'center', color: 'var(--ink-2)' }}>
+        <div style={{ display: 'flex', justifyContent: 'center', color: 'var(--ink-3)', marginBottom: 10 }}><I.highlight size={26} /></div>
+        <div style={{ fontFamily: 'var(--read)', fontSize: 18, color: 'var(--ink)' }}>No highlights yet</div>
+        <p style={{ fontSize: 13.5, lineHeight: 1.55, margin: '8px 0 0' }}>
+          Select text to mark it as a key point, a question, an idea or a doubt, and add a note. You can also keep any of the guide's notes. Highlights stay on this device.
+        </p>
+      </div>
+    );
+  }
   return (
-    <div style={{ padding: 12 }}>
-      {anns.length > 0 && (
-        <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginBottom: 10 }}>
-          <button style={{ ...tagBtn, background: !filter ? 'var(--surface-2)' : 'transparent' }} onClick={() => setFilter('')}>All</button>
-          {TAGS.map((t) => (
-            <button key={t} style={{ ...tagBtn, background: filter === t ? 'var(--surface-2)' : 'transparent' }} onClick={() => setFilter(filter === t ? '' : t)}>
-              <span style={{ width: 9, height: 9, borderRadius: 5, background: PAPER_TAGS[t].color }} />{anns.filter((a) => a.tag === t).length}
+    <div style={{ padding: '10px 10px 24px' }}>
+      {used.length > 1 && (
+        <div className="grove-chrome" style={{ display: 'flex', gap: 5, flexWrap: 'wrap', margin: '0 2px 8px' }}>
+          <button aria-pressed={!filter} style={pill(!filter)} onClick={() => setFilter('')}>All {anns.length}</button>
+          {used.map((t) => (
+            <button key={t} aria-pressed={filter === t} style={pill(filter === t)} onClick={() => setFilter(filter === t ? '' : t)}>
+              <span style={{ width: 9, height: 9, borderRadius: 5, background: PAPER_TAGS[t].color }} />{PAPER_TAGS[t].label} <span style={{ color: 'var(--ink-3)' }}>{anns.filter((a) => a.tag === t).length}</span>
             </button>
           ))}
         </div>
       )}
-      {anns.length === 0 && (
-        <p style={{ fontSize: 13.5, color: 'var(--ink-2)', lineHeight: 1.55, margin: '6px 4px' }}>
-          Select text on a page to highlight it as a key point, a question, an idea or a doubt, and add a note. You can also keep any of the guide's notes as your own. Your highlights stay on this device.
-        </p>
-      )}
       {shown.map((a) => (
-        <div key={a.id} className="row-hover" style={{ padding: '9px 10px', borderRadius: 10, cursor: 'pointer', marginBottom: 2 }} onClick={() => onJump(a)}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: 'var(--ink-3)', marginBottom: 4 }}>
+        <div key={a.id} className="pr-row" style={{ padding: '10px 10px', borderRadius: 10, cursor: 'pointer', marginBottom: 2 }} onClick={() => onJump(a)}>
+          <div className="grove-chrome" style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: 'var(--ink-3)', marginBottom: 4 }}>
             <span style={{ width: 9, height: 9, borderRadius: 5, background: PAPER_TAGS[a.tag].color }} />
             {PAPER_TAGS[a.tag].label} · p. {a.page}
-            <button aria-label="Edit highlight" style={{ ...linkBtn, marginLeft: 'auto', fontSize: 12 }}
-              onClick={(e) => { e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); onJump(a); onEdit(a, r.left - 160, r.bottom); }}>Edit</button>
+            <button aria-label="Edit highlight" style={{ ...linkBtn, marginLeft: 'auto', fontSize: 12, padding: '4px 6px', margin: '-4px -6px -4px auto' }}
+              onClick={(e) => { e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); onJump(a); onEdit(a, r); }}>Edit</button>
           </div>
-          <div style={{ fontFamily: 'var(--read)', fontSize: 14, lineHeight: 1.4, color: 'var(--ink)', display: '-webkit-box', WebkitLineClamp: 4, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{a.text}</div>
+          <div role="button" tabIndex={0} aria-label={`Show on page ${a.page}: ${a.text.slice(0, 80)}`} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onJump(a); } }}
+            style={{ fontFamily: 'var(--read)', fontSize: 14.5, lineHeight: 1.42, color: 'var(--ink)', display: '-webkit-box', WebkitLineClamp: 4, WebkitBoxOrient: 'vertical', overflow: 'hidden', borderRadius: 4 }}>{a.text}</div>
           {a.note.trim() && <div style={{ fontSize: 13, color: 'var(--ink-2)', marginTop: 5, lineHeight: 1.45, whiteSpace: 'pre-wrap' }}>{a.note}</div>}
         </div>
       ))}
@@ -854,6 +1106,11 @@ function NotesTab({ paper, anns, state, own, onRemoveOwn, onOwnFile }: {
     a.click();
     URL.revokeObjectURL(a.href);
   };
+  const links: [string, string][] = [
+    ...(paper.critique ? [['Read the critique in the interview library', paper.critique] as [string, string]] : []),
+    ...(paper.landing ? [['Paper page', paper.landing] as [string, string]] : []),
+    ...(paper.pdfSource ? [['Original PDF', paper.pdfSource] as [string, string]] : []),
+  ];
 
   return (
     <div style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 14 }}>
@@ -862,35 +1119,40 @@ function NotesTab({ paper, anns, state, own, onRemoveOwn, onOwnFile }: {
         <div style={{ fontFamily: 'var(--read)', fontSize: 18, lineHeight: 1.3 }}>{paper.title}</div>
         <div style={{ fontSize: 12.5, color: 'var(--ink-3)', marginTop: 4 }}>{citeLine(paper)}</div>
       </div>
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 13 }}>
-        {paper.critique && <a href={paper.critique} target="_blank" rel="noreferrer" style={{ color: 'var(--accent)', fontWeight: 600 }}>Read the critique in the interview library ↗</a>}
-        {paper.landing && <a href={paper.landing} target="_blank" rel="noreferrer" style={{ color: 'var(--ink-2)' }}>Paper page ↗</a>}
-        {paper.pdfSource && <a href={paper.pdfSource} target="_blank" rel="noreferrer" style={{ color: 'var(--ink-2)' }}>Original PDF ↗</a>}
-      </div>
       <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, color: 'var(--ink-2)' }}>
         Status
         <select value={state?.status ?? ''} onChange={(e) => setStatus(paper.id, (e.target.value || null) as PaperStatus | null)}
-          style={{ ...fieldStyle, width: 'auto', padding: '5px 8px', fontSize: 13 }}>
+          style={{ ...fieldStyle, width: 'auto', padding: '6px 8px', fontSize: 13 }}>
           <option value="">Not saved</option>
           {(Object.keys(STATUS_LABEL) as PaperStatus[]).map((s) => <option key={s} value={s}>{STATUS_LABEL[s]}</option>)}
         </select>
-        {state?.minutes ? <span style={{ color: 'var(--ink-3)', fontSize: 12 }}>{Math.round(state.minutes)} min</span> : null}
+        {state?.minutes ? <span style={{ color: 'var(--ink-3)', fontSize: 12, marginLeft: 'auto' }}>{Math.round(state.minutes)} min read</span> : null}
       </label>
+      {links.length > 0 && (
+        <div className="grove-chrome" style={{ border: '1px solid var(--line)', borderRadius: 12, overflow: 'hidden' }}>
+          {links.map(([label, href], i) => (
+            <a key={href} href={href} target="_blank" rel="noreferrer" className="pr-row pr-btn"
+              style={{ display: 'flex', alignItems: 'center', gap: 8, minHeight: 42, padding: '0 12px', fontSize: 13.5, color: i === 0 && paper.critique ? 'var(--accent)' : 'var(--ink)', fontWeight: i === 0 && paper.critique ? 600 : 500, textDecoration: 'none', borderTop: i ? '1px solid var(--line)' : 'none' }}>
+              <span style={{ flex: 1 }}>{label}</span><span aria-hidden style={{ color: 'var(--ink-3)' }}>↗</span>
+            </a>
+          ))}
+        </div>
+      )}
       {paper.abstract && (
         <details>
-          <summary style={{ fontSize: 13, fontWeight: 600, cursor: 'pointer', color: 'var(--ink-2)' }}>Abstract</summary>
-          <p style={{ fontSize: 13, lineHeight: 1.55, color: 'var(--ink-2)', margin: '8px 0 0' }}>{paper.abstract}</p>
+          <summary className="grove-chrome" style={{ fontSize: 13, fontWeight: 600, cursor: 'pointer', color: 'var(--ink-2)' }}>Abstract</summary>
+          <p style={{ fontSize: 13.5, lineHeight: 1.55, color: 'var(--ink-2)', margin: '8px 0 0' }}>{paper.abstract}</p>
         </details>
       )}
       <div>
         <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 6 }}>My notes</div>
-        <textarea aria-label="My notes on this paper" value={note ?? ''} onChange={(e) => setNote(e.target.value)} rows={10}
-          placeholder="The problem, the key idea, what you doubt, what you would ask the authors…"
+        <textarea aria-label="My notes on this paper" value={note ?? ''} onChange={(e) => setNote(e.target.value)} rows={9}
+          placeholder="The problem, the key idea, what you doubt, what you would ask the authors"
           style={{ ...fieldStyle, fontSize: 13.5, lineHeight: 1.5, resize: 'vertical' }} />
       </div>
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
         <button style={{ ...secondaryBtn, padding: '8px 12px', fontSize: 13 }} onClick={copy}><I.doc size={14} />{copied ? 'Copied' : 'Copy as Markdown'}</button>
-        <button style={{ ...secondaryBtn, padding: '8px 12px', fontSize: 13 }} onClick={download}>Download .md</button>
+        <button style={{ ...secondaryBtn, padding: '8px 12px', fontSize: 13 }} onClick={download}><I.upload size={14} style={{ transform: 'rotate(180deg)' }} />Download .md</button>
       </div>
       <div style={{ fontSize: 12.5, color: 'var(--ink-3)', lineHeight: 1.5, borderTop: '1px solid var(--line)', paddingTop: 12 }}>
         {own ? (
@@ -915,39 +1177,93 @@ function FilePick({ label, onFile, small }: { label: string; onFile: (f: File) =
   );
 }
 
-function Fallback({ paper, error, onFile }: { paper: Paper; error: string | null; own: string | null; onFile: (f: File) => void }) {
-  const original = paper.pdfSource ?? paper.landing;
+/** A centred message card for the reader's empty and error states. */
+function StateCard({ title, body, children, footer }: { title: string; body: string; children?: ReactNode; footer?: ReactNode }) {
   return (
-    <div style={{ maxWidth: 520, margin: '12vh auto', padding: 28, borderRadius: 18, background: 'var(--surface)', border: '1px solid var(--line)', textAlign: 'center' }}>
-      <div style={{ fontFamily: 'var(--read)', fontSize: 21 }}>{error ? "This PDF wouldn't open here" : 'No open copy of this paper on file'}</div>
-      <p style={{ fontSize: 14, color: 'var(--ink-2)', lineHeight: 1.55 }}>
-        {error
-          ? 'The publisher may have moved it or blocked the download. Open it at the source, or open a copy from your device to read and annotate it here.'
-          : 'Download it from the publisher (your library or employer may have access), then open the file here to read and annotate it. It stays on this device.'}
-      </p>
-      <div style={{ display: 'flex', gap: 10, justifyContent: 'center', flexWrap: 'wrap', marginTop: 16 }}>
-        {original && <a href={original} target="_blank" rel="noreferrer" style={{ ...secondaryBtn, textDecoration: 'none', fontSize: 13.5 }}>Open the original ↗</a>}
-        <FilePick label="Open a PDF from this device" onFile={onFile} />
+    <div style={{ padding: '0 16px' }}>
+      <div role="status" style={{ maxWidth: 500, margin: 'max(40px, 10vh) auto', padding: '28px 24px', borderRadius: 18, background: 'var(--surface)', border: '1px solid var(--line)', textAlign: 'center' }}>
+        <div style={{ fontFamily: 'var(--read)', fontSize: 21, lineHeight: 1.25 }}>{title}</div>
+        <p style={{ fontSize: 14, color: 'var(--ink-2)', lineHeight: 1.55, margin: '10px 0 0' }}>{body}</p>
+        {children && <div className="grove-chrome" style={{ display: 'flex', gap: 10, justifyContent: 'center', flexWrap: 'wrap', marginTop: 18 }}>{children}</div>}
+        {footer}
       </div>
-      {paper.critique && <p style={{ fontSize: 13, marginTop: 18 }}><a href={paper.critique} target="_blank" rel="noreferrer" style={{ color: 'var(--accent)' }}>Read the critique in the interview library ↗</a></p>}
     </div>
   );
 }
 
-function Notice({ title, sub }: { title: string; sub: string }) {
+function Fallback({ paper, error, onFile, onRetry }: { paper: Paper; error: string | null; onFile: (f: File) => void; onRetry: () => void }) {
+  const original = paper.pdfSource ?? paper.landing;
+  const offline = typeof navigator !== 'undefined' && !navigator.onLine;
   return (
-    <div style={{ maxWidth: 420, margin: '18vh auto', textAlign: 'center', color: 'var(--ink-2)' }}>
-      <div style={{ fontFamily: 'var(--read)', fontSize: 20, color: 'var(--ink)', animation: 'groveShimmer 1.6s infinite' }}>{title}</div>
-      <div style={{ fontSize: 13.5, marginTop: 8 }}>{sub}</div>
+    <StateCard
+      title={error ? (offline ? "You're offline" : "This PDF wouldn't open") : 'No open copy of this paper'}
+      body={error
+        ? (offline
+          ? 'The PDF is not saved on this device yet. Connect and try again, or open a copy you have.'
+          : 'The publisher may have moved it or blocked the download. Try again, open it at the source, or open a copy from your device to read and annotate it here.')
+        : 'Download it from the publisher (your library or employer may have access), then open the file here to read and annotate it. It stays on this device.'}
+      footer={paper.critique && (
+        <a href={paper.critique} target="_blank" rel="noreferrer" className="pr-btn" style={{ display: 'inline-block', marginTop: 16, fontSize: 13, fontWeight: 600, color: 'var(--accent)', textDecoration: 'none' }}>Read the critique in the interview library ↗</a>
+      )}>
+      {error && <button style={{ ...primaryBtn, fontSize: 13.5, padding: '11px 18px' }} onClick={onRetry}><I.refresh size={15} />Try again</button>}
+      {original && <a href={original} target="_blank" rel="noreferrer" className="pr-btn" style={{ ...secondaryBtn, textDecoration: 'none', fontSize: 13.5, padding: '11px 16px' }}>Open the original ↗</a>}
+      <FilePick label="Open a PDF from this device" onFile={onFile} />
+    </StateCard>
+  );
+}
+
+/** Placeholder pages (or lines of text) while the PDF downloads, with what is happening and how far along it is. */
+function ReaderSkeleton({ view, width, label, detail, progress }: { view: 'page' | 'text'; width: number; label: string; detail: string; progress?: number }) {
+  const w = Math.max(240, Math.min(width, MAX_PAGE_WIDTH));
+  return (
+    <div aria-busy="true" style={{ padding: '18px 16px 80px', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 16 }}>
+      <div role="status" className="grove-chrome" style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '7px 14px', borderRadius: 20, background: 'var(--surface)', border: '1px solid var(--line)', fontSize: 12.5, color: 'var(--ink-2)', maxWidth: '100%' }}>
+        <span style={{ position: 'relative', width: 16, height: 16, flex: 'none' }}>
+          <svg width={16} height={16} viewBox="0 0 16 16" aria-hidden style={{ transform: 'rotate(-90deg)' }}>
+            <circle cx={8} cy={8} r={6.5} fill="none" stroke="var(--line-2)" strokeWidth={2} />
+            <circle cx={8} cy={8} r={6.5} fill="none" stroke="var(--accent)" strokeWidth={2} strokeLinecap="round"
+              strokeDasharray={`${(progress ?? 0.25) * 40.8} 40.8`} style={progress == null ? { transformOrigin: '8px 8px', animation: 'prSpin 1s linear infinite' } : { transition: 'stroke-dasharray .3s' }} />
+          </svg>
+        </span>
+        <b style={{ fontWeight: 600, color: 'var(--ink)' }}>{label}</b>
+        <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{detail}</span>
+        <style>{'@keyframes prSpin { to { transform: rotate(360deg); } }'}</style>
+      </div>
+      {view === 'page'
+        ? [0, 1].map((i) => (
+          <div key={i} style={{ width: w, aspectRatio: '8.5 / 11', background: 'var(--page)', borderRadius: 2, boxShadow: '0 1px 3px rgba(0,0,0,0.08)', padding: '9% 10%', display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <Skeleton h={18} w="70%" style={{ alignSelf: 'center' }} />
+            <Skeleton h={10} w="45%" style={{ alignSelf: 'center', marginBottom: 18 }} />
+            {Array.from({ length: 14 }, (_, k) => <Skeleton key={k} h={8} w={k % 5 === 4 ? '62%' : '100%'} />)}
+          </div>
+        ))
+        : (
+          <div style={{ width: '100%', maxWidth: 680, display: 'flex', flexDirection: 'column', gap: 14, paddingTop: 12 }}>
+            <Skeleton h={26} w="80%" />
+            <Skeleton h={12} w="50%" style={{ marginBottom: 14 }} />
+            {Array.from({ length: 16 }, (_, k) => <Skeleton key={k} h={13} w={k % 6 === 5 ? '55%' : '100%'} style={{ marginBottom: k % 6 === 5 ? 14 : 0 }} />)}
+          </div>
+        )}
     </div>
   );
 }
 
+const mb = (bytes: number) => `${(bytes / 1048576).toFixed(bytes < 10485760 ? 1 : 0)} MB`;
+
+const rootStyle: CSSProperties = { height: '100dvh', display: 'flex', flexDirection: 'column', background: 'var(--bg)', position: 'relative', overflow: 'hidden' };
+const barStyle: CSSProperties = {
+  display: 'flex', alignItems: 'center', gap: 2, padding: 'env(safe-area-inset-top, 0px) 8px 0 4px', boxSizing: 'content-box', height: BAR_H,
+  borderBottom: '1px solid var(--line)', background: 'var(--surface)', flex: 'none',
+};
 const iconBtn: CSSProperties = {
-  width: 32, height: 32, borderRadius: 9, border: 'none', background: 'transparent', color: 'var(--ink-2)',
+  width: 40, height: 40, borderRadius: 9, border: 'none', background: 'transparent', color: 'var(--ink-2)',
   display: 'grid', placeItems: 'center', padding: 0, flex: 'none',
 };
 const tagBtn: CSSProperties = {
   display: 'inline-flex', alignItems: 'center', gap: 6, padding: '6px 9px', borderRadius: 8, border: 'none',
   background: 'transparent', color: 'var(--ink)', fontSize: 12.5, fontWeight: 500,
+};
+const badge: CSSProperties = {
+  position: 'absolute', top: 2, right: 0, minWidth: 16, height: 16, padding: '0 4px', borderRadius: 8, background: 'var(--accent)', color: 'var(--accent-ink)',
+  fontSize: 10, fontWeight: 700, lineHeight: '16px', textAlign: 'center', fontVariantNumeric: 'tabular-nums',
 };

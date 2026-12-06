@@ -2,9 +2,10 @@
  * Look up a word or term: what this paper's guide says, how other papers' guides define it, the dictionary and
  * Wikipedia. A popover on wide screens, a bottom sheet on phones.
  */
-import { useEffect, useState, type CSSProperties, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import { I } from './icons';
+import { Skeleton } from './ui';
 import { paperById } from '../lib/papers/catalog';
 import { loadGuide } from '../lib/papers/guide';
 import { define, findInGlossary, termKey, wikipedia, type DictEntry, type GlossaryTerm, type WikiSummary } from '../lib/lookup';
@@ -42,19 +43,37 @@ export function LookupCard({ req, onClose, onAskAI }: { req: LookupRequest; onCl
   }, [onClose]);
 
   const uses = (others ?? []).flatMap((t) => t.uses.map((u) => ({ ...u, term: t.term }))).filter((u) => u.id !== req.paperId).slice(0, 4);
+  // Wide screens: a popover under the word, kept on screen (it moves above the word when there is no room below).
+  const ref = useRef<HTMLDivElement>(null);
+  const [top, setTop] = useState<number | null>(null);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (phone || !el) return;
+    const place = () => {
+      const h = el.offsetHeight, vh = window.innerHeight;
+      const below = req.y + 8;
+      const t = below + h <= vh - 8 ? below : req.y - 30 - h >= 8 ? req.y - 30 - h : Math.max(8, vh - h - 8);
+      setTop((p) => (p === t ? p : t));
+    };
+    place();
+    const ro = new ResizeObserver(place);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [phone, req.y]);
   const box: CSSProperties = phone
-    ? { position: 'fixed', left: 0, right: 0, bottom: 0, maxHeight: '72vh', borderRadius: '16px 16px 0 0' }
-    : { position: 'fixed', left: Math.max(8, Math.min(req.x - 200, window.innerWidth - 418)), top: Math.max(8, Math.min(req.y + 8, window.innerHeight - 480)), width: 410, maxHeight: 470, borderRadius: 14 };
+    ? { position: 'fixed', left: 0, right: 0, bottom: 0, maxHeight: '78dvh', borderRadius: '18px 18px 0 0', borderBottom: 'none', padding: '6px 16px calc(16px + env(safe-area-inset-bottom, 0px))', animation: 'groveSheetUp .26s cubic-bezier(.2,.8,.2,1) both' }
+    : { position: 'fixed', left: Math.max(8, Math.min(req.x - 205, window.innerWidth - 418)), top: top ?? 0, visibility: top == null ? 'hidden' : 'visible', width: 410, maxHeight: 'min(470px, calc(100dvh - 16px))', borderRadius: 14, padding: '12px 16px 16px', animation: 'groveScaleIn .15s both' };
 
   return (
     <>
-      {phone && <div onClick={onClose} style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.25)', zIndex: 79 }} />}
-      <div data-popover role="dialog" aria-label={`Look up ${term}`} className="grove-scroll"
-        style={{ ...box, zIndex: 80, overflowY: 'auto', background: 'var(--surface)', border: '1px solid var(--line-2)', boxShadow: '0 18px 44px -16px rgba(0,0,0,0.45)', padding: '12px 16px 16px', animation: 'groveScaleIn .15s both' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, position: 'sticky', top: -12, background: 'var(--surface)', padding: '4px 0 8px', zIndex: 1 }}>
-          <I.search size={15} style={{ color: 'var(--ink-3)' }} />
+      {phone && <div aria-hidden onClick={onClose} style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.28)', zIndex: 79, animation: 'groveFadeIn .2s both' }} />}
+      <div ref={ref} data-popover role="dialog" aria-label={`Look up ${term}`} className="grove-scroll"
+        style={{ ...box, zIndex: 80, overflowY: 'auto', overscrollBehavior: 'contain', background: 'var(--surface)', border: '1px solid var(--line-2)', boxShadow: '0 18px 44px -16px rgba(0,0,0,0.45)' }}>
+        {phone && <div aria-hidden style={{ width: 36, height: 5, borderRadius: 3, background: 'var(--line-2)', margin: '2px auto 6px' }} />}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, position: 'sticky', top: phone ? -6 : -12, background: 'var(--surface)', padding: '4px 0 8px', zIndex: 1, userSelect: 'none', WebkitUserSelect: 'none' }}>
+          <I.search size={15} style={{ color: 'var(--ink-3)', flex: 'none' }} />
           <div style={{ fontFamily: 'var(--read)', fontSize: 20, flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{term}</div>
-          <button aria-label="Close" onClick={onClose} style={{ width: 30, height: 30, border: 'none', background: 'transparent', color: 'var(--ink-2)', display: 'grid', placeItems: 'center' }}><I.close size={15} /></button>
+          <button aria-label="Close" onClick={onClose} style={{ width: 40, height: 40, borderRadius: 9, border: 'none', background: 'transparent', color: 'var(--ink-2)', display: 'grid', placeItems: 'center', flex: 'none', marginRight: -8 }}><I.close size={16} /></button>
         </div>
 
         {own && <Section title="In this paper"><p style={body}>{own}</p></Section>}
@@ -66,16 +85,16 @@ export function LookupCard({ req, onClose, onAskAI }: { req: LookupRequest; onCl
               return (
                 <div key={i} style={{ marginBottom: 8 }}>
                   <p style={body}>{u.meaning}</p>
-                  {p && <Link to={`/paper/${u.id}`} onClick={onClose} style={{ fontSize: 12, color: 'var(--accent)', fontWeight: 600 }}>{p.short} ({u.term}) ↗</Link>}
+                  {p && <Link to={`/paper/${u.id}`} onClick={onClose} style={link}>{p.short} ({u.term}) ↗</Link>}
                 </div>
               );
             })}
-            <Link to={`/glossary?q=${encodeURIComponent(term)}`} onClick={onClose} style={{ fontSize: 12, color: 'var(--ink-3)' }}>All terms in the glossary</Link>
+            <Link to={`/glossary?q=${encodeURIComponent(term)}`} onClick={onClose} style={{ ...link, color: 'var(--ink-2)', fontWeight: 500 }}>All terms in the glossary ›</Link>
           </Section>
         )}
 
         <Section title="Dictionary">
-          {dict === undefined && <p style={muted}>Looking it up…</p>}
+          {dict === undefined && <Lines />}
           {dict && !dict.found && <p style={muted}>Not in the dictionary{term.includes(' ') ? ' as a phrase' : ''}.</p>}
           {dict?.found && dict.groups!.slice(0, 3).map((g, gi) => (
             <div key={gi} style={{ marginBottom: 8 }}>
@@ -94,7 +113,7 @@ export function LookupCard({ req, onClose, onAskAI }: { req: LookupRequest; onCl
         </Section>
 
         <Section title="Wikipedia">
-          {wiki === undefined && <p style={muted}>Searching…</p>}
+          {wiki === undefined && <Lines />}
           {wiki === null && <p style={muted}>No article found.</p>}
           {wiki && (
             <div style={{ display: 'flex', gap: 10 }}>
@@ -102,7 +121,7 @@ export function LookupCard({ req, onClose, onAskAI }: { req: LookupRequest; onCl
               <div style={{ minWidth: 0 }}>
                 <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 2 }}>{wiki.title}</div>
                 <p style={{ ...body, display: '-webkit-box', WebkitLineClamp: 5, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{wiki.extract}</p>
-                <a href={wiki.url} target="_blank" rel="noreferrer" style={{ fontSize: 12, color: 'var(--accent)', fontWeight: 600 }}>Read on Wikipedia ↗</a>
+                <a href={wiki.url} target="_blank" rel="noreferrer" style={link}>Read on Wikipedia ↗</a>
               </div>
             </div>
           )}
@@ -110,7 +129,7 @@ export function LookupCard({ req, onClose, onAskAI }: { req: LookupRequest; onCl
 
         {onAskAI && (
           <button onClick={() => { onAskAI(`What does "${term}" mean in this paper? Explain it in plain words, how the paper uses it, and cite the pages where it matters.`); onClose(); }}
-            style={{ marginTop: 6, display: 'inline-flex', alignItems: 'center', gap: 6, padding: '8px 12px', borderRadius: 9, border: 'none', background: 'var(--accent)', color: 'var(--accent-ink)', fontSize: 13, fontWeight: 600 }}>
+            style={{ marginTop: 8, display: 'inline-flex', alignItems: 'center', gap: 6, minHeight: 40, padding: '0 14px', borderRadius: 10, border: 'none', background: 'var(--accent)', color: 'var(--accent-ink)', fontSize: 13, fontWeight: 600, touchAction: 'manipulation' }}>
             <I.ask size={14} /> Explain it in this paper with AI
           </button>
         )}
@@ -131,3 +150,10 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
 const body: CSSProperties = { fontSize: 13.5, lineHeight: 1.5, color: 'var(--ink)', margin: 0 };
 const muted: CSSProperties = { fontSize: 13, color: 'var(--ink-3)', margin: 0 };
 const credit: CSSProperties = { fontSize: 11, color: 'var(--ink-3)', marginTop: 2 };
+const link: CSSProperties = { display: 'inline-block', padding: '4px 0', fontSize: 12.5, color: 'var(--accent)', fontWeight: 600, textDecoration: 'none' };
+/** Placeholder lines while a source answers. */
+const Lines = () => (
+  <div aria-busy="true" style={{ display: 'flex', flexDirection: 'column', gap: 7, padding: '2px 0 6px' }}>
+    {[100, 86, 58].map((w, i) => <Skeleton key={i} h={10} w={`${w}%`} r={5} />)}
+  </div>
+);

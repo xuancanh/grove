@@ -92,7 +92,7 @@ export function AskPanel({ paper, page, seed, paperText, paperPdf, guideSummary,
             </p>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
               {suggestions.map((s) => (
-                <button key={s} onClick={() => send(s)} style={suggestion}>{s}</button>
+                <button key={s} className="pr-row" onClick={() => send(s)} style={suggestion}><I.ask size={14} style={{ color: 'var(--ink-3)', flex: 'none', marginTop: 1 }} />{s}</button>
               ))}
             </div>
           </>
@@ -103,38 +103,43 @@ export function AskPanel({ paper, page, seed, paperText, paperPdf, guideSummary,
           ) : (
             <div key={i} style={answer}>
               <Markdown text={t.text} />
-              <button style={{ ...linkBtn, fontSize: 12 }} onClick={async () => { await onSaveNote(t.text); setSaved(i); window.setTimeout(() => setSaved(null), 1600); }}>
-                <I.note size={13} />{saved === i ? 'Saved to your notes' : 'Save to my notes'}
+              <button style={{ ...linkBtn, fontSize: 12, padding: '4px 0', color: saved === i ? 'var(--ink-3)' : 'var(--accent)' }} onClick={async () => { await onSaveNote(t.text); setSaved(i); window.setTimeout(() => setSaved(null), 1600); }}>
+                {saved === i ? <I.check size={13} /> : <I.note size={13} />}{saved === i ? 'Saved to your notes' : 'Save to my notes'}
               </button>
             </div>
           )
         ))}
         {streaming !== null && (
           <div style={answer}>
-            {streaming ? <Markdown text={streaming} /> : <span style={{ color: 'var(--ink-3)', animation: 'groveShimmer 1.6s infinite' }}>Reading the paper…</span>}
+            {streaming ? <Markdown text={streaming} /> : (
+              <div aria-busy="true" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <span style={{ fontSize: 12.5, color: 'var(--ink-3)' }}>Reading the paper</span>
+                {[100, 94, 70].map((w, k) => <div key={k} className="grove-skel" style={{ height: 11, width: `${w}%` }} />)}
+              </div>
+            )}
           </div>
         )}
         {error && <div role="alert" style={{ fontSize: 13, color: 'var(--tag-beautiful)', lineHeight: 1.5 }}>{error}</div>}
         <div ref={scroll} />
       </div>
 
-      <div style={{ position: 'sticky', bottom: 0, background: 'var(--surface)', borderTop: '1px solid var(--line)', padding: 10 }}>
+      <div className="grove-chrome" style={{ position: 'sticky', bottom: 0, background: 'var(--surface)', borderTop: '1px solid var(--line)', padding: '10px 10px calc(10px + env(safe-area-inset-bottom, 0px))' }}>
         <form onSubmit={(e) => { e.preventDefault(); send(input); }} style={{ display: 'flex', gap: 6, alignItems: 'flex-end' }}>
           <textarea aria-label="Ask about this paper" value={input} rows={2} placeholder="Ask about this paper…"
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(input); } }}
             style={{ ...fieldStyle, fontSize: 13.5, resize: 'none', lineHeight: 1.4, flex: 1 }} />
           {streaming !== null
-            ? <button type="button" style={{ ...secondaryBtn, padding: '8px 10px', fontSize: 12.5 }} onClick={() => abort.current?.abort()}>Stop</button>
-            : <button type="submit" aria-label="Send" disabled={!input.trim()} style={{ ...primaryBtn, padding: '8px 10px', opacity: input.trim() ? 1 : 0.5 }}><I.send size={16} /></button>}
+            ? <button type="button" style={{ ...secondaryBtn, height: 40, padding: '0 12px', fontSize: 12.5 }} onClick={() => abort.current?.abort()}>Stop</button>
+            : <button type="submit" aria-label="Send" title="Send (Enter)" disabled={!input.trim()} style={{ ...primaryBtn, width: 40, height: 40, padding: 0, justifyContent: 'center', opacity: input.trim() ? 1 : 0.45 }}><I.send size={16} /></button>}
         </form>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 6, fontSize: 11.5, color: 'var(--ink-3)' }}>
           <select aria-label="Model" value={model} onChange={(e) => { setModel(e.target.value as AiModel); setModelState(e.target.value as AiModel); }}
             style={{ ...fieldStyle, width: 'auto', padding: '3px 6px', fontSize: 11.5 }}>
             {AI_MODELS.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
           </select>
-          <span style={{ flex: 1 }}>Billed to your Anthropic key</span>
-          <button style={{ ...linkBtn, fontSize: 11.5 }} onClick={() => setEditingKey(true)}>Key</button>
+          <span style={{ flex: 1, minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>Billed to your key</span>
+          <button style={{ ...linkBtn, fontSize: 11.5, padding: '4px 0' }} onClick={() => setEditingKey(true)}>API key</button>
         </div>
       </div>
     </div>
@@ -154,7 +159,7 @@ function KeySetup({ pending, editing, onDone }: { pending: string | null; editin
         here to Anthropic: Grove's server never sees the key or the conversation. Usage is billed to your Anthropic account.
       </p>
       <p style={{ fontSize: 13, color: 'var(--ink-3)', lineHeight: 1.5, margin: 0 }}>
-        Create a key at <a href="https://console.anthropic.com/settings/keys" target="_blank" rel="noreferrer" style={{ color: 'var(--accent)' }}>console.anthropic.com</a>. A question about a
+        Create a key at <a href="https://console.anthropic.com/settings/keys" target="_blank" rel="noreferrer" style={{ color: 'var(--accent)', fontWeight: 600, textDecoration: 'none' }}>console.anthropic.com ↗</a>. A question about a
         typical 15-page paper costs a few cents on Opus; follow-ups reuse the cached paper and cost less.
       </p>
       <form onSubmit={(e) => { e.preventDefault(); if (!valid) return; setApiKey(key); setModel(model); onDone(true); }} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -167,8 +172,8 @@ function KeySetup({ pending, editing, onDone }: { pending: string | null; editin
           </select>
         </label>
         <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-          <button type="submit" disabled={!valid} style={{ ...primaryBtn, opacity: valid ? 1 : 0.5 }}>Save key</button>
-          {editing && <button type="button" style={secondaryBtn} onClick={() => onDone(false)}>Cancel</button>}
+          <button type="submit" disabled={!valid} title={valid ? undefined : 'Paste a key that starts with sk-ant-'} style={{ ...primaryBtn, padding: '10px 18px', opacity: valid ? 1 : 0.5 }}>Save key</button>
+          {editing && <button type="button" style={{ ...secondaryBtn, padding: '10px 16px' }} onClick={() => onDone(false)}>Cancel</button>}
           {editing && <button type="button" style={{ ...linkBtn, marginLeft: 'auto', color: 'var(--ink-3)' }} onClick={() => { setApiKey(null); onDone(false); }}><I.trash size={14} />Forget key</button>}
         </div>
       </form>
@@ -177,7 +182,7 @@ function KeySetup({ pending, editing, onDone }: { pending: string | null; editin
 }
 
 const suggestion: CSSProperties = {
-  textAlign: 'left', fontSize: 13, padding: '8px 10px', borderRadius: 9, border: '1px solid var(--line)',
+  display: 'flex', alignItems: 'flex-start', gap: 8, textAlign: 'left', fontSize: 13, padding: '10px 11px', minHeight: 40, borderRadius: 10, border: '1px solid var(--line)',
   background: 'var(--surface)', color: 'var(--ink)', cursor: 'pointer', lineHeight: 1.4,
 };
 const userBubble: CSSProperties = {

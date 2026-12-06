@@ -1,14 +1,15 @@
 /**
- * "Add to collection": a small menu listing your collections with a tick for each one that holds the item, plus a
- * field to start a new collection with it.
+ * "Add to collection": your collections with a tick for each one that holds the item, plus a field to start a new
+ * collection with it. A small menu under the button on larger screens, a bottom sheet on phones.
  */
-import { useEffect, useRef, useState, type CSSProperties } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from 'react';
+import { createPortal } from 'react-dom';
 import { I } from './icons';
-import { fieldStyle } from './ui';
+import { KitStyle, Sheet, useIsPhone } from './CollectionKit';
 import { allLists, createList, onPapersChange, setInList, type ListItem, type ReadingList } from '../lib/papers/store';
 
 export function useLists() {
-  const [lists, setLists] = useState<ReadingList[]>([]);
+  const [lists, setLists] = useState<ReadingList[] | null>(null);
   useEffect(() => {
     const load = () => allLists().then(setLists);
     load();
@@ -17,68 +18,157 @@ export function useLists() {
   return lists;
 }
 
-export function AddToList({ item, compact }: { item: Omit<ListItem, 'addedAt'>; compact?: boolean }) {
-  const lists = useLists();
-  const [open, setOpen] = useState(false);
+/** The list of collections with checkboxes and a "new collection" field; used in the menu, the sheet and row sheets. */
+export function CollectPanel({ item }: { item: Omit<ListItem, 'addedAt'> }) {
+  const lists = useLists() ?? [];
   const [name, setName] = useState('');
-  const box = useRef<HTMLDivElement>(null);
-  const count = lists.filter((l) => l.items.some((i) => i.ref === item.ref)).length;
+  // Ticks change at once; the store write follows (and the list reloads from it).
+  const [pending, setPending] = useState<Record<string, boolean>>({});
+  const holds = (l: ReadingList) => pending[l.id] ?? l.items.some((i) => i.ref === item.ref);
 
-  useEffect(() => {
-    if (!open) return;
-    const close = (e: PointerEvent) => { if (!box.current?.contains(e.target as Node)) setOpen(false); };
-    const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false); };
-    window.addEventListener('pointerdown', close);
-    window.addEventListener('keydown', esc);
-    return () => { window.removeEventListener('pointerdown', close); window.removeEventListener('keydown', esc); };
-  }, [open]);
-
+  const toggle = async (l: ReadingList, on: boolean) => {
+    setPending((p) => ({ ...p, [l.id]: on }));
+    await setInList(l.id, item, on);
+    setPending((p) => { const n = { ...p }; delete n[l.id]; return n; });
+  };
   const create = async () => {
     if (!name.trim()) return;
-    const l = await createList(name);
+    const l = await createList(name.trim());
     await setInList(l.id, item, true);
     setName('');
   };
 
   return (
-    <div ref={box} style={{ position: 'relative', flex: 'none' }}>
-      <button aria-label="Add to a collection" aria-expanded={open} title={count ? `In ${count} of your collections` : 'Add to a collection'}
-        onClick={(e) => { e.stopPropagation(); setOpen((o) => !o); }}
-        style={{ ...trigger, color: count ? 'var(--accent)' : 'var(--ink-2)', padding: compact ? 0 : '0 10px', width: compact ? 32 : 'auto' }}>
-        <I.folderPlus size={16} />{!compact && <span style={{ fontSize: 12.5, fontWeight: 600 }}>{count ? `In ${count}` : 'Collect'}</span>}
-      </button>
-      {open && (
-        <div role="dialog" aria-label="Your collections" onClick={(e) => e.stopPropagation()} style={menu}>
-          <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: '0.08em', textTransform: 'uppercase', color: 'var(--ink-3)', padding: '4px 6px 6px' }}>Your collections</div>
-          {lists.length === 0 && <div style={{ fontSize: 13, color: 'var(--ink-2)', padding: '2px 6px 8px', lineHeight: 1.45 }}>Group papers and books into your own collections. They stay on this device.</div>}
-          <div style={{ maxHeight: 220, overflow: 'auto' }}>
-            {lists.map((l) => {
-              const on = l.items.some((i) => i.ref === item.ref);
-              return (
-                <label key={l.id} className="row-hover" style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '7px 6px', borderRadius: 8, fontSize: 13.5, cursor: 'pointer' }}>
-                  <input type="checkbox" checked={on} onChange={(e) => setInList(l.id, item, e.target.checked)} />
-                  <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{l.name}</span>
-                  <span style={{ fontSize: 11.5, color: 'var(--ink-3)' }}>{l.items.length}</span>
-                </label>
-              );
-            })}
-          </div>
-          <form onSubmit={(e) => { e.preventDefault(); create(); }} style={{ display: 'flex', gap: 6, marginTop: 6, borderTop: '1px solid var(--line)', paddingTop: 8 }}>
-            <input aria-label="New collection name" value={name} onChange={(e) => setName(e.target.value)} placeholder="New collection…"
-              style={{ ...fieldStyle, padding: '6px 8px', fontSize: 13 }} />
-            <button type="submit" aria-label="Create collection" disabled={!name.trim()} style={{ ...trigger, width: 32, padding: 0, background: 'var(--accent)', color: 'var(--accent-ink)', opacity: name.trim() ? 1 : 0.5 }}><I.plus size={15} /></button>
-          </form>
+    <div className="gk-ui">
+      {lists.length === 0 && (
+        <div style={{ fontSize: 13.5, color: 'var(--ink-2)', padding: '2px 10px 10px', lineHeight: 1.45 }}>
+          Group papers and books into your own collections. They stay on this device.
         </div>
       )}
+      <div style={{ display: 'grid', gap: 2 }}>
+        {lists.map((l) => {
+          const on = holds(l);
+          return (
+            <label key={l.id} className="gk-sheet-item" style={{ cursor: 'pointer' }}>
+              <input type="checkbox" checked={on} onChange={(e) => toggle(l, e.target.checked)}
+                style={{ width: 18, height: 18, accentColor: 'var(--accent)', margin: 0, flex: 'none' }} />
+              <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{l.name}</span>
+              <span style={{ fontSize: 12, color: 'var(--ink-3)' }}>{l.items.length + (on && !l.items.some((i) => i.ref === item.ref) ? 1 : 0)}</span>
+            </label>
+          );
+        })}
+      </div>
+      <form onSubmit={(e) => { e.preventDefault(); create(); }}
+        style={{ display: 'flex', gap: 6, marginTop: 6, borderTop: lists.length ? '1px solid var(--line)' : 'none', padding: '10px 4px 2px' }}>
+        <input aria-label="New collection name" value={name} onChange={(e) => setName(e.target.value)} placeholder="New collection…"
+          style={{ flex: 1, minWidth: 0, height: 38, padding: '0 11px', borderRadius: 10, border: '1px solid var(--line-2)', background: 'var(--page)', color: 'var(--ink)', fontSize: 14, outline: 'none' }} />
+        <button type="submit" aria-label="Create collection" disabled={!name.trim()} className="press"
+          style={{ ...trigger, height: 38, padding: '0 12px', gap: 5, background: 'var(--accent)', color: 'var(--accent-ink)', fontSize: 13, fontWeight: 600, opacity: name.trim() ? 1 : 0.5 }}>
+          <I.plus size={15} />Create
+        </button>
+      </form>
     </div>
   );
 }
 
+export function AddToList({ item, compact }: { item: Omit<ListItem, 'addedAt'>; compact?: boolean }) {
+  const lists = useLists() ?? [];
+  const phone = useIsPhone();
+  const [open, setOpen] = useState(false);
+  const button = useRef<HTMLButtonElement>(null);
+  const count = lists.filter((l) => l.items.some((i) => i.ref === item.ref)).length;
+  const label = count ? `In ${count} of your collections` : 'Add to a collection';
+
+  return (
+    <>
+      <button ref={button} type="button" aria-label={label} aria-expanded={open} aria-haspopup="dialog" title={label}
+        className="press"
+        onClick={(e) => { e.stopPropagation(); setOpen((o) => !o); }}
+        style={{ ...trigger, color: count ? 'var(--accent)' : 'var(--ink-2)', padding: compact ? 0 : '0 10px', width: compact ? 34 : 'auto' }}>
+        {count ? <FolderTick /> : <I.folderPlus size={17} />}
+        {!compact && <span style={{ fontSize: 12.5, fontWeight: 600 }}>{count ? `In ${count}` : 'Collect'}</span>}
+      </button>
+      {phone
+        ? <Sheet open={open} onClose={() => setOpen(false)} title="Add to a collection"><CollectPanel item={item} /></Sheet>
+        : open && <Popover anchor={button} onClose={() => setOpen(false)}><CollectPanel item={item} /></Popover>}
+    </>
+  );
+}
+
+/** A folder with a tick: the item is in at least one collection. */
+function FolderTick() {
+  return (
+    <svg width={17} height={17} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="M4 7a2 2 0 0 1 2-2h3.2l2 2H18a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z" fill="color-mix(in srgb, currentColor 16%, transparent)" />
+      <path d="M9.5 12.5l2 2 3.5-3.5" />
+    </svg>
+  );
+}
+
+/**
+ * A menu pinned under (or above) its button, drawn in the themed root so a list card's `overflow: hidden` cannot
+ * clip it. Scrolling the button away or resizing closes it; Escape and clicks outside close it.
+ */
+function Popover({ anchor, onClose, children }: { anchor: RefObject<HTMLButtonElement | null>; onClose: () => void; children: ReactNode }) {
+  const box = useRef<HTMLDivElement>(null);
+  const [pos, setPos] = useState<CSSProperties>({ visibility: 'hidden' });
+  const close = useRef(onClose);
+  useEffect(() => { close.current = onClose; });
+
+  useLayoutEffect(() => {
+    const a = anchor.current?.getBoundingClientRect();
+    const h = box.current?.offsetHeight ?? 260;
+    if (!a) return;
+    const below = a.bottom + 6 + h < window.innerHeight - 8;
+    setPos({
+      left: Math.max(8, Math.min(a.right - 280, window.innerWidth - 288)),
+      top: below ? a.bottom + 6 : Math.max(8, a.top - 6 - h),
+    });
+  }, [anchor]);
+
+  useEffect(() => {
+    const before = document.activeElement as HTMLElement | null;
+    const outside = (e: PointerEvent) => {
+      if (!box.current?.contains(e.target as Node) && !anchor.current?.contains(e.target as Node)) close.current();
+    };
+    const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') { close.current(); before?.focus(); } };
+    // Scrolling the page closes the menu once its button has really moved away; the small scroll a click can
+    // cause (bringing the button into view, a late layout shift) leaves it open.
+    const startTop = anchor.current?.getBoundingClientRect().top ?? 0;
+    const onScroll = (e: Event) => {
+      if (box.current?.contains(e.target as Node)) return;
+      const top = anchor.current?.getBoundingClientRect().top ?? startTop;
+      if (Math.abs(top - startTop) > 48) close.current();
+    };
+    window.addEventListener('pointerdown', outside);
+    window.addEventListener('keydown', esc);
+    window.addEventListener('scroll', onScroll, true);
+    window.addEventListener('resize', close.current);
+    const t = window.setTimeout(() => box.current?.querySelector<HTMLElement>('input')?.focus({ preventScroll: true }), 20);
+    return () => {
+      window.removeEventListener('pointerdown', outside); window.removeEventListener('keydown', esc);
+      window.removeEventListener('scroll', onScroll, true); window.removeEventListener('resize', close.current);
+      window.clearTimeout(t);
+    };
+  }, [anchor]);
+
+  const host = (document.querySelector('.grove-root') as HTMLElement | null) ?? document.body;
+  return createPortal(
+    <div ref={box} role="dialog" aria-label="Your collections" onClick={(e) => e.stopPropagation()} style={{ ...menu, ...pos }}>
+      <KitStyle />
+      <div className="eyebrow" style={{ fontSize: 10, padding: '4px 10px 6px' }}>Your collections</div>
+      <div className="grove-scroll" style={{ maxHeight: 260, overflow: 'auto' }}>{children}</div>
+    </div>,
+    host,
+  );
+}
+
 const trigger: CSSProperties = {
-  height: 32, borderRadius: 9, border: 'none', background: 'transparent', display: 'inline-flex', alignItems: 'center',
-  justifyContent: 'center', gap: 5, cursor: 'pointer',
+  height: 34, borderRadius: 10, border: 'none', background: 'transparent', display: 'inline-flex', alignItems: 'center',
+  justifyContent: 'center', gap: 5, cursor: 'pointer', flex: 'none',
 };
 const menu: CSSProperties = {
-  position: 'absolute', right: 0, top: 'calc(100% + 6px)', zIndex: 60, width: 260, background: 'var(--surface)',
-  border: '1px solid var(--line-2)', borderRadius: 12, boxShadow: '0 16px 40px -14px rgba(0,0,0,0.45)', padding: 8,
+  position: 'fixed', zIndex: 110, width: 280, background: 'var(--surface)', color: 'var(--ink)',
+  border: '1px solid var(--line-2)', borderRadius: 14, boxShadow: '0 16px 40px -14px rgba(0,0,0,0.45)', padding: 6,
+  animation: 'groveScaleIn .14s both',
 };

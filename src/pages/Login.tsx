@@ -39,7 +39,7 @@ export default function Login() {
   } as const;
 
   return (
-    <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 24 }}>
+    <div style={{ minHeight: '100dvh', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 'calc(24px + env(safe-area-inset-top, 0px)) 20px calc(24px + env(safe-area-inset-bottom, 0px))' }}>
       <div className="grove-enter" style={{ width: 400, maxWidth: '100%' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 10 }}>
           <Logo />
@@ -50,10 +50,12 @@ export default function Login() {
         </div>
 
         <div style={{ padding: 26, borderRadius: 18, background: 'var(--surface)', border: '1px solid var(--line)' }}>
-          <div style={{ display: 'inline-flex', gap: 4, padding: 4, borderRadius: 11, background: 'var(--surface-2)', border: '1px solid var(--line)', marginBottom: 22 }}>
+          <div role="tablist" aria-label="Sign in or create an account" style={{ display: 'inline-flex', gap: 4, padding: 4, borderRadius: 11, background: 'var(--surface-2)', border: '1px solid var(--line)', marginBottom: 22 }}>
             {(['signin', 'signup'] as const).map((m) => (
               <button
                 key={m}
+                role="tab"
+                aria-selected={mode === m}
                 onClick={() => { setMode(m); setError(''); setInfo(''); }}
                 style={{
                   padding: '8px 16px', borderRadius: 8, border: 'none', fontSize: 13.5,
@@ -69,15 +71,15 @@ export default function Login() {
           </div>
 
           <form onSubmit={submit} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <input style={field} type="email" required placeholder="you@example.com" value={email} onChange={(e) => setEmail(e.target.value)} />
-            <input style={field} type="password" required minLength={6} placeholder="Password" value={password} onChange={(e) => setPassword(e.target.value)} />
-            {error && <div style={{ fontSize: 13.5, color: '#B5552F' }}>{error}</div>}
+            <input style={field} type="email" required autoComplete="email" aria-label="Email" placeholder="you@example.com" value={email} onChange={(e) => setEmail(e.target.value)} />
+            <input style={field} type="password" required minLength={6} autoComplete={mode === 'signin' ? 'current-password' : 'new-password'} aria-label="Password" placeholder="Password" value={password} onChange={(e) => setPassword(e.target.value)} />
+            {error && <div role="alert" style={{ fontSize: 13.5, color: 'var(--tag-beautiful)' }}>{error}</div>}
             {info && <div style={{ fontSize: 13.5, color: 'var(--tag-idea)' }}>{info}</div>}
             <button
               type="submit"
               disabled={busy}
               style={{
-                marginTop: 6, padding: '12px 16px', borderRadius: 11, border: 'none',
+                marginTop: 6, minHeight: 46, padding: '12px 16px', borderRadius: 11, border: 'none',
                 background: 'var(--accent)', color: 'var(--accent-ink)', fontSize: 15, fontWeight: 600,
                 opacity: busy ? 0.7 : 1,
               }}
@@ -88,7 +90,7 @@ export default function Login() {
         </div>
 
         <div style={{ marginTop: 18, fontSize: 13, color: 'var(--ink-3)', lineHeight: 1.5 }}>
-          Your library, highlights, and cards are private to your account.
+          Your library, highlights and cards are private to your account.
         </div>
       </div>
     </div>

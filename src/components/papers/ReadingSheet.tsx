@@ -67,15 +67,16 @@ export function ReadingSheet({ prefs, onPrefs, actions, onClose }: { prefs: Text
     return () => window.removeEventListener('keydown', esc);
   }, [onClose]);
   const box: CSSProperties = phone
-    ? { position: 'fixed', left: 0, right: 0, bottom: 0, maxHeight: '82vh', borderRadius: '18px 18px 0 0', paddingBottom: 'calc(env(safe-area-inset-bottom, 0px) + 16px)' }
-    : { position: 'fixed', right: 16, top: 58, width: 360, maxHeight: 'calc(100vh - 80px)', borderRadius: 14 };
+    ? { position: 'fixed', left: 0, right: 0, bottom: 0, maxHeight: '86dvh', borderRadius: '18px 18px 0 0', paddingBottom: 'calc(env(safe-area-inset-bottom, 0px) + 16px)', borderBottom: 'none' }
+    : { position: 'fixed', right: 12, top: 'calc(var(--pr-bar-h, 52px) + 6px)', width: 360, maxHeight: 'calc(100dvh - var(--pr-bar-h, 52px) - 20px)', borderRadius: 14 };
 
   return (
     <>
-      <div onClick={onClose} style={{ position: 'fixed', inset: 0, background: phone ? 'rgba(0,0,0,0.25)' : 'transparent', zIndex: 84 }} />
-      <div data-popover role="dialog" aria-label="Reading options" className="grove-scroll"
-        style={{ ...box, zIndex: 85, overflowY: 'auto', background: 'var(--surface)', border: '1px solid var(--line-2)', boxShadow: '0 18px 44px -16px rgba(0,0,0,0.45)', padding: '12px 16px', animation: 'groveScaleIn .15s both' }}>
-        <div style={{ display: 'flex', alignItems: 'center', marginBottom: 6 }}>
+      <div aria-hidden onClick={onClose} style={{ position: 'fixed', inset: 0, background: phone ? 'rgba(0,0,0,0.28)' : 'transparent', zIndex: 84, animation: 'groveFadeIn .2s both' }} />
+      <div data-popover role="dialog" aria-modal={phone || undefined} aria-label="Reading options" className="grove-scroll grove-chrome"
+        style={{ ...box, zIndex: 85, overflowY: 'auto', overscrollBehavior: 'contain', background: 'var(--surface)', border: '1px solid var(--line-2)', boxShadow: '0 18px 44px -16px rgba(0,0,0,0.45)', padding: phone ? '6px 16px 12px' : '10px 16px 12px', animation: phone ? 'groveSheetUp .26s cubic-bezier(.2,.8,.2,1) both' : 'groveScaleIn .15s both' }}>
+        {phone && <div aria-hidden style={{ width: 36, height: 5, borderRadius: 3, background: 'var(--line-2)', margin: '2px auto 8px' }} />}
+        <div style={{ display: 'flex', alignItems: 'center', marginBottom: 4 }}>
           <span style={{ fontFamily: 'var(--read)', fontSize: 18, flex: 1 }}>Reading options</span>
           <button aria-label="Close" onClick={onClose} style={iconBtn}><I.close size={16} /></button>
         </div>
@@ -86,10 +87,10 @@ export function ReadingSheet({ prefs, onPrefs, actions, onClose }: { prefs: Text
 
         {actions.view === 'text' ? (
           <>
-            <Row label="Size">
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 1 }}>
+            <Row label={`Size ${Math.round(prefs.size * 100)}%`}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 1, minWidth: 0 }}>
                 <button aria-label="Smaller text" style={stepBtn} onClick={() => set('size', Math.max(0.75, +(prefs.size - 0.05).toFixed(2)))}><span style={{ fontSize: 13 }}>A</span></button>
-                <input aria-label="Text size" type="range" min={0.75} max={2} step={0.05} value={prefs.size} onChange={(e) => set('size', +e.target.value)} style={{ flex: 1, accentColor: 'var(--accent)' }} />
+                <input aria-label="Text size" type="range" min={0.75} max={2} step={0.05} value={prefs.size} onChange={(e) => set('size', +e.target.value)} style={{ flex: 1, minWidth: 0, accentColor: 'var(--accent)' }} />
                 <button aria-label="Larger text" style={stepBtn} onClick={() => set('size', Math.min(2, +(prefs.size + 0.05).toFixed(2)))}><span style={{ fontSize: 19 }}>A</span></button>
               </div>
             </Row>
@@ -102,10 +103,13 @@ export function ReadingSheet({ prefs, onPrefs, actions, onClose }: { prefs: Text
               </div>
             </Row>
             <Row label="Theme">
-              <div style={{ display: 'flex', gap: 8 }}>
+              <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
                 {(Object.keys(TEXT_THEMES) as TextPrefs['theme'][]).map((t) => (
-                  <button key={t} onClick={() => set('theme', t)} aria-pressed={prefs.theme === t} title={TEXT_THEMES[t].label}
-                    style={{ width: 40, height: 40, borderRadius: 20, border: prefs.theme === t ? '2px solid var(--accent)' : '1px solid var(--line-2)', background: TEXT_THEMES[t].bg, color: TEXT_THEMES[t].ink, fontFamily: 'var(--read)', fontSize: 15, padding: 0 }}>Aa</button>
+                  <button key={t} onClick={() => set('theme', t)} aria-pressed={prefs.theme === t} aria-label={`${TEXT_THEMES[t].label} theme`} title={TEXT_THEMES[t].label}
+                    style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 3, border: 'none', background: 'none', padding: 0, width: 40, color: prefs.theme === t ? 'var(--ink)' : 'var(--ink-3)', fontSize: 10.5, fontWeight: prefs.theme === t ? 650 : 500 }}>
+                    <span style={{ width: 38, height: 38, borderRadius: 19, display: 'grid', placeItems: 'center', border: prefs.theme === t ? '2px solid var(--accent)' : '1px solid var(--line-2)', background: TEXT_THEMES[t].bg, color: TEXT_THEMES[t].ink, fontFamily: 'var(--read)', fontSize: 15 }}>Aa</span>
+                    {TEXT_THEMES[t].label}
+                  </button>
                 ))}
               </div>
             </Row>
@@ -127,7 +131,7 @@ export function ReadingSheet({ prefs, onPrefs, actions, onClose }: { prefs: Text
             <Row label="Zoom">
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 1 }}>
                 <button aria-label="Zoom out" style={stepBtn} onClick={() => actions.onZoom(Math.max(0.5, +(actions.zoom - 0.1).toFixed(2)))}><I.minus size={15} /></button>
-                <button style={{ ...pill(false), flex: 1 }} onClick={() => actions.onZoom(1)}>{Math.round(actions.zoom * 100)}% (fit)</button>
+                <button title="Fit the page to the width" style={{ ...pill(false), flex: 1, fontVariantNumeric: 'tabular-nums' }} onClick={() => actions.onZoom(1)}>{Math.round(actions.zoom * 100)}%{actions.zoom === 1 ? ' (fit)' : ', fit width'}</button>
                 <button aria-label="Zoom in" style={stepBtn} onClick={() => actions.onZoom(Math.min(3, +(actions.zoom + 0.1).toFixed(2)))}><I.plus size={15} /></button>
               </div>
             </Row>
@@ -146,11 +150,11 @@ export function ReadingSheet({ prefs, onPrefs, actions, onClose }: { prefs: Text
           <div style={label}>Open</div>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 6 }}>
             {actions.hasGuide && <button style={tile} onClick={() => actions.onPanel('guide')}><I.layers size={16} />Reading guide</button>}
-            <button style={tile} onClick={() => actions.onPanel('marks')}><I.highlight size={16} />Highlights {actions.highlights || ''}</button>
+            <button style={tile} onClick={() => actions.onPanel('marks')}><I.highlight size={16} />Highlights{actions.highlights ? <span style={{ marginLeft: 'auto', color: 'var(--ink-3)', fontVariantNumeric: 'tabular-nums' }}>{actions.highlights}</span> : null}</button>
             <button style={tile} onClick={() => actions.onPanel('ask')}><I.ask size={16} />Ask AI</button>
-            <button style={tile} onClick={() => actions.onPanel('paper')}><I.note size={16} />Notes and details</button>
+            <button style={tile} onClick={() => actions.onPanel('paper')}><I.note size={16} />Notes</button>
             {actions.downloadHref && <a href={actions.downloadHref} download style={{ ...tile, textDecoration: 'none' }}><I.upload size={16} style={{ transform: 'rotate(180deg)' }} />Download PDF</a>}
-            <div style={{ ...tile, padding: '0 6px' }}>{actions.collect}<span>Collect</span></div>
+            <div style={{ ...tile, padding: '0 6px', gap: 4 }}>{actions.collect}<span>Collect</span></div>
           </div>
           <p style={{ fontSize: 12, color: 'var(--ink-3)', lineHeight: 1.5, margin: '10px 2px 0' }}>
             Select text to highlight it, add a note, look a word up or ask AI about it.
@@ -175,7 +179,7 @@ function Seg({ options, value, onChange }: { options: [string, string][]; value:
     <div role="radiogroup" style={{ display: 'flex', flex: 1, background: 'var(--surface-2)', borderRadius: 10, padding: 3 }}>
       {options.map(([v, l]) => (
         <button key={v} role="radio" aria-checked={value === v} onClick={() => onChange(v)}
-          style={{ flex: 1, border: 'none', borderRadius: 8, padding: '6px 4px', fontSize: 12.5, fontWeight: value === v ? 600 : 500, background: value === v ? 'var(--surface)' : 'transparent', color: 'var(--ink)', boxShadow: value === v ? '0 1px 2px rgba(0,0,0,0.12)' : 'none' }}>{l}</button>
+          style={{ flex: 1, border: 'none', borderRadius: 8, padding: '0 4px', minHeight: 32, fontSize: 12.5, fontWeight: value === v ? 600 : 500, background: value === v ? 'var(--surface)' : 'transparent', color: 'var(--ink)', boxShadow: value === v ? '0 1px 2px rgba(0,0,0,0.12)' : 'none' }}>{l}</button>
       ))}
     </div>
   );
@@ -190,8 +194,8 @@ function Toggle({ on, onChange, label: l }: { on: boolean; onChange: (on: boolea
   );
 }
 
-const iconBtn: CSSProperties = { width: 32, height: 32, borderRadius: 9, border: 'none', background: 'transparent', color: 'var(--ink-2)', display: 'grid', placeItems: 'center', padding: 0 };
-const stepBtn: CSSProperties = { width: 34, height: 34, borderRadius: 9, border: '1px solid var(--line-2)', background: 'var(--surface)', color: 'var(--ink)', display: 'grid', placeItems: 'center', padding: 0, fontFamily: 'var(--read)', flex: 'none' };
-const pill = (on: boolean): CSSProperties => ({ border: on ? '2px solid var(--accent)' : '1px solid var(--line-2)', borderRadius: 9, padding: '6px 10px', background: 'var(--surface)', color: 'var(--ink)', fontSize: 13.5 });
+const iconBtn: CSSProperties = { width: 40, height: 40, borderRadius: 9, border: 'none', background: 'transparent', color: 'var(--ink-2)', display: 'grid', placeItems: 'center', padding: 0 };
+const stepBtn: CSSProperties = { width: 38, height: 38, borderRadius: 9, border: '1px solid var(--line-2)', background: 'var(--surface)', color: 'var(--ink)', display: 'grid', placeItems: 'center', padding: 0, fontFamily: 'var(--read)', flex: 'none' };
+const pill = (on: boolean): CSSProperties => ({ border: `1px solid ${on ? 'var(--accent)' : 'var(--line-2)'}`, boxShadow: on ? '0 0 0 1px var(--accent)' : 'none', borderRadius: 9, padding: '0 10px', minHeight: 34, background: 'var(--surface)', color: 'var(--ink)', fontSize: 13.5 });
 const tile: CSSProperties = { display: 'flex', alignItems: 'center', gap: 8, border: '1px solid var(--line)', borderRadius: 10, padding: '9px 10px', background: 'var(--surface)', color: 'var(--ink)', fontSize: 13, fontWeight: 500, minHeight: 40, cursor: 'pointer' };
 const label: CSSProperties = { fontSize: 10.5, fontWeight: 700, letterSpacing: '0.08em', textTransform: 'uppercase', color: 'var(--ink-3)', marginBottom: 6 };

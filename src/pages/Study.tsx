@@ -8,7 +8,7 @@ import { ReviewSessionView } from '../components/review/ReviewSession';
 import { ReviewDone } from '../components/review/ReviewDone';
 import type { Card, Highlight } from '../lib/types';
 import { CARD_STATUS, Glyph, I, TagDot, TAGS } from '../components/icons';
-import { Empty, ScreenHead, Toast, card as cardStyle, chip, linkBtn, primaryBtn, wrap } from '../components/ui';
+import { Empty, ScreenHead, SkeletonRows, Toast, card as cardStyle, chip, linkBtn, wrap } from '../components/ui';
 
 const STUDY_TABS: [string, string, string][] = [
   ['notes', 'Notes', 'notes'],
@@ -18,21 +18,28 @@ const STUDY_TABS: [string, string, string][] = [
 
 export default function Study() {
   const [tab, setTab] = useState('notes');
-  // Cards & Review (the learning system) run on the backend — hosted app only.
+  // Cards & Review (the learning system) run on the backend: hosted app only.
   const tabs = serverMode ? STUDY_TABS : STUDY_TABS.filter(([k]) => k === 'notes');
+  const head = tab === 'cards'
+    ? { title: 'Recall cards', sub: 'Cards made from your highlights. Review them to keep what you read.' }
+    : tab === 'review'
+      ? { title: 'Review', sub: 'The cards that are due today, one at a time.' }
+      : { title: 'Your highlights', sub: "Every passage you've marked, across all your books." };
   return (
-    <div>
-      <div style={{ maxWidth: 1080, margin: '0 auto', padding: 'clamp(28px, 5vw, 64px) clamp(20px, 4vw, 48px) 0' }}>
-        <div className="eyebrow" style={{ marginBottom: 14, color: 'var(--accent)' }}>Study</div>
-        <div style={{ display: tabs.length > 1 ? 'inline-flex' : 'none', gap: 4, padding: 4, borderRadius: 12, background: 'var(--surface-2)', border: '1px solid var(--line)' }}>
+    <div className="grove-enter grove-page" style={{ ...wrap, paddingBottom: 0 }}>
+      <ScreenHead bar eyebrow="Study" title={head.title} sub={head.sub} />
+      {tabs.length > 1 && (
+        <div role="tablist" aria-label="Study" style={{ display: 'flex', gap: 4, padding: 4, borderRadius: 12, background: 'var(--surface-2)', border: '1px solid var(--line)', marginBottom: 22, maxWidth: 420 }}>
           {tabs.map(([k, l, ic]) => {
             const on = tab === k;
             return (
               <button
                 key={k}
+                role="tab"
+                aria-selected={on}
                 onClick={() => setTab(k)}
                 style={{
-                  display: 'inline-flex', alignItems: 'center', gap: 8, padding: '9px 18px', borderRadius: 9, border: 'none',
+                  flex: 1, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 8, minHeight: 38, padding: '0 14px', borderRadius: 9, border: 'none',
                   fontSize: 14, fontWeight: on ? 600 : 500, background: on ? 'var(--surface)' : 'transparent',
                   color: on ? 'var(--ink)' : 'var(--ink-2)', boxShadow: on ? '0 1px 3px rgba(0,0,0,0.12)' : 'none',
                 }}
@@ -42,13 +49,16 @@ export default function Study() {
             );
           })}
         </div>
-      </div>
+      )}
       {tab === 'notes' && <Notes />}
       {serverMode && tab === 'cards' && <Cards />}
       {serverMode && tab === 'review' && <Review />}
     </div>
   );
 }
+
+/** Each tab's body sits inside Study's page frame; this keeps the bottom room every page has. */
+const tabBody = { paddingBottom: 120 } as const;
 
 // ── Notes ──────────────────────────────────────────────────────────────────
 function Notes() {
@@ -64,39 +74,47 @@ function Notes() {
   const filtered = tagFilter ? notes.filter((n) => n.tag === tagFilter) : notes;
 
   return (
-    <div className="grove-enter" style={{ ...wrap, paddingTop: 30 }}>
-      <ScreenHead title="Your thought layer" sub="Every passage you've marked, across all your books." />
-      <div style={{ display: 'flex', gap: 8, marginBottom: 24, flexWrap: 'wrap' }}>
-        <button style={chip(!tagFilter)} onClick={() => setTagFilter('')}>All · {notes.length}</button>
+    <div className="grove-enter" style={tabBody}>
+      <div className="grove-chiprow" style={{ display: loaded && notes.length === 0 ? 'none' : 'flex', gap: 8, marginBottom: 22, flexWrap: 'wrap' }}>
+        <button style={chip(!tagFilter)} aria-pressed={!tagFilter} onClick={() => setTagFilter('')}>All · {notes.length}</button>
         {Object.keys(TAGS).map((t) => (
-          <button key={t} style={chip(tagFilter === t)} onClick={() => setTagFilter(tagFilter === t ? '' : t)}>
-            {t} · {notes.filter((n) => n.tag === t).length}
+          <button key={t} style={{ ...chip(tagFilter === t), display: 'inline-flex', alignItems: 'center', gap: 7 }} aria-pressed={tagFilter === t} onClick={() => setTagFilter(tagFilter === t ? '' : t)}>
+            <TagDot tag={t} size={8} /> {t[0].toUpperCase() + t.slice(1)} · {notes.filter((n) => n.tag === t).length}
           </button>
         ))}
       </div>
-      {loaded && filtered.length === 0 ? (
-        <Empty icon={<I.notes size={30} />} title="No notes yet" sub="Tap a sentence while reading to highlight it — your margins collect here." />
+      {!loaded ? (
+        <SkeletonRows count={4} cover={false} rowHeight={96} />
+      ) : filtered.length === 0 ? (
+        tagFilter && notes.length > 0
+          ? <Empty icon={<I.notes size={30} />} title="No highlights with this tag" sub="Pick another tag, or All." action={<button style={{ ...linkBtn, minHeight: 40 }} onClick={() => setTagFilter('')}>Show all</button>} />
+          : <Empty icon={<I.notes size={30} />} title="No highlights yet" sub="Tap a sentence while reading to highlight it. Your highlights and margin notes collect here." />
       ) : (
         <div style={{ display: 'grid', gap: 14 }}>
           {filtered.map((n) => (
-            <div key={n.id} className="row-hover" style={{ display: 'flex', gap: 16, padding: '18px 20px', borderRadius: 14, background: 'var(--surface)', border: '1px solid var(--line)' }}>
+            <div key={n.id} style={{ display: 'flex', gap: 14, padding: '16px 14px 10px 16px', borderRadius: 14, background: 'var(--surface)', border: '1px solid var(--line)' }}>
               <div style={{ width: 3, borderRadius: 3, background: `var(--tag-${n.tag})`, flex: 'none' }} />
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div style={{ fontFamily: 'var(--read)', fontSize: 17, lineHeight: 1.45 }}>“{n.text}”</div>
                 {n.note && <div style={{ fontSize: 13.5, color: 'var(--ink-2)', marginTop: 10, paddingLeft: 12, borderLeft: '2px solid var(--line-2)', lineHeight: 1.5 }}>{n.note}</div>}
-                <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 12, fontSize: 11.5, color: 'var(--ink-3)', flexWrap: 'wrap' }}>
-                  <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}><TagDot tag={n.tag} size={7} /> {n.tag}</span>
-                  · <span>{n.bookTitle} · {n.chapterTitle}</span> ·
-                  <button onClick={() => navigate(`/read/${n.bookId}/${n.chapterNo}`)} style={{ ...linkBtn, fontSize: 11.5 }}>
-                    Go to passage <I.arrowRight size={12} />
-                  </button>
+                <div className="grove-chrome" style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 10, fontSize: 12, color: 'var(--ink-3)', flexWrap: 'wrap' }}>
+                  <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}><TagDot tag={n.tag} size={7} /> {n.tag[0].toUpperCase() + n.tag.slice(1)}</span>
+                  · <span style={{ minWidth: 0 }}>{n.bookTitle} · {n.chapterTitle}</span>
                   <span style={{ flex: 1 }} />
+                  <button onClick={() => navigate(`/read/${n.bookId}/${n.chapterNo}`)} style={{ ...linkBtn, fontSize: 12.5, minHeight: 36 }}>
+                    Open <I.arrowRight size={13} />
+                  </button>
                   <button
-                    onClick={() => { api.deleteHighlight(n.id).then(() => setNotes((prev) => prev.filter((x) => x.id !== n.id))); }}
-                    style={{ border: 'none', background: 'none', color: 'var(--ink-3)', padding: 2, display: 'flex' }}
+                    onClick={() => {
+                      // Optimistic: the row goes at once; it comes back if the delete fails.
+                      setNotes((prev) => prev.filter((x) => x.id !== n.id));
+                      api.deleteHighlight(n.id).catch(() => setNotes((prev) => [n, ...prev]));
+                    }}
+                    style={{ border: 'none', background: 'none', color: 'var(--ink-3)', width: 36, height: 36, borderRadius: 9, display: 'grid', placeItems: 'center', padding: 0 }}
                     title="Delete highlight"
+                    aria-label="Delete highlight"
                   >
-                    <I.trash size={14} />
+                    <I.trash size={15} />
                   </button>
                 </div>
               </div>
@@ -139,12 +157,9 @@ function Cards() {
   };
 
   return (
-    <div className="grove-enter" style={{ ...wrap, paddingTop: 30 }}>
-      <ScreenHead
-        title="Recall cards"
-        sub="Cards distilled from your highlights. Review them to keep what you read."
-        right={
-          <span style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
+    <div className="grove-enter" style={tabBody}>
+      {(loomOn && cards.length > 0) || due > 0 ? (
+          <span style={{ display: 'flex', alignItems: 'center', gap: 14, marginBottom: 16 }}>
             {loomOn && cards.length > 0 && (
               <button onClick={syncToLoom} disabled={syncing} style={{ ...linkBtn, fontWeight: 600, opacity: syncing ? 0.6 : 1 }}>
                 {syncing ? 'Syncing…' : 'Sync to Loom'}
@@ -152,9 +167,10 @@ function Cards() {
             )}
             {due > 0 && <span style={{ fontSize: 13.5, color: 'var(--accent)', fontWeight: 600 }}>{due} ready to review</span>}
           </span>
-        }
-      />
-      {loaded && cards.length === 0 ? (
+      ) : null}
+      {!loaded ? (
+        <SkeletonRows count={4} cover={false} />
+      ) : cards.length === 0 ? (
         <Empty icon={<I.cards size={30} />} title="No cards yet" sub="Make cards from passages in the reader, or generate them from your highlights on a book's page." />
       ) : (
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: 14 }}>
@@ -185,8 +201,8 @@ function Cards() {
       )}
 
       {open && (
-        <div onClick={() => setOpen(null)} style={{ position: 'fixed', inset: 0, zIndex: 80, background: 'rgba(0,0,0,0.36)', display: 'flex', justifyContent: 'center', alignItems: 'flex-start', padding: 16, animation: 'groveFadeIn 0.22s both' }}>
-          <div onClick={(e) => e.stopPropagation()} style={{ marginTop: 'min(11vh, 86px)', width: 'min(540px, 100%)', background: 'var(--surface)', border: '1px solid var(--line)', borderRadius: 20, boxShadow: '0 30px 80px -30px rgba(0,0,0,0.55)', animation: 'groveScaleIn 0.26s both', padding: 22 }}>
+        <div onClick={() => setOpen(null)} className="grove-overlay" style={{ position: 'fixed', inset: 0, zIndex: 80, background: 'rgba(0,0,0,0.36)', display: 'flex', justifyContent: 'center', alignItems: 'flex-start', padding: 16, animation: 'groveFadeIn 0.22s both' }}>
+          <div onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-label="Recall card" className="grove-overlay-panel" style={{ marginTop: 'min(11vh, 86px)', width: 'min(540px, 100%)', background: 'var(--surface)', border: '1px solid var(--line)', borderRadius: 20, boxShadow: '0 30px 80px -30px rgba(0,0,0,0.55)', animation: 'groveScaleIn 0.26s both', padding: 22 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 16 }}>
               <span style={{ width: 30, height: 30, borderRadius: 9, background: 'color-mix(in srgb, var(--accent) 14%, transparent)', color: 'var(--accent)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}><I.cards size={18} /></span>
               <div style={{ flex: 1 }}>
@@ -197,10 +213,11 @@ function Cards() {
                 onClick={() => { api.deleteCard(open.id).then(() => { setCards((prev) => prev.filter((x) => x.id !== open.id)); setOpen(null); }); }}
                 style={{ width: 34, height: 34, borderRadius: 9, border: 'none', background: 'var(--surface-2)', color: 'var(--ink-2)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
                 title="Delete card"
+                aria-label="Delete card"
               >
                 <I.trash size={16} />
               </button>
-              <button onClick={() => setOpen(null)} style={{ width: 34, height: 34, borderRadius: 9, border: 'none', background: 'var(--surface-2)', color: 'var(--ink-2)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+              <button onClick={() => setOpen(null)} aria-label="Close" style={{ width: 34, height: 34, borderRadius: 9, border: 'none', background: 'var(--surface-2)', color: 'var(--ink-2)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                 <I.close size={19} />
               </button>
             </div>
@@ -232,15 +249,14 @@ function Review() {
 
   if (session.loaded && session.queue.length === 0) {
     return (
-      <div className="grove-enter rv-wrap" style={{ ...wrap, paddingTop: 30 }}>
-        <ScreenHead title="Review" />
+      <div className="grove-enter rv-wrap" style={tabBody}>
         <Empty icon={<I.check size={30} />} title="Nothing due" sub="Cards you create will queue here when it's time to review them." />
       </div>
     );
   }
 
   return (
-    <div className="grove-enter rv-wrap" style={{ ...wrap, paddingTop: 30 }}>
+    <div className="grove-enter rv-wrap" style={tabBody}>
       {session.finished ? (
         <ReviewDone total={session.queue.length} counts={session.counts} onRestart={session.restart} />
       ) : (

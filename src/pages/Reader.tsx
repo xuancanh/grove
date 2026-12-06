@@ -143,6 +143,7 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
   const flowRef = useRef<HTMLDivElement>(null);
   const endRef = useRef<HTMLSpanElement>(null);
   const activeRowRef = useRef<HTMLButtonElement>(null);
+  const tocActiveRef = useRef<HTMLButtonElement>(null);
 
   // Desktop layout.
   const vp = useViewport();
@@ -533,10 +534,22 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
     try { localStorage.setItem(POS_KEY(bookId), JSON.stringify({ ch: chapterNo, pct: chapterPct })); } catch { /* storage full or blocked */ }
   }, [bookId, chapterNo, chapterPct, content]);
 
-  // Keep the current chapter visible in the sidebar.
+  // Keep the current chapter visible in the sidebar, and in the phone contents sheet when it opens.
   useEffect(() => {
     activeRowRef.current?.scrollIntoView({ block: 'nearest' });
   }, [chapterNo, sidebarOpen, book]);
+  useEffect(() => {
+    if (showTOC) tocActiveRef.current?.scrollIntoView({ block: 'center' });
+  }, [showTOC]);
+
+  // The status bar and browser chrome match the page colour.
+  useEffect(() => {
+    const color = prefs.theme === 'night' ? '#15171A' : prefs.theme === 'white' ? '#FFFFFF'
+      : getComputedStyle(document.querySelector('.grove-root') ?? document.body).getPropertyValue('--page').trim();
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta && color) meta.setAttribute('content', color);
+    if (color) document.body.style.background = color;
+  }, [prefs.theme, settings.theme]);
 
   const setPage = (p: number) => setPageState({ key: chapterKey, page: Math.min(Math.max(0, p), pageCount - 1), count: pageCount });
   /** Next or previous page; past either end of a chapter, into the neighbouring chapter. */
@@ -600,8 +613,14 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
 
   if (error) {
     return (
-      <div style={{ padding: 60, textAlign: 'center', color: 'var(--ink-2)' }}>
-        {error} · <button onClick={() => navigate('/')} style={{ border: 'none', background: 'none', color: 'var(--accent)', fontWeight: 600 }}>back to library</button>
+      <div style={{ minHeight: '100dvh', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 14, padding: 32, textAlign: 'center', background: 'var(--page)', color: 'var(--ink)' }}>
+        <I.book size={30} style={{ color: 'var(--ink-3)' }} />
+        <div style={{ fontFamily: 'var(--read)', fontSize: 21 }}>This chapter couldn't be opened</div>
+        <div style={{ fontSize: 14, color: 'var(--ink-2)', maxWidth: 380, lineHeight: 1.5 }}>{error}</div>
+        <div style={{ display: 'flex', gap: 10, marginTop: 6, flexWrap: 'wrap', justifyContent: 'center' }}>
+          <button onClick={() => window.location.reload()} style={{ display: 'inline-flex', alignItems: 'center', gap: 8, height: 44, padding: '0 18px', borderRadius: 12, border: 'none', background: 'var(--accent)', color: 'var(--accent-ink)', fontSize: 14, fontWeight: 600 }}><I.refresh size={15} /> Try again</button>
+          <button onClick={() => navigate(`/book/${bookId}`)} style={{ display: 'inline-flex', alignItems: 'center', gap: 8, height: 44, padding: '0 18px', borderRadius: 12, border: '1px solid var(--line-2)', background: 'transparent', color: 'var(--ink)', fontSize: 14, fontWeight: 500 }}>Back to the book</button>
+        </div>
       </div>
     );
   }
@@ -616,7 +635,7 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
     <div ref={titleRef} className="reader-head" style={{ marginBottom: paged ? 36 : 44, animation: 'groveFade 0.6s both' }}>
       <div className="eyebrow" style={{ color: 'var(--accent)', marginBottom: 14 }}>{eyebrow}</div>
       <h1 style={{ fontFamily: 'var(--read)', fontWeight: 400, fontSize: 'clamp(28px, 5vw, 40px)', lineHeight: 1.12, margin: 0, letterSpacing: '-0.01em' }}>
-        {content?.chapter.title ?? '…'}
+        {content?.chapter.title ?? <span className="grove-skel" style={{ display: 'inline-block', width: '60%', height: '0.9em', opacity: isDark ? 0.25 : 1 }} />}
       </h1>
       <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 16, fontSize: 12.5, color: muted }}>
         <I.clock size={14} /> about {content?.chapter.estMinutes ?? '–'} min
@@ -667,6 +686,13 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
     );
   });
 
+  // While a chapter loads: lines the shape of a page, not a blank screen.
+  const loadingLines = !content && (
+    <div role="status" aria-label="Loading the chapter" style={{ display: 'grid', gap: '0.85em', opacity: isDark ? 0.25 : 1 }}>
+      {[96, 100, 92, 98, 64, 0, 100, 94, 99, 88, 97, 52].map((w, i) => w ? <span key={i} className="grove-skel" style={{ width: `${w}%`, height: '0.75em' }} /> : <span key={i} style={{ height: '0.4em' }} />)}
+    </div>
+  );
+
   const endOfChapter = content && (
     <div className="reader-end" style={{ marginTop: paged ? 40 : 64, paddingTop: 32, borderTop: `1px solid ${isDark ? 'rgba(255,255,255,0.08)' : 'var(--line)'}`, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 16, textAlign: 'center', fontSize: 14 }}>
       <div className="eyebrow">End of chapter</div>
@@ -691,102 +717,8 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
     </div>
   );
 
-  const runningBook = book?.title ?? '';
-  const runningChapter = chapterTitle ? `${chapterTitle}` : '';
-
-  return (
-    <div
-      className="grove-scroll"
-      ref={scrollRef}
-      data-testid="reader"
-      tabIndex={-1}
-      onScroll={paged ? undefined : onScroll}
-      onMouseUp={onTextSelectEnd}
-      onTouchEnd={onTextSelectEnd}
-      onClick={() => {
-        if (suppressClick.current) { suppressClick.current = false; return; }
-        // On a phone a tap shows or hides the chrome; on a desktop it stays put.
-        if (!wide) setShowChrome((s) => !s);
-        closeSel();
-      }}
-      style={{ position: 'fixed', inset: 0, overflowY: paged ? 'hidden' : 'auto', outline: 'none', ...pageStyle, transition: 'background 0.4s, color 0.4s' }}
-    >
-      {/* ── TOP CHROME ── */}
-      <div
-        ref={headerRef}
-        style={{
-          position: 'sticky', top: 0, zIndex: 30,
-          transform: chromeVisible ? 'none' : 'translateY(-102%)',
-          transition: 'transform 0.32s cubic-bezier(0.2,0.7,0.2,1)',
-        }}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div
-          style={{
-            display: 'flex', alignItems: 'center', gap: 8, padding: '13px 16px',
-            background: isDark ? 'rgba(21,23,26,0.86)' : 'color-mix(in srgb, var(--page) 86%, transparent)',
-            backdropFilter: 'blur(14px)',
-            borderBottom: `1px solid ${hairline}`,
-          }}
-        >
-          <button onClick={() => navigate(`/book/${bookId}`)} style={iconBtn(false)} title="Back to the book" aria-label="Back to the book"><I.back size={20} /></button>
-          {wide && (
-            <button
-              onClick={() => setPref('sidebar', !prefs.sidebar)}
-              style={iconBtn(prefs.sidebar)}
-              title={prefs.sidebar ? 'Hide contents' : 'Show contents'}
-              aria-label={prefs.sidebar ? 'Hide contents' : 'Show contents'}
-              aria-pressed={prefs.sidebar}
-            >
-              <I.contents size={19} />
-            </button>
-          )}
-          <div style={{ flex: 1, minWidth: 0 }}>
-            <div style={{ fontFamily: 'var(--read)', fontSize: 16, fontWeight: 500, lineHeight: 1.1, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-              {book?.title ?? '…'}
-            </div>
-            <div style={{ fontSize: 11.5, color: muted, marginTop: 2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-              {digest === 'thread' ? 'Thread digest' : content ? `Ch. ${chapterNo} · ${content.chapter.title}` : 'Loading…'}
-            </div>
-          </div>
-          {wide && !digest && (
-            <span style={{ fontSize: 11.5, color: muted, whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }} title="Through the book">
-              {Math.round(progress * 100)}% · {formatMinutes(bookMinLeft)} left
-            </span>
-          )}
-          <button
-            onClick={openThread}
-            style={iconBtn(digest === 'thread')}
-            title="Thread digest (AI)"
-          >
-            <I.thread size={19} />
-          </button>
-          {!wide && (
-            <button
-              onClick={() => { setShowTOC((v) => !v); setShowType(false); }}
-              style={iconBtn(showTOC)}
-              title="Chapter map"
-            >
-              <I.contents size={19} />
-            </button>
-          )}
-          <button
-            onClick={() => { setShowType((v) => !v); setShowTOC(false); }}
-            style={iconBtn(showType)}
-            title="Display"
-            aria-label="Reading options"
-          >
-            <I.type size={19} />
-          </button>
-        </div>
-
-        <div style={{ height: 2, background: hairline }}>
-          <div style={{ height: '100%', width: `${progress * 100}%`, background: 'var(--accent)', transition: 'width 0.3s' }} />
-        </div>
-
-        {showType && (
-          <div className="grove-enter grove-scroll" style={{ ...popover(isDark), ...(wide ? { left: 'auto', right: 16, width: 400 } : {}), maxHeight: '74vh', overflowY: 'auto' }}>
-            <div className="eyebrow" style={{ marginBottom: 12 }}>Reading options</div>
+  const optionsBody = (
+    <>
             <SegRow
               label="Theme"
               options={[['app', 'Paper'], ['white', 'White'], ['night', 'Night']]}
@@ -859,38 +791,41 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
                 Keys: ← → or [ ] change chapter; in pages, ← → Space and Page Up/Down turn the page.
               </div>
             )}
-          </div>
-        )}
+    </>
+  );
 
-        {showTOC && book && !wide && (
-          <div className="grove-enter grove-scroll" style={{ ...popover(isDark), maxHeight: '70vh', overflowY: 'auto' }}>
+  const tocBody = (
+    <>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 14 }}>
-              <div className="eyebrow">Chapter map</div>
-              <span style={{ fontFamily: 'var(--mono)', fontSize: 11, color: 'var(--ink-3)' }}>{book.chapters.length} chapters</span>
+              <div className="eyebrow">Contents</div>
+              <span style={{ fontFamily: 'var(--mono)', fontSize: 11, color: muted }}>{book?.chapters.length} chapters</span>
             </div>
             <div style={{ display: 'grid', gap: 2 }}>
-              {book.chapters.map((ch) => {
+              {(book?.chapters ?? []).map((ch) => {
                 const active = ch.no === chapterNo;
                 const done = ch.no < chapterNo;
                 return (
                   <button
                     key={ch.no}
-                    onClick={() => { setShowTOC(false); navigate(`/read/${bookId}/${ch.no}`); }}
+                    ref={active ? tocActiveRef : undefined}
+                    aria-current={active ? 'true' : undefined}
+                    className="reader-chapter-row"
+                    onClick={() => { setShowTOC(false); goChapter(ch.no); }}
                     style={{
-                      display: 'flex', alignItems: 'center', gap: 14, padding: '11px 12px', borderRadius: 10,
+                      display: 'flex', alignItems: 'center', gap: 14, padding: '10px 12px', minHeight: 52, borderRadius: 10,
                       textAlign: 'left', width: '100%', border: 'none',
                       background: active ? 'color-mix(in srgb, var(--accent) 12%, transparent)' : 'transparent',
                       color: 'inherit',
                     }}
                   >
-                    <span style={{ fontFamily: 'var(--mono)', fontSize: 12, width: 22, flex: 'none', color: active ? 'var(--accent)' : 'var(--ink-3)' }}>
+                    <span style={{ fontFamily: 'var(--mono)', fontSize: 12, width: 22, flex: 'none', color: active ? 'var(--accent)' : muted }}>
                       {String(ch.no).padStart(2, '0')}
                     </span>
                     <span style={{ flex: 1, minWidth: 0 }}>
                       <span style={{ display: 'block', fontFamily: 'var(--read)', fontSize: 15, lineHeight: 1.25, fontWeight: active ? 600 : 400, opacity: done ? 0.6 : 1, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                         {ch.title}
                       </span>
-                      <span style={{ fontSize: 11.5, color: 'var(--ink-3)' }}>
+                      <span style={{ fontSize: 11.5, color: muted }}>
                         {ch.estMinutes} min{(ch.marked ?? 0) > 0 ? ` · ${ch.marked} marked` : ''}
                       </span>
                     </span>
@@ -905,6 +840,113 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
                 );
               })}
             </div>
+    </>
+  );
+
+  const runningBook = book?.title ?? '';
+  const runningChapter = chapterTitle ? `${chapterTitle}` : '';
+
+  return (
+    <div
+      className="grove-scroll"
+      ref={scrollRef}
+      data-testid="reader"
+      tabIndex={-1}
+      onScroll={paged ? undefined : onScroll}
+      onMouseUp={onTextSelectEnd}
+      onTouchEnd={onTextSelectEnd}
+      onClick={() => {
+        if (suppressClick.current) { suppressClick.current = false; return; }
+        // On a phone a tap shows or hides the chrome; on a desktop it stays put.
+        if (!wide) setShowChrome((s) => !s);
+        closeSel();
+      }}
+      style={{ position: 'fixed', inset: 0, overflowY: paged ? 'hidden' : 'auto', overscrollBehavior: 'contain', outline: 'none', ...pageStyle, transition: 'background 0.4s, color 0.4s' }}
+    >
+      {/* ── TOP CHROME ── */}
+      <div
+        ref={headerRef}
+        style={{
+          position: 'sticky', top: 0, zIndex: 30,
+          transform: chromeVisible ? 'none' : 'translateY(-102%)',
+          transition: 'transform 0.32s cubic-bezier(0.2,0.7,0.2,1)',
+        }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div
+          className="grove-chrome"
+          style={{
+            display: 'flex', alignItems: 'center', gap: wide ? 8 : 2, padding: wide ? '13px 16px' : '6px 6px',
+            paddingTop: `calc(${wide ? 13 : 6}px + env(safe-area-inset-top, 0px))`,
+            background: isDark ? 'rgba(21,23,26,0.86)' : 'color-mix(in srgb, var(--page) 86%, transparent)',
+            backdropFilter: 'blur(14px)',
+            borderBottom: `1px solid ${hairline}`,
+          }}
+        >
+          <button onClick={() => navigate(`/book/${bookId}`)} style={iconBtn(false)} title="Back to the book" aria-label="Back to the book"><I.back size={20} /></button>
+          {wide && (
+            <button
+              onClick={() => setPref('sidebar', !prefs.sidebar)}
+              style={iconBtn(prefs.sidebar)}
+              title={prefs.sidebar ? 'Hide contents' : 'Show contents'}
+              aria-label={prefs.sidebar ? 'Hide contents' : 'Show contents'}
+              aria-pressed={prefs.sidebar}
+            >
+              <I.contents size={19} />
+            </button>
+          )}
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <div style={{ fontFamily: 'var(--read)', fontSize: 16, fontWeight: 500, lineHeight: 1.1, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+              {book?.title ?? '…'}
+            </div>
+            <div style={{ fontSize: 11.5, color: muted, marginTop: 2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+              {digest === 'thread' ? 'Thread digest' : content ? `Ch. ${chapterNo} · ${content.chapter.title}` : 'Loading…'}
+            </div>
+          </div>
+          {wide && !digest && (
+            <span style={{ fontSize: 11.5, color: muted, whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }} title="Through the book">
+              {Math.round(progress * 100)}% · {formatMinutes(bookMinLeft)} left
+            </span>
+          )}
+          <button
+            onClick={() => (digest ? setDigestKey(null) : openThread())}
+            style={iconBtn(digest === 'thread')}
+            title={digest ? 'Back to the text' : 'Thread digest: the chapter in a few beats (AI)'}
+            aria-label={digest ? 'Back to the text' : 'Thread digest'}
+            aria-pressed={digest === 'thread'}
+          >
+            <I.thread size={19} />
+          </button>
+          {!wide && (
+            <button
+              onClick={() => { setShowTOC((v) => !v); setShowType(false); }}
+              style={iconBtn(showTOC)}
+              title="Contents"
+              aria-label="Contents"
+              aria-expanded={showTOC}
+            >
+              <I.contents size={19} />
+            </button>
+          )}
+          <button
+            onClick={() => { setShowType((v) => !v); setShowTOC(false); }}
+            style={{ ...iconBtn(showType), fontFamily: 'var(--read)', fontSize: 17, fontWeight: 600 }}
+            title="Reading options: theme, layout, type size and more"
+            aria-label="Reading options"
+            aria-expanded={showType}
+          >
+            Aa
+          </button>
+        </div>
+
+        <div style={{ height: 2, background: hairline }}>
+          <div style={{ height: '100%', width: `${progress * 100}%`, background: 'var(--accent)', transition: 'width 0.3s' }} />
+        </div>
+
+        {showType && wide && (
+          <div className="grove-enter grove-scroll" role="dialog" aria-label="Reading options" style={{ ...popover(isDark), left: 'auto', right: 16, width: 400, maxHeight: '74vh', overflowY: 'auto' }}>
+            <div className="eyebrow" style={{ marginBottom: 12 }}>Reading options</div>
+            {optionsBody}
           </div>
         )}
       </div>
@@ -1063,16 +1105,51 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
           )}
           <div className={textClass} style={{ maxWidth: `calc(${measureEm}em + 56px)`, fontSize: textPx, margin: '0 auto', padding: '56px 28px 200px' }}>
             {chapterHead}
+            {loadingLines}
             {paragraphs}
             {endOfChapter}
           </div>
         </div>
       )}
 
+      {/* ── PHONE SHEETS: reading options and contents slide up from the bottom ── */}
+      {!wide && (showType || showTOC) && (
+        <>
+          <div aria-hidden onClick={(e) => { e.stopPropagation(); setShowType(false); setShowTOC(false); }}
+            style={{ position: 'fixed', inset: 0, zIndex: 44, background: 'rgba(0,0,0,0.32)', animation: 'groveFadeIn 0.2s both' }} />
+          <div
+            role="dialog"
+            aria-label={showType ? 'Reading options' : 'Contents'}
+            className="grove-scroll"
+            onClick={(e) => e.stopPropagation()}
+            onMouseUp={(e) => e.stopPropagation()}
+            onTouchEnd={(e) => e.stopPropagation()}
+            style={{
+              position: 'fixed', left: 0, right: 0, bottom: 0, zIndex: 45, maxHeight: showTOC ? '78dvh' : '86dvh', overflowY: 'auto', overscrollBehavior: 'contain',
+              padding: '0 16px calc(16px + env(safe-area-inset-bottom, 0px))', borderRadius: '20px 20px 0 0',
+              background: isDark ? '#1C1F24' : 'var(--surface)', color: isDark ? '#E6E2D8' : 'var(--ink)',
+              boxShadow: '0 -16px 40px -16px rgba(0,0,0,0.4)', animation: 'groveSheetUp 0.3s cubic-bezier(0.2,0.7,0.2,1) both',
+            }}
+          >
+            <div style={{ position: 'sticky', top: 0, zIndex: 1, background: 'inherit', padding: '8px 0 10px', display: 'flex', flexDirection: 'column' }}>
+              <span aria-hidden style={{ alignSelf: 'center', width: 38, height: 5, borderRadius: 3, background: isDark ? 'rgba(255,255,255,0.18)' : 'var(--line-2)', marginBottom: 8 }} />
+              <div style={{ display: 'flex', alignItems: 'center' }}>
+                <span style={{ fontFamily: 'var(--read)', fontSize: 19, flex: 1 }}>{showType ? 'Reading options' : book?.title ?? 'Contents'}</span>
+                <button onClick={() => { setShowType(false); setShowTOC(false); }} aria-label="Close" style={{ ...iconBtn(false), color: muted }}><I.close size={18} /></button>
+              </div>
+            </div>
+            {showType ? optionsBody : tocBody}
+          </div>
+        </>
+      )}
+
       {/* ── PASSAGE SELECTION BAR ── */}
       {sel && content && (
         <div
           onClick={(e) => e.stopPropagation()}
+          role="dialog"
+          aria-label="Highlight"
+          className="grove-chrome"
           style={{
             // Centred with margins, not translateX: the scale-in animation's final transform would undo it.
             position: 'fixed', left: sidebarOpen ? SIDEBAR_W : 0, right: 0, margin: '0 auto',
@@ -1088,7 +1165,7 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                 <span className="eyebrow">{selPairs().every(([pp, ss]) => hlFor(pp, ss)) ? 'Highlighted' : selPairs().length > 1 ? `Highlight ${selPairs().length} sentences` : 'Highlight colour'}</span>
-                <button onClick={closeSel} style={{ ...barBtn(), padding: 4 }}><I.close size={16} /></button>
+                <button onClick={closeSel} aria-label="Close" style={{ ...barBtn(), width: 36, height: 36, padding: 0, justifyContent: 'center' }}><I.close size={16} /></button>
               </div>
               <div style={{ display: 'flex', gap: 7 }}>
                 {TAG_LIST.map(([t, label]) => {
@@ -1098,8 +1175,10 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
                       key={t}
                       onClick={() => applyTagToSel(t)}
                       title={label}
+                      aria-label={label}
+                      aria-pressed={on}
                       style={{
-                        flex: 1, height: 34, borderRadius: 9,
+                        flex: 1, height: 40, borderRadius: 10,
                         border: on ? `2px solid var(--tag-${t})` : `1px solid ${isDark ? 'rgba(255,255,255,0.14)' : 'var(--line-2)'}`,
                         background: on ? `color-mix(in srgb, var(--tag-${t}) 22%, transparent)` : 'transparent',
                         display: 'flex', alignItems: 'center', justifyContent: 'center',
@@ -1274,7 +1353,7 @@ function SegRow({ label, options, value, onChange, isDark }: {
               onClick={() => onChange(v)}
               aria-pressed={on}
               style={{
-                flex: 1, padding: '7px 0', borderRadius: 8, border: 'none', fontSize: 12.5,
+                flex: 1, minHeight: 34, padding: '7px 0', borderRadius: 8, border: 'none', fontSize: 12.5,
                 fontWeight: on ? 600 : 500,
                 background: on ? (isDark ? 'rgba(255,255,255,0.12)' : 'var(--surface)') : 'transparent',
                 color: on ? (isDark ? '#E6E2D8' : 'var(--ink)') : (isDark ? '#8A857A' : 'var(--ink-2)'),
@@ -1297,6 +1376,8 @@ function ToggleRow({ label, hint, on, onChange, isDark }: {
   return (
     <button
       onClick={() => onChange(!on)}
+      role="switch"
+      aria-checked={on}
       style={{
         display: 'flex', alignItems: 'center', gap: 12, width: '100%', marginBottom: 8,
         padding: '9px 10px', borderRadius: 10, textAlign: 'left', color: 'inherit',
@@ -1323,7 +1404,7 @@ function ToggleRow({ label, hint, on, onChange, isDark }: {
 
 function Stepper({ label, value, onMinus, onPlus, isDark }: { label: string; value: string; onMinus: () => void; onPlus: () => void; isDark: boolean }) {
   const stepBtn = {
-    width: 30, height: 30, borderRadius: 8, display: 'flex', alignItems: 'center', justifyContent: 'center',
+    width: 38, height: 38, borderRadius: 9, display: 'flex', alignItems: 'center', justifyContent: 'center',
     border: `1px solid ${isDark ? 'rgba(255,255,255,0.14)' : 'var(--line-2)'}`, background: 'transparent', color: 'inherit',
   } as const;
   return (
@@ -1339,7 +1420,7 @@ function Stepper({ label, value, onMinus, onPlus, isDark }: { label: string; val
 }
 
 const iconBtn = (on: boolean) => ({
-  width: 38, height: 38, borderRadius: 10, border: 'none', flex: 'none',
+  width: 40, height: 40, borderRadius: 10, border: 'none', flex: 'none', padding: 0,
   background: on ? 'color-mix(in srgb, var(--accent) 16%, transparent)' : 'transparent',
   color: on ? 'var(--accent)' : 'inherit',
   display: 'flex', alignItems: 'center', justifyContent: 'center',
@@ -1355,7 +1436,7 @@ const popover = (isDark: boolean): CSSProperties => ({
 });
 
 const barBtn = () => ({
-  display: 'inline-flex', alignItems: 'center', gap: 6, padding: '8px 11px', borderRadius: 9,
+  display: 'inline-flex', alignItems: 'center', gap: 6, minHeight: 40, padding: '8px 11px', borderRadius: 9,
   border: 'none', background: 'transparent', color: 'inherit', fontSize: 13, fontWeight: 500,
 } as const);
 

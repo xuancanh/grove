@@ -87,12 +87,19 @@ export function TextView({ doc, pages, marks, anns, showGuide, dark, prefs, flas
         const pageAnns = anns.filter((a) => Math.abs(a.page - n) <= 1);
         return (
           <section key={n} data-page={n} style={{ minHeight: state ? undefined : 500, position: 'relative' }}>
-            <div aria-hidden style={{ display: 'flex', alignItems: 'center', gap: 8, margin: '18px 0 10px', fontFamily: 'var(--mono)', fontSize: 11, color: 'var(--ink-3)' }}>
-              <span style={{ flex: 1, height: 1, background: theme.line }} />
-              <button data-popover onClick={() => onViewPage(n)} title="Show this page as printed" style={{ border: 'none', background: 'none', color: theme.ink2, fontFamily: 'var(--mono)', fontSize: 11, cursor: 'pointer' }}>page {n}</button>
-              <span style={{ flex: 1, height: 1, background: theme.line }} />
+            <div className="grove-chrome" style={{ display: 'flex', alignItems: 'center', gap: 6, margin: n === 1 ? '4px 0 8px' : '22px 0 10px', userSelect: 'none', WebkitUserSelect: 'none' }}>
+              <span aria-hidden style={{ flex: 1, height: 1, background: theme.line }} />
+              <button data-popover onClick={() => onViewPage(n)} title="Show this page as printed" aria-label={`Page ${n}: show it as printed`}
+                style={{ border: 'none', background: 'none', color: theme.ink2, fontFamily: 'var(--mono)', fontSize: 11, letterSpacing: '0.04em', cursor: 'pointer', padding: '8px 10px', borderRadius: 8, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <I.doc size={12} />Page {n}
+              </button>
+              <span aria-hidden style={{ flex: 1, height: 1, background: theme.line }} />
             </div>
-            {!state && <div style={{ color: 'var(--ink-3)', fontSize: 14 }}>…</div>}
+            {!state && (
+              <div aria-busy="true" aria-label={`Page ${n} is loading`} style={{ display: 'flex', flexDirection: 'column', gap: '0.95em', paddingTop: 6 }}>
+                {[100, 100, 96, 100, 64].map((w, k) => <div key={k} className="grove-skel" style={{ height: '0.6em', width: `${w}%`, background: theme.line, animation: 'groveShimmer 1.6s infinite' }} />)}
+              </div>
+            )}
             {state?.kind === 'scan' && <img src={state.src} alt={`Page ${n} (scanned)`} style={{ width: '100%', borderRadius: 4, filter: dark ? 'invert(0.9) hue-rotate(180deg)' : undefined }} />}
             {state?.kind === 'text' && state.blocks.map((b, bi) => {
               if (b.type === 'figure') {
@@ -100,9 +107,11 @@ export function TextView({ doc, pages, marks, anns, showGuide, dark, prefs, flas
               }
               const content = highlight(b.text, b.styles, pageMarks, pageAnns, flash, onGuide, onAnn);
               if (b.type === 'h') {
-                const H = b.level === 1 ? 'h2' : b.level === 2 ? 'h3' : 'h4';
-                const size = b.level === 1 ? 25 : b.level === 2 ? 21 : 18.5;
-                return <H key={bi} style={{ fontFamily: TEXT_FONTS[prefs.font].family, fontSize: size * scale, lineHeight: 1.3, fontWeight: b.level === 3 ? 600 : 600, fontStyle: 'normal', margin: b.level === 3 ? '1.1em 0 0.35em' : '1.4em 0 0.5em', textAlign: 'left', letterSpacing: b.level === 1 ? '-0.01em' : undefined }}>{content}</H>;
+                // Title, section, sub-section, then minor heads (deeper numbering and run-in heads) in a smaller bold.
+                const H = b.level === 1 ? 'h2' : b.level === 2 ? 'h3' : b.level === 3 ? 'h4' : 'h5';
+                const size = b.level === 1 ? 25 : b.level === 2 ? 21 : b.level === 3 ? 18.5 : 16.5;
+                const margin = b.level === 4 ? '0.9em 0 0.2em' : b.level === 3 ? '1.2em 0 0.35em' : '1.5em 0 0.5em';
+                return <H key={bi} style={{ fontFamily: TEXT_FONTS[prefs.font].family, fontSize: size * scale, lineHeight: 1.3, fontWeight: b.level === 4 ? 650 : 600, fontStyle: 'normal', margin, textAlign: 'left', letterSpacing: b.level === 1 ? '-0.01em' : undefined, color: b.level === 4 ? theme.ink : undefined }}>{content}</H>;
               }
               if (b.type === 'caption') {
                 return (

@@ -1,5 +1,5 @@
 /** App shell: routing, sidebar / bottom tabs, theming, AI companion overlay. */
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Navigate, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { useStore } from './lib/store';
 import { serverMode } from './lib/data';
@@ -26,21 +26,64 @@ const PapersGraph = lazy(() => import('./pages/PapersGraph'));
 const papersHome = import.meta.env.VITE_GROVE_HOME === 'papers';
 
 // Papers and books live in Discover's collections; the papers build opens there.
+// [path, label, icon]. The phone tab bar shows at most five: Browse (the library organiser) is reached from Library
+// there, and Search from the sidebar only.
 const NAV: [string, string, string][] = [
   ...(papersHome ? [['/discover', 'Discover', 'compass'] as [string, string, string]] : []),
   [papersHome ? '/library' : '/', 'Library', 'library'],
   ...(papersHome ? [] : [['/discover', 'Discover', 'compass'] as [string, string, string]]),
-  ['/browse', 'Browse', 'browse'],
+  ['/browse', 'Browse', 'rows'],
   ['/glossary', 'Glossary', 'tag'],
   ['/study', 'Study', 'layers'],
   // AI search over highlights is an account feature (backend only).
   ...(serverMode ? [['/search', 'Search', 'search'] as [string, string, string]] : []),
   ['/settings', 'Settings', 'settings'],
 ];
+const TABS = NAV.filter(([path]) => path !== '/browse' && path !== '/search');
+const libraryPath = papersHome ? '/library' : '/';
+
+/** The nav entry a route belongs to: a book and the organiser sit under Library, collections under Discover. */
+function navOwner(pathname: string, phone: boolean): string {
+  if (pathname.startsWith('/book/') || pathname === '/library' || pathname === '/') return pathname === '/' && papersHome ? '/discover' : libraryPath;
+  if (pathname === '/browse') return phone ? libraryPath : '/browse';
+  if (pathname.startsWith('/c/') || pathname === '/papers') return '/discover';
+  return pathname;
+}
+
+// The theme paints before the saved settings load (IndexedDB is async), so remember the last one on this device:
+// no flash of the default theme on every start, and no fade from light to night.
+const THEME_KEY = 'grove:theme';
+const cachedTheme = (() => { try { return localStorage.getItem(THEME_KEY); } catch { return null; } })();
+
+/** The browser and OS chrome (status bar, task switcher) follow the app's background. */
+function useThemeColor(theme: string, inReader: boolean, inBookReader: boolean) {
+  useEffect(() => {
+    // The book reader sets its own (its page can be white or night whatever the app theme).
+    if (inBookReader) return;
+    const root = document.querySelector('.grove-root');
+    if (!root) return;
+    const cs = getComputedStyle(root);
+    const color = (inReader ? cs.getPropertyValue('--page') : cs.getPropertyValue('--bg')).trim();
+    if (!color) return;
+    let meta = document.querySelector('meta[name="theme-color"]');
+    if (!meta) { meta = document.createElement('meta'); meta.setAttribute('name', 'theme-color'); document.head.appendChild(meta); }
+    meta.setAttribute('content', color);
+    document.body.style.background = color;
+  }, [theme, inReader, inBookReader]);
+}
 
 export default function App() {
   const { signedIn, authReady, settings } = useStore();
   const location = useLocation();
+  // Until the saved settings arrive, use the theme this device last showed.
+  const [initialSettings] = useState(settings);
+  const settingsLoaded = settings !== initialSettings;
+  const theme = settingsLoaded || !cachedTheme ? settings.theme : cachedTheme;
+  useEffect(() => {
+    if (settingsLoaded) { try { localStorage.setItem(THEME_KEY, settings.theme); } catch { /* storage blocked */ } }
+  }, [settingsLoaded, settings.theme]);
+  // A night theme keeps the chosen accent but lifts it, so accent fills and text stay readable on dark surfaces.
+  const accent = /^#[0-9a-f]{3,8}$/i.test(settings.accent) ? (theme === 'night' ? `color-mix(in srgb, ${settings.accent} 70%, #f4e4d4)` : settings.accent) : null;
   const [ai, setAi] = useState<{ open: boolean; init: AiInit | null }>({ open: false, init: null });
 
   const openAI = (init?: AiInit) => setAi({ open: true, init: init ?? null });
@@ -48,12 +91,13 @@ export default function App() {
   const density = settings.density;
   const denseScale = density === 'compact' ? 0.94 : density === 'comfy' ? 1.06 : 1.0;
   const inReader = location.pathname.startsWith('/read/') || location.pathname.startsWith('/paper/') || location.pathname === '/papers/graph';
+  useThemeColor(theme, inReader, location.pathname.startsWith('/read/'));
 
   if (!authReady) return null;
 
   if (!signedIn) {
     return (
-      <div className="grove-root grove-scroll" data-theme={settings.theme} data-readfont={settings.readFont} data-uifont={settings.uiFont}>
+      <div className="grove-root grove-scroll" data-theme={theme} data-readfont={settings.readFont} data-uifont={settings.uiFont}>
         <Login />
       </div>
     );
@@ -62,20 +106,20 @@ export default function App() {
   return (
     <div
       className="grove-root grove-scroll"
-      data-theme={settings.theme}
+      data-theme={theme}
       data-readfont={settings.readFont}
       data-uifont={settings.uiFont}
       // Older offline profiles stored an accent name ('ember'), which is not a colour: keep the theme's accent then.
-      style={{ ...(/^#[0-9a-f]{3,8}$/i.test(settings.accent) ? { ['--accent' as string]: settings.accent } : {}), fontSize: `${denseScale * 16}px` }}
+      style={{ ...(accent ? { ['--accent' as string]: accent } : {}), fontSize: `${denseScale * 16}px` }}
     >
       {inReader ? (
         <Routes>
           <Route path="/read/:bookId/:chapterNo?" element={<Reader openAI={openAI} />} />
-          <Route path="/paper/:id" element={<Suspense fallback={null}><PaperRoute /></Suspense>} />
-          <Route path="/papers/graph" element={<Suspense fallback={null}><PapersGraph /></Suspense>} />
+          <Route path="/paper/:id" element={<Suspense fallback={<ReaderShell />}><PaperRoute /></Suspense>} />
+          <Route path="/papers/graph" element={<Suspense fallback={<ReaderShell />}><PapersGraph /></Suspense>} />
         </Routes>
       ) : (
-        <div style={{ display: 'flex', minHeight: '100vh' }}>
+        <div style={{ display: 'flex', minHeight: '100dvh' }}>
           <Sidebar />
           <main style={{ flex: 1, minWidth: 0, position: 'relative' }}>
             <Routes>
@@ -123,33 +167,37 @@ function Sidebar() {
   const location = useLocation();
   const { library } = useStore();
   const reading = library.books.filter((b) => b.status === 'reading').length;
+  const owner = navOwner(location.pathname, false);
 
   return (
     <aside
-      className="grove-sidebar"
+      className="grove-sidebar grove-scroll"
       style={{
-        width: 232, flex: 'none', borderRight: '1px solid var(--line)', padding: '30px 18px',
-        position: 'sticky', top: 0, height: '100vh', display: 'flex', flexDirection: 'column',
+        width: 232, flex: 'none', borderRight: '1px solid var(--line)', padding: '30px 18px 22px',
+        position: 'sticky', top: 0, height: '100dvh', display: 'flex', flexDirection: 'column', overflowY: 'auto',
         background: 'color-mix(in srgb, var(--surface) 50%, var(--bg))',
       }}
     >
-      <div style={{ display: 'flex', alignItems: 'center', gap: 11, padding: '0 10px', marginBottom: 38 }}>
+      <button onClick={() => navigate(papersHome ? '/discover' : '/')} aria-label="Grove home" className="grove-chrome"
+        style={{ display: 'flex', alignItems: 'center', gap: 11, padding: '0 10px', marginBottom: 38, border: 'none', background: 'none', color: 'inherit' }}>
         <Logo />
         <span style={{ fontFamily: 'var(--read)', fontSize: 22, fontWeight: 500, letterSpacing: '-0.01em' }}>Grove</span>
-      </div>
-      <nav style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+      </button>
+      <nav aria-label="Main" style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
         {NAV.map(([path, label, icon]) => {
-          const on = location.pathname === path;
+          const on = owner === path;
           return (
             <button
               key={path}
               onClick={() => navigate(path)}
+              aria-current={on ? 'page' : undefined}
+              className="row-hover"
               style={{
                 display: 'flex', alignItems: 'center', gap: 13, padding: '11px 14px', borderRadius: 11,
                 border: 'none', background: on ? 'var(--surface)' : 'transparent',
                 color: on ? 'var(--ink)' : 'var(--ink-2)', fontSize: 14.5, fontWeight: on ? 600 : 500,
                 boxShadow: on ? '0 1px 0 rgba(0,0,0,0.03), inset 0 0 0 1px var(--line)' : 'none',
-                position: 'relative', transition: 'background 0.15s',
+                position: 'relative',
               }}
             >
               {on && (
@@ -160,42 +208,59 @@ function Sidebar() {
           );
         })}
       </nav>
-      <InstallButton style={{ marginTop: 'auto', marginBottom: 10 }} />
-      <div style={{ marginTop: 'auto', padding: '16px 14px', borderRadius: 14, background: 'var(--surface)', border: '1px solid var(--line)' }}>
-        <div className="eyebrow" style={{ marginBottom: 8 }}>Today</div>
-        <div style={{ fontFamily: 'var(--read)', fontSize: 15, lineHeight: 1.35 }}>
-          {library.books.length} in library · {reading} reading
-        </div>
+      <div style={{ marginTop: 'auto', paddingTop: 20, display: 'flex', flexDirection: 'column', gap: 10 }}>
+        <InstallButton style={{ justifyContent: 'center' }} />
+        {library.books.length > 0 && (
+          <button onClick={() => navigate(libraryPath)} className="row-hover"
+            style={{ textAlign: 'left', padding: '14px 14px', borderRadius: 14, background: 'var(--surface)', border: '1px solid var(--line)', color: 'inherit' }}>
+            <span className="eyebrow" style={{ display: 'block', marginBottom: 6 }}>Your library</span>
+            <span style={{ display: 'block', fontFamily: 'var(--read)', fontSize: 15, lineHeight: 1.35 }}>
+              {library.books.length} {library.books.length === 1 ? 'book' : 'books'}{reading ? ` · ${reading} reading` : ''}
+            </span>
+          </button>
+        )}
       </div>
     </aside>
   );
 }
 
+/** Phone navigation: five tabs, the active one marked by colour and a pill behind its icon, clear of the home bar. */
 function BottomTabs() {
   const navigate = useNavigate();
   const location = useLocation();
+  const owner = navOwner(location.pathname, true);
   return (
     <nav
-      className="grove-bottom"
+      aria-label="Main"
+      className="grove-bottom grove-chrome"
       style={{
         position: 'fixed', left: 0, right: 0, bottom: 0, zIndex: 45,
-        display: 'none', gridTemplateColumns: `repeat(${NAV.length}, 1fr)`,
-        background: 'color-mix(in srgb, var(--surface) 88%, transparent)', backdropFilter: 'blur(16px)',
-        borderTop: '1px solid var(--line)', paddingBottom: 'env(safe-area-inset-bottom)',
+        display: 'none', gridTemplateColumns: `repeat(${TABS.length}, 1fr)`,
+        background: 'color-mix(in srgb, var(--surface) 90%, transparent)', backdropFilter: 'blur(16px)', WebkitBackdropFilter: 'blur(16px)',
+        borderTop: '1px solid var(--line)', paddingBottom: 'env(safe-area-inset-bottom, 0px)',
+        paddingLeft: 'env(safe-area-inset-left, 0px)', paddingRight: 'env(safe-area-inset-right, 0px)',
       }}
     >
-      {NAV.map(([path, label, icon]) => {
-        const on = location.pathname === path;
+      {TABS.map(([path, label, icon]) => {
+        const on = owner === path;
         return (
           <button
             key={path}
-            onClick={() => navigate(path)}
+            onClick={() => {
+              // Tapping the current tab again returns to its top, as native tab bars do.
+              if (location.pathname === path) window.scrollTo({ top: 0, behavior: 'smooth' });
+              else navigate(path);
+            }}
+            aria-current={on ? 'page' : undefined}
             style={{
-              display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 4, padding: '10px 0 9px',
-              border: 'none', background: 'transparent', color: on ? 'var(--accent)' : 'var(--ink-3)',
+              display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 3, height: 58, padding: 0,
+              border: 'none', background: 'transparent', color: on ? 'var(--accent)' : 'var(--ink-3)', minWidth: 0,
             }}
           >
-            <Glyph name={icon} size={21} /> <span style={{ fontSize: 10.5, fontWeight: on ? 600 : 500 }}>{label}</span>
+            <span style={{ display: 'grid', placeItems: 'center', width: 52, height: 28, borderRadius: 14, background: on ? 'color-mix(in srgb, var(--accent) 14%, transparent)' : 'transparent', transition: 'background 0.2s' }}>
+              <Glyph name={icon} size={21} />
+            </span>
+            <span style={{ fontSize: 11, fontWeight: on ? 600 : 500, color: on ? 'var(--ink)' : 'var(--ink-3)', whiteSpace: 'nowrap' }}>{label}</span>
           </button>
         );
       })}
@@ -211,4 +276,24 @@ function OldPapersLink() {
   params.delete('list');
   const rest = params.toString();
   return <Navigate to={`/c/${list === 'swp' ? 'software-papers' : 'systems-papers'}${rest ? `?${rest}` : ''}`} replace />;
+}
+
+/** What a lazily loaded full-screen view (the paper reader, the graph) shows while its code arrives: its shape. */
+function ReaderShell() {
+  return (
+    <div aria-busy="true" aria-label="Opening" style={{ height: '100dvh', display: 'flex', flexDirection: 'column', background: 'var(--surface-2)' }}>
+      <div style={{ height: 52, flex: 'none', borderBottom: '1px solid var(--line)', background: 'var(--surface)', paddingTop: 'env(safe-area-inset-top, 0px)', display: 'flex', alignItems: 'center', gap: 12, padding: '0 14px' }}>
+        <div className="grove-skel" style={{ width: 28, height: 28, borderRadius: 8 }} />
+        <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <div className="grove-skel" style={{ width: '55%', height: 12, borderRadius: 6 }} />
+          <div className="grove-skel" style={{ width: '30%', height: 9, borderRadius: 5 }} />
+        </div>
+      </div>
+      <div style={{ flex: 1, display: 'flex', justifyContent: 'center', padding: '20px 16px' }}>
+        <div style={{ width: 'min(720px, 100%)', aspectRatio: '0.77', background: 'var(--surface)', borderRadius: 4, padding: '8% 9%', display: 'flex', flexDirection: 'column', gap: 12 }}>
+          {[70, 100, 100, 92, 100, 96, 60].map((w, i) => <div key={i} className="grove-skel" style={{ width: `${w}%`, height: 10, borderRadius: 5 }} />)}
+        </div>
+      </div>
+    </div>
+  );
 }
