@@ -89,7 +89,7 @@ export function ReadingSheet({ prefs, onPrefs, actions, onClose }: { prefs: Text
             <Row label="Size">
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 1 }}>
                 <button aria-label="Smaller text" style={stepBtn} onClick={() => set('size', Math.max(0.75, +(prefs.size - 0.05).toFixed(2)))}><span style={{ fontSize: 13 }}>A</span></button>
-                <input aria-label="Text size" type="range" min={0.75} max={1.6} step={0.05} value={prefs.size} onChange={(e) => set('size', +e.target.value)} style={{ flex: 1 }} />
+                <input aria-label="Text size" type="range" min={0.75} max={1.6} step={0.05} value={prefs.size} onChange={(e) => set('size', +e.target.value)} style={{ flex: 1, accentColor: 'var(--accent)' }} />
                 <button aria-label="Larger text" style={stepBtn} onClick={() => set('size', Math.min(1.6, +(prefs.size + 0.05).toFixed(2)))}><span style={{ fontSize: 19 }}>A</span></button>
               </div>
             </Row>

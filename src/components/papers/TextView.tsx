@@ -26,7 +26,7 @@ export function TextView({ doc, pages, marks, anns, showGuide, dark, prefs, flas
   onAnn: (a: Annotation, x: number, y: number) => void;
   onViewPage: (n: number) => void;
 }) {
-  const started = useRef(new Set<number>());
+  const jobs = useRef(new Map<number, Promise<PageState>>());
   const [done, setDone] = useState<Map<number, PageState>>(() => new Map());
   const [near, setNear] = useState<Set<number>>(() => new Set([1, 2]));
   const root = useRef<HTMLDivElement>(null);
@@ -43,28 +43,32 @@ export function TextView({ doc, pages, marks, anns, showGuide, dark, prefs, flas
     return () => io.disconnect();
   }, [pages]);
 
+  // One reflow job per page, shared by every run of the effect (React may run it twice), so no page is skipped.
   useEffect(() => {
     let live = true;
-    (async () => {
-      for (const n of [...near].sort((a, b) => a - b)) {
-        if (started.current.has(n)) continue;
-        started.current.add(n);
-        const page = await doc.getPage(n);
-        const blocks = await reflowPage(page);
-        let state: PageState = { kind: 'text', blocks };
-        if (!hasText(blocks)) {
+    const job = (n: number) => {
+      let p = jobs.current.get(n);
+      if (!p) {
+        p = (async (): Promise<PageState> => {
+          const page = await doc.getPage(n);
+          const blocks = await reflowPage(page);
+          if (hasText(blocks)) return { kind: 'text', blocks };
           // A scan: show the page itself, rendered once at a readable width.
           const vp = page.getViewport({ scale: 1.6 });
           const canvas = document.createElement('canvas');
           canvas.width = vp.width;
           canvas.height = vp.height;
           await page.render({ canvas, viewport: vp }).promise;
-          state = { kind: 'scan', src: canvas.toDataURL('image/jpeg', 0.82) };
-        }
-        if (!live) { started.current.delete(n); return; }
-        setDone((prev) => new Map(prev).set(n, state));
+          return { kind: 'scan', src: canvas.toDataURL('image/jpeg', 0.82) };
+        })();
+        jobs.current.set(n, p);
+        p.catch(() => jobs.current.delete(n));
       }
-    })();
+      return p;
+    };
+    for (const n of [...near].sort((a, b) => a - b)) {
+      job(n).then((state) => { if (live) setDone((prev) => (prev.has(n) ? prev : new Map(prev).set(n, state))); }).catch(() => undefined);
+    }
     return () => { live = false; };
   }, [near, doc]);
 
