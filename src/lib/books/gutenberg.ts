@@ -58,15 +58,31 @@ export function stripGutenberg(raw: string) {
     .trim();
 }
 
+/**
+ * The book's text for Grove's reader: from Gutenberg's small EPUB (no images) when possible, because its structure
+ * gives real chapters, poems and clean headings; from the plain text file otherwise.
+ */
+async function bookText(pg: number): Promise<string> {
+  try {
+    const r = await fetch(`/api/books/${pg}/epub-lite`);
+    if (r.ok) {
+      const { textFromEpubForImport } = await import('./epub');
+      const text = await textFromEpubForImport(await r.arrayBuffer());
+      if (text.length > 2000) return text;
+    }
+  } catch { /* fall back to the plain text */ }
+  const r = await fetch(textUrl(pg));
+  if (!r.ok) throw new Error('Project Gutenberg did not return this book. Try the EPUB, or again later.');
+  return stripGutenberg(await r.text());
+}
+
 /** Imports the book into this device's library (once) and returns Grove's book id. */
 export async function openInGrove(b: PgBook): Promise<string> {
   const id = groveId(b.id);
   try {
     await api.fetchBook(id);
   } catch {
-    const r = await fetch(textUrl(b.id));
-    if (!r.ok) throw new Error('Project Gutenberg did not return this book. Try the EPUB, or again later.');
-    const text = stripGutenberg(await r.text());
+    const text = await bookText(b.id);
     const shelf = (b.shelves ?? '').split('; ').find((s) => !/^(Best Books|Harvard|Browsing:)/.test(s));
     await api.importBook({
       id, title: b.title.replace(/\s*;\s*or,?\s*/i, ': '), author: firstAuthor(b), genre: shelf || 'Classic', text,

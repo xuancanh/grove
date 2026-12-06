@@ -52,8 +52,8 @@ export default {
     let m = /^\/api\/papers\/([a-z0-9-]{1,80})\/pdf$/.exec(path);
     if (m) return docPdf(m[1], url.searchParams.has('download'), env, ctx);
     if (path === '/api/books/search') return bookSearch(url, env);
-    m = /^\/api\/books\/(\d{1,6})(?:\/(text|epub))?$/.exec(path);
-    if (m) return m[2] ? bookFile(+m[1], m[2] as 'text' | 'epub', env, ctx) : bookInfo(+m[1], env);
+    m = /^\/api\/books\/(\d{1,6})(?:\/(text|epub|epub-lite))?$/.exec(path);
+    if (m) return m[2] ? bookFile(+m[1], m[2] as 'text' | 'epub' | 'epub-lite', env, ctx) : bookInfo(+m[1], env);
     if (path === '/api/se/search') return seSearch(url, env);
     if (path === '/api/se/text') return seText(url.searchParams.get('slug') ?? '', env, ctx);
     if (path === '/api/open/search') return openSearch(url, env);
@@ -167,33 +167,40 @@ async function bookInfo(id: number, env: Env): Promise<Response> {
   return row ? json(row, DAY) : text(404, 'No such book');
 }
 
-async function bookFile(id: number, kind: 'text' | 'epub', env: Env, ctx: Ctx): Promise<Response> {
+/**
+ * `epub-lite` is Gutenberg's EPUB without images (often a few hundred KB instead of tens of MB): what the app imports
+ * into its reader. `epub` (with images) is the download.
+ */
+async function bookFile(id: number, kind: 'text' | 'epub' | 'epub-lite', env: Env, ctx: Ctx): Promise<Response> {
   if (!env.CATALOG) return text(503, 'The book index is not available here');
   // Only books in the index: the id must be a real Gutenberg text, never an arbitrary path.
   const row = await env.CATALOG.prepare('SELECT id, title FROM pg_books WHERE id = ?').bind(id).first<{ id: number; title: string }>();
   if (!row) return text(404, 'No such book');
   const type = kind === 'text' ? 'text/plain; charset=utf-8' : 'application/epub+zip';
   const name = `${row.title.replace(/[^\w\- ]+/g, '').trim().slice(0, 60).replace(/\s+/g, '-') || `book-${id}`}.${kind === 'text' ? 'txt' : 'epub'}`;
+  const lite = kind === 'epub-lite';
   const headers = {
     'Content-Type': type,
     'Content-Disposition': `${kind === 'epub' ? 'attachment' : 'inline'}; filename="${name}"`,
     'Cache-Control': `public, max-age=${7 * DAY}`,
     'X-Content-Type-Options': 'nosniff',
   };
-  const key = `gutenberg/${id}.${kind === 'text' ? 'txt' : 'epub'}`;
+  const key = `gutenberg/${id}${lite ? '-lite' : ''}.${kind === 'text' ? 'txt' : 'epub'}`;
   const stored = await env.FILES?.get(key);
   if (stored) return new Response(stored.body, { headers });
 
   const sources = kind === 'text'
     ? [`https://www.gutenberg.org/cache/epub/${id}/pg${id}.txt`, `https://www.gutenberg.org/ebooks/${id}.txt.utf-8`]
-    : [`https://www.gutenberg.org/cache/epub/${id}/pg${id}-images-3.epub`, `https://www.gutenberg.org/ebooks/${id}.epub3.images`];
+    : lite
+      ? [`https://www.gutenberg.org/cache/epub/${id}/pg${id}.epub`, `https://www.gutenberg.org/ebooks/${id}.epub.noimages`]
+      : [`https://www.gutenberg.org/cache/epub/${id}/pg${id}-images-3.epub`, `https://www.gutenberg.org/ebooks/${id}.epub3.images`];
   for (const source of sources) {
     try {
       const upstream = await fetch(source, { redirect: 'follow', headers: { 'User-Agent': UA } });
       if (!upstream.ok) continue;
       const body = await upstream.arrayBuffer();
       if (body.byteLength < 200 || body.byteLength > MAX_BYTES) continue;
-      if (kind === 'epub' && new Uint8Array(body, 0, 2).join() !== '80,75') continue; // a zip starts with "PK"
+      if (kind !== 'text' && new Uint8Array(body, 0, 2).join() !== '80,75') continue; // a zip starts with "PK"
       if (env.FILES) ctx.waitUntil(env.FILES.put(key, body, { httpMetadata: { contentType: type } }));
       return new Response(body, { headers });
     } catch { /* next source */ }
@@ -345,7 +352,13 @@ async function coverSources(kind: CoverKind, id: string, env: Env): Promise<stri
     // Grove's ids for Standard Ebooks write the slug's slashes as underscores (no slug contains one).
     const row = await env.CATALOG.prepare('SELECT cover FROM se_books WHERE slug = ?').bind(id.replace(/_/g, '/')).first<{ cover: string | null }>();
     if (!row) return null;
-    return row.cover && /^\/images\/covers\/[a-z0-9_-]+\/[0-9a-f]+\/cover\.jpg$/.test(row.cover) ? [`https://standardebooks.org${row.cover}`] : [];
+    // standardebooks.org refuses requests from Cloudflare's network; the same cover art is in the book's CC0 source
+    // repository on GitHub (without the title lettering), so that is the fallback.
+    const repo = id.replace(/[^a-z0-9_-]/g, '');
+    return [
+      ...(row.cover && /^\/images\/covers\/[a-z0-9_-]+\/[0-9a-f]+\/cover\.jpg$/.test(row.cover) ? [`https://standardebooks.org${row.cover}`] : []),
+      `https://raw.githubusercontent.com/standardebooks/${repo}/master/images/cover.jpg`,
+    ];
   }
   if (!/^(otl|doab)-[a-z0-9-]{1,60}$/.test(id)) return null;
   const row = await env.CATALOG.prepare('SELECT isbn FROM open_books WHERE id = ?').bind(id).first<{ isbn: string | null }>();
