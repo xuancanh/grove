@@ -22,6 +22,7 @@ import { documentText } from '../lib/papers/ai';
 import { GuidePanel, Refs } from '../components/papers/GuidePanel';
 import { AskPanel, type AskSeed } from '../components/papers/AskPanel';
 import { TextView } from '../components/papers/TextView';
+import { ReadingSheet, TEXT_THEMES, loadTextPrefs, saveTextPrefs, type TextPrefs } from '../components/papers/ReadingSheet';
 import { LookupCard, type LookupRequest } from '../components/LookupCard';
 import { AddToList } from '../components/AddToList';
 import { builtInFor } from '../lib/collections';
@@ -86,8 +87,14 @@ export default function PaperReader() {
   const [tab, setTab] = useState<PanelTab>(paper?.guide ? 'guide' : 'marks');
   const [askSeed, setAskSeed] = useState<AskSeed | null>(null);
   const [lookup, setLookup] = useState<LookupRequest | null>(null);
+  const [textPrefs, setTextPrefsState] = useState<TextPrefs>(loadTextPrefs);
+  const setTextPrefs = (p: TextPrefs) => { setTextPrefsState(p); saveTextPrefs(p); };
+  const [sheet, setSheet] = useState(false);
   const [view, setViewState] = useState<'page' | 'text'>(readViewPref);
   const setView = (v: 'page' | 'text') => { setViewState(v); try { localStorage.setItem(VIEW_PREF, v); } catch { /* storage blocked */ } };
+  // Listeners that live for the whole visit read the current view through this ref.
+  const viewRef = useRef(view);
+  useEffect(() => { viewRef.current = view; }, [view]);
   const scroller = useRef<HTMLDivElement>(null);
   const restored = useRef(false);
   const textCache = useRef<{ doc: PDFDocumentProxy; text: Promise<string> } | null>(null);
@@ -278,9 +285,12 @@ export default function PaperReader() {
       const typing = (e.target as HTMLElement)?.closest('input, textarea, select');
       if (e.key === 'Escape') { setPending(null); setEditing(null); setGuideOpen(null); setLookup(null); return; }
       if (typing) return;
-      if (e.key === '+' || e.key === '=') setZoom((z) => Math.min(2.5, +(z + 0.1).toFixed(2)));
-      if (e.key === '-') setZoom((z) => Math.max(0.5, +(z - 0.1).toFixed(2)));
-      if (e.key === '0') setZoom(1);
+      // In the text view, + and - change the text size; on the printed page, the zoom.
+      const sizeBy = (d: number) => setTextPrefsState((p) => { const n = { ...p, size: Math.min(1.6, Math.max(0.75, +(p.size + d).toFixed(2))) }; saveTextPrefs(n); return n; });
+      const text = viewRef.current === 'text';
+      if (e.key === '+' || e.key === '=') { if (text) sizeBy(0.05); else setZoom((z) => Math.min(2.5, +(z + 0.1).toFixed(2))); }
+      if (e.key === '-') { if (text) sizeBy(-0.05); else setZoom((z) => Math.max(0.5, +(z - 0.1).toFixed(2))); }
+      if (e.key === '0') { if (text) setTextPrefsState((p) => { const n = { ...p, size: 1 }; saveTextPrefs(n); return n; }); else setZoom(1); }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -296,8 +306,15 @@ export default function PaperReader() {
         const sel = window.getSelection();
         const root = scroller.current;
         if (!root || !sel || sel.isCollapsed || !sel.rangeCount || !root.contains(sel.anchorNode)) return;
-        const parts = selectionParts(sel.getRangeAt(0), root);
         const box = sel.getRangeAt(0).getBoundingClientRect();
+        if (viewRef.current === 'text') {
+          // The text view has no PDF text layer: take the selected words and the page they sit on.
+          const text = sel.toString().replace(/\s+/g, ' ').trim();
+          const pageNo = +((sel.anchorNode?.parentElement?.closest('[data-page]') as HTMLElement | null)?.dataset.page ?? 1);
+          if (text.length > 2) setPending({ parts: [{ page: pageNo, rects: [], text }], x: Math.min(box.right, window.innerWidth - 150), y: box.bottom + 24 });
+          return;
+        }
+        const parts = selectionParts(sel.getRangeAt(0), root);
         if (parts.length) setPending({ parts, x: Math.min(box.right, window.innerWidth - 150), y: box.bottom + 24 });
       }, 450);
     };
@@ -389,21 +406,23 @@ export default function PaperReader() {
               <button title="Fit width (0)" style={{ ...iconBtn, width: 'auto', padding: '0 6px', fontSize: 12, fontFamily: 'var(--mono)' }} onClick={() => setZoom(1)}>{Math.round(zoom * 100)}%</button>
               <button aria-label="Zoom in" title="Zoom in (+)" style={iconBtn} onClick={() => setZoom((z) => Math.min(2.5, +(z + 0.1).toFixed(2)))}><I.plus size={16} /></button>
             </div>
-            <button aria-label={view === 'text' ? 'Show the printed pages' : 'Show as text'} title={view === 'text' ? 'Printed pages' : 'Text view: reflowed for any screen'}
+            <button aria-label="Reading options" title="Reading options: text size, font, theme and more" aria-expanded={sheet} onClick={() => setSheet((v) => !v)}
+              style={{ ...iconBtn, width: 'auto', padding: '0 9px', fontFamily: 'var(--read)', fontSize: 16, fontWeight: 600, color: sheet ? 'var(--accent)' : 'var(--ink-2)' }}>Aa</button>
+            <button className="paper-toolbar-extra" aria-label={view === 'text' ? 'Show the printed pages' : 'Show as text'} title={view === 'text' ? 'Printed pages' : 'Text view: reflowed for any screen'}
               onClick={() => { const at = page; setView(view === 'text' ? 'page' : 'text'); requestAnimationFrame(() => scrollToPage(at)); }}
               style={{ ...iconBtn, width: 'auto', gap: 5, padding: '0 9px', display: 'inline-flex', color: 'var(--ink-2)' }}>
               {view === 'text' ? <I.doc size={16} /> : <I.type size={16} />}<span style={{ fontSize: 12.5, fontWeight: 600 }}>{view === 'text' ? 'Page' : 'Text'}</span>
             </button>
             {marks.length > 0 && (
-              <button aria-label="Reading guide on the page" title="Show the reading guide's notes on the page" aria-pressed={showGuide} onClick={toggleGuide}
+              <button className="paper-toolbar-extra" aria-label="Reading guide on the page" title="Show the reading guide's notes on the page" aria-pressed={showGuide} onClick={toggleGuide}
                 style={{ ...iconBtn, width: 'auto', gap: 5, padding: '0 9px', display: 'inline-flex', color: showGuide ? 'var(--accent)' : 'var(--ink-2)' }}>
                 <I.layers size={16} /><span className="paper-toolbar-extra" style={{ fontSize: 12.5, fontWeight: 600 }}>Guide</span>
               </button>
             )}
-            <button aria-label="Dark pages" title="Dark pages" aria-pressed={darkPages} style={{ ...iconBtn, color: darkPages ? 'var(--accent)' : 'var(--ink-2)' }} onClick={() => setDarkPages((d) => !d)}><I.moon size={17} /></button>
+            <button className="paper-toolbar-extra" aria-label="Dark pages" title="Dark pages" aria-pressed={darkPages} style={{ ...iconBtn, color: darkPages ? 'var(--accent)' : 'var(--ink-2)' }} onClick={() => setDarkPages((d) => !d)}><I.moon size={17} /></button>
           </>
         )}
-        <AddToList compact item={{ ref: `paper:${paper.id}`, title: paper.title, by: paper.authors }} />
+        <span className="paper-toolbar-extra"><AddToList compact item={{ ref: `paper:${paper.id}`, title: paper.title, by: paper.authors }} /></span>
         {paper.pdfSource && load.kind === 'ready' && !load.own && (
           <a className="paper-toolbar-extra" href={downloadAddress(paper)} download aria-label="Download PDF" title="Download the PDF"
             style={{ ...iconBtn, color: 'var(--ink-2)' }}><I.upload size={16} style={{ transform: 'rotate(180deg)' }} /></a>
@@ -416,14 +435,14 @@ export default function PaperReader() {
 
       <div style={{ flex: 1, display: 'flex', minHeight: 0 }}>
         <div ref={scroller} className="grove-scroll paper-scroller" onPointerUp={onPointerUp}
-          style={{ flex: 1, overflow: 'auto', position: 'relative', background: 'var(--surface-2)' }}>
+          style={{ flex: 1, overflow: 'auto', position: 'relative', background: view === 'text' && load.kind === 'ready' ? TEXT_THEMES[textPrefs.theme === 'app' && darkPages ? 'night' : textPrefs.theme].bg : 'var(--surface-2)' }}>
           {load.kind === 'loading' && <Notice title="Opening the paper…" sub="Fetching the PDF. Large papers can take a few seconds." />}
           {(load.kind === 'missing' || load.kind === 'error') && (
             <Fallback paper={paper} error={load.kind === 'error' ? load.message : null} own={null}
               onFile={async (f) => { await saveFile(paper.id, f); reopen(); }} />
           )}
           {load.kind === 'ready' && view === 'text' && (
-            <TextView doc={load.doc} pages={load.sizes.length} marks={marks} anns={anns} showGuide={showGuide} dark={darkPages} scale={zoom}
+            <TextView doc={load.doc} pages={load.sizes.length} marks={marks} anns={anns} showGuide={showGuide} dark={darkPages} prefs={textPrefs}
               flash={flash?.startsWith('g:') ? flash : flash ? flash : null}
               onGuide={(m, x, y) => { setPending(null); setEditing(null); setGuideOpen({ key: m.key, x, y }); }}
               onAnn={(a, x, y) => { setPending(null); setGuideOpen(null); setEditing({ id: a.id, x, y }); }}
@@ -454,6 +473,18 @@ export default function PaperReader() {
         )}
       </div>
 
+      {sheet && load.kind === 'ready' && (
+        <ReadingSheet prefs={textPrefs} onPrefs={setTextPrefs} onClose={() => setSheet(false)}
+          actions={{
+            view, onView: (v) => { const at = page; setView(v); requestAnimationFrame(() => scrollToPage(at)); },
+            zoom, onZoom: setZoom, darkPages, onDarkPages: setDarkPages,
+            hasGuide: marks.length > 0, showGuide, onShowGuide: toggleGuide,
+            onPanel: (t) => { setTab(t); setPanel(true); setSheet(false); },
+            highlights: anns.length,
+            downloadHref: paper.pdfSource && !load.own ? downloadAddress(paper) : undefined,
+            collect: <AddToList compact item={{ ref: `paper:${paper.id}`, title: paper.title, by: paper.authors }} />,
+          }} />
+      )}
       {lookup && <LookupCard req={lookup} onClose={() => setLookup(null)} onAskAI={(q) => askAI(q, 'low')} />}
       {pending && <NewHighlight at={pending} onPick={create} onCancel={() => setPending(null)}
         onLookup={() => {

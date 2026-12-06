@@ -9,17 +9,18 @@ import { reflowPage, hasText, type Block, type Region } from '../../lib/papers/r
 import { GUIDE_KINDS, locateQuote, type GuideMark } from '../../lib/papers/guide';
 import { PAPER_TAGS, TAG_WASH, type Annotation } from '../../lib/papers/store';
 import { I } from '../icons';
+import { TEXT_FONTS, TEXT_THEMES, TEXT_WIDTHS, type TextPrefs } from './ReadingSheet';
 
 type PageState = { kind: 'text'; blocks: Block[] } | { kind: 'scan'; src: string };
 
-export function TextView({ doc, pages, marks, anns, showGuide, dark, scale, flash, onGuide, onAnn, onViewPage }: {
+export function TextView({ doc, pages, marks, anns, showGuide, dark, prefs, flash, onGuide, onAnn, onViewPage }: {
   doc: PDFDocumentProxy;
   pages: number;
   marks: GuideMark[];
   anns: Annotation[];
   showGuide: boolean;
   dark: boolean;
-  scale: number;
+  prefs: TextPrefs;
   flash: string | null;
   onGuide: (m: GuideMark, x: number, y: number) => void;
   onAnn: (a: Annotation, x: number, y: number) => void;
@@ -67,9 +68,15 @@ export function TextView({ doc, pages, marks, anns, showGuide, dark, scale, flas
     return () => { live = false; };
   }, [near, doc]);
 
-  const textStyle: CSSProperties = { fontFamily: 'var(--read)', fontSize: 18 * scale, lineHeight: 1.65, color: dark ? '#E8E2D6' : 'var(--ink)' };
+  const theme = TEXT_THEMES[prefs.theme === 'app' && dark ? 'night' : prefs.theme];
+  const scale = prefs.size;
+  const textStyle: CSSProperties = {
+    fontFamily: TEXT_FONTS[prefs.font].family, fontSize: 18 * scale, lineHeight: prefs.lineHeight, color: theme.ink,
+    textAlign: prefs.justify ? 'justify' : 'left',
+  };
+  const para: CSSProperties = prefs.paragraphs === 'indented' ? { margin: 0, textIndent: '1.5em', hyphens: 'auto' } : { margin: '0 0 1em', hyphens: 'auto' };
   return (
-    <div ref={root} className="paper-textview" style={{ maxWidth: 700, margin: '0 auto', padding: '20px 18px 120px', overflowWrap: 'anywhere', ...textStyle }}>
+    <div ref={root} className="paper-textview" style={{ maxWidth: TEXT_WIDTHS[prefs.width], margin: '0 auto', padding: '20px 18px 120px', overflowWrap: 'anywhere', ...textStyle }}>
       {Array.from({ length: pages }, (_, i) => i + 1).map((n) => {
         const state = done.get(n);
         const pageMarks = showGuide ? marks.filter((m) => Math.abs(m.page - n) <= 1) : [];
@@ -77,18 +84,18 @@ export function TextView({ doc, pages, marks, anns, showGuide, dark, scale, flas
         return (
           <section key={n} data-page={n} style={{ minHeight: state ? undefined : 500, position: 'relative' }}>
             <div aria-hidden style={{ display: 'flex', alignItems: 'center', gap: 8, margin: '18px 0 10px', fontFamily: 'var(--mono)', fontSize: 11, color: 'var(--ink-3)' }}>
-              <span style={{ flex: 1, height: 1, background: 'var(--line)' }} />
-              <button data-popover onClick={() => onViewPage(n)} title="Show this page as printed" style={{ border: 'none', background: 'none', color: 'var(--ink-3)', fontFamily: 'var(--mono)', fontSize: 11, cursor: 'pointer' }}>page {n}</button>
-              <span style={{ flex: 1, height: 1, background: 'var(--line)' }} />
+              <span style={{ flex: 1, height: 1, background: theme.line }} />
+              <button data-popover onClick={() => onViewPage(n)} title="Show this page as printed" style={{ border: 'none', background: 'none', color: theme.ink2, fontFamily: 'var(--mono)', fontSize: 11, cursor: 'pointer' }}>page {n}</button>
+              <span style={{ flex: 1, height: 1, background: theme.line }} />
             </div>
             {!state && <div style={{ color: 'var(--ink-3)', fontSize: 14 }}>…</div>}
             {state?.kind === 'scan' && <img src={state.src} alt={`Page ${n} (scanned)`} style={{ width: '100%', borderRadius: 4, filter: dark ? 'invert(0.9) hue-rotate(180deg)' : undefined }} />}
             {state?.kind === 'text' && state.blocks.map((b, bi) => {
               const content = highlight(b.text, pageMarks, pageAnns, flash, onGuide, onAnn);
-              if (b.type === 'h') return <h3 key={bi} style={{ fontFamily: 'var(--read)', fontSize: 21 * scale, lineHeight: 1.3, fontWeight: 600, margin: '1.3em 0 0.5em' }}>{content}</h3>;
+              if (b.type === 'h') return <h3 key={bi} style={{ fontFamily: TEXT_FONTS[prefs.font].family, fontSize: 21 * scale, lineHeight: 1.3, fontWeight: 600, margin: '1.3em 0 0.5em', textAlign: 'left' }}>{content}</h3>;
               if (b.type === 'caption') {
                 return (
-                  <figure key={bi} style={{ margin: '1em 0', padding: '10px 12px', borderRadius: 10, background: 'var(--surface-2)', fontSize: 14.5 * scale, lineHeight: 1.5, color: 'var(--ink-2)' }}>
+                  <figure key={bi} style={{ margin: '1em 0', padding: '10px 12px', borderRadius: 10, background: theme.line, fontSize: 14.5 * scale, lineHeight: 1.5, color: theme.ink2, textAlign: 'left' }}>
                     {b.region && <FigureCrop doc={doc} page={n} region={b.region} dark={dark} label={b.text.slice(0, 60)} onOpen={() => onViewPage(n)} />}
                     <figcaption>{content}</figcaption>
                     <button data-popover onClick={() => onViewPage(n)} style={{ marginTop: 6, border: 'none', background: 'none', padding: 0, color: 'var(--accent)', fontSize: 13, fontWeight: 600, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
@@ -97,7 +104,8 @@ export function TextView({ doc, pages, marks, anns, showGuide, dark, scale, flas
                   </figure>
                 );
               }
-              return <p key={bi} style={{ margin: '0 0 1em', hyphens: 'auto' }}>{content}</p>;
+              const afterBreak = bi === 0 || state.blocks[bi - 1].type !== 'p';
+              return <p key={bi} style={{ ...para, ...(afterBreak && prefs.paragraphs === 'indented' ? { textIndent: 0 } : {}) }}>{content}</p>;
             })}
           </section>
         );
