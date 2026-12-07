@@ -8,10 +8,30 @@ import { useRegisterSW } from 'virtual:pwa-register/react';
 import { I } from './icons';
 
 export function AppStatus() {
-  // Check for a new version every hour while the app stays open.
+  // Check for a new version on start, whenever the app comes back to the foreground (iOS suspends installed apps
+  // instead of running timers) and every hour while it stays open.
   const { needRefresh: [needRefresh, setNeedRefresh], updateServiceWorker } = useRegisterSW({
-    onRegisteredSW(_url, reg) { if (reg) window.setInterval(() => { reg.update().catch(() => undefined); }, 60 * 60 * 1000); },
+    onRegisteredSW(_url, reg) {
+      if (!reg) return;
+      const check = () => { if (navigator.onLine !== false) reg.update().catch(() => undefined); };
+      check();
+      window.setInterval(check, 60 * 60 * 1000);
+      document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') check(); });
+      window.addEventListener('pageshow', check);
+    },
   });
+  // A new version applies itself when that cannot interrupt anyone: in the first seconds after opening, while the
+  // app is in the background, or outside the readers. Inside a reader the prompt waits for the reader to accept it.
+  const location = useLocation();
+  const reading = /^\/(paper|lib|book)\//.test(location.pathname);
+  useEffect(() => {
+    if (!needRefresh) return;
+    const quiet = performance.now() < 8000 || document.visibilityState === 'hidden' || !reading;
+    if (quiet) { updateServiceWorker(true); return; }
+    const onHide = () => { if (document.visibilityState === 'hidden') updateServiceWorker(true); };
+    document.addEventListener('visibilitychange', onHide);
+    return () => document.removeEventListener('visibilitychange', onHide);
+  }, [needRefresh, reading, updateServiceWorker]);
   const offline = useOffline();
   // The offline note can be put away; it comes back the next time the connection drops.
   const [seenAt, setSeenAt] = useState(-1);
