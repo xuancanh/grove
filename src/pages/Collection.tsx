@@ -22,6 +22,9 @@ import StandardEbooks from './StandardEbooks';
 import OpenLibrary from './OpenLibrary';
 import { openSeInGrove, sePage } from '../lib/books/standard';
 import { isOpenId, openPdfUrl } from '../lib/books/open';
+import LibraryCollection from './LibraryCollection';
+import { interviewUrl, isArticlePath } from '../lib/library/contract';
+import { libRoute } from '../lib/library/routes';
 
 export default function CollectionRoute() {
   const { id = '' } = useParams();
@@ -30,11 +33,17 @@ export default function CollectionRoute() {
   if (built?.kind === 'gutenberg') return <Classics />;
   if (built?.kind === 'standard') return <StandardEbooks />;
   if (built?.kind === 'open') return <OpenLibrary />;
+  if (built?.kind === 'library') return <LibraryCollection />;
   return <MyCollection key={id} id={id} />;
 }
 
 /** What kind of thing a collection item is, and where its download lives. */
 function describe(item: ListItem) {
+  // Interview library articles (`lib:<path>`): read in Grove's article reader, nothing to download.
+  const lib = item.ref.startsWith('lib:') && isArticlePath(item.ref.slice(4)) ? item.ref.slice(4) : null;
+  if (lib) {
+    return { paper: undefined, meta: `Interview library${item.by ? ` · ${item.by}` : ''}`, download: null, short: '', external: undefined, lib };
+  }
   const paper = item.ref.startsWith('paper:') ? paperById(item.ref.slice(6)) : undefined;
   const pg = item.ref.startsWith('pg:') ? +item.ref.slice(3) : null;
   const se = item.ref.startsWith('se:') ? item.ref.slice(3) : null;
@@ -47,7 +56,7 @@ function describe(item: ListItem) {
     : pg !== null ? { label: 'Download EPUB', icon: <DownloadGlyph />, href: epubUrl(pg), download: true } : null;
   const short = paper?.pdfSource || open ? 'PDF' : se ? 'Download ↗' : pg !== null ? 'EPUB' : '';
   const external = paper && !paper.pdfSource && paper.readUrl ? paper.readUrl : undefined;
-  return { paper, meta, download, short, external };
+  return { paper, meta, download, short, external, lib: null };
 }
 
 function MyCollection({ id }: { id: string }) {
@@ -84,6 +93,7 @@ function MyCollection({ id }: { id: string }) {
         return `- **${i.title}**${p ? ` (${citeLine(p)})` : ''}${p?.landing ? ` ${p.landing}` : ''}`;
       }
       if (i.ref.startsWith('se:')) return `- **${i.title}**${i.by ? `, ${i.by}` : ''} ${sePage(i.ref.slice(3))}`;
+      if (i.ref.startsWith('lib:')) return `- **${i.title}**${i.by ? `, ${i.by}` : ''} ${interviewUrl(i.ref.slice(4))}`;
       return `- **${i.title}**${i.by ? `, ${i.by}` : ''} ${gutenbergPage(+i.ref.slice(3))}`;
     }),
   ].join('\n');
@@ -95,6 +105,10 @@ function MyCollection({ id }: { id: string }) {
   const open = async (item: ListItem) => {
     const { ref, title, by } = item;
     if (busy) return;
+    if (ref.startsWith('lib:')) {
+      if (isArticlePath(ref.slice(4))) navigate(libRoute(ref.slice(4)));
+      return;
+    }
     if (ref.startsWith('paper:')) {
       const p = paperById(ref.slice(6));
       if (p && !p.pdfSource && p.readUrl) window.open(p.readUrl, '_blank', 'noopener');
@@ -167,7 +181,7 @@ function MyCollection({ id }: { id: string }) {
           return (
             <Row key={item.ref}
               title={item.title}
-              thumb={(!d.paper || d.paper.kind === 'book') ? <BookThumb src={refCover(item.ref, d.paper)} /> : undefined}
+              thumb={d.lib ? undefined : (!d.paper || d.paper.kind === 'book') ? <BookThumb src={refCover(item.ref, d.paper)} /> : undefined}
               meta={busy === item.ref ? 'Opening…' : d.meta}
               onOpen={() => open(item)}
               sheet={[

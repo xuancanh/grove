@@ -43,12 +43,13 @@ export function saveTextPrefs(p: TextPrefs) {
 }
 
 export interface SheetActions {
-  view: 'page' | 'text';
-  onView: (v: 'page' | 'text') => void;
-  zoom: number;
-  onZoom: (z: number) => void;
-  darkPages: boolean;
-  onDarkPages: (on: boolean) => void;
+  /** Papers switch between the printed page and the text view; library articles are text only (left out). */
+  view?: 'page' | 'text';
+  onView?: (v: 'page' | 'text') => void;
+  zoom?: number;
+  onZoom?: (z: number) => void;
+  darkPages?: boolean;
+  onDarkPages?: (on: boolean) => void;
   hasGuide: boolean;
   showGuide: boolean;
   onShowGuide: () => void;
@@ -56,11 +57,16 @@ export interface SheetActions {
   highlights: number;
   downloadHref?: string;
   collect: ReactNode;
+  /** A table of contents (library articles). */
+  onContents?: () => void;
+  /** The same text elsewhere (library articles: the interview site). */
+  original?: { label: string; href: string };
 }
 
 export function ReadingSheet({ prefs, onPrefs, actions, onClose }: { prefs: TextPrefs; onPrefs: (p: TextPrefs) => void; actions: SheetActions; onClose: () => void }) {
   const phone = typeof window !== 'undefined' && window.innerWidth < 640;
   const set = <K extends keyof TextPrefs>(k: K, v: TextPrefs[K]) => onPrefs({ ...prefs, [k]: v });
+  const zoom = actions.zoom ?? 1;
   useEffect(() => {
     const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
     window.addEventListener('keydown', esc);
@@ -81,11 +87,13 @@ export function ReadingSheet({ prefs, onPrefs, actions, onClose }: { prefs: Text
           <button aria-label="Close" onClick={onClose} style={iconBtn}><I.close size={16} /></button>
         </div>
 
-        <Row label="View">
-          <Seg options={[['text', 'Text'], ['page', 'Printed page']]} value={actions.view} onChange={(v) => actions.onView(v as 'page' | 'text')} />
-        </Row>
+        {actions.view && actions.onView && (
+          <Row label="View">
+            <Seg options={[['text', 'Text'], ['page', 'Printed page']]} value={actions.view} onChange={(v) => actions.onView?.(v as 'page' | 'text')} />
+          </Row>
+        )}
 
-        {actions.view === 'text' ? (
+        {actions.view !== 'page' ? (
           <>
             <Row label={`Size ${Math.round(prefs.size * 100)}%`}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 1, minWidth: 0 }}>
@@ -130,13 +138,13 @@ export function ReadingSheet({ prefs, onPrefs, actions, onClose }: { prefs: Text
           <>
             <Row label="Zoom">
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 1 }}>
-                <button aria-label="Zoom out" style={stepBtn} onClick={() => actions.onZoom(Math.max(0.5, +(actions.zoom - 0.1).toFixed(2)))}><I.minus size={15} /></button>
-                <button title="Fit the page to the width" style={{ ...pill(false), flex: 1, fontVariantNumeric: 'tabular-nums' }} onClick={() => actions.onZoom(1)}>{Math.round(actions.zoom * 100)}%{actions.zoom === 1 ? ' (fit)' : ', fit width'}</button>
-                <button aria-label="Zoom in" style={stepBtn} onClick={() => actions.onZoom(Math.min(3, +(actions.zoom + 0.1).toFixed(2)))}><I.plus size={15} /></button>
+                <button aria-label="Zoom out" style={stepBtn} onClick={() => actions.onZoom?.(Math.max(0.5, +(zoom - 0.1).toFixed(2)))}><I.minus size={15} /></button>
+                <button title="Fit the page to the width" style={{ ...pill(false), flex: 1, fontVariantNumeric: 'tabular-nums' }} onClick={() => actions.onZoom?.(1)}>{Math.round(zoom * 100)}%{zoom === 1 ? ' (fit)' : ', fit width'}</button>
+                <button aria-label="Zoom in" style={stepBtn} onClick={() => actions.onZoom?.(Math.min(3, +(zoom + 0.1).toFixed(2)))}><I.plus size={15} /></button>
               </div>
             </Row>
             <Row label="Dark pages">
-              <Toggle on={actions.darkPages} onChange={actions.onDarkPages} label="Dark pages" />
+              <Toggle on={!!actions.darkPages} onChange={(on) => actions.onDarkPages?.(on)} label="Dark pages" />
             </Row>
           </>
         )}
@@ -149,12 +157,14 @@ export function ReadingSheet({ prefs, onPrefs, actions, onClose }: { prefs: Text
         <div style={{ borderTop: '1px solid var(--line)', marginTop: 8, paddingTop: 10 }}>
           <div style={label}>Open</div>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 6 }}>
+            {actions.onContents && <button style={tile} onClick={actions.onContents}><I.contents size={16} />Contents</button>}
             {actions.hasGuide && <button style={tile} onClick={() => actions.onPanel('guide')}><I.layers size={16} />Reading guide</button>}
             <button style={tile} onClick={() => actions.onPanel('marks')}><I.highlight size={16} />Highlights{actions.highlights ? <span style={{ marginLeft: 'auto', color: 'var(--ink-3)', fontVariantNumeric: 'tabular-nums' }}>{actions.highlights}</span> : null}</button>
             <button style={tile} onClick={() => actions.onPanel('ask')}><I.ask size={16} />Ask AI</button>
             <button style={tile} onClick={() => actions.onPanel('paper')}><I.note size={16} />Notes</button>
             {actions.downloadHref && <a href={actions.downloadHref} download style={{ ...tile, textDecoration: 'none' }}><I.upload size={16} style={{ transform: 'rotate(180deg)' }} />Download PDF</a>}
             <div style={{ ...tile, padding: '0 6px', gap: 4 }}>{actions.collect}<span>Collect</span></div>
+            {actions.original && <a href={actions.original.href} target="_blank" rel="noopener noreferrer" style={{ ...tile, textDecoration: 'none' }}><I.link size={16} /><span style={{ flex: 1, minWidth: 0 }}>{actions.original.label}</span><span aria-hidden style={{ color: 'var(--ink-3)' }}>↗</span></a>}
           </div>
           <p style={{ fontSize: 12, color: 'var(--ink-3)', lineHeight: 1.5, margin: '10px 2px 0' }}>
             Select text to highlight it, add a note, look a word up or ask AI about it.

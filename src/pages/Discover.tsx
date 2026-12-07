@@ -27,6 +27,7 @@ const CLASSIC_SAMPLES = ['Pride and Prejudice', 'Moby Dick', 'Frankenstein', 'Th
 const OTHER_SAMPLES: Record<string, string[]> = {
   standard: ['Middlemarch', 'The Brothers Karamazov', 'Meditations', 'Dracula', 'The Art of War'],
   open: ['Introduction to Statistics', 'OpenStax Calculus', 'Linear Algebra', 'Open-access monographs'],
+  library: ['System design', 'Algorithms', 'ML systems', 'Coding rounds', 'CS fundamentals'],
 };
 
 export default function Discover() {
@@ -69,7 +70,8 @@ export default function Discover() {
   const groups: [string, string, BuiltIn[], ReactNode?][] = [
     ['Curated reading', 'Papers and books chosen for engineers, most with a reading guide', BUILT_IN.filter(curated),
       <button key="g" type="button" className="press" onClick={() => navigate('/papers/graph')} style={sectionLink}><I.layers size={15} /> See how they connect</button>],
-    ['Free libraries', 'Search tens of thousands of free books', BUILT_IN.filter((c) => !curated(c))],
+    ['Interview library', 'Free articles read here; connect your interview account for the rest', BUILT_IN.filter((c) => c.kind === 'library')],
+    ['Free libraries', 'Search tens of thousands of free books', BUILT_IN.filter((c) => !curated(c) && c.kind !== 'library')],
   ];
 
   return (
@@ -102,7 +104,7 @@ export default function Discover() {
               <button key={c.id} type="button" className="gk-row-main" onClick={() => navigate(`/c/${c.id}`)}
                 style={{ width: '100%', minHeight: 72, padding: '12px 14px 12px 16px', borderTop: i ? '1px solid var(--line)' : 'none' }}>
                 <span aria-hidden style={{ width: 40, height: 40, borderRadius: 11, flex: 'none', display: 'grid', placeItems: 'center', background: `color-mix(in srgb, ${c.accent} 16%, transparent)`, color: c.accent }}>
-                  {c.kind === 'catalog' && c.collection !== 'open' ? <I.doc size={20} /> : <I.book size={20} />}
+                  {c.kind === 'library' ? <I.notes size={20} /> : c.kind === 'catalog' && c.collection !== 'open' ? <I.doc size={20} /> : <I.book size={20} />}
                 </span>
                 <span style={{ flex: 1, minWidth: 0 }}>
                   <span style={{ display: 'block', fontFamily: 'var(--read)', fontSize: 16.5, lineHeight: 1.25 }}>{c.title}</span>

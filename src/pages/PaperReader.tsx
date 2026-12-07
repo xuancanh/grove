@@ -6,7 +6,7 @@
  * or delete it. Highlights are stored as page fractions, so they stay put at any zoom. Pages render only near the
  * viewport, so long papers stay light.
  */
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import * as pdfjs from 'pdfjs-dist';
 import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist';
@@ -25,6 +25,7 @@ import { TextView } from '../components/papers/TextView';
 import { ReadingSheet, TEXT_THEMES, loadTextPrefs, saveTextPrefs, type TextPrefs } from '../components/papers/ReadingSheet';
 import { usePinchZoom } from '../components/papers/usePinchZoom';
 import { LookupCard, type LookupRequest } from '../components/LookupCard';
+import { EditHighlight, Floating, Grabber, NewHighlight, type At } from '../components/papers/Popovers';
 import { AddToList } from '../components/AddToList';
 import { builtInFor } from '../lib/collections';
 import { goBack } from '../lib/nav';
@@ -39,8 +40,6 @@ pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
 const TAGS = Object.keys(PAPER_TAGS) as PaperTag[];
 const MAX_PAGE_WIDTH = 920;
 type Load = { kind: 'loading'; loaded?: number; total?: number; stage?: 'pages' } | { kind: 'ready'; doc: PDFDocumentProxy; sizes: { w: number; h: number }[]; own: string | null } | { kind: 'missing' } | { kind: 'error'; message: string };
-/** Where a popover points: x centre, y just below the target, top of the target (to flip above when there is no room). */
-type At = { x: number; y: number; top?: number };
 type Pending = { parts: { page: number; rects: Rect[]; text: string }[] } & At;
 type Editing = { id: string; focus?: boolean } & At;
 type PanelTab = 'guide' | 'marks' | 'ask' | 'paper';
@@ -662,7 +661,7 @@ export default function PaperReader() {
           }} />
       )}
       {lookup && <LookupCard req={lookup} onClose={() => setLookup(null)} onAskAI={(q) => askAI(q, 'low')} />}
-      {pending && <NewHighlight at={pending} phone={phone} onPick={create} onCancel={() => { window.getSelection()?.removeAllRanges(); setPending(null); }}
+      {pending && <NewHighlight at={pending} short={pending.parts.map((p) => p.text).join(' ').split(/\s+/).length <= 6} phone={phone} onPick={create} onCancel={() => { window.getSelection()?.removeAllRanges(); setPending(null); }}
         onLookup={() => {
           const text = pending.parts.map((p) => p.text).join(' ');
           window.getSelection()?.removeAllRanges();
@@ -686,7 +685,8 @@ export default function PaperReader() {
           }}
           onAsk={() => { setGuideOpen(null); askAI(`On page ${m.page}, the reading guide notes this passage: "${m.quote}"\n\nGuide note: ${m.note}\n\nExplain this in more depth, with the reasoning from the paper.`); }} /> : null;
       })()}
-      {editing && editingAnn && <EditHighlight ann={editingAnn} at={editing} phone={phone} onClose={() => setEditing(null)} />}
+      {editing && editingAnn && <EditHighlight ann={editingAnn} at={editing} focus={editing.focus} phone={phone} onClose={() => setEditing(null)}
+        onTag={(t) => updateAnnotation(editingAnn.id, { tag: t })} onNote={(note) => updateAnnotation(editingAnn.id, { note })} onDelete={() => deleteAnnotation(editingAnn.id)} />}
     </div>
   );
 }
@@ -869,110 +869,6 @@ const PanelIcon = () => (
     <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" /><path d="M14.5 4.5v15M17 8.5h1M17 11.5h1" />
   </svg>
 );
-
-/**
- * A popover that points at something in the reader. On wide screens it sits under its target, measured so it stays
- * on screen (it flips above when there is no room below). On phones it is a bottom sheet; `modal` adds a backdrop
- * that closes it (left out for the selection menu, so the selection and its handles stay usable).
- */
-function Floating({ at, width, label, phone, modal = true, onClose, children, keepSelection }: {
-  at: At; width: number; label: string; phone: boolean; modal?: boolean; onClose: () => void; children: ReactNode; keepSelection?: boolean;
-}) {
-  const box = useRef<HTMLDivElement>(null);
-  const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
-  useLayoutEffect(() => {
-    const el = box.current;
-    if (phone || !el) return;
-    const place = () => {
-      const h = el.offsetHeight, vw = window.innerWidth, vh = window.innerHeight;
-      const left = Math.max(8, Math.min(at.x - width / 2, vw - width - 8));
-      let top = at.y + 8;
-      if (top + h > vh - 8) {
-        const above = (at.top ?? at.y - 24) - h - 8;
-        top = above >= 8 ? above : Math.max(8, vh - h - 8);
-      }
-      setPos((p) => (p && p.left === left && p.top === top ? p : { left, top }));
-    };
-    place();
-    const ro = new ResizeObserver(place);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [at.x, at.y, at.top, phone, width]);
-  const hold = keepSelection ? (e: React.PointerEvent) => e.preventDefault() : undefined;
-  if (phone) {
-    return (
-      <>
-        {modal && <div aria-hidden onClick={onClose} style={{ position: 'fixed', inset: 0, zIndex: 69, background: 'rgba(0,0,0,0.28)', animation: 'groveFadeIn .2s both' }} />}
-        <div data-popover role="dialog" aria-label={label} className="pr-sheet" onPointerDown={hold}
-          style={{ position: 'fixed', left: 0, right: 0, bottom: 0, zIndex: 70, maxHeight: '80dvh', overflowY: 'auto', overscrollBehavior: 'contain',
-            background: 'var(--surface)', borderTop: '1px solid var(--line-2)', borderRadius: '18px 18px 0 0', boxShadow: '0 -16px 40px -18px rgba(0,0,0,0.45)',
-            padding: '6px 14px calc(14px + env(safe-area-inset-bottom, 0px))' }}>
-          <Grabber />
-          {children}
-        </div>
-      </>
-    );
-  }
-  return (
-    <div ref={box} data-popover role="dialog" aria-label={label} className={pos ? 'pr-pop' : undefined} onPointerDown={hold}
-      style={{ position: 'fixed', left: pos?.left ?? 0, top: pos?.top ?? 0, opacity: pos ? 1 : 0, pointerEvents: pos ? undefined : 'none', width, zIndex: 70, maxHeight: 'calc(100vh - 16px)', overflowY: 'auto',
-        background: 'var(--surface)', border: '1px solid var(--line-2)', borderRadius: 12, boxShadow: '0 16px 40px -14px rgba(0,0,0,0.45)', padding: 8 }}>
-      {children}
-    </div>
-  );
-}
-
-const Grabber = () => <div aria-hidden style={{ width: 36, height: 5, borderRadius: 3, background: 'var(--line-2)', margin: '2px auto 10px' }} />;
-
-function NewHighlight({ at, phone, onPick, onCancel, onAsk, onLookup }: { at: Pending; phone: boolean; onPick: (t: PaperTag, note?: boolean) => void; onCancel: () => void; onAsk: () => void; onLookup: () => void }) {
-  const short = at.parts.map((p) => p.text).join(' ').split(/\s+/).length <= 6;
-  const big = phone ? { minHeight: 44, fontSize: 14 } : {};
-  return (
-    <Floating at={at} width={372} label="Highlight selection" phone={phone} modal={false} onClose={onCancel} keepSelection>
-      <div className="grove-chrome" style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 2 }}>
-        {TAGS.map((t) => (
-          <button key={t} onClick={() => onPick(t)} title={`Highlight as ${PAPER_TAGS[t].label.toLowerCase()}`}
-            style={{ ...tagBtn, ...big, justifyContent: 'center', whiteSpace: 'nowrap', flexDirection: phone ? 'column' : 'row', gap: phone ? 4 : 6, padding: phone ? '8px 2px' : '7px 4px' }}>
-            <span style={{ width: 12, height: 12, borderRadius: 6, background: PAPER_TAGS[t].color, flex: 'none' }} />{PAPER_TAGS[t].label}
-          </button>
-        ))}
-      </div>
-      <div className="grove-chrome" style={{ display: 'flex', alignItems: 'center', gap: 2, borderTop: '1px solid var(--line)', marginTop: 4, paddingTop: 4 }}>
-        <button onClick={() => onPick('key', true)} style={{ ...tagBtn, ...big, color: 'var(--accent)' }}><I.note size={15} />Note</button>
-        <button onClick={onAsk} style={{ ...tagBtn, ...big, color: 'var(--accent)' }}><I.ask size={15} />Ask AI</button>
-        {short && <button onClick={onLookup} style={{ ...tagBtn, ...big, color: 'var(--accent)' }}><I.search size={15} />Look up</button>}
-        <button onClick={onCancel} aria-label="Cancel" title="Cancel (Esc)" style={{ ...tagBtn, ...big, marginLeft: 'auto', color: 'var(--ink-3)', width: phone ? 44 : 32, justifyContent: 'center', padding: 0 }}><I.close size={15} /></button>
-      </div>
-    </Floating>
-  );
-}
-
-function EditHighlight({ ann, at, phone, onClose }: { ann: Annotation; at: Editing; phone: boolean; onClose: () => void }) {
-  const [note, setNote] = useState(ann.note);
-  const saved = useRef(ann.note);
-  useEffect(() => () => { if (note !== saved.current) updateAnnotation(ann.id, { note }); });
-  const save = () => { if (note !== saved.current) { saved.current = note; updateAnnotation(ann.id, { note }); } };
-  return (
-    <Floating at={at} width={372} label="Edit highlight" phone={phone} onClose={() => { save(); onClose(); }}>
-      <div className="grove-chrome" style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 2, marginBottom: 6 }}>
-        {TAGS.map((t) => (
-          <button key={t} onClick={() => updateAnnotation(ann.id, { tag: t })} aria-pressed={ann.tag === t}
-            style={{ ...tagBtn, justifyContent: 'center', whiteSpace: 'nowrap', padding: '6px 4px', minHeight: phone ? 40 : undefined, background: ann.tag === t ? 'var(--surface-2)' : 'transparent', fontWeight: ann.tag === t ? 650 : 500 }}>
-            <span style={{ width: 10, height: 10, borderRadius: 5, background: PAPER_TAGS[t].color, flex: 'none' }} />{PAPER_TAGS[t].label}
-          </button>
-        ))}
-      </div>
-      <blockquote style={{ fontFamily: 'var(--read)', fontSize: 14, color: 'var(--ink-2)', maxHeight: 76, overflow: 'auto', margin: '0 0 8px', padding: '0 4px 0 10px', borderLeft: `3px solid ${PAPER_TAGS[ann.tag].color}`, lineHeight: 1.45 }}>{ann.text}</blockquote>
-      <textarea autoFocus={!phone || !!at.focus} aria-label="Note" value={note} placeholder="Your note on this passage" rows={phone ? 3 : 4}
-        onChange={(e) => setNote(e.target.value)} onBlur={save}
-        style={{ ...fieldStyle, fontSize: 13.5, resize: 'vertical', lineHeight: 1.45, padding: '9px 11px' }} />
-      <div className="grove-chrome" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 8 }}>
-        <button style={{ ...linkBtn, color: 'var(--ink-3)', fontWeight: 500, minHeight: 36, padding: '0 6px' }} onClick={() => { deleteAnnotation(ann.id); onClose(); }}><I.trash size={14} />Delete</button>
-        <button style={{ ...primaryBtn, padding: '8px 16px', fontSize: 13 }} onClick={() => { save(); onClose(); }}>Done</button>
-      </div>
-    </Floating>
-  );
-}
 
 function GuidePopover({ mark, at, phone, onClose, onKeep, onAsk }: { mark: GuideMark; at: At; phone: boolean; onClose: () => void; onKeep: () => void; onAsk: () => void }) {
   const kind = GUIDE_KINDS[mark.kind];

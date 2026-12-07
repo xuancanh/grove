@@ -8,8 +8,11 @@ export interface BuiltIn {
   id: string;
   title: string;
   blurb: string;
-  /** `catalog`: documents from the bundled catalog (read in the PDF reader); `gutenberg`: the server's book index. */
-  kind: 'catalog' | 'gutenberg' | 'standard' | 'open';
+  /**
+   * `catalog`: documents from the bundled catalog (read in the PDF reader); `gutenberg`: the server's book index;
+   * `library`: the interview library's articles (read in the article reader, src/pages/LibraryReader.tsx).
+   */
+  kind: 'catalog' | 'gutenberg' | 'standard' | 'open' | 'library';
   collection?: Collection;
   count: string;
   source?: { label: string; url: string };
@@ -60,6 +63,16 @@ export const BUILT_IN: BuiltIn[] = [
     source: { label: 'Project Gutenberg', url: 'https://www.gutenberg.org' },
   },
 ];
+
+/** The interview library: its shelves, groups and articles come from the interview site at run time. */
+export const INTERVIEW_LIBRARY: BuiltIn = {
+  id: 'interview', kind: 'library', accent: '#2F6E8B',
+  title: 'Interview prep library',
+  blurb: 'Guides for engineering interviews: system design, algorithms, ML systems, CS fundamentals and more. Free articles open here; connect your account for the rest.',
+  count: '3,600+ articles',
+  source: { label: 'interview.xuancanh.dev', url: 'https://interview.xuancanh.dev/library' },
+};
+BUILT_IN.push(INTERVIEW_LIBRARY);
 
 export const builtInById = (id: string) => BUILT_IN.find((c) => c.id === id);
 export const builtInFor = (c: Collection) => BUILT_IN.find((b) => b.collection === c);

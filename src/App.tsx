@@ -21,6 +21,8 @@ import { lazy, Suspense } from 'react';
 // pdf.js is large: load the paper reader only when a paper is opened.
 const PaperReader = lazy(() => import('./pages/PaperReader'));
 const PapersGraph = lazy(() => import('./pages/PapersGraph'));
+// Interview library articles: the markdown renderer and highlighter load with the reader only.
+const LibraryReader = lazy(() => import('./pages/LibraryReader'));
 
 // A build focused on papers (VITE_GROVE_HOME=papers) opens on the papers catalog; books stay one tab away.
 const papersHome = import.meta.env.VITE_GROVE_HOME === 'papers';
@@ -46,7 +48,7 @@ const libraryPath = papersHome ? '/library' : '/';
 function navOwner(pathname: string, phone: boolean): string {
   if (pathname.startsWith('/book/') || pathname === '/library' || pathname === '/') return pathname === '/' && papersHome ? '/discover' : libraryPath;
   if (pathname === '/browse') return phone ? libraryPath : '/browse';
-  if (pathname.startsWith('/c/') || pathname === '/papers') return '/discover';
+  if (pathname.startsWith('/c/') || pathname === '/papers' || pathname.startsWith('/lib/')) return '/discover';
   return pathname;
 }
 
@@ -90,7 +92,7 @@ export default function App() {
 
   const density = settings.density;
   const denseScale = density === 'compact' ? 0.94 : density === 'comfy' ? 1.06 : 1.0;
-  const inReader = location.pathname.startsWith('/read/') || location.pathname.startsWith('/paper/') || location.pathname === '/papers/graph';
+  const inReader = location.pathname.startsWith('/read/') || location.pathname.startsWith('/paper/') || location.pathname.startsWith('/lib/') || location.pathname === '/papers/graph';
   useThemeColor(theme, inReader, location.pathname.startsWith('/read/'));
 
   if (!authReady) return null;
@@ -117,6 +119,7 @@ export default function App() {
           <Route path="/read/:bookId/:chapterNo?" element={<Reader openAI={openAI} />} />
           <Route path="/paper/:id" element={<Suspense fallback={<ReaderShell />}><PaperRoute /></Suspense>} />
           <Route path="/papers/graph" element={<Suspense fallback={<ReaderShell />}><PapersGraph /></Suspense>} />
+          <Route path="/lib/*" element={<Suspense fallback={<ReaderShell />}><LibraryReader /></Suspense>} />
         </Routes>
       ) : (
         <div style={{ display: 'flex', minHeight: '100dvh' }}>

@@ -74,6 +74,18 @@ export default defineConfig({
       cleanupOutdatedCaches: true,
       runtimeCaching: [
         {
+          // The interview library: articles (paid text included), the connection status and the connect and disconnect
+          // steps always go to the network and are never cached on the device.
+          urlPattern: ({ url, sameOrigin }) => sameOrigin && /^\/api\/library\/(article|status|connect|disconnect)(\/|$)/.test(url.pathname),
+          handler: 'NetworkOnly',
+        },
+        {
+          // The library's catalogue (public titles and summaries): shown at once, refreshed behind.
+          urlPattern: ({ url, sameOrigin }) => sameOrigin && url.pathname === '/api/library/catalog',
+          handler: 'StaleWhileRevalidate',
+          options: { cacheName: 'grove-library-catalog', expiration: { maxEntries: 2, maxAgeSeconds: 60 * 60 * 24 * 14 }, cacheableResponse: { statuses: [200] } },
+        },
+        {
           // Papers and open books: a PDF opened once stays readable offline.
           urlPattern: ({ url, sameOrigin }) => sameOrigin && /^\/api\/(papers|open)\/[^/]+\/pdf$/.test(url.pathname),
           handler: 'CacheFirst',
@@ -119,6 +131,8 @@ export default defineConfig({
       '/api/open': { target: process.env.GROVE_BOOKS_API ?? 'https://papers.xuancanh.dev', changeOrigin: true },
       '/api/define': { target: process.env.GROVE_BOOKS_API ?? 'https://papers.xuancanh.dev', changeOrigin: true },
       '/api/cover': { target: process.env.GROVE_BOOKS_API ?? 'https://papers.xuancanh.dev', changeOrigin: true },
+      // The interview library goes through the deployed Worker's service binding (503 until it is deployed).
+      '/api/library': { target: process.env.GROVE_BOOKS_API ?? 'https://papers.xuancanh.dev', changeOrigin: true },
       '/api': apiTarget,
     },
   },

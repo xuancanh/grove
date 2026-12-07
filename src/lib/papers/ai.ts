@@ -34,7 +34,24 @@ export const conversationFor = (paperId: string) => {
   return conversations.get(paperId)!;
 };
 
-const system = (paper: Paper, text: string, guideSummary: string): Anthropic.Beta.BetaTextBlockParam[] => [
+const system = (paper: Paper, text: string, guideSummary: string, kind: 'paper' | 'article' = 'paper'): Anthropic.Beta.BetaTextBlockParam[] => kind === 'article' ? [
+  {
+    type: 'text',
+    text: [
+      'You are a reading companion inside a reading app. The reader has the interview-preparation article below open and',
+      'asks you about it. Answer like a senior engineer explaining it to a colleague: clear, concrete and honest about',
+      'trade-offs. Ground answers in the article and name the section you draw on, like (section "Sharding"). When the',
+      'article does not cover something, say so, then answer from general knowledge and mark that part as such. Keep',
+      'answers short unless asked for depth: a few short paragraphs or a list. Use plain Markdown (paragraphs, lists,',
+      '**bold**, `code`), no tables or headings. Use British spelling.',
+    ].join(' '),
+  },
+  {
+    type: 'text',
+    text: `<article title="${paper.title.replace(/"/g, "'")}" collection="${paper.venue.replace(/"/g, "'")}">\n${text}\n</article>`,
+    cache_control: { type: 'ephemeral' },
+  },
+] : [
   {
     type: 'text',
     text: [
@@ -64,10 +81,12 @@ export interface AskOptions {
   effort: 'low' | 'medium' | 'high';
   onText: (soFar: string) => void;
   signal?: AbortSignal;
+  /** What is open: a paper (cite pages) or a library article (cite sections). */
+  kind?: 'paper' | 'article';
 }
 
 /** Streams an answer and records the turn in the paper's conversation. */
-export async function ask({ paper, paperText, paperPdf, guideSummary, question, effort, onText, signal }: AskOptions): Promise<string> {
+export async function ask({ paper, paperText, paperPdf, guideSummary, question, effort, onText, signal, kind }: AskOptions): Promise<string> {
   const apiKey = getApiKey();
   if (!apiKey) throw new AiError('Add your Anthropic API key first.');
   const client = new Anthropic({ apiKey, dangerouslyAllowBrowser: true });
@@ -82,7 +101,7 @@ export async function ask({ paper, paperText, paperPdf, guideSummary, question, 
       model,
       max_tokens: 64000,
       output_config: { effort },
-      system: system(paper, paperPdf ? '(The PDF is a scan; it is attached to the first message.)' : paperText, guideSummary),
+      system: system(paper, paperPdf ? '(The PDF is a scan; it is attached to the first message.)' : paperText, guideSummary, kind),
       messages: paperPdf ? withPdf(messages, paperPdf) : messages,
       ...fallback,
     }, { signal });

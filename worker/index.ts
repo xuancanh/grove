@@ -18,6 +18,9 @@
  *   GET /api/define?word=              dictionary entry from Open English WordNet (CC BY 4.0), held in D1.
  *   GET /api/cover/:kind/:id           a book's cover (kind pg | se | open | doc), fetched once from its own source and
  *                                      kept in R2; a miss is remembered too, so the source is not asked again and again.
+ *   GET /api/library/*                 the interview library (catalog, articles, connecting an account): through the
+ *                                      LIBRARY service binding only, see worker/library.ts. Article text is never
+ *                                      cached, logged or stored here.
  *
  * It never fetches an address a visitor supplies: PDFs come from the bundled catalog and book files from
  * gutenberg.org's own cache paths for a numeric id, so it is not an open proxy. Gutenberg's texts are public domain
@@ -26,6 +29,7 @@
  */
 import { unzipSync, strFromU8 } from 'fflate';
 import catalog from '../src/assets/papers.json';
+import { library, type LibraryEnv } from './library';
 
 interface R2Object { body: ReadableStream; uploaded: Date; httpMetadata?: { contentType?: string } }
 interface R2Bucket {
@@ -34,7 +38,7 @@ interface R2Bucket {
 }
 interface D1Statement { bind(...values: unknown[]): D1Statement; all<T>(): Promise<{ results: T[] }>; first<T>(): Promise<T | null> }
 interface D1Database { prepare(sql: string): D1Statement }
-interface Env { ASSETS: { fetch(request: Request): Promise<Response> }; FILES?: R2Bucket; CATALOG?: D1Database }
+interface Env extends LibraryEnv { ASSETS: { fetch(request: Request): Promise<Response> }; FILES?: R2Bucket; CATALOG?: D1Database }
 interface Ctx { waitUntil(promise: Promise<unknown>): void }
 
 interface Doc { id: string; pdfSource?: string; pdfAlternates?: string[]; redistributable?: boolean; cover?: string }
@@ -49,6 +53,7 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname;
     if (path.startsWith('/api/') && request.method !== 'GET' && request.method !== 'HEAD') return text(405, 'Method not allowed');
+    if (path.startsWith('/api/library/')) return library(request, url, env, ctx);
     let m = /^\/api\/papers\/([a-z0-9-]{1,80})\/pdf$/.exec(path);
     if (m) return docPdf(m[1], url.searchParams.has('download'), env, ctx);
     if (path === '/api/books/search') return bookSearch(url, env);

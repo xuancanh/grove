@@ -12,7 +12,7 @@ import { define, findInGlossary, termKey, wikipedia, type DictEntry, type Glossa
 
 export interface LookupRequest { term: string; x: number; y: number; paperId?: string; hint?: string }
 
-export function LookupCard({ req, onClose, onAskAI }: { req: LookupRequest; onClose: () => void; onAskAI?: (question: string) => void }) {
+export function LookupCard({ req, onClose, onAskAI, subject = 'paper' }: { req: LookupRequest; onClose: () => void; onAskAI?: (question: string) => void; subject?: 'paper' | 'article' }) {
   const term = req.term.replace(/\s+/g, ' ').replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '').slice(0, 80);
   const [own, setOwn] = useState<string | null | undefined>(req.paperId ? undefined : null);
   const [others, setOthers] = useState<GlossaryTerm[] | undefined>(undefined);
@@ -128,9 +128,11 @@ export function LookupCard({ req, onClose, onAskAI }: { req: LookupRequest; onCl
         </Section>
 
         {onAskAI && (
-          <button onClick={() => { onAskAI(`What does "${term}" mean in this paper? Explain it in plain words, how the paper uses it, and cite the pages where it matters.`); onClose(); }}
+          <button onClick={() => { onAskAI(subject === 'article'
+            ? `What does "${term}" mean in this article? Explain it in plain words, how the article uses it, and name the sections where it matters.`
+            : `What does "${term}" mean in this paper? Explain it in plain words, how the paper uses it, and cite the pages where it matters.`); onClose(); }}
             style={{ marginTop: 8, display: 'inline-flex', alignItems: 'center', gap: 6, minHeight: 40, padding: '0 14px', borderRadius: 10, border: 'none', background: 'var(--accent)', color: 'var(--accent-ink)', fontSize: 13, fontWeight: 600, touchAction: 'manipulation' }}>
-            <I.ask size={14} /> Explain it in this paper with AI
+            <I.ask size={14} /> Explain it in this {subject} with AI
           </button>
         )}
       </div>
