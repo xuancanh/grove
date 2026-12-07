@@ -84,6 +84,8 @@ export const createHighlight = (payload: {
   chapterId: string;
   paragraphIdx: number;
   sentenceIdx: number;
+  start?: number;
+  end?: number;
   tag: string;
   text: string;
   note?: string;

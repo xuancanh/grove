@@ -69,7 +69,12 @@ export interface Highlight {
   chapterId: string;
   paragraphIdx: number;
   sentenceIdx: number;
+  /** Character offsets into the sentence's text when the highlight covers only part of it (a drag selection).
+      Without them the highlight covers the whole sentence. */
+  start?: number;
+  end?: number;
   tag: string;
+  /** The highlighted words. */
   text: string;
   note: string;
   createdAt: string;

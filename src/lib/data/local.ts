@@ -291,6 +291,8 @@ export const localProvider: DataProvider = {
     const row = {
       id: uid(), userId: 'local', bookId: payload.bookId, chapterId: payload.chapterId,
       paragraphIdx: payload.paragraphIdx, sentenceIdx: payload.sentenceIdx,
+      // Partial highlights keep their offsets; the fields are not indexed, so no schema change is needed.
+      ...(payload.start != null && payload.end != null ? { start: payload.start, end: payload.end } : {}),
       tag: payload.tag, text: payload.text, note: payload.note ?? '', createdAt: nowIso(),
     };
     await db.highlights.add(row);

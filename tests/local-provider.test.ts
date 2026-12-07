@@ -87,3 +87,18 @@ test('import: plain text becomes a private book with chapters', async () => {
   await assert.rejects(() => api.fetchBook(detail.id));
 });
 
+
+test('highlights: a partial highlight keeps its offsets', async () => {
+  const walden = (await api.fetchCatalog()).find((b) => b.title === 'Walden')!;
+  const ch = await api.fetchChapter(walden.id, 2);
+  const h = await api.createHighlight({
+    bookId: walden.id, chapterId: ch.chapter.id, paragraphIdx: 2, sentenceIdx: 0,
+    start: 3, end: 12, tag: 'idea', text: ch.paragraphs[2].sentences[0].slice(3, 12),
+  });
+  assert.equal(h.start, 3);
+  assert.equal(h.end, 12);
+  const back = (await api.fetchChapter(walden.id, 2)).highlights.find((x) => x.id === h.id)!;
+  assert.deepEqual([back.start, back.end], [3, 12]);
+  const whole = (await api.fetchChapter(walden.id, 2)).highlights.find((x) => x.paragraphIdx === 1)!;
+  assert.equal(whole.start, undefined);
+});

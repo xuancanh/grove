@@ -49,6 +49,8 @@ export interface DataProvider {
   fetchHighlights(bookId?: string): Promise<Highlight[]>;
   createHighlight(payload: {
     bookId: string; chapterId: string; paragraphIdx: number; sentenceIdx: number;
+    /** Offsets into the sentence for a partial highlight; leave both out for the whole sentence. */
+    start?: number; end?: number;
     tag: string; text: string; note?: string;
   }): Promise<Highlight>;
   patchHighlight(id: string, patch: { tag?: string; note?: string }): Promise<Highlight>;

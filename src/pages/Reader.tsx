@@ -13,7 +13,11 @@ import { Glyph, I } from '../components/icons';
 import { useStore } from '../lib/store';
 import { LookupCard, type LookupRequest } from '../components/LookupCard';
 import type { AiInit } from '../components/AICompanion';
-import { LINE_BREAK, plainSentence } from '../lib/text-import';
+import { LINE_BREAK } from '../lib/text-import';
+import { covering, hlRange, isPartial, overlapping, pieces, planApply, rangeText, snapToWords, type TextRange } from '../lib/highlight-ranges';
+
+/** Part of one sentence in the current selection: character offsets into the sentence's text. */
+interface SelSeg extends TextRange { p: number; s: number }
 
 /**
  * Reading options — independent axes (the model Knowledge Loom uses for its
@@ -130,13 +134,14 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
   const [showType, setShowType] = useState(false);
   const [showTOC, setShowTOC] = useState(false);
   const [focusPara, setFocusPara] = useState(1);
-  const [sel, setSel] = useState<{ p: number; s: number; bottom: number; endP?: number; endS?: number } | null>(null);
+  // The passage the popover acts on: a tapped sentence (whole), or the exact words of a drag or long-press
+  // selection (`exact`). `wash` draws the pending words when no native selection shows them.
+  const [sel, setSel] = useState<{ segs: SelSeg[]; bottom: number; exact: boolean; wash?: boolean } | null>(null);
   const [noteOpen, setNoteOpen] = useState(false);
+  const [noteFor, setNoteFor] = useState<string | null>(null);
   const [noteDraft, setNoteDraft] = useState('');
   const [toast, setToast] = useState<{ icon: string; msg: string } | null>(null);
   const [lookup, setLookup] = useState<LookupRequest | null>(null);
-  // The words actually selected (before the selection widens to whole sentences), for Look up.
-  const picked = useRef('');
   const scrollRef = useRef<HTMLDivElement>(null);
   const headerRef = useRef<HTMLDivElement>(null);
   const titleRef = useRef<HTMLDivElement>(null);
@@ -233,10 +238,17 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
   const measureEm = MEASURE_CHARS[prefs.width] * (charEm?.font === prefs.font ? charEm.em : readFont.charEm);
   const highlights = useMemo(() => content?.highlights ?? [], [content]);
 
-  const hlFor = useCallback(
-    (p: number, s: number) => highlights.find((h) => h.paragraphIdx === p && h.sentenceIdx === s),
-    [highlights],
-  );
+  // Highlights by sentence. One sentence can hold several partial highlights (they never overlap) or one whole one.
+  const bySentence = useMemo(() => {
+    const m = new Map<string, Highlight[]>();
+    for (const h of highlights) {
+      const k = `${h.paragraphIdx}-${h.sentenceIdx}`;
+      m.set(k, [...(m.get(k) ?? []), h]);
+    }
+    return m;
+  }, [highlights]);
+  const hlsIn = useCallback((p: number, s: number) => bySentence.get(`${p}-${s}`) ?? [], [bySentence]);
+  const sentenceAt = (p: number, s: number) => content?.paragraphs[p]?.sentences[s] ?? '';
 
   const setHighlights = (fn: (prev: Highlight[]) => Highlight[]) =>
     setLoaded((c) => (c ? { ...c, data: { ...c.data, highlights: fn(c.data.highlights) } } : c));
@@ -246,122 +258,190 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
     setTimeout(() => setToast((t) => (t && t.msg === msg ? null : t)), 2400);
   };
 
-  const toggleHighlight = async (p: number, s: number, tag: string) => {
+  /** The highlight that contains a whole selected stretch, if one does. */
+  const coverOf = (seg: SelSeg) => covering(sentenceAt(seg.p, seg.s), hlsIn(seg.p, seg.s), seg);
+
+  const removeHighlights = (gone: Highlight[]) => {
+    if (!gone.length) return;
+    const ids = new Set(gone.map((h) => h.id));
+    setHighlights((prev) => prev.filter((h) => !ids.has(h.id)));
+    for (const h of gone) api.deleteHighlight(h.id).catch(() => {});
+  };
+
+  /** Tags one selected stretch: retags the highlight it sits in, or makes a new one that absorbs any it overlaps. */
+  const tagSeg = async (seg: SelSeg, tag: string): Promise<Highlight | undefined> => {
     if (!content) return;
-    const existing = hlFor(p, s);
-    if (existing) {
-      if (existing.tag === tag) {
-        setHighlights((prev) => prev.filter((h) => h.id !== existing.id));
-        api.deleteHighlight(existing.id).catch(() => {});
-      } else {
-        setHighlights((prev) => prev.map((h) => (h.id === existing.id ? { ...h, tag } : h)));
-        api.patchHighlight(existing.id, { tag }).catch(() => {});
-      }
-      return existing;
+    const text = sentenceAt(seg.p, seg.s);
+    const plan = planApply(text, hlsIn(seg.p, seg.s), seg);
+    if (plan.kind === 'retag') {
+      if (plan.target.tag === tag) return plan.target;
+      setHighlights((prev) => prev.map((h) => (h.id === plan.target.id ? { ...h, tag } : h)));
+      api.patchHighlight(plan.target.id, { tag }).catch(() => {});
+      return { ...plan.target, tag };
     }
-    const text = plainSentence(content.paragraphs[p]?.sentences[s] ?? '');
+    removeHighlights(plan.remove);
+    const range = plan.range;
     const created = await api.createHighlight({
       bookId,
       chapterId: content.chapter.id,
-      paragraphIdx: p,
-      sentenceIdx: s,
+      paragraphIdx: seg.p,
+      sentenceIdx: seg.s,
+      ...(range ? { start: range.start, end: range.end } : {}),
       tag,
-      text,
+      text: rangeText(text, range ?? { start: 0, end: text.length }),
+      ...(plan.note ? { note: plan.note } : {}),
     });
     setHighlights((prev) => [...prev, created]);
     return created;
   };
 
+  /** The native selection inside the reader, if there is one. */
+  const readerSelection = () => {
+    const ns = window.getSelection();
+    const root = scrollRef.current;
+    if (!ns || ns.isCollapsed || !ns.rangeCount || !root || !root.contains(ns.anchorNode)) return null;
+    return ns;
+  };
+  const clearNativeSel = () => { readerSelection()?.removeAllRanges(); };
+
+  // Until when (event time) a click is the tail of a drag selection, not a tap.
+  const suppressUntil = useRef(0);
+
   const onSentenceTap = (p: number, s: number, e: React.MouseEvent) => {
     if (digest) return;
     e.stopPropagation();
-    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
-    setSel({ p, s, bottom: r.bottom });
+    // The click that ends a drag, or a tap while a long-press selection is still up, is not a tap on the sentence.
+    if (e.timeStamp < suppressUntil.current || readerSelection()) return;
     setNoteOpen(false);
     setShowChrome(false);
+    // A tap on a partial highlight opens that highlight.
+    const mark = (e.target as Element).closest?.('mark[data-hl]') as HTMLElement | null;
+    const h = mark && hlsIn(p, s).find((x) => x.id === mark.dataset.hl);
+    if (mark && h) {
+      const r = hlRange(h, sentenceAt(p, s).length);
+      setSel({ segs: [{ p, s, ...r }], bottom: mark.getBoundingClientRect().bottom, exact: true, wash: true });
+      return;
+    }
+    // A plain tap takes the whole sentence, as it always has.
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    setSel({ segs: [{ p, s, start: 0, end: sentenceAt(p, s).length }], bottom: r.bottom, exact: false });
   };
 
   const closeSel = () => {
+    if (sel?.exact) clearNativeSel();
     setSel(null);
     setNoteOpen(false);
     setNoteDraft('');
+    setNoteFor(null);
   };
 
-  /** Ordered [p, s] pairs covered by the selection (tap = one, drag = range). */
-  const selPairs = (): [number, number][] => {
-    if (!sel || !content) return [];
-    const endP = sel.endP ?? sel.p;
-    const endS = sel.endS ?? sel.s;
-    const pairs: [number, number][] = [];
-    for (let pp = sel.p; pp <= endP; pp++) {
-      const n = content.paragraphs[pp]?.sentences.length ?? 0;
-      for (let ss = 0; ss < n; ss++) {
-        if ((pp > sel.p || ss >= sel.s) && (pp < endP || ss <= endS)) pairs.push([pp, ss]);
-      }
-    }
-    return pairs;
-  };
-
+  /** The selected words, sentence by sentence. */
   const selText = () =>
-    selPairs().map(([pp, ss]) => plainSentence(content?.paragraphs[pp]?.sentences[ss] ?? '')).join(' ');
+    (sel?.segs ?? []).map((g) => rangeText(sentenceAt(g.p, g.s), g)).filter(Boolean).join(' ');
 
-  const selKeys = new Set(selPairs().map(([pp, ss]) => `${pp}-${ss}`));
-
-  /** Applies a tag across the whole selection; if every sentence already
+  /** Applies a tag across the whole selection; if every part already
       carries it, removes it from all (same toggle semantics as single tap). */
   const applyTagToSel = async (tag: string) => {
     if (!sel) return;
-    const pairs = selPairs();
-    const allSame = pairs.length > 0 && pairs.every(([pp, ss]) => hlFor(pp, ss)?.tag === tag);
-    for (const [pp, ss] of pairs) {
-      const existing = hlFor(pp, ss);
-      if (allSame) await toggleHighlight(pp, ss, tag);
-      else if (!existing || existing.tag !== tag) await toggleHighlight(pp, ss, tag);
+    // The new marks replace the selected text nodes: drop the native selection and show the wash instead.
+    clearNativeSel();
+    setSel((cur) => (cur ? { ...cur, wash: true } : cur));
+    const allSame = sel.segs.length > 0 && sel.segs.every((g) => coverOf(g)?.tag === tag);
+    if (allSame) {
+      removeHighlights(sel.segs.flatMap((g) => overlapping(sentenceAt(g.p, g.s), hlsIn(g.p, g.s), g)));
+      return;
     }
+    for (const g of sel.segs) await tagSeg(g, tag);
   };
 
-  /** Multi-sentence text selection (mouse drag / touch selection) opens the
-      same popover, snapped to whole sentences. */
-  const suppressClick = useRef(false);
-  const onTextSelectEnd = () => {
-    if (digest) return;
-    const nativeSel = window.getSelection();
-    if (!nativeSel || nativeSel.isCollapsed || nativeSel.rangeCount === 0) return;
-    const findPS = (node: Node | null): [number, number] | null => {
-      const el = node instanceof Element ? node : node?.parentElement ?? null;
-      const span = el?.closest?.('[data-ps]') as HTMLElement | null;
-      if (!span?.dataset.ps) return null;
-      const [pp, ss] = span.dataset.ps.split('-').map(Number);
-      return [pp, ss];
-    };
-    const a = findPS(nativeSel.anchorNode);
-    const b = findPS(nativeSel.focusNode);
-    if (!a || !b) return;
-    const [start, end] = a[0] < b[0] || (a[0] === b[0] && a[1] <= b[1]) ? [a, b] : [b, a];
-    const rect = nativeSel.getRangeAt(0).getBoundingClientRect();
-    const words = nativeSel.toString().trim();
-    picked.current = words && words.split(/\s+/).length <= 5 ? words : '';
-    nativeSel.removeAllRanges();
-    suppressClick.current = true;
-    setSel({ p: start[0], s: start[1], bottom: rect.bottom, endP: end[0], endS: end[1] });
+  /** Highlights the parts of the selection that are not highlighted yet (keeping the tag of any they join). */
+  const ensureHighlighted = async (): Promise<Highlight | undefined> => {
+    if (!sel) return;
+    let first: Highlight | undefined;
+    for (const g of sel.segs) {
+      let h = coverOf(g);
+      if (!h) {
+        if (sel.exact) clearNativeSel();
+        const joins = overlapping(sentenceAt(g.p, g.s), hlsIn(g.p, g.s), g)[0];
+        h = await tagSeg(g, joins?.tag ?? 'idea');
+      }
+      first ??= h;
+    }
+    return first;
+  };
+
+  /** Drag and long-press selections keep exactly the selected words: map the native range onto sentence offsets. */
+  const selectionFromNative = (): { segs: SelSeg[]; bottom: number } | null => {
+    const ns = readerSelection();
+    const root = scrollRef.current;
+    if (!ns || !root || !content) return null;
+    const range = ns.getRangeAt(0);
+    const spans = [...root.querySelectorAll<HTMLElement>('[data-ps]')].filter((el) => range.intersectsNode(el));
+    const segs: SelSeg[] = [];
+    spans.forEach((el, i) => {
+      const [p, s] = (el.dataset.ps ?? '').split('-').map(Number);
+      const text = sentenceAt(p, s);
+      const box = el.querySelector<HTMLElement>('[data-st]');
+      if (!text || !box) return;
+      const start = i === 0 ? pointOffset(box, range.startContainer, range.startOffset) : 0;
+      const end = i === spans.length - 1 ? pointOffset(box, range.endContainer, range.endOffset) : text.length;
+      const r = snapToWords(text, start, end);
+      if (r) segs.push({ p, s, ...r });
+    });
+    if (!segs.length) return null;
+    return { segs, bottom: range.getBoundingClientRect().bottom };
+  };
+
+  const onTextSelectEnd = (e?: React.SyntheticEvent) => {
+    if (digest || noteOpen) return;
+    if (e && (e.target as Element).closest?.('[data-sel-popover]')) return;
+    const picked = selectionFromNative();
+    if (!picked) return;
+    // The click that follows this mouseup must not count as a tap on a sentence or the page.
+    if (e) suppressUntil.current = e.timeStamp + 600;
+    // The native selection stays on screen (it is drawn in the highlight wash) until the popover acts or closes.
+    setSel((cur) =>
+      cur && cur.exact && !cur.wash && JSON.stringify(cur.segs) === JSON.stringify(picked.segs) ? cur : { ...picked, exact: true },
+    );
     setNoteOpen(false);
     setShowChrome(false);
   };
 
+  // Touch screens select with a long press and drag handles, without a mouseup on the text: watch the selection
+  // and open the popover once it has settled (the paper reader does the same).
+  const onSelectionSettled = () => {
+    if (readerSelection()) { onTextSelectEnd(); return; }
+    // The selection was dismissed (a tap elsewhere): a popover that only had it to show its words goes too.
+    if (sel?.exact && !sel.wash && !noteOpen) setSel(null);
+  };
+  const selectEndRef = useRef(onSelectionSettled);
+  useEffect(() => { selectEndRef.current = onSelectionSettled; });
+  useEffect(() => {
+    if (!window.matchMedia('(pointer: coarse)').matches) return;
+    let t: number | undefined;
+    const onChange = () => {
+      window.clearTimeout(t);
+      t = window.setTimeout(() => selectEndRef.current(), 450);
+    };
+    document.addEventListener('selectionchange', onChange);
+    return () => { document.removeEventListener('selectionchange', onChange); window.clearTimeout(t); };
+  }, []);
+
   const startNote = async () => {
     if (!sel) return;
-    let h = hlFor(sel.p, sel.s);
-    if (!h) h = await toggleHighlight(sel.p, sel.s, 'idea');
-    setNoteDraft(h?.note ?? '');
+    const h = await ensureHighlighted();
+    if (!h) return;
+    setNoteFor(h.id);
+    setNoteDraft(h.note ?? '');
     setNoteOpen(true);
   };
 
   const saveNote = async () => {
     if (!sel) return;
-    const h = hlFor(sel.p, sel.s);
-    if (h) {
-      setHighlights((prev) => prev.map((x) => (x.id === h.id ? { ...x, note: noteDraft } : x)));
-      api.patchHighlight(h.id, { note: noteDraft }).catch(() => {});
+    const id = noteFor;
+    if (id) {
+      setHighlights((prev) => prev.map((x) => (x.id === id ? { ...x, note: noteDraft } : x)));
+      api.patchHighlight(id, { note: noteDraft }).catch(() => {});
     }
     closeSel();
     showToast('note', 'Margin note saved');
@@ -370,9 +450,7 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
   const makeCard = async () => {
     if (!sel || !content) return;
     const sentence = selText();
-    for (const [pp, ss] of selPairs()) {
-      if (!hlFor(pp, ss)) await toggleHighlight(pp, ss, 'idea');
-    }
+    await ensureHighlighted();
     const words = sentence.split(' ');
     const front =
       words.length > 8
@@ -392,14 +470,15 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
   const doLookup = () => {
     if (!sel || !content) return;
     const sentence = selText();
+    // A few selected words are looked up as they are; otherwise the longest uncommon word.
+    const picked = sel.exact ? sentence.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '') : '';
     const common = new Set('the a an and or but of to in on at for with as is are was were be been being i we you he she it they them this that these those not no so if then than when while which who whom whose our your their his her its my me us do did does have has had will would could should may might must can'.split(' '));
     const words = (sentence.toLowerCase().match(/[a-z]+/g) || []).filter((w) => !common.has(w));
-    const term = picked.current || words.sort((a, b) => b.length - a.length)[0];
+    const term = picked && picked.split(/\s+/).length <= 5 ? picked : words.sort((a, b) => b.length - a.length)[0];
     const y = sel.bottom;
     closeSel();
     if (term) setLookup({ term, x: window.innerWidth / 2, y: Math.min(y, window.innerHeight - 300) });
   };
-
 
   const openThread = async () => {
     setDigestKey(chapterKey);
@@ -659,8 +738,13 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
         }}
       >
         {para.sentences.map((sent, s) => {
-          const h = hlFor(p, s);
-          const isSel = selKeys.has(`${p}-${s}`);
+          const inSentence = hlsIn(p, s);
+          const h = inSentence.find((x) => !isPartial(x));
+          const partials = inSentence.filter(isPartial);
+          const seg = sel?.segs.find((g) => g.p === p && g.s === s);
+          // A tapped sentence washes whole; exact words wash only once no native selection draws them.
+          const isSel = !!seg && !sel?.exact;
+          const pending = seg && sel?.exact && sel.wash && !h ? seg : null;
           return (
             <span
               key={s}
@@ -675,7 +759,7 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
                 padding: '0.05em 0', transition: 'background 0.45s, box-shadow 0.45s',
               }}
             >
-              <SentenceText text={sent} />{' '}
+              <SentenceText text={sent} partials={partials} pending={pending} />{' '}
               {h && h.note ? (
                 <I.note size={13} style={{ verticalAlign: 'super', margin: '0 1px', color: `var(--tag-${h.tag})`, opacity: 0.8 }} />
               ) : null}
@@ -855,8 +939,9 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
       onScroll={paged ? undefined : onScroll}
       onMouseUp={onTextSelectEnd}
       onTouchEnd={onTextSelectEnd}
-      onClick={() => {
-        if (suppressClick.current) { suppressClick.current = false; return; }
+      onClick={(e) => {
+        // The click that ends a drag, or a tap while a long-press selection is up, keeps the popover.
+        if (e.timeStamp < suppressUntil.current || readerSelection()) return;
         // On a phone a tap shows or hides the chrome; on a desktop it stays put.
         if (!wide) setShowChrome((s) => !s);
         closeSel();
@@ -1146,7 +1231,10 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
       {/* ── PASSAGE SELECTION BAR ── */}
       {sel && content && (
         <div
+          data-sel-popover=""
           onClick={(e) => e.stopPropagation()}
+          // Pressing a button must not clear the selected words before the button acts on them.
+          onMouseDown={(e) => { if (!(e.target as Element).closest('textarea, input')) e.preventDefault(); }}
           role="dialog"
           aria-label="Highlight"
           className="grove-chrome"
@@ -1164,12 +1252,12 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
           {!noteOpen ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                <span className="eyebrow">{selPairs().every(([pp, ss]) => hlFor(pp, ss)) ? 'Highlighted' : selPairs().length > 1 ? `Highlight ${selPairs().length} sentences` : 'Highlight colour'}</span>
+                <span className="eyebrow">{sel.segs.every((g) => coverOf(g)) ? 'Highlighted' : !sel.exact && sel.segs.length > 1 ? `Highlight ${sel.segs.length} sentences` : 'Highlight colour'}</span>
                 <button onClick={closeSel} aria-label="Close" style={{ ...barBtn(), width: 36, height: 36, padding: 0, justifyContent: 'center' }}><I.close size={16} /></button>
               </div>
               <div style={{ display: 'flex', gap: 7 }}>
                 {TAG_LIST.map(([t, label]) => {
-                  const on = selPairs().every(([pp, ss]) => hlFor(pp, ss)?.tag === t);
+                  const on = sel.segs.every((g) => coverOf(g)?.tag === t);
                   return (
                     <button
                       key={t}
@@ -1272,19 +1360,77 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
   );
 }
 
-/** A sentence with its verse line breaks drawn (the import keeps them as LINE_BREAK). */
-function SentenceText({ text }: { text: string }) {
-  if (!text.includes(LINE_BREAK)) return <>{text}</>;
-  const parts = text.replace(/\u2028+$/, '').split(LINE_BREAK);
-  const trailing = text.endsWith(LINE_BREAK);
+/**
+ * A sentence's text, with partial highlights drawn as marks and verse line breaks (LINE_BREAK) as <br>.
+ * Everything inside [data-st] maps one to one onto the sentence string (each break is one character), so a
+ * selection's position in it is a character offset; the note icons are skipped ([data-skip]).
+ */
+function SentenceText({ text, partials, pending }: { text: string; partials: Highlight[]; pending: TextRange | null }) {
+  const runs = partials.length || pending ? pieces(text, partials, pending) : [{ start: 0, end: text.length }];
   return (
-    <>
-      {parts.map((part, i) => (
-        <Fragment key={i}>{i > 0 && <br />}{part}</Fragment>
-      ))}
-      {trailing && <br />}
-    </>
+    <span data-st="">
+      {runs.map((run, i) => {
+        const body = withBreaks(text.slice(run.start, run.end));
+        if ('hl' in run && run.hl) {
+          const h = run.hl;
+          return (
+            <Fragment key={i}>
+              <mark
+                data-hl={h.id}
+                style={{
+                  color: 'inherit', borderRadius: 3, padding: '0.05em 0',
+                  background: `color-mix(in srgb, var(--tag-${h.tag}) 22%, transparent)`,
+                  boxShadow: `inset 0 -0.5em 0 color-mix(in srgb, var(--tag-${h.tag}) 16%, transparent)`,
+                  transition: 'background 0.45s, box-shadow 0.45s',
+                }}
+              >
+                {body}
+              </mark>
+              {h.note ? (
+                <span data-skip="">
+                  <I.note size={13} style={{ verticalAlign: 'super', margin: '0 1px', color: `var(--tag-${h.tag})`, opacity: 0.8 }} />
+                </span>
+              ) : null}
+            </Fragment>
+          );
+        }
+        if ('pending' in run && run.pending) {
+          return <mark key={i} data-pending="" style={{ color: 'inherit', background: 'var(--hl)', borderRadius: 3, padding: '0.05em 0' }}>{body}</mark>;
+        }
+        return <Fragment key={i}>{body}</Fragment>;
+      })}
+    </span>
   );
+}
+
+/** Text with each verse line break drawn as a <br> (one element per break, keeping offsets one to one). */
+function withBreaks(text: string) {
+  if (!text.includes(LINE_BREAK)) return text;
+  return text.split(LINE_BREAK).map((part, i) => <Fragment key={i}>{i > 0 && <br />}{part}</Fragment>);
+}
+
+/** Characters before a point inside a sentence's [data-st] box: text counts its length, a <br> counts one. */
+function pointOffset(box: Element, node: Node, offset: number): number {
+  const r = document.createRange();
+  r.selectNodeContents(box);
+  let cmp: number;
+  try { cmp = r.comparePoint(node, offset); } catch { return 0; }
+  if (cmp < 0) return 0;
+  if (cmp > 0) return countChars(box);
+  r.setEnd(node, offset);
+  return countChars(r.cloneContents());
+}
+
+function countChars(n: Node): number {
+  if (n.nodeType === Node.TEXT_NODE) return (n as Text).data.length;
+  if (n.nodeType === Node.ELEMENT_NODE) {
+    const el = n as Element;
+    if (el.tagName === 'BR') return 1;
+    if (el.hasAttribute('data-skip')) return 0;
+  }
+  let c = 0;
+  n.childNodes.forEach((ch) => { c += countChars(ch); });
+  return c;
 }
 
 function formatMinutes(min: number): string {
