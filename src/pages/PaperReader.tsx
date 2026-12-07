@@ -107,7 +107,17 @@ const READER_CSS = `
 .paper-reader .pr-side { padding-top: var(--pr-bar-offset); transition: padding-top .22s cubic-bezier(.2,.8,.2,1); width: 380px; flex: none; border-left: 1px solid var(--line); background: var(--surface); overflow-y: auto; display: flex; flex-direction: column; overscroll-behavior: contain; }
 .paper-reader .pr-grab { display: none; }
 .paper-reader .paper-scroller[data-over-heading] .textLayer, .paper-reader .paper-scroller[data-over-heading] .textLayer span { cursor: pointer; }
-.paper-reader .paper-textview :is(h3, h4, h5) { cursor: pointer; }
+.paper-reader .paper-textview :is(h3, h4, h5) { cursor: pointer; text-decoration: underline dotted color-mix(in srgb, var(--accent) 55%, transparent); text-decoration-thickness: 1.5px; text-underline-offset: 0.24em; border-radius: 6px; transition: background .15s; }
+/* A heading opens its section summary: an underline and a small summary mark say so, on touch screens too. */
+.paper-reader .paper-textview :is(h3, h4, h5)::after { content: ''; display: inline-block; width: 0.7em; height: 0.7em; margin-left: 0.4em; vertical-align: 0.05em; background: color-mix(in srgb, var(--accent) 75%, transparent);
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M2 3h12v1.6H2zM2 7.2h12v1.6H2zM2 11.4h8v1.6H2z'/%3E%3C/svg%3E") center / contain no-repeat;
+          mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M2 3h12v1.6H2zM2 7.2h12v1.6H2zM2 11.4h8v1.6H2z'/%3E%3C/svg%3E") center / contain no-repeat; }
+@media (hover: hover) { .paper-reader .paper-textview :is(h3, h4, h5):hover { background: color-mix(in srgb, var(--accent) 10%, transparent); } }
+.paper-reader .pr-head-mark { position: absolute; pointer-events: none; border-bottom: 1.5px dotted color-mix(in srgb, var(--accent) 70%, transparent); border-radius: 3px; transition: background .15s; }
+.paper-reader .pr-head-mark.on { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.paper-reader .pr-head-mark i { position: absolute; right: -16px; top: 50%; width: 11px; height: 11px; margin-top: -5.5px; background: color-mix(in srgb, var(--accent) 80%, transparent);
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M2 3h12v1.6H2zM2 7.2h12v1.6H2zM2 11.4h8v1.6H2z'/%3E%3C/svg%3E") center / contain no-repeat;
+          mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M2 3h12v1.6H2zM2 7.2h12v1.6H2zM2 11.4h8v1.6H2z'/%3E%3C/svg%3E") center / contain no-repeat; }
 .paper-reader .pr-sheet { animation: groveSheetUp .26s cubic-bezier(.2,.8,.2,1) both; }
 .paper-reader .pr-pop { animation: groveScaleIn .14s both; }
 @media (max-width: 1080px) { .paper-reader .pr-mid { display: none !important; } }
@@ -648,6 +658,9 @@ export default function PaperReader() {
   const editingAnn = editing ? anns.find((a) => a.id === editing.id) : undefined;
   const byPage = new Map<number, Annotation[]>();
   for (const a of annsView) byPage.set(a.page, [...(byPage.get(a.page) ?? []), a]);
+  // Outline headings with a known box, by page: the printed view marks them as clickable (they open a summary card).
+  const headingsByPage = new Map<number, { i: number; box: [number, number, number, number] }[]>();
+  (outline?.entries ?? []).forEach((e, i) => { if (e.box) headingsByPage.set(e.page, [...(headingsByPage.get(e.page) ?? []), { i, box: e.box }]); });
   const quoteAnns = new Map<number, { key: string; quote: string }[]>();
   for (const a of anns) if (!a.rects.length) quoteAnns.set(a.page, [...(quoteAnns.get(a.page) ?? []), { key: `a:${a.id}`, quote: a.text.slice(0, 300) }]);
   const ready = load.kind === 'ready';
@@ -739,6 +752,7 @@ export default function PaperReader() {
             <div ref={pagesBox} style={{ padding: phone ? '14px 32px 96px' : '18px 44px 80px', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 16, minWidth: pageWidth + 88 }}>
               {load.sizes.map((size, i) => (
                 <PdfPage key={i} doc={load.doc} n={i + 1} width={pageWidth} size={size} dark={darkPages} bib={citations.bib}
+                  headings={headingsByPage.get(i + 1)} headingOn={headingOpen?.entry ?? -1}
                   anns={byPage.get(i + 1) ?? []} flash={flash} active={editing?.id ?? guideOpen?.key ?? null}
                   marks={marksByPage.get(i + 1) ?? []} quoteAnns={quoteAnns.get(i + 1) ?? []} anchors={anchors} showGuide={showGuide} onAnchors={onAnchors}
                   onMarker={(a, r) => { setPending(null); setGuideOpen(null); setEditing({ id: a.id, x: r.left + r.width / 2, y: r.bottom + 6, top: r.top }); }}
@@ -864,8 +878,10 @@ function rangeText(range: Range, layer: HTMLElement) {
   return out.replace(/\s+/g, ' ').trim();
 }
 
-function PdfPage({ doc, n, width, size, dark, bib, anns, flash, active, onMarker, marks, quoteAnns, anchors, showGuide, onAnchors, onGuideMarker }: {
+function PdfPage({ doc, n, width, size, dark, bib, anns, flash, active, onMarker, marks, quoteAnns, anchors, showGuide, onAnchors, onGuideMarker, headings = [], headingOn = -1 }: {
   doc: PDFDocumentProxy; n: number; width: number; size: { w: number; h: number }; dark: boolean; bib: Bibliography | null;
+  /** Section headings found on this page (their outline index and box): marked as clickable, the open one tinted. */
+  headings?: { i: number; box: [number, number, number, number] }[]; headingOn?: number;
   anns: Annotation[]; flash: string | null; active: string | null; onMarker: (a: Annotation, r: DOMRect) => void;
   marks: GuideMark[]; quoteAnns: { key: string; quote: string }[]; anchors: Anchors; showGuide: boolean; onAnchors: (page: number, found: Map<string, Rect[]>) => void;
   onGuideMarker: (m: GuideMark, r: DOMRect) => void;
@@ -921,6 +937,10 @@ function PdfPage({ doc, n, width, size, dark, bib, anns, flash, active, onMarker
   return (
     <div ref={box} data-page={n} style={{ position: 'relative', width, height, flex: 'none', background: '#fff', boxShadow: '0 1px 3px rgba(0,0,0,0.12), 0 8px 24px -12px rgba(0,0,0,0.25)', borderRadius: 2 }}>
       {near && <canvas ref={canvas} style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', filter: dark ? 'invert(0.9) hue-rotate(180deg)' : undefined }} />}
+      {headings.map((h) => (
+        <div key={`h${h.i}`} aria-hidden className={`pr-head-mark${h.i === headingOn ? ' on' : ''}`}
+          style={{ left: `calc(${h.box[0] * 100}% - 3px)`, top: `calc(${h.box[1] * 100}% - 2px)`, width: `calc(${h.box[2] * 100}% + 6px)`, height: `calc(${h.box[3] * 100}% + 4px)` }}><i /></div>
+      ))}
       <div aria-hidden style={{ position: 'absolute', inset: 0, pointerEvents: 'none', mixBlendMode: dark ? 'screen' : 'multiply' }}>
         {showGuide && marks.flatMap((m) => (anchors.get(m.key)?.rects ?? []).map((r, i) => (
           <div key={`g${m.key}-${i}`} data-guide={m.key} style={{
