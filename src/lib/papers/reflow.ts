@@ -20,13 +20,20 @@
  *   ACM and PVLDB reference formats and venue banners go to the notes at the end of the page.
  */
 export type Region = [number, number, number, number];
-/** Inline style ranges within a block's text: [start, end, 'b' | 'i' | 'bi']. */
-export type Style = [number, number, 'b' | 'i' | 'bi'];
+/** A syntax colour for code: keyword, string, number, comment, function name, line number. */
+export type Tone = 'kw' | 'str' | 'num' | 'com' | 'fn' | 'ln';
+/**
+ * Inline style ranges within a block's text: [start, end, 'b' | 'i' | 'bi' | '' (neither), tone?]. Ranges may
+ * overlap (a bold keyword under a syntax colour); the renderer merges them.
+ */
+export type Style = [number, number, 'b' | 'i' | 'bi' | '', Tone?];
 /**
  * Heading levels: 1 the title, 2 a section ("3", "IV."), 3 a sub-section ("3.1", "A."), 4 deeper ("3.1.1") and run-in
- * heads. A `code` block keeps its lines (joined with newlines, indented with spaces).
+ * heads. A `code` block keeps its lines (joined with newlines, indented with spaces): `lang` is 'pseudo' for an
+ * algorithm listing set in the text's own fonts (left unset for code in a typewriter face, whose language is
+ * guessed when it is shown), and `gutter` the width of the line numbers that start each of its lines, if any.
  */
-export interface Block { type: 'h' | 'p' | 'caption' | 'figure' | 'note' | 'byline' | 'code'; text: string; level?: 1 | 2 | 3 | 4; styles?: Style[]; region?: Region }
+export interface Block { type: 'h' | 'p' | 'caption' | 'figure' | 'note' | 'byline' | 'code'; text: string; level?: 1 | 2 | 3 | 4; styles?: Style[]; region?: Region; lang?: string; gutter?: number }
 
 interface Run { text: string; b: boolean; i: boolean }
 interface Item { x: number; y: number; w: number; size: number; text: string; b: boolean; i: boolean; font: string }
@@ -456,6 +463,262 @@ function frontMatter(lines: Line[], body: number, W: number, H: number, drawn: R
   return { blocks, used: new Set([...title, ...region]), notes: above };
 }
 
+// ── algorithm listings: pseudocode set in the text's own fonts ──
+/** Words that open a line of pseudocode. */
+const PSEUDO_LEAD = /^(for\s?(each|all)|for|while|if|else\s?if|elif|else|end(\s?(for|if|while|procedure|function|loop|foreach|upon|repeat|when|switch))?|endif|endfor|endwhile|return|procedure|function|func|def|let|repeat|until|input|output|require|ensure|parallel|upon|send|receive|wait|break|continue|loop|switch|case|assert|goto|yield|initiali[sz]e|lock|unlock|atomically|await|broadcast|trigger)\b/i;
+/** Marks of code within a line: assignment arrows, comparisons, calls, braces, a closing `then`/`do`. */
+const CODE_SYM = /←|⇐|≔|:=|==|!=|≠|\+\+|\+=|-=|->|=>|⊲|▷|(?<!:)\/\/|\w\(|\w\[|[{};]\s*$|^\s*[{}]|\b(then|do)$|^end\b/g;
+/** A comment opening a line of pseudocode. */
+const PSEUDO_COMMENT = /^(\/\/|▷|⊲|#\s|\/\*|Comment:|\{\s?\*)/i;
+/** A caption that announces a listing. */
+const LISTING_CAPTION = /^(Algorithm|Listing|Procedure|Pseudo-?code)\b\s*([\dA-Z]|\S*\s*[:.])/i;
+
+interface ListingRow { its: Item[]; lines: Line[]; y: number; x2: number; size: number; num: number | null; numStyle: string; label: string; codeX: number; text: string; styles: Style[]; mono: boolean; kw: boolean; sym: number; com: boolean; boldKw: boolean; prose: boolean; sentence: boolean; full: boolean; proseLike: boolean }
+interface Listing { lines: Set<Line>; block: Block; box: Region; caption: Line | null; emitted: boolean }
+
+/**
+ * Algorithm listings set in the text's own fonts (pseudocode with numbered lines, keywords in bold, comments after
+ * ▷): runs of three or more lines in one column that read as code, not prose. They become code blocks that keep
+ * their line breaks, with indentation from where each line starts, instead of running together as a paragraph.
+ *
+ * - A line is cut into its number (a separate small figure in the margin, or "12:" at its start) and its statement.
+ *   Signals: a number one more than the last, a keyword at the start (for, while, if, return, procedure, upon…, in
+ *   bold or lower case), code marks (←, :=, calls, braces, "then" or "do" at the end) and comments.
+ * - A run of rows is a listing when most of its rows are numbered in sequence and some read as code, or, without
+ *   numbers, when most rows carry code signals, two or more open with a keyword, and the rows are ragged; a caption
+ *   above ("Algorithm 2: …") or keywords in bold count in its favour. A row of prose (a sentence of lower-case
+ *   words that ends with a full stop, or fills the column) breaks a run: numbered lists, references and theorem
+ *   statements are prose.
+ * - Listings full of maths that text cannot carry (glyphs with no characters, fractions stacked over several lines)
+ *   are left alone: a boxed one stays a picture.
+ * - A run set mostly in a typewriter face without line numbers is left to the code path (its language is guessed
+ *   when it is shown).
+ */
+function findListings(kept: Line[], spanOf: (x: number, x2: number) => [number, number], body: number): Listing[] {
+  // Rows: lines on one baseline in one column.
+  const cols = new Map<string, Line[]>();
+  for (const l of kept) { const k = spanOf(l.x, l.x2).join(','); if (!cols.has(k)) cols.set(k, []); cols.get(k)!.push(l); }
+  // (A narrow piece that starts past a column's right edge, a line number in the gutter, belongs to the next column.)
+  for (const [key, col] of cols) {
+    const x1 = +key.split(',')[1];
+    for (let k = col.length - 1; k >= 0; k--) {
+      const l = col[k], to = [...cols.keys()].find((o) => o !== key && +o.split(',')[0] <= l.x + 1 && +o.split(',')[0] >= x1 - 1);
+      if (l.x >= x1 - 2 && to) { cols.get(to)!.push(l); col.splice(k, 1); }
+    }
+  }
+  // Two listings set side by side in one column (a figure of two halves): split where a second column of line
+  // numbers starts, three or more of them at one left edge.
+  for (const [key, col] of [...cols]) {
+    const [cx0, cx1] = key.split(',').map(Number);
+    // (Numbers that count up line by line, not the digits of subscripts or a table's cells.)
+    const starts = col.filter((l) => /^\d{1,3}[:.]?(\s|$)/.test(l.text.trim()) && l.x > cx0 + (cx1 - cx0) * 0.25 && l.size >= body * 0.6);
+    const at = starts.map((l) => l.x).sort((p, q) => p - q).find((x) => {
+      const ns = starts.filter((o) => Math.abs(o.x - x) < 4).sort((p, q) => p.y - q.y).map((o) => parseInt(o.text.trim(), 10));
+      return ns.length >= 3 && ns.slice(1).filter((v, k) => v === ns[k] + 1).length >= ns.length * 0.6;
+    });
+    if (at === undefined) continue;
+    cols.set(key, col.filter((l) => l.x < at - 3));
+    cols.set(`${at - 3},${cx1}`, col.filter((l) => l.x >= at - 3));
+  }
+  const out: Listing[] = [];
+  for (const [key, col] of cols) {
+    if (!col.length) continue;
+    const cx1 = +key.split(',')[1];
+    col.sort((a, b) => a.y - b.y || a.x - b.x);
+    const groups: Line[][] = [];
+    for (const l of col) {
+      const g = groups[groups.length - 1];
+      if (g && Math.abs(g[0].y - l.y) < Math.max(2, Math.min(g[0].size, l.size) * 0.45)) g.push(l); else groups.push([l]);
+    }
+    // A script set off its line (a star or a prime over a variable) joins the nearest line beside it.
+    for (let k = groups.length - 1; k >= 0; k--) {
+      const g = groups[k], t = g.map((l) => l.text.trim()).join('');
+      if (t.length > 3 || /^\d{1,3}[:.]?$/.test(t)) continue;
+      const size = Math.max(...g.map((l) => l.size));
+      const near = [groups[k - 1], groups[k + 1]].filter((o) => o && Math.max(...o.map((l) => l.size)) > size * 1.1 && Math.abs(o[0].y - g[0].y) < o[0].size * 0.8
+        && o.some((l) => l.x - o[0].size < g[0].x2 && l.x2 + o[0].size > g[0].x)).sort((p, q) => Math.abs(p[0].y - g[0].y) - Math.abs(q[0].y - g[0].y))[0];
+      if (near) { near.push(...g); groups.splice(k, 1); }
+    }
+    const colRight = Math.max(...col.map((l) => l.x2));
+    const rows: ListingRow[] = groups.map((lines) => {
+      const its = lines.flatMap((l) => l.its).sort((p, q) => p.x - q.x);
+      let label = '', num: number | null = null, numStyle = '', start = 0, codeX = its[0].x;
+      const t0 = its[0].text.trim();
+      const bare = /^(\d{1,3})([:.]?)$/.exec(t0);
+      // (A number and its statement in one piece: "12: return x", or "12 return x" when the number is set apart.)
+      const inline = /^(\d{1,3})([:.])\s+\S/.exec(t0) ?? /^(\d{1,3})()\s+(?=[^\s\d.,;:%)\]])/.exec(t0);
+      if (bare && its.length > 1 && its[1].x - (its[0].x + its[0].w) > -0.5 && its[0].size <= its[1].size * 1.35) {
+        label = t0; num = +bare[1]; numStyle = bare[2] || 'bare'; start = 1; codeX = its[1].x;
+      } else if (bare && its.length === 1) {
+        // (A number alone: an empty line of a numbered listing.)
+        label = t0; num = +bare[1]; numStyle = bare[2] || 'bare'; start = 1; codeX = Infinity;
+      } else if (inline) {
+        label = `${inline[1]}${inline[2]}`; num = +inline[1]; numStyle = inline[2] || 'run';
+        const cw = its[0].w / Math.max(1, its[0].text.length);
+        codeX = its[0].x + (its[0].text.length - its[0].text.trimStart().length + label.length + 1) * cw;
+      }
+      let text = '', x2 = -Infinity;
+      const styles: Style[] = [];
+      let monoChars = 0, allChars = 0;
+      its.slice(start).forEach((it, k) => {
+        // (clean also closes up letters set apart: "d e f g e t" from a listing drawn letter by letter.)
+        let piece = clean(it.text);
+        if (k === 0 && start === 0 && label) piece = piece.trimStart().slice(label.length).trimStart();
+        if (!text) piece = piece.trimStart();
+        if (!piece) return;
+        const gap = it.x - x2;
+        if (text && !text.endsWith(' ') && !piece.startsWith(' ')) text += gap > it.size * 1.2 ? '  ' : gap > it.size * 0.15 ? ' ' : '';
+        else if (text && gap > it.size * 1.2 && !text.endsWith('  ')) text += ' ';
+        const s0 = text.length + (piece.length - piece.trimStart().length);
+        text += piece;
+        x2 = Math.max(x2, it.x + it.w);
+        const n = piece.trim().length;
+        allChars += n;
+        if (MONO.test(it.font)) monoChars += n;
+        if ((it.b || it.i) && n) {
+          const flag = it.b && it.i ? 'bi' : it.b ? 'b' : 'i';
+          const s1 = text.trimEnd().length, prev = styles[styles.length - 1];
+          if (prev && prev[2] === flag && prev[1] >= s0 - 1) prev[1] = s1; else styles.push([s0, s1, flag]);
+        }
+      });
+      text = text.trimEnd();
+      // (Letters drawn one by one across pieces, "d e f" then "i n s e r t", close up over the whole line; its
+      // bold and italic are dropped then, their places having moved.)
+      const closed = clean(text).trim();
+      if (closed.replace(/\s/g, '') === text.replace(/\s/g, '') && closed.length < text.replace(/ {2,}/g, ' ').length) { text = closed; styles.length = 0; }
+      const size = Math.max(...its.slice(start).map((i) => i.size), its[0].size);
+      const lead = its[start];
+      const words = text.split(/\s+/).filter((w) => /\p{L}{2,}/u.test(w));
+      const lowerWords = words.filter((w) => /^\p{Ll}/u.test(w)).length;
+      const kwWord = PSEUDO_LEAD.exec(text)?.[0] ?? '';
+      const boldKw = !!kwWord && !!lead?.b && (lead.text.trim().length <= 24 || /^\S+$/.test(lead.text.trim()));
+      const kw = !!kwWord && (/^\p{Ll}/u.test(kwWord) || boldKw || /:$/.test(text.slice(0, kwWord.length + 1)) || (text.length < 60 && !/[.]$/.test(text)));
+      const sym = (text.match(CODE_SYM) ?? []).length;
+      const com = PSEUDO_COMMENT.test(text);
+      const rowX2 = Math.max(...lines.map((l) => l.x2));
+      const full = rowX2 >= Math.min(cx1, colRight) - body * 1.2 && text.length > 40;
+      // A sentence: mostly lower-case words, no code marks. Prose: a sentence that ends (or a long one that ends in a
+      // colon), or fills the column; one code mark is allowed in a long line ("the hash table HT(T) of").
+      const wordy = words.length >= 5 && lowerWords >= words.length * 0.6 && !com && !boldKw;
+      const sentence = wordy && sym === 0;
+      // (Text beside the row across a wide gap, the next column's prose, makes the row prose too.)
+      const segs: string[] = [];
+      its.slice(start).forEach((it, k, all) => { if (!k || it.x - (all[k - 1].x + all[k - 1].w) > Math.max(it.size, 6) * 2.5) segs.push(it.text); else segs[segs.length - 1] += ` ${it.text}`; });
+      const besideProse = segs.length > 1 && segs.some((t) => {
+        const ws = t.split(/\s+/).filter((w) => /\p{L}{2,}/u.test(w));
+        return ws.length >= 6 && ws.filter((w) => /^\p{Ll}/u.test(w)).length >= ws.length * 0.6 && !(t.match(CODE_SYM) ?? []).length;
+      });
+      const proseLike = wordy && (sym === 0 || (sym === 1 && words.length >= 8)) && words.length >= 6;
+      // (A word broken at the line's end, "argu-", is prose wrapping.)
+      const prose = besideProse || (proseLike && (/[.!?]["”)]?$/.test(text) || (/:$/.test(text) && words.length >= 8)))
+        || (words.length >= 4 && lowerWords >= words.length * 0.6 && /\p{Ll}{2}-$/u.test(text));
+      return { its, lines, y: lines[0].y, x2: rowX2, size, num, numStyle, label, codeX, text, styles, mono: monoChars > allChars * 0.6, kw, sym, com, boldKw, prose, sentence, full, proseLike };
+    });
+    // (A line of words that fills the column is prose when a line next to it does too: a justified paragraph. One
+    // alone may be a long statement in a listing as wide as the column.)
+    rows.forEach((r, k) => {
+      const wrapped = (o?: ListingRow) => !!o && o.full && Math.abs(o.y - r.y) < Math.max(o.size, r.size) * 2;
+      if (r.proseLike && r.full && (wrapped(rows[k - 1]) || wrapped(rows[k + 1]))) r.prose = true;
+      // (A comment that wraps runs on under itself: the next unnumbered line, close below, is still the comment.)
+      const above = rows[k - 1];
+      if (above?.com && r.num === null && !r.kw && r.y - above.y < Math.max(r.size, above.size) * 1.8 && !/[.!?]["”)]?$/.test(above.text)) { r.com = true; r.prose = false; }
+    });
+    // Runs of rows close enough to be one listing; a row of prose, a heading or a caption breaks them.
+    const breaks = (r: ListingRow) => (r.prose && r.num === null) || r.size > body * 1.12 || LISTING_CAPTION.test(r.label ? `${r.label} ${r.text}` : r.text) || CAPTION_LOOSE.test(r.text);
+    const runs: ListingRow[][] = [];
+    let cur: ListingRow[] = [];
+    rows.forEach((r, k) => {
+      const prev = rows[k - 1];
+      const gap = prev ? r.y - prev.y : 0;
+      // (The next line number after a wider space, where a block's closing line is left out, still continues.)
+      const counts = r.num !== null && cur.some((o) => o.num !== null) && r.num === [...cur].reverse().find((o) => o.num !== null)!.num! + 1;
+      if (breaks(r) || !prev || gap <= 0 || gap > Math.max(prev.size, r.size) * (counts ? 4 : 2.5)) { if (cur.length) runs.push(cur); cur = breaks(r) ? [] : [r]; } else cur.push(r);
+    });
+    if (cur.length) runs.push(cur);
+    const taken = new Set<ListingRow>();
+    for (let run of runs) {
+      const signal = (r: ListingRow) => r.num !== null || r.kw || r.sym > 0 || r.com;
+      // (Rows with no sign of code at either end are not part of it: the line of text that follows a listing.)
+      // (Nor, without line numbers, a sentence: "case will nearly always be true, as we expect…".)
+      const edge = (r: ListingRow) => signal(r) && (r.num !== null || !r.sentence);
+      while (run.length && !edge(run[0])) run = run.slice(1);
+      while (run.length && !edge(run[run.length - 1])) run = run.slice(0, -1);
+      const n = run.length;
+      if (n < 3) continue;
+      // Without numbers, a listing in a typewriter face is code, which the code path reads.
+      const numbered = run.filter((r) => r.num !== null);
+      if (!numbered.length && run.filter((r) => r.mono).length > n * 0.6) continue;
+      let chain = 0, best = 0, last = -2;
+      for (const r of numbered) { chain = r.num === last + 1 ? chain + 1 : 1; last = r.num!; best = Math.max(best, chain); }
+      const codey = run.filter((r) => r.kw || r.sym > 0 || r.com).length;
+      const prose = run.filter((r) => r.prose).length;
+      const styleOf = (s: string) => numbered.filter((r) => r.numStyle === s).length;
+      const colonish = styleOf(':') + styleOf('bare') >= numbered.length * 0.6;
+      const first = run[0], lastRow = run[n - 1];
+      const caption = kept.find((l) => l.y < first.y && first.y - l.y < Math.max(first.size, l.size) * 3.5 && l.x < lastRow.x2 && l.x2 > first.its[0].x - body * 2 && LISTING_CAPTION.test(l.text.trim())) ?? null;
+      const xs = [...new Set(run.filter((r) => Number.isFinite(r.codeX)).map((r) => Math.round(r.codeX / (first.size * 0.4))))];
+      const ragged = run.filter((r) => r.x2 >= Math.min(cx1, colRight) - body * 1.2).length <= n * 0.35;
+      // (Items numbered "1." that open like sentences, "Never point to…", are a numbered list.)
+      const sentenceLike = numbered.filter((r) => /^\p{Lu}\p{Ll}*\s+\p{Ll}/u.test(r.text) && !r.kw).length;
+      const byNumbers = best >= 3 && numbered.length >= n * 0.5 && prose <= n * 0.15 && codey >= n * (colonish ? 0.2 : 0.4) && (colonish || sentenceLike <= numbered.length * 0.3);
+      // (Under an "Algorithm" caption, statements in words are pseudocode too, given some structure.)
+      const braces = run.filter((r) => /^[{}]|[{}]$/.test(r.text)).length;
+      const byCaption = !!caption && numbered.length < 3 && prose <= n * 0.1 && run.filter((r) => r.sentence).length <= n * (xs.length >= 3 || braces >= 2 ? 0.75 : 0.5) && run.filter(signal).length >= Math.max(2, n * 0.3) && ragged
+        && (xs.length >= 2 || run.filter((r) => r.sym > 0).length >= 2);
+      const byKeywords = numbered.length < 3 && prose <= (n >= 8 ? 1 : 0) && run.filter((r) => r.sentence).length <= n * 0.2 && run.filter((r) => r.kw).length >= 2 && run.filter(signal).length >= n * 0.6 && ragged
+        && (run.some((r) => r.boldKw) || !!caption || run.filter((r) => r.sym > 0).length >= n * 0.3 || xs.length >= 3);
+      if (!byNumbers && !byKeywords && !byCaption) continue;
+      // Numbering that picks up just under numbered lines left out (its start is maths, shown as a picture): only
+      // part of a listing, which stays with the rest.
+      let left = false;
+      for (let k = rows.indexOf(first) - 1, below = first; k >= 0 && below.y - rows[k].y < Math.max(below.size, rows[k].size) * 3 && !left; below = rows[k], k--) {
+        left = rows[k].num !== null && numbered.length > 0 && rows[k].num! < numbered[0].num! && !taken.has(rows[k]);
+      }
+      if (left) continue;
+      // Maths that text cannot carry: glyphs with no characters, or fractions and stacked scripts (rows of a few
+      // characters set smaller than the statements around them).
+      const control = (t: string) => [...t].some((ch) => ch.charCodeAt(0) < 32);
+      const unreadable = run.filter((r) => /\uFFFD|\(cid:\d+\)/.test(r.text) || control(r.text) || (r.text.match(/[\p{L}\p{N}]/gu) ?? []).length < r.text.replace(/\s/g, '').length * 0.4).length;
+      const mid = median(run.map((r) => r.size));
+      const stacked = run.filter((r) => r.num === null && !r.kw && !r.com && (r.text.replace(/\s/g, '').length <= 4 || r.size < mid * 0.8)).length;
+      if (unreadable > n * 0.25 || stacked > n * 0.2) continue;
+      // Indentation: the statements' left edges, in steps of the smallest difference most of them sit on.
+      // (Unnumbered lines before numbered ones, "Input:" and "Output:", set out at the left: not indented.)
+      const lefts = run.filter((r) => !numbered.length || r.num !== null).map((r) => r.codeX).filter(Number.isFinite);
+      const base = Math.min(...lefts);
+      const edges = [...new Set(lefts.map((x) => Math.round((x - base) * 2) / 2))].sort((a, b) => a - b);
+      // (The step is the smallest that most lines sit on; a wrapped line aligned under an argument is off it.)
+      const diffs = [...new Set(edges.slice(1).map((x, k) => x - edges[k]).filter((d) => d >= first.size * 0.45))].sort((p, q) => p - q);
+      const fit = (d: number) => lefts.filter((x) => { const f = (x - base) / d; return Math.abs(f - Math.round(f)) < 0.3; }).length / lefts.length;
+      const step = diffs.find((d) => fit(d) >= 0.8) ?? diffs.sort((p, q) => fit(q) - fit(p))[0] ?? first.size;
+      const gw = Math.max(0, ...run.map((r) => r.label.length));
+      const gutter = numbered.length ? gw + 1 : 0;
+      let text = '';
+      const styles: Style[] = [];
+      run.forEach((r, k) => {
+        const level = Number.isFinite(r.codeX) ? Math.min(10, Math.max(0, Math.round((r.codeX - base) / step))) : 0;
+        const prefix = (gutter ? `${r.label.padStart(gw)} ` : '') + '  '.repeat(level);
+        const at = text.length + (k ? 1 : 0) + prefix.length;
+        text += `${k ? '\n' : ''}${prefix}${r.text}`;
+        for (const [a, b, f] of r.styles) styles.push([a + at, b + at, f]);
+      });
+      for (const r of run) taken.add(r);
+      const lines = new Set(run.flatMap((r) => r.lines));
+      const all = [...lines];
+      // Real code set in the text's fonts (C++ or Rust with braces and semicolons, Python's def) has its language
+      // guessed like code in a typewriter face; pseudocode marks (←, ▷, "then", "end for") keep it pseudocode.
+      const real = run.filter((r) => /[;{}]\s*$/.test(r.text) || /^(def|fn|pub|let mut|import|from|class|struct|#include|int|void|bool|auto|template|func|package)\b/.test(r.text)).length;
+      const marks = run.filter((r) => /←|⇐|▷|⊲|∈|\b(then|do)$|^end\b|^(for each|foreach|upon)\b/.test(r.text)).length;
+      const block: Block = { type: 'code', text, lang: run.filter((r) => r.mono).length > n * 0.6 || (real >= n * 0.3 && marks <= n * 0.1) ? undefined : 'pseudo' };
+      if (styles.length) block.styles = styles;
+      if (gutter) block.gutter = gutter;
+      out.push({ lines, block, caption, emitted: false,
+        box: [Math.min(...all.map((l) => l.x)), Math.min(...all.map((l) => l.y - l.size)), Math.max(...all.map((l) => l.x2)), Math.max(...all.map((l) => l.y))] });
+    }
+  }
+  return out;
+}
+
 /** What the reader knows about the whole document: its body text size (see documentBodySize). */
 export interface ReflowHint { body?: number }
 
@@ -658,7 +921,9 @@ export async function reflowPage(page: PageLike, ops?: OpsLike, hint?: ReflowHin
     const band = l.y < H * 0.055 || l.y > H * 0.95;
     const margin = l.y < H * 0.09 || l.y > H * 0.88;
     // Running heads and footers in the outer bands; bare page numbers ("10", "Page 3", "- 4 -") anywhere in the margins.
-    return !(band && l.text.trim().length < 90) && !(margin && /^\s*(page\s*)?[-–]?\s*\d{1,4}\s*[-–]?\s*$/i.test(l.text));
+    // (A number with text just beside it on its line is a listing's line number, not the page's.)
+    const besideText = () => lines.some((o) => o !== l && Math.abs(o.y - l.y) < 2 && o.x > l.x2 && o.x - l.x2 < l.size * 4);
+    return !(band && l.text.trim().length < 90) && !(margin && /^\s*(page\s*)?[-–]?\s*\d{1,4}\s*[-–]?\s*$/i.test(l.text) && !besideText());
   });
   if (!onPage.length) return [];
   // A paper's first page: its title and author block are read on their own (see frontMatter), and the rest of the
@@ -690,6 +955,12 @@ export async function reflowPage(page: PageLike, ops?: OpsLike, hint?: ReflowHin
     return [minX, maxX];
   };
   const isBody = (l: Line) => Math.abs(l.size - body) <= body * 0.12 && l.text.trim().length > 30 && !CAPTION_LOOSE.test(l.text.trim());
+  // Algorithm listings in the text's own fonts (see findListings): read before figures, so a boxed listing is not
+  // taken for a picture and its lines are not taken for a chart's labels or for footnotes.
+  const listingOf = new Map<Line, Listing>();
+  for (const lst of findListings(kept, span, body)) for (const l of lst.lines) listingOf.set(l, lst);
+  const dropListing = (lst: Listing) => { for (const l of lst.lines) listingOf.delete(l); };
+  const chars = (ls: Line[]) => ls.reduce((n, l) => n + l.text.trim().length, 0);
 
   // ── figures from what is drawn ──
   const figs: Region[] = [];
@@ -744,6 +1015,15 @@ export async function reflowPage(page: PageLike, ops?: OpsLike, hint?: ReflowHin
       const centre = (c[1] + c[3]) / 2;
       if (centre < H * 0.07 || centre > H * 0.93) continue; // decorations in the top or bottom margin (publisher bands)
       const inside = kept.filter((l) => l.y - l.size / 2 >= c[1] - 2 && l.y - l.size / 2 <= c[3] + 2 && l.x >= c[0] - 4 && l.x2 <= c[2] + 4);
+      // A box around an algorithm listing (its frame or rules, little else drawn) is the listing, read as text. A
+      // drawing with a listing in it (code beside arrows and boxes) stays a picture, the listing with it.
+      const inListing = inside.filter((l) => listingOf.has(l));
+      if (inListing.length) {
+        const marksIn = drawn.filter((d) => d[0] >= c[0] - 1 && d[2] <= c[2] + 1 && d[1] >= c[1] - 1 && d[3] <= c[3] + 1
+          && d[2] - d[0] > 2 && d[3] - d[1] > 2 && (d[2] - d[0]) * (d[3] - d[1]) < w * h * 0.6).length;
+        if (chars(inListing) >= chars(inside) * 0.6 && marksIn <= 6) continue;
+        for (const l of inListing) { const lst = listingOf.get(l); if (lst) dropListing(lst); }
+      }
       // Prose is judged loosely by size: the text layer of a scan gives each line a slightly different size.
       // Code counts too: a boxed listing reads better as text than as a picture of small type.
       const prose = (l: Line) => (l.text.trim().length > 30 && l.size > body * 0.75 && l.size < body * 1.25 && !CAPTION_LOOSE.test(l.text.trim()))
@@ -756,7 +1036,7 @@ export async function reflowPage(page: PageLike, ops?: OpsLike, hint?: ReflowHin
     }
     // A chart's labels (tick values, axis titles, legends) sit just outside what is drawn: take them into the figure,
     // so the picture shows them and they do not turn up in the text as stray numbers.
-    const label = (l: Line) => !isBody(l) && !CAPTION_LOOSE.test(l.text.trim()) && l.size <= body * 1.15
+    const label = (l: Line) => !isBody(l) && !listingOf.has(l) && !CAPTION_LOOSE.test(l.text.trim()) && l.size <= body * 1.15
       && !/^(\d+(\.\d+)*\.?|[IVX]+\.)\s+[A-Z][a-z]/.test(l.text.trim())
       && (l.text.trim().length <= 40 || (l.text.match(/[A-Za-z]/g) ?? []).length < l.text.length * 0.4);
     const labels = kept.filter(label);
@@ -808,7 +1088,7 @@ export async function reflowPage(page: PageLike, ops?: OpsLike, hint?: ReflowHin
       const gap = l.y - last.y;
       // A row with several cells side by side is a table, not more caption.
       const tabular = kept.some((o) => o !== l && Math.abs(o.y - l.y) < l.size * 0.3 && o.x < x1 - 2 && o.x2 > x0 + 2);
-      if (gap > c.size * 1.6 || Math.abs(l.size - c.size) > c.size * 0.06 || (step && gap > step * 1.3) || captions.includes(l) || tabular) break;
+      if (gap > c.size * 1.6 || Math.abs(l.size - c.size) > c.size * 0.06 || (step && gap > step * 1.3) || captions.includes(l) || tabular || listingOf.has(l)) break;
       step = step || gap;
       last = l;
       captionLines.add(l);
@@ -833,6 +1113,7 @@ export async function reflowPage(page: PageLike, ops?: OpsLike, hint?: ReflowHin
   }
   const captionRegion = new Map<Line, Region>();
   const usedFigs = new Set<number>();
+  const captionFig = new Map<Line, number>();
   for (const c of captions) {
     const [x0, x1] = span(c.x, c.x2);
     const overlaps = (r: Region) => r[0] < x1 - 4 && r[2] > x0 + 4;
@@ -848,6 +1129,7 @@ export async function reflowPage(page: PageLike, ops?: OpsLike, hint?: ReflowHin
     });
     if (best >= 0) {
       usedFigs.add(best);
+      captionFig.set(c, best);
       const r = figs[best];
       // Trim a figure that runs into its caption so the caption is not drawn twice.
       captionRegion.set(c, c.y > (r[1] + r[3]) / 2 && c.y - c.size < r[3] ? [r[0], r[1], r[2], Math.max(r[1] + body * 3, c.y - c.size * 1.05)] : r);
@@ -856,7 +1138,7 @@ export async function reflowPage(page: PageLike, ops?: OpsLike, hint?: ReflowHin
     // Nothing drawn nearby: the figure is the space between the caption and the body text. Tables are usually
     // captioned on top, so look below them first.
     // Code is text too: a listing under its caption stays as text rather than becoming a picture.
-    const barriers = [...kept.filter((l) => l.x < x1 - 2 && l.x2 > x0 + 2 && (isBody(l) || (mono(l) && l.text.trim().length >= 12))), ...captions.filter((o) => o !== c)];
+    const barriers = [...kept.filter((l) => l.x < x1 - 2 && l.x2 > x0 + 2 && (isBody(l) || listingOf.has(l) || (mono(l) && l.text.trim().length >= 12))), ...captions.filter((o) => o !== c)];
     const aboveLine = barriers.filter((l) => l.y < c.y - c.size * 1.2).map((l) => (captions.includes(l) ? captionEnd.get(l)! : l)).sort((a, b) => b.y - a.y)[0];
     const belowLine = barriers.filter((l) => l.y > end.y + c.size * 0.8).sort((a, b) => a.y - b.y)[0];
     const top = aboveLine ? aboveLine.y + body * 0.5 : H * 0.055;
@@ -869,11 +1151,22 @@ export async function reflowPage(page: PageLike, ops?: OpsLike, hint?: ReflowHin
       || kept.filter((l) => l.y - l.size / 2 > r[1] && l.y - l.size / 2 < r[3] && l.x < r[2] && l.x2 > r[0]).length >= 3;
     if (pick && filled(pick)) captionRegion.set(c, pick);
   }
+  // A listing's own caption shows the listing as text, not a picture of it.
+  // (A drawing it had taken that is not the listing's box goes back to being a figure of its own.)
+  for (const lst of new Set(listingOf.values())) {
+    if (!lst.caption || !captionRegion.has(lst.caption)) continue;
+    captionRegion.delete(lst.caption);
+    const k = captionFig.get(lst.caption), r = k === undefined ? null : figs[k], b = lst.box;
+    const shared = r ? Math.max(0, Math.min(r[2], b[2]) - Math.max(r[0], b[0])) * Math.max(0, Math.min(r[3], b[3]) - Math.max(r[1], b[1])) : 0;
+    if (k !== undefined && shared < (b[2] - b[0]) * (b[3] - b[1]) * 0.3) usedFigs.delete(k);
+  }
   const looseFigs = figs.filter((_, k) => !usedFigs.has(k));
   const regions = [...captionRegion.values(), ...looseFigs];
   // Large type over a picture is a title on a banner, not a figure label: keep it.
   const inFigure = (l: Line) => l.size < body * 1.4 && regions.some(([x0, y0, x1, y1]) => l.y - l.size / 2 > y0 && l.y - l.size / 2 < y1 && l.x >= x0 - 2 && l.x2 <= x1 + 2);
   // Leftovers of a chart next to a figure: a line that is mostly numbers (tick values, data labels) just around it.
+  // A listing still covered by a picture (a figure drawn around it) is shown in the picture, not twice.
+  for (const lst of new Set(listingOf.values())) if ([...lst.lines].filter(inFigure).length >= lst.lines.size * 0.5) dropListing(lst);
   const chartResidue = (l: Line) => (l.text.match(/\p{L}/gu) ?? []).length < l.text.replace(/\s/g, '').length * 0.3
     && regions.some(([x0, y0, x1, y1]) => l.x < x1 + body * 3 && l.x2 > x0 - body * 3 && l.y > y0 - body * 3 && l.y - l.size < y1 + body * 3);
 
@@ -925,7 +1218,7 @@ export async function reflowPage(page: PageLike, ops?: OpsLike, hint?: ReflowHin
   // Footnotes and copyright blocks: smaller type at the foot of a column. They gather into one note at the end of the
   // page instead of breaking into the text. Only the run of small lines that ends the column counts, and only when
   // it starts in the lower part of the page: a reference list set small fills whole columns and stays text.
-  const smallLine = (l: Line) => l.size < body * 0.9 && !captionLines.has(l) && !inFigure(l);
+  const smallLine = (l: Line) => l.size < body * 0.9 && !captionLines.has(l) && !inFigure(l) && !listingOf.has(l);
   const footLines = new Set<Line>();
   {
     const cols = new Map<string, Line[]>();
@@ -951,6 +1244,13 @@ export async function reflowPage(page: PageLike, ops?: OpsLike, hint?: ReflowHin
     // Uncaptioned figures go where their top edge falls in the reading order (in the same column).
     const [sx0, sx1] = span(l.x, l.x2);
     for (const r of looseFigs) if (!placed.has(r) && r[1] <= l.y && r[0] < sx1 && r[2] > sx0) { blocks.push({ type: 'figure', text: '', region: r }); placed.add(r); prev = null; }
+    // An algorithm listing: the whole listing where its first line falls in the reading order.
+    const lst = listingOf.get(l);
+    if (lst) {
+      if (!lst.emitted) { lst.emitted = true; blocks.push(lst.block); }
+      prev = null;
+      continue;
+    }
     const text = clean(l.text).trim();
     if (!text || ((inFigure(l) || (chartResidue(l) && !mono(l))) && !captionLines.has(l))) continue;
     if (mono(l) && !captionLines.has(l)) {

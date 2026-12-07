@@ -18,8 +18,10 @@ export type At = { x: number; y: number; top?: number };
  * on screen (it flips above when there is no room below). On phones it is a bottom sheet; `modal` adds a backdrop
  * that closes it (left out for the selection menu, so the selection and its handles stay usable).
  */
-export function Floating({ at, width, label, phone, modal = true, onClose, children, keepSelection }: {
+export function Floating({ at, width, label, phone, modal = true, onClose, children, keepSelection, onPointerEnter, onPointerLeave }: {
   at: At; width: number; label: string; phone: boolean; modal?: boolean; onClose: () => void; children: ReactNode; keepSelection?: boolean;
+  /** Hover cards: the pointer moving into the card keeps it open. */
+  onPointerEnter?: () => void; onPointerLeave?: () => void;
 }) {
   const box = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
@@ -46,7 +48,7 @@ export function Floating({ at, width, label, phone, modal = true, onClose, child
     return (
       <>
         {modal && <div aria-hidden onClick={onClose} style={{ position: 'fixed', inset: 0, zIndex: 69, background: 'rgba(0,0,0,0.28)', animation: 'groveFadeIn .2s both' }} />}
-        <div data-popover role="dialog" aria-label={label} className="pr-sheet" onPointerDown={hold}
+        <div data-popover role="dialog" aria-label={label} className="pr-sheet" onPointerDown={hold} onPointerEnter={onPointerEnter} onPointerLeave={onPointerLeave}
           style={{ position: 'fixed', left: 0, right: 0, bottom: 0, zIndex: 70, maxHeight: '80dvh', overflowY: 'auto', overscrollBehavior: 'contain',
             background: 'var(--surface)', borderTop: '1px solid var(--line-2)', borderRadius: '18px 18px 0 0', boxShadow: '0 -16px 40px -18px rgba(0,0,0,0.45)',
             padding: '6px 14px calc(14px + env(safe-area-inset-bottom, 0px))', animation: 'groveSheetUp .26s cubic-bezier(.2,.8,.2,1) both' }}>
@@ -57,7 +59,7 @@ export function Floating({ at, width, label, phone, modal = true, onClose, child
     );
   }
   return (
-    <div ref={box} data-popover role="dialog" aria-label={label} className={pos ? 'pr-pop' : undefined} onPointerDown={hold}
+    <div ref={box} data-popover role="dialog" aria-label={label} className={pos ? 'pr-pop' : undefined} onPointerDown={hold} onPointerEnter={onPointerEnter} onPointerLeave={onPointerLeave}
       style={{ position: 'fixed', left: pos?.left ?? 0, top: pos?.top ?? 0, opacity: pos ? 1 : 0, pointerEvents: pos ? undefined : 'none', width, zIndex: 70, maxHeight: 'calc(100vh - 16px)', overflowY: 'auto',
         background: 'var(--surface)', border: '1px solid var(--line-2)', borderRadius: 12, boxShadow: '0 16px 40px -14px rgba(0,0,0,0.45)', padding: 8,
         animation: pos ? 'groveScaleIn .14s both' : undefined }}>

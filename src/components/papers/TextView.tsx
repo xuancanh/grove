@@ -3,9 +3,22 @@
  * the viewport (see src/lib/papers/reflow.ts). Guide notes and your highlights are found by their quotes, so they
  * show here as well as on the page view; a scanned page (no text layer) is shown as an image instead.
  */
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { OPS, type PDFDocumentProxy } from 'pdfjs-dist';
-import { reflowPage, hasText, documentBodySize, type Block, type Region, type Style } from '../../lib/papers/reflow';
+import { reflowPage, hasText, documentBodySize, type Block, type Region, type Style, type Tone } from '../../lib/papers/reflow';
+import type { CodeTones } from '../../lib/papers/codeHighlight';
+import type { Bibliography } from '../../lib/papers/references';
+import { citeProps, citeRanges } from './CitationCard';
+
+// The colouring code (and highlight.js behind it) loads the first time a code block is shown: code is rare in papers.
+type Highlighter = typeof import('../../lib/papers/codeHighlight');
+let highlighter: Highlighter | null = null;
+let loadingHighlighter: Promise<Highlighter> | null = null;
+const loadHighlighter = () => {
+  loadingHighlighter ??= import('../../lib/papers/codeHighlight').then((m) => (highlighter = m));
+  loadingHighlighter.catch(() => { loadingHighlighter = null; });
+  return loadingHighlighter;
+};
 import { GUIDE_KINDS, locateQuote, type GuideMark } from '../../lib/papers/guide';
 import { PAPER_TAGS, TAG_WASH, type Annotation } from '../../lib/papers/store';
 import { I } from '../icons';
@@ -13,7 +26,7 @@ import { TEXT_FONTS, TEXT_THEMES, TEXT_WIDTHS, type TextPrefs } from './ReadingS
 
 type PageState = { kind: 'text'; blocks: Block[] } | { kind: 'scan'; src: string; w: number; h: number };
 
-export function TextView({ doc, pages, marks, anns, showGuide, dark, prefs, flash, onGuide, onAnn, onViewPage, onShift }: {
+export function TextView({ doc, pages, marks, anns, showGuide, dark, prefs, flash, onGuide, onAnn, onViewPage, onShift, bib }: {
   doc: PDFDocumentProxy;
   pages: number;
   marks: GuideMark[];
@@ -27,6 +40,8 @@ export function TextView({ doc, pages, marks, anns, showGuide, dark, prefs, flas
   onViewPage: (n: number) => void;
   /** Called just before the view scrolls itself to keep the reader's place (not a scroll by the reader). */
   onShift?: () => void;
+  /** The paper's bibliography: citations in the text open their card (see CitationCard). */
+  bib?: Bibliography | null;
 }) {
   const jobs = useRef(new Map<number, Promise<PageState>>());
   const [done, setDone] = useState<Map<number, PageState>>(() => new Map());
@@ -125,6 +140,9 @@ export function TextView({ doc, pages, marks, anns, showGuide, dark, prefs, flas
     fontFamily: TEXT_FONTS[prefs.font].family, fontSize: 18 * scale, lineHeight: prefs.lineHeight, color: theme.ink,
     textAlign: prefs.justify ? 'justify' : 'left',
   };
+  // Syntax colours: the app's tag colours drawn toward the theme's ink, so they stay readable on every theme (darker
+  // on the light ones, lighter at night).
+  const tones = useMemo(() => toneStyles(theme.ink, theme.ink2, night), [theme.ink, theme.ink2, night]);
   const para: CSSProperties = prefs.paragraphs === 'indented' ? { margin: 0, textIndent: '1.5em', hyphens: 'auto' } : { margin: '0 0 1em', hyphens: 'auto' };
   return (
     <div ref={root} className="paper-textview" style={{ maxWidth: TEXT_WIDTHS[prefs.width], margin: '0 auto', padding: '20px 18px 120px', overflowWrap: 'anywhere', overflowAnchor: 'none', ...textStyle }}>
@@ -152,7 +170,7 @@ export function TextView({ doc, pages, marks, anns, showGuide, dark, prefs, flas
               if (b.type === 'figure') {
                 return b.region ? <div key={bi} style={{ margin: '1em 0' }}><FigureCrop doc={doc} page={n} region={b.region} dark={night} label={`Figure on page ${n}`} onOpen={() => onViewPage(n)} /></div> : null;
               }
-              const content = highlight(b.text, b.styles, pageMarks, pageAnns, flash, onGuide, onAnn);
+              const content = highlight(b.text, b.styles, pageMarks, pageAnns, flash, onGuide, onAnn, undefined, undefined, b.type === 'code' ? null : bib);
               if (b.type === 'h') {
                 // Title, section, sub-section, then minor heads (deeper numbering and run-in heads) in a smaller bold.
                 const H = b.level === 1 ? 'h2' : b.level === 2 ? 'h3' : b.level === 3 ? 'h4' : 'h5';
@@ -160,6 +178,8 @@ export function TextView({ doc, pages, marks, anns, showGuide, dark, prefs, flas
                 const margin = b.level === 4 ? '0.9em 0 0.2em' : b.level === 3 ? '1.2em 0 0.35em' : '1.5em 0 0.5em';
                 return <H key={bi} style={{ fontFamily: TEXT_FONTS[prefs.font].family, fontSize: size * scale, lineHeight: 1.3, fontWeight: b.level === 4 ? 650 : 600, fontStyle: 'normal', margin, textAlign: 'left', letterSpacing: b.level === 1 ? '-0.01em' : undefined, color: b.level === 4 ? theme.ink : undefined }}>{content}</H>;
               }
+              // A caption with no picture just before a code block heads that block (an algorithm's title).
+              if (b.type === 'caption' && !b.region && state.blocks[bi + 1]?.type === 'code') return null;
               if (b.type === 'caption') {
                 return (
                   <figure key={bi} style={{ margin: '1em 0', padding: '10px 12px', borderRadius: 10, background: theme.line, fontSize: 14.5 * scale, lineHeight: 1.5, color: theme.ink2, textAlign: 'left' }}>
@@ -192,8 +212,15 @@ export function TextView({ doc, pages, marks, anns, showGuide, dark, prefs, flas
                   </div>
                 );
               }
-              // Code keeps its lines; a long line scrolls inside the block, never the page.
-              if (b.type === 'code') return <pre key={bi} style={{ margin: '0.6em 0 1em', padding: '10px 12px', borderRadius: 8, background: theme.line, color: theme.ink, fontFamily: 'var(--mono)', fontSize: 13 * scale, lineHeight: 1.5, whiteSpace: 'pre', overflowX: 'auto', overflowWrap: 'normal', maxWidth: '100%', textAlign: 'left' }}>{content}</pre>;
+              // Code keeps its lines, coloured; a long line scrolls inside the block, never the page.
+              if (b.type === 'code') {
+                const cap = bi > 0 && state.blocks[bi - 1].type === 'caption' && !state.blocks[bi - 1].region ? state.blocks[bi - 1] : null;
+                return (
+                  <CodeBlock key={bi} block={b} theme={theme} scale={scale} font={TEXT_FONTS[prefs.font].family} continued={!cap && bi > 0 && state.blocks[bi - 1].type === 'code'}
+                    caption={cap ? highlight(cap.text, cap.styles, pageMarks, pageAnns, flash, onGuide, onAnn, undefined, undefined, bib) : null}
+                    render={(extra) => highlight(b.text, [...(b.styles ?? []), ...extra], pageMarks, pageAnns, flash, onGuide, onAnn, undefined, tones)} />
+                );
+              }
               // Notes at the end of the page (footnotes, a permission or copyright box): set apart from the text once.
               if (b.type === 'note') {
                 const more = bi > 0 && state.blocks[bi - 1].type === 'note';
@@ -286,7 +313,8 @@ function FigureCrop({ doc, page, region, dark, label, onOpen }: { doc: PDFDocume
  * boundary; each piece gets its style and, when inside a mark, the mark's colour (a mark may span several pieces).
  */
 function highlight(text: string, styles: Style[] | undefined, marks: GuideMark[], anns: Annotation[], flash: string | null,
-  onGuide: (m: GuideMark, x: number, y: number) => void, onAnn: (a: Annotation, x: number, y: number) => void, bold?: CSSProperties): ReactNode {
+  onGuide: (m: GuideMark, x: number, y: number) => void, onAnn: (a: Annotation, x: number, y: number) => void, bold?: CSSProperties,
+  tones?: Record<Tone, CSSProperties>, bib?: Bibliography | null): ReactNode {
   type Mark = { from: number; to: number; key: string; style: CSSProperties; onClick: (e: React.MouseEvent) => void; note?: ReactNode };
   const found: Mark[] = [];
   for (const a of anns) {
@@ -309,9 +337,24 @@ function highlight(text: string, styles: Style[] | undefined, marks: GuideMark[]
   const marksKept: Mark[] = [];
   for (const m of found) if (!marksKept.length || m.from >= marksKept[marksKept.length - 1].to) marksKept.push(m);
   const st = styles ?? [];
-  if (!marksKept.length && !st.length) return text;
+  // Citations ("[12]", "(Smith et al., 2019)") become focusable targets for the citation card.
+  const cites = citeRanges(text, bib);
+  if (!marksKept.length && !st.length && !cites.length) return text;
   const cuts = new Set([0, text.length]);
+  for (const c of cites) { cuts.add(c.from); cuts.add(c.to); }
   for (const [a, b] of st) { cuts.add(a); cuts.add(b); }
+  // Styles may overlap (a bold keyword under a syntax colour): a piece is bold or italic if any style over it is, and
+  // takes the colour of the last one that has a colour.
+  const flagsAt = (a: number, b: number) => {
+    let bo = false, it = false, tone: Tone | undefined;
+    for (const [x, y, f, t] of st) {
+      if (a < x || b > y) continue;
+      if (f === 'b' || f === 'bi') bo = true;
+      if (f === 'i' || f === 'bi') it = true;
+      if (t) tone = t;
+    }
+    return { flag: bo && it ? 'bi' : bo ? 'b' : it ? 'i' : '', tone };
+  };
   for (const m of marksKept) { cuts.add(m.from); cuts.add(m.to); }
   const points = [...cuts].filter((x) => x >= 0 && x <= text.length).sort((a, b) => a - b);
   const out: ReactNode[] = [];
@@ -319,12 +362,17 @@ function highlight(text: string, styles: Style[] | undefined, marks: GuideMark[]
     const a = points[k], b = points[k + 1];
     if (b <= a) continue;
     const piece = text.slice(a, b);
-    const flag = st.find(([x, y]) => a >= x && b <= y)?.[2];
+    const { flag, tone } = flagsAt(a, b);
     let node: ReactNode = flag === 'b' ? <strong key={`s${a}`} style={bold}>{piece}</strong> : flag === 'i' ? <em key={`s${a}`}>{piece}</em> : flag === 'bi' ? <strong key={`s${a}`} style={bold}><em>{piece}</em></strong> : piece;
+    if (tone && tones) node = <span key={`c${a}`} className={`tv-${tone}`} style={tones[tone]}>{node}</span>;
+    const cite = cites.find((x) => a >= x.from && b <= x.to);
+    if (cite) node = <span key={`r${a}`} {...citeProps(cite.keys)}>{node}</span>;
     const m = marksKept.find((x) => a >= x.from && b <= x.to);
     if (m) {
+      // A citation inside a highlight opens its own card, not the highlight's editor.
+      const open = m.onClick;
       node = (
-        <mark key={`m${a}`} data-hl={m.key} data-popover onClick={m.onClick} style={{ color: 'inherit', borderRadius: 3, cursor: 'pointer', ...m.style }}>
+        <mark key={`m${a}`} data-hl={m.key} data-popover onClick={(e) => { if (!(e.target as HTMLElement).closest('[data-cite]')) open(e); }} style={{ color: 'inherit', borderRadius: 3, cursor: 'pointer', ...m.style }}>
           {node}{b === m.to ? m.note : null}
         </mark>
       );
@@ -332,4 +380,53 @@ function highlight(text: string, styles: Style[] | undefined, marks: GuideMark[]
     out.push(node);
   }
   return out;
+}
+
+/** Colours for each syntax tone, from the app's tag colours mixed toward the theme's ink. */
+function toneStyles(ink: string, ink2: string, night: boolean): Record<Tone, CSSProperties> {
+  const mix = (tag: string, share: number) => `color-mix(in srgb, var(${tag}) ${night ? share - 20 : share}%, ${ink})`;
+  return {
+    kw: { color: mix('--tag-question', 78), fontWeight: 650 },
+    str: { color: mix('--tag-idea', 72) },
+    num: { color: mix('--tag-beautiful', 68) },
+    fn: { color: mix('--tag-important', 78) },
+    com: { color: ink2, fontStyle: 'italic' },
+    ln: { color: ink2, opacity: 0.6 },
+  };
+}
+
+/**
+ * A code block: a header with the algorithm's caption (when it has one) and what the block is ("Pseudocode", or the
+ * language guessed for code in a typewriter face), then the code, which scrolls sideways inside the block. Colours
+ * for pseudocode are worked out at once; code waits for highlight.js, which loads the first time one is shown.
+ */
+function CodeBlock({ block, caption, continued, theme, scale, font, render }: {
+  block: Block; caption: ReactNode; continued: boolean; theme: { ink: string; ink2: string; line: string }; scale: number; font: string;
+  render: (tones: Style[]) => ReactNode;
+}) {
+  const pseudo = block.lang === 'pseudo';
+  const { text, gutter = 0, styles } = block;
+  // Pseudocode is coloured as soon as the colouring code is here; code waits for highlight.js as well. Either is
+  // done at once when it has been done before.
+  const now = (h: Highlighter | null): CodeTones | null => (!h ? null : pseudo ? { lang: 'pseudo', label: 'Pseudocode', styles: h.pseudoTones(text, gutter, styles) } : h.cachedTones(text, gutter) ?? null);
+  const [loaded, setLoaded] = useState<CodeTones | null>(() => now(highlighter));
+  useEffect(() => {
+    if (loaded) return;
+    let live = true;
+    loadHighlighter().then((h) => now(h) ?? h.codeTones(text, gutter)).then((t) => { if (live) setLoaded(t); }).catch(() => undefined);
+    return () => { live = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `now` reads only these
+  }, [loaded, pseudo, text, gutter, styles]);
+  const tones = loaded?.styles ?? [];
+  const label = pseudo ? 'Pseudocode' : loaded?.label ?? 'Code';
+  return (
+    <figure className="paper-code" style={{ margin: '0.6em 0 1em', borderRadius: 8, background: theme.line, maxWidth: '100%', textAlign: 'left' }}>
+      {/* (A listing that goes on from the block before it, its second column, needs no second header.) */}
+      {!continued && <div style={{ display: 'flex', alignItems: 'baseline', gap: 10, padding: '7px 12px 0' }}>
+        {caption && <figcaption style={{ flex: 1, minWidth: 0, fontFamily: font, fontSize: 14 * scale, lineHeight: 1.4, fontWeight: 600, color: theme.ink }}>{caption}</figcaption>}
+        <span aria-hidden style={{ marginLeft: 'auto', flex: 'none', fontFamily: 'var(--mono)', fontSize: 10.5, letterSpacing: '0.06em', textTransform: 'uppercase', color: theme.ink2, opacity: 0.8, userSelect: 'none', WebkitUserSelect: 'none' }}>{label}</span>
+      </div>}
+      <pre style={{ margin: 0, padding: continued ? '10px 12px' : '6px 12px 10px', color: theme.ink, fontFamily: 'var(--mono)', fontSize: 13 * scale, lineHeight: 1.5, whiteSpace: 'pre', overflowX: 'auto', overflowWrap: 'normal', maxWidth: '100%', textAlign: 'left', tabSize: 4 }}>{render(tones)}</pre>
+    </figure>
+  );
 }

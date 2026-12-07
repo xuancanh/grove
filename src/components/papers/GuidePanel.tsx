@@ -5,7 +5,7 @@
  * critically, strengths and weaknesses, hindsight, and what a redesign today would change. Those long parts fold
  * away so the panel stays quick to scan.
  */
-import { useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import { I } from '../icons';
 import { linkBtn } from '../ui';
@@ -13,7 +13,7 @@ import { citedByOf, paperById, type Paper } from '../../lib/papers/catalog';
 import { GUIDE_KINDS, questionAnswer, questionText, type Guide, type GuideMark, type GuidePoint } from '../../lib/papers/guide';
 import { Markdown } from './Markdown';
 
-export function GuidePanel({ paper, guide, marks, anchored, onJump, onAsk, onLookup }: {
+export function GuidePanel({ paper, guide, marks, anchored, onJump, onAsk, onLookup, focus }: {
   paper: Paper;
   guide: Guide | null | undefined;
   marks: GuideMark[];
@@ -21,8 +21,18 @@ export function GuidePanel({ paper, guide, marks, anchored, onJump, onAsk, onLoo
   onJump: (m: GuideMark) => void;
   onAsk: (question: string) => void;
   onLookup?: (term: string, x: number, y: number) => void;
+  /** Open this section and scroll to it (a new `at` asks again). */
+  focus?: { section: number; at: number } | null;
 }) {
-  const [open, setOpen] = useState<number | null>(0);
+  const [open, setOpen] = useState<number | null>(focus?.section ?? 0);
+  const box = useRef<HTMLDivElement>(null);
+  // A new focus opens its section (set while rendering, so the section is open when the effect scrolls to it).
+  const [seenFocus, setSeenFocus] = useState(focus);
+  if (focus !== seenFocus) { setSeenFocus(focus); if (focus) setOpen(focus.section); }
+  useEffect(() => {
+    if (!focus || !guide) return;
+    requestAnimationFrame(() => box.current?.querySelector(`[data-guide-section="${focus.section}"]`)?.scrollIntoView({ block: 'start' }));
+  }, [focus, guide]);
   const [parts, setParts] = useState<Record<string, boolean>>({});
   const [answers, setAnswers] = useState<Set<number>>(() => new Set());
   const refs = useRef<Record<string, HTMLElement | null>>({});
@@ -58,7 +68,7 @@ export function GuidePanel({ paper, guide, marks, anchored, onJump, onAsk, onLoo
   const prose = (text: string) => <div style={{ ...body, userSelect: 'text' }}><Markdown text={text} /></div>;
   const firstSentence = (text?: string) => text?.replace(/[*`_]/g, '').replace(/\s+/g, ' ').trim().split(/(?<=[.!?])\s/)[0];
   return (
-    <div style={{ padding: '12px 14px 24px', display: 'flex', flexDirection: 'column', gap: 16 }}>
+    <div ref={box} style={{ padding: '12px 14px 24px', display: 'flex', flexDirection: 'column', gap: 16 }}>
       {guide === undefined && (
         <div aria-busy="true" aria-label="Loading the reading guide" style={{ display: 'flex', flexDirection: 'column', gap: 9 }}>
           <div className="grove-skel" style={{ height: 9, width: 70 }} />
@@ -103,7 +113,7 @@ export function GuidePanel({ paper, guide, marks, anchored, onJump, onAsk, onLoo
               const notes = marks.filter((m) => m.key.startsWith(`${si}.`));
               const isOpen = open === si;
               return (
-                <div key={si} style={{ borderTop: '1px solid var(--line)' }}>
+                <div key={si} data-guide-section={si} style={{ borderTop: '1px solid var(--line)', scrollMarginTop: 56 }}>
                   <button onClick={() => setOpen(isOpen ? null : si)} aria-expanded={isOpen} className="pr-row"
                     style={{ ...rowBtn, padding: '10px 4px', minHeight: 42, borderRadius: 6, fontWeight: 600, fontSize: 13.5 }}>
                     <span style={{ transform: isOpen ? 'rotate(90deg)' : 'none', transition: 'transform .15s', display: 'inline-flex', color: 'var(--ink-3)' }}><I.chevron size={13} /></span>
