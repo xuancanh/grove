@@ -70,7 +70,7 @@ export default function Login() {
           <form onSubmit={submit} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             <input style={field} type="email" required autoComplete="email" aria-label="Email" placeholder="you@example.com" value={email} onChange={(e) => setEmail(e.target.value)} />
             <input style={field} type="password" required minLength={6} autoComplete={mode === 'signin' ? 'current-password' : 'new-password'} aria-label="Password" placeholder="Password" value={password} onChange={(e) => setPassword(e.target.value)} />
-            {error && <div role="alert" style={{ fontSize: 13.5, color: 'var(--danger)' }}>{error}</div>}
+            {error && <div role="alert" style={{ fontSize: 13.5, color: 'var(--tag-beautiful)' }}>{error}</div>}
             {info && <div style={{ fontSize: 13.5, color: 'var(--tag-idea)' }}>{info}</div>}
             <button
               type="submit"

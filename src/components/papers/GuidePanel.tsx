@@ -91,20 +91,21 @@ export function GuidePanel({ paper, guide, marks, anchored, onJump, onAsk, onLoo
         ? generator({ onStarted: () => setRewrite(false), onClose: guide ? () => setRewrite(false) : undefined, replacing: guide ? (own ? 'own' : 'shipped') : undefined })
         : guide === null && <p style={muted}>There is no reading guide for this paper yet. Its links to other papers are below.</p>}
       {guide && own && (
-        <div className="grove-chrome" style={{ display: 'flex', alignItems: 'center', gap: '4px 10px', flexWrap: 'wrap', fontSize: 12.5, color: 'var(--ink-3)', paddingBottom: 8, borderBottom: '1px solid var(--line)' }}>
+        <div className="grove-chrome" style={{ display: 'flex', alignItems: 'center', gap: '4px 10px', flexWrap: 'wrap', fontSize: 12, color: 'var(--ink-3)', padding: '7px 10px', borderRadius: 10, background: 'var(--surface-2)' }}>
+          <I.sparkle size={13} style={{ color: 'var(--accent)' }} />
           <span style={{ flex: '1 1 160px', minWidth: 0 }} title={`${modelInfo(own.model).name}\n${ownSummary(own)}`}>
             Your guide · {modelInfo(own.model).name.replace('Claude ', '')} · {new Date(own.createdAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })} · ${own.cost.toFixed(2)}
           </span>
           {confirmDelete ? (
             <span style={{ display: 'inline-flex', gap: 10, alignItems: 'center' }}>
               <span style={{ color: 'var(--ink-2)' }}>Delete this guide?</span>
-              <button style={{ ...linkBtn, fontSize: 12.5, color: 'var(--danger)', minHeight: 40 }} onClick={() => { setConfirmDelete(false); onDeleteOwn?.(); }}>Delete</button>
-              <button style={{ ...linkBtn, fontSize: 12.5, color: 'var(--ink-2)', minHeight: 40 }} onClick={() => setConfirmDelete(false)}>Keep</button>
+              <button style={{ ...linkBtn, fontSize: 12, color: 'var(--tag-beautiful)', padding: '4px 0' }} onClick={() => { setConfirmDelete(false); onDeleteOwn?.(); }}>Delete</button>
+              <button style={{ ...linkBtn, fontSize: 12, color: 'var(--ink-2)', padding: '4px 0' }} onClick={() => setConfirmDelete(false)}>Keep</button>
             </span>
           ) : (
             <span style={{ display: 'inline-flex', gap: 12 }}>
-              {generator && !run && <button style={{ ...linkBtn, fontSize: 12.5, minHeight: 40 }} onClick={() => setRewrite(true)}><I.refresh size={12} />Regenerate</button>}
-              {onDeleteOwn && <button style={{ ...linkBtn, fontSize: 12.5, minHeight: 40, color: 'var(--ink-2)' }} onClick={() => setConfirmDelete(true)}><I.trash size={12} />Delete</button>}
+              {generator && !run && <button style={{ ...linkBtn, fontSize: 12, padding: '4px 0' }} onClick={() => setRewrite(true)}><I.refresh size={12} />Regenerate</button>}
+              {onDeleteOwn && <button style={{ ...linkBtn, fontSize: 12, padding: '4px 0', color: 'var(--ink-2)' }} onClick={() => setConfirmDelete(true)}><I.trash size={12} />Delete</button>}
             </span>
           )}
         </div>
@@ -121,10 +122,10 @@ export function GuidePanel({ paper, guide, marks, anchored, onJump, onAsk, onLoo
           </section>
 
           {nav.length > 0 && (
-            <nav aria-label="Parts of the guide" className="grove-chrome" style={{ display: 'flex', gap: 14, marginTop: -8, overflowX: 'auto', scrollbarWidth: 'none', whiteSpace: 'nowrap' }}>
+            <nav aria-label="Parts of the guide" className="grove-chrome" style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: -4 }}>
               {nav.map((n) => (
-                <button key={n.k} type="button" onClick={() => jump(n.k)}
-                  style={{ flex: 'none', height: 40, padding: 0, border: 'none', background: 'none', color: 'var(--ink-2)', fontSize: 12.5, fontWeight: 500, cursor: 'pointer', textDecoration: 'underline', textDecorationColor: 'var(--line-2)', textUnderlineOffset: 3 }}>
+                <button key={n.k} type="button" className="press" onClick={() => jump(n.k)}
+                  style={{ height: 30, padding: '0 11px', borderRadius: 15, border: '1px solid var(--line-2)', background: 'var(--surface)', color: 'var(--ink-2)', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}>
                   {n.label}
                 </button>
               ))}
@@ -135,6 +136,11 @@ export function GuidePanel({ paper, guide, marks, anchored, onJump, onAsk, onLoo
 
           <section ref={(el) => { refs.current.sections = el; }} style={{ scrollMarginTop: 8 }}>
             <div style={label}>Section by section</div>
+            <div className="grove-chrome" style={{ display: 'flex', gap: '4px 12px', flexWrap: 'wrap', fontSize: 11.5, color: 'var(--ink-3)', margin: '0 0 8px' }}>
+              {Object.entries(GUIDE_KINDS).map(([k, v]) => (
+                <span key={k} style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><Dot color={v.color} />{v.label}</span>
+              ))}
+            </div>
             {guide.sections.map((s, si) => {
               const notes = marks.filter((m) => m.key.startsWith(`${si}.`));
               const isOpen = open === si;
@@ -153,7 +159,7 @@ export function GuidePanel({ paper, guide, marks, anchored, onJump, onAsk, onLoo
                         <div key={m.key} className="pr-row" role="button" tabIndex={0} onClick={() => onJump(m)} onKeyDown={(e) => { if (e.key === 'Enter') onJump(m); }}
                           title="Show this passage" style={{ padding: '9px 10px', borderRadius: 9, cursor: 'pointer', marginBottom: 2 }}>
                           <div className="grove-chrome" style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: 'var(--ink-3)', marginBottom: 3 }}>
-                            {GUIDE_KINDS[m.kind].label} · p. {m.page}
+                            <Dot color={GUIDE_KINDS[m.kind].color} />{GUIDE_KINDS[m.kind].label} · p. {m.page}
                             <span aria-hidden title={anchored.has(m.key) ? undefined : 'The passage is found when its page has been shown'} style={{ marginLeft: 'auto', display: 'inline-flex', color: 'var(--ink-3)' }}><I.arrowRight size={13} /></span>
                           </div>
                           <div style={{ fontFamily: 'var(--read)', fontSize: 13.5, fontStyle: 'italic', color: 'var(--ink-2)', marginBottom: 3 }}>“{m.quote}”</div>
@@ -172,8 +178,8 @@ export function GuidePanel({ paper, guide, marks, anchored, onJump, onAsk, onLoo
           {deep && (guide.strengths?.length || guide.weaknesses?.length) ? fold('verdict', 'Strengths and weaknesses',
             `${guide.strengths?.length ?? 0} strengths, ${guide.weaknesses?.length ?? 0} weaknesses: ${[...(guide.strengths ?? []), ...(guide.weaknesses ?? [])].slice(0, 3).map((x) => x.point).join(', ')}…`,
             <>
-              {guide.strengths?.length ? <Points title="Strengths" items={guide.strengths} /> : null}
-              {guide.weaknesses?.length ? <Points title="Weaknesses" items={guide.weaknesses} /> : null}
+              {guide.strengths?.length ? <Points title="Strengths" tone="var(--tag-idea)" items={guide.strengths} /> : null}
+              {guide.weaknesses?.length ? <Points title="Weaknesses" tone="var(--tag-beautiful)" items={guide.weaknesses} /> : null}
             </>) : null}
           {deep && guide.hindsight && fold('hindsight', 'In hindsight', firstSentence(guide.hindsight), prose(guide.hindsight))}
           {deep && guide.future && fold('future', 'If it were designed today', firstSentence(guide.future), <>
@@ -208,7 +214,7 @@ export function GuidePanel({ paper, guide, marks, anchored, onJump, onAsk, onLoo
               const q = questionText(item), a = questionAnswer(item), shown = answers.has(i);
               return (
                 <div key={i} style={{ display: 'flex', gap: 8, alignItems: 'flex-start', marginBottom: 10 }}>
-                  <span style={{ fontSize: 12.5, color: 'var(--ink-3)', fontVariantNumeric: 'tabular-nums', paddingTop: 1, minWidth: 14, textAlign: 'right' }}>{i + 1}</span>
+                  <span style={{ fontSize: 12, color: 'var(--ink-3)', fontFamily: 'var(--mono)', paddingTop: 2 }}>{i + 1}</span>
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <div style={{ fontSize: 13.5, lineHeight: 1.45, fontWeight: deep ? 600 : 400 }}>{q}</div>
                     {a && shown && <div style={{ ...body, marginTop: 5, padding: '8px 10px', borderRadius: 9, background: 'var(--surface-2)', userSelect: 'text' }}><Markdown text={a} /></div>}
@@ -235,7 +241,7 @@ export function GuidePanel({ paper, guide, marks, anchored, onJump, onAsk, onLoo
       <Connections paper={paper} guide={guide ?? null} />
       {guide && !own && generator && !run && !rewrite && (
         <button type="button" onClick={() => { setRewrite(true); box.current?.scrollIntoView({ block: 'start' }); }} style={{ ...linkBtn, fontSize: 12.5, alignSelf: 'flex-start' }}>
-          Write your own guide with Claude
+          <I.sparkle size={13} />Write your own guide with Claude
         </button>
       )}
     </div>
@@ -251,7 +257,7 @@ function Connections({ paper, guide }: { paper: Paper; guide: Guide | null }) {
     <section>
       <div style={{ ...label, display: 'flex', alignItems: 'center' }}>
         Connected papers
-        <Link to={`/papers/graph?focus=${paper.id}`} className="pr-btn" style={{ marginLeft: 'auto', fontWeight: 600, color: 'var(--ink)', fontSize: 12.5, textDecoration: 'none' }}>Open in graph</Link>
+        <Link to={`/papers/graph?focus=${paper.id}`} className="pr-btn" style={{ marginLeft: 'auto', textTransform: 'none', letterSpacing: 0, fontWeight: 600, color: 'var(--accent)', fontSize: 12, textDecoration: 'none' }}>Open in graph</Link>
       </div>
       {related.length > 0 && <Group title="Related">{related.map((r) => <PaperLink key={r.id} id={r.id} why={r.why} />)}</Group>}
       {cites.length > 0 && <Group title={`Cites ${cites.length} in the catalog`}>{cites.map((id) => <PaperLink key={id} id={id} />)}</Group>}
@@ -288,7 +294,7 @@ export function Refs({ ids }: { ids: string[] }) {
         return p ? (
           <Link key={id} to={`/paper/${id}`} onClick={(e) => e.stopPropagation()} className="pr-btn"
             style={{ fontSize: 11.5, padding: '3px 8px', borderRadius: 6, background: 'var(--surface-2)', color: 'var(--ink-2)', textDecoration: 'none' }}>
-            {p.short}
+            {p.short} ↗
           </Link>
         ) : null;
       })}
@@ -296,10 +302,10 @@ export function Refs({ ids }: { ids: string[] }) {
   );
 }
 
-function Points({ title, items }: { title: string; items: GuidePoint[] }) {
+function Points({ title, tone, items }: { title: string; tone: string; items: GuidePoint[] }) {
   return (
     <div style={{ marginBottom: 10 }}>
-      <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink-2)', margin: '2px 0 6px' }}>{title}</div>
+      <div style={{ fontSize: 12, fontWeight: 700, color: tone, margin: '2px 0 6px' }}>{title}</div>
       {items.map((x, i) => (
         <div key={i} style={{ marginBottom: 8 }}>
           <div style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--ink)', lineHeight: 1.4 }}>{x.point}</div>
@@ -319,9 +325,9 @@ function ownSummary(own: GuideMeta) {
   return [...lines, ...own.warnings].join('\n');
 }
 
+export const Dot = ({ color }: { color: string }) => <span style={{ width: 8, height: 8, borderRadius: 4, background: color, flex: 'none', display: 'inline-block' }} />;
 
-/** Section labels in the panel: sentence case, a step above body text. */
-const label: CSSProperties = { fontSize: 12.5, fontWeight: 600, color: 'var(--ink-2)', marginBottom: 6 };
+const label: CSSProperties = { fontSize: 10.5, fontWeight: 700, letterSpacing: '0.08em', textTransform: 'uppercase', color: 'var(--ink-3)', marginBottom: 6 };
 const body: CSSProperties = { fontSize: 13.5, lineHeight: 1.55, color: 'var(--ink-2)', margin: '0 0 4px' };
 const muted: CSSProperties = { fontSize: 13.5, color: 'var(--ink-2)', lineHeight: 1.55, margin: 0 };
 const rowBtn: CSSProperties = { display: 'flex', alignItems: 'center', gap: 6, width: '100%', border: 'none', background: 'transparent', color: 'var(--ink)', cursor: 'pointer' };

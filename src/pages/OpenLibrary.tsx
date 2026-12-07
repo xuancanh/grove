@@ -3,7 +3,7 @@
  * of Open Access Books, read PDFs in the PDF reader (notes, highlights, Ask AI), download them, or collect them.
  */
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { BookThumb, ExternalMark, I } from '../components/icons';
+import { BookThumb, I } from '../components/icons';
 import { openCover } from '../lib/books/covers';
 import { AddToList } from '../components/AddToList';
 import {
@@ -32,7 +32,7 @@ export default function OpenLibrary() {
 
   return (
     <ListPage>
-      <ListHeader back={{ label: 'Discover', to: '/discover' }} title={meta.title}
+      <ListHeader back={{ label: 'Discover', to: '/discover' }} eyebrow={`Collection · ${meta.count}`} title={meta.title}
         sub="University textbooks from the Open Textbook Library and peer-reviewed books from the Directory of Open Access Books."
         source={meta.source} />
 
@@ -73,7 +73,7 @@ export default function OpenLibrary() {
                   <div style={{ display: 'flex', gap: '6px 14px', flexWrap: 'wrap', fontSize: 12.5, color: 'var(--ink-3)' }}>
                     {b.licence && <span>{b.licence}</span>}
                     {subjects && <span>{subjects}</span>}
-                    {b.read_url && <a className="gk-desk" href={b.read_url} target="_blank" rel="noreferrer" style={detailLink}>Book page<ExternalMark /></a>}
+                    {b.read_url && <a className="gk-desk" href={b.read_url} target="_blank" rel="noreferrer" style={detailLink}>Book page ↗</a>}
                     {!b.pdf && b.pdf_url && <span>The publisher serves this book only on its own site. Download it there and open the file in Grove to annotate it.</span>}
                   </div>
                 </>
@@ -88,10 +88,10 @@ export default function OpenLibrary() {
                 <AddToList compact item={{ ref: `paper:${b.id}`, title: b.title, by: b.authors ?? undefined }} />
               </>}
               primary={b.pdf ? (
-                <button type="button" onClick={read} className="press gk-keep gk-primary" style={{ ...rowPrimary, minWidth: 84 }}>Read</button>
+                <button type="button" onClick={read} className="press gk-keep gk-primary" style={{ ...rowPrimary, minWidth: 84 }}><I.book size={14} /> Read</button>
               ) : outside ? (
                 <a href={outside} target="_blank" rel="noreferrer" title="This publisher only serves the book on its own site" className="press gk-keep gk-primary" style={{ ...rowPrimary, minWidth: 84 }}>
-                  {readLabel}<ExternalMark />
+                  <I.book size={14} /> {readLabel} ↗
                 </a>
               ) : undefined}
             />

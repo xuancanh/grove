@@ -16,46 +16,47 @@ export interface BuiltIn {
   collection?: Collection;
   count: string;
   source?: { label: string; url: string };
+  accent: string;
 }
 
 const count = (c: Collection) => papers.filter((p) => p.collections.includes(c)).length;
 
 export const BUILT_IN: BuiltIn[] = [
   {
-    id: 'systems-papers', kind: 'catalog', collection: 'library',
+    id: 'systems-papers', kind: 'catalog', collection: 'library', accent: '#3E7C8B',
     title: 'Systems papers',
     blurb: 'The papers behind GFS, Dynamo, Spanner, Kafka, vLLM and hundreds more, each with a reading guide.',
     count: `${count('library')} papers`,
   },
   {
-    id: 'software-papers', kind: 'catalog', collection: 'swp',
+    id: 'software-papers', kind: 'catalog', collection: 'swp', accent: '#8A6CB0',
     title: 'Papers every developer should read',
     blurb: 'Classics from Dijkstra, Knuth, Lamport, Parnas and more: the ideas software is still built on.',
     count: `${count('swp')} papers`,
     source: { label: 'List by Facundo Olano', url: 'https://github.com/facundoolano/software-papers' },
   },
   ...(count('open') ? [{
-    id: 'open-books', kind: 'catalog' as const, collection: 'open' as Collection,
+    id: 'open-books', kind: 'catalog' as const, collection: 'open' as Collection, accent: '#5E8C5A',
     title: 'Free and open books',
     blurb: 'Textbooks and engineering books their authors give away: operating systems, networks, algorithms, SRE and more.',
     count: `${count('open')} books`,
   }] : []),
   {
-    id: 'open-library', kind: 'open',
+    id: 'open-library', kind: 'open', accent: '#2F6FCC',
     title: 'Open textbooks and academic books',
     blurb: 'University textbooks and peer-reviewed open-access books, from computer science to history.',
     count: '75,000+ books',
     source: { label: 'Open Textbook Library and DOAB', url: 'https://www.doabooks.org' },
   },
   {
-    id: 'standard-ebooks', kind: 'standard',
+    id: 'standard-ebooks', kind: 'standard', accent: '#7D4FC9',
     title: 'Standard Ebooks',
     blurb: 'Public-domain books proofread and typeset by Standard Ebooks.',
     count: '1,500+ books',
     source: { label: 'Standard Ebooks', url: 'https://standardebooks.org' },
   },
   {
-    id: 'classics', kind: 'gutenberg',
+    id: 'classics', kind: 'gutenberg', accent: '#C9764A',
     title: 'Public-domain classics',
     blurb: 'Every book in Project Gutenberg.',
     count: '78,000+ books',
@@ -65,7 +66,7 @@ export const BUILT_IN: BuiltIn[] = [
 
 /** The interview library: its shelves, groups and articles come from the interview site at run time. */
 export const INTERVIEW_LIBRARY: BuiltIn = {
-  id: 'interview', kind: 'library',
+  id: 'interview', kind: 'library', accent: '#2F6E8B',
   title: 'Interview prep library',
   blurb: 'Guides for engineering interviews: system design, algorithms, ML systems, CS fundamentals and more.',
   count: '3,600+ articles',

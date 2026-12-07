@@ -155,8 +155,8 @@ export function TextView({ doc, pages, marks, anns, showGuide, dark, prefs, flas
             <div className="grove-chrome" style={{ display: 'flex', alignItems: 'center', gap: 6, margin: n === 1 ? '4px 0 8px' : '22px 0 10px', userSelect: 'none', WebkitUserSelect: 'none' }}>
               <span aria-hidden style={{ flex: 1, height: 1, background: theme.line }} />
               <button data-popover onClick={() => onViewPage(n)} title="Show this page as printed" aria-label={`Page ${n}: show it as printed`}
-                style={{ border: 'none', background: 'none', color: theme.ink2, fontFamily: 'var(--ui)', fontSize: 12, fontVariantNumeric: 'tabular-nums', cursor: 'pointer', padding: '0 10px', minHeight: 40, borderRadius: 8, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                Page {n}
+                style={{ border: 'none', background: 'none', color: theme.ink2, fontFamily: 'var(--mono)', fontSize: 11, letterSpacing: '0.04em', cursor: 'pointer', padding: '8px 10px', borderRadius: 8, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <I.doc size={12} />Page {n}
               </button>
               <span aria-hidden style={{ flex: 1, height: 1, background: theme.line }} />
             </div>
@@ -185,7 +185,7 @@ export function TextView({ doc, pages, marks, anns, showGuide, dark, prefs, flas
                   <figure key={bi} style={{ margin: '1em 0', padding: '10px 12px', borderRadius: 10, background: theme.line, fontSize: 14.5 * scale, lineHeight: 1.5, color: theme.ink2, textAlign: 'left' }}>
                     {b.region && <FigureCrop doc={doc} page={n} region={b.region} dark={night} label={b.text.slice(0, 60)} onOpen={() => onViewPage(n)} />}
                     <figcaption>{content}</figcaption>
-                    <button data-popover onClick={() => onViewPage(n)} style={{ marginTop: 6, border: 'none', background: 'none', padding: 0, color: theme.ink2, fontSize: 13, fontWeight: 600, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                    <button data-popover onClick={() => onViewPage(n)} style={{ marginTop: 6, border: 'none', background: 'none', padding: 0, color: 'var(--accent)', fontSize: 13, fontWeight: 600, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                       <I.doc size={13} />{b.region ? `Full page ${n}` : `See it on page ${n}`}
                     </button>
                   </figure>
@@ -330,7 +330,7 @@ function highlight(text: string, styles: Style[] | undefined, marks: GuideMark[]
     if (!at) continue;
     const key = `g:${m.key}`;
     found.push({ from: at[0], to: at[1], key, onClick: (e) => onGuide(m, e.clientX, e.clientY + 10),
-      style: { background: GUIDE_KINDS[m.kind].wash, borderBottom: `2px dotted ${GUIDE_KINDS[m.kind].color}`, outline: flash === key ? '2px solid rgba(0,0,0,0.35)' : 'none' } });
+      style: { background: GUIDE_KINDS[m.kind].wash, borderBottom: `2px solid ${GUIDE_KINDS[m.kind].color}`, outline: flash === key ? '2px solid rgba(0,0,0,0.35)' : 'none' } });
   }
   // Overlapping marks: keep the first.
   found.sort((p, q) => p.from - q.from);
@@ -424,7 +424,7 @@ function CodeBlock({ block, caption, continued, theme, scale, font, render }: {
       {/* (A listing that goes on from the block before it, its second column, needs no second header.) */}
       {!continued && <div style={{ display: 'flex', alignItems: 'baseline', gap: 10, padding: '7px 12px 0' }}>
         {caption && <figcaption style={{ flex: 1, minWidth: 0, fontFamily: font, fontSize: 14 * scale, lineHeight: 1.4, fontWeight: 600, color: theme.ink }}>{caption}</figcaption>}
-        <span aria-hidden style={{ marginLeft: 'auto', flex: 'none', fontFamily: 'var(--ui)', fontSize: 11.5, color: theme.ink2, opacity: 0.85, userSelect: 'none', WebkitUserSelect: 'none' }}>{label}</span>
+        <span aria-hidden style={{ marginLeft: 'auto', flex: 'none', fontFamily: 'var(--mono)', fontSize: 10.5, letterSpacing: '0.06em', textTransform: 'uppercase', color: theme.ink2, opacity: 0.8, userSelect: 'none', WebkitUserSelect: 'none' }}>{label}</span>
       </div>}
       <pre style={{ margin: 0, padding: continued ? '10px 12px' : '6px 12px 10px', color: theme.ink, fontFamily: 'var(--mono)', fontSize: 13 * scale, lineHeight: 1.5, whiteSpace: 'pre', overflowX: 'auto', overflowWrap: 'normal', maxWidth: '100%', textAlign: 'left', tabSize: 4 }}>{render(tones)}</pre>
     </figure>

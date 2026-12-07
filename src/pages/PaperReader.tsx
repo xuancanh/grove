@@ -14,8 +14,7 @@ import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import jbig2Wasm from 'pdfjs-dist/wasm/jbig2.wasm?url';
 import openjpegWasm from 'pdfjs-dist/wasm/openjpeg.wasm?url';
 import 'pdfjs-dist/web/pdf_viewer.css';
-import { ExternalMark, I } from '../components/icons';
-import { PanelTabs } from '../components/papers/PanelTabs';
+import { I } from '../components/icons';
 import { Skeleton, fieldStyle, linkBtn, primaryBtn, secondaryBtn, useIsPhone } from '../components/ui';
 import { useStore } from '../lib/store';
 import { citeLine, citedByOf, downloadAddress, paperById, pdfAddress, topicLabel, type Paper } from '../lib/papers/catalog';
@@ -113,17 +112,15 @@ const READER_CSS = `
 .paper-reader .pr-side { padding-top: var(--pr-bar-offset); transition: padding-top .22s cubic-bezier(.2,.8,.2,1); width: 380px; flex: none; border-left: 1px solid var(--line); background: var(--surface); overflow-y: auto; display: flex; flex-direction: column; overscroll-behavior: contain; }
 .paper-reader .pr-grab { display: none; }
 .paper-reader .paper-scroller[data-over-heading] .textLayer, .paper-reader .paper-scroller[data-over-heading] .textLayer span { cursor: pointer; }
-.paper-reader .paper-textview :is(h3, h4, h5) { cursor: pointer; border-radius: 6px; transition: background .15s; }
-/* A heading opens its section summary: one small summary mark after it says so, on touch screens too. */
-.paper-reader .paper-textview :is(h3, h4, h5)::after { content: ''; display: inline-block; width: 0.7em; height: 0.7em; margin-left: 0.4em; vertical-align: 0.05em; background: currentColor; opacity: 0.4; transition: opacity .15s;
+.paper-reader .paper-textview :is(h3, h4, h5) { cursor: pointer; text-decoration: underline dotted color-mix(in srgb, var(--accent) 55%, transparent); text-decoration-thickness: 1.5px; text-underline-offset: 0.24em; border-radius: 6px; transition: background .15s; }
+/* A heading opens its section summary: an underline and a small summary mark say so, on touch screens too. */
+.paper-reader .paper-textview :is(h3, h4, h5)::after { content: ''; display: inline-block; width: 0.7em; height: 0.7em; margin-left: 0.4em; vertical-align: 0.05em; background: color-mix(in srgb, var(--accent) 75%, transparent);
   -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M2 3h12v1.6H2zM2 7.2h12v1.6H2zM2 11.4h8v1.6H2z'/%3E%3C/svg%3E") center / contain no-repeat;
           mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M2 3h12v1.6H2zM2 7.2h12v1.6H2zM2 11.4h8v1.6H2z'/%3E%3C/svg%3E") center / contain no-repeat; }
-@media (hover: hover) { .paper-reader .paper-textview :is(h3, h4, h5):hover { background: color-mix(in srgb, var(--accent) 8%, transparent); }
-  .paper-reader .paper-textview :is(h3, h4, h5):hover::after { opacity: 1; background: var(--accent); } }
-.paper-reader .paper-textview :is(h3, h4, h5):focus-visible::after { opacity: 1; background: var(--accent); }
-.paper-reader .pr-head-mark { position: absolute; pointer-events: none; border-radius: 3px; transition: background .15s; }
+@media (hover: hover) { .paper-reader .paper-textview :is(h3, h4, h5):hover { background: color-mix(in srgb, var(--accent) 10%, transparent); } }
+.paper-reader .pr-head-mark { position: absolute; pointer-events: none; border-bottom: 1.5px dotted color-mix(in srgb, var(--accent) 70%, transparent); border-radius: 3px; transition: background .15s; }
 .paper-reader .pr-head-mark.on { background: color-mix(in srgb, var(--accent) 12%, transparent); }
-.paper-reader .pr-head-mark i { position: absolute; right: -16px; top: 50%; width: 11px; height: 11px; margin-top: -5.5px; background: var(--ink-3);
+.paper-reader .pr-head-mark i { position: absolute; right: -16px; top: 50%; width: 11px; height: 11px; margin-top: -5.5px; background: color-mix(in srgb, var(--accent) 80%, transparent);
   -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M2 3h12v1.6H2zM2 7.2h12v1.6H2zM2 11.4h8v1.6H2z'/%3E%3C/svg%3E") center / contain no-repeat;
           mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M2 3h12v1.6H2zM2 7.2h12v1.6H2zM2 11.4h8v1.6H2z'/%3E%3C/svg%3E") center / contain no-repeat; }
 .paper-reader .pr-sheet { animation: groveSheetUp .26s cubic-bezier(.2,.8,.2,1) both; }
@@ -743,7 +740,7 @@ export default function PaperReader() {
             <div className="pr-wide pr-mid" role="group" aria-label={view === 'text' ? 'Text size' : 'Zoom'} style={{ display: 'flex', alignItems: 'center', gap: 1 }}>
               <button className="pr-icon" aria-label={view === 'text' ? 'Smaller text' : 'Zoom out'} title={view === 'text' ? 'Smaller text (-)' : 'Zoom out (-)'} style={iconBtn} onClick={() => scaleBy(-0.1)}><I.minus size={16} /></button>
               <button className="pr-icon" title={view === 'text' ? 'Default text size (0)' : 'Fit width (0)'} aria-label={view === 'text' ? `Text size ${scalePct}%, reset` : `Zoom ${scalePct}%, fit width`}
-                style={{ ...iconBtn, width: 46, fontSize: 12, fontVariantNumeric: 'tabular-nums', color: 'var(--ink-2)' }} onClick={() => (view === 'text' ? sizeTo(1) : setZoom(1))}>{scalePct}%</button>
+                style={{ ...iconBtn, width: 46, fontSize: 11.5, fontFamily: 'var(--mono)', color: 'var(--ink-2)' }} onClick={() => (view === 'text' ? sizeTo(1) : setZoom(1))}>{scalePct}%</button>
               <button className="pr-icon" aria-label={view === 'text' ? 'Larger text' : 'Zoom in'} title={view === 'text' ? 'Larger text (+)' : 'Zoom in (+)'} style={iconBtn} onClick={() => scaleBy(0.1)}><I.plus size={16} /></button>
             </div>
             <Sep />
@@ -835,7 +832,7 @@ export default function PaperReader() {
       {/* Toolbar hidden: a quiet page counter, like a reading app's footer. */}
       {ready && !barShown && !panel && (
         <div aria-hidden className="grove-chrome" style={{ position: 'absolute', left: '50%', transform: 'translateX(-50%)', bottom: 'calc(10px + env(safe-area-inset-bottom, 0px))', zIndex: 40, pointerEvents: 'none',
-          padding: '4px 10px', borderRadius: 20, background: 'color-mix(in srgb, var(--surface) 88%, transparent)', border: '1px solid var(--line)', fontSize: 11.5, fontVariantNumeric: 'tabular-nums', color: 'var(--ink-2)', animation: 'groveFadeIn .2s both' }}>
+          padding: '4px 10px', borderRadius: 20, background: 'color-mix(in srgb, var(--surface) 88%, transparent)', border: '1px solid var(--line)', fontFamily: 'var(--mono)', fontSize: 11, color: 'var(--ink-2)', animation: 'groveFadeIn .2s both' }}>
           {page} / {pages}
         </div>
       )}
@@ -1003,7 +1000,7 @@ function PdfPage({ doc, n, width, size, dark, bib, anns, flash, active, onMarker
         {showGuide && marks.flatMap((m) => (anchors.get(m.key)?.rects ?? []).map((r, i) => (
           <div key={`g${m.key}-${i}`} data-guide={m.key} style={{
             position: 'absolute', left: `${r[0] * 100}%`, top: `${r[1] * 100}%`, width: `${r[2] * 100}%`, height: `${r[3] * 100}%`,
-            background: GUIDE_KINDS[m.kind].wash, borderBottom: `2px dotted ${GUIDE_KINDS[m.kind].color}`,
+            background: GUIDE_KINDS[m.kind].wash, borderBottom: `2px solid ${GUIDE_KINDS[m.kind].color}`,
             outline: flash === `g:${m.key}` || active === m.key ? '2px solid rgba(0,0,0,0.35)' : 'none', transition: 'outline .2s',
           }} />
         )))}
@@ -1041,7 +1038,7 @@ function PdfPage({ doc, n, width, size, dark, bib, anns, flash, active, onMarker
           </button>
         );
       })}
-      <div aria-hidden className="grove-chrome" style={{ position: 'absolute', right: 'calc(100% + 10px)', top: 4, fontSize: 11, color: 'var(--ink-3)', fontVariantNumeric: 'tabular-nums' }}>{n}</div>
+      <div aria-hidden className="grove-chrome" style={{ position: 'absolute', right: 'calc(100% + 10px)', top: 4, fontSize: 10.5, color: 'var(--ink-3)', fontFamily: 'var(--mono)' }}>{n}</div>
     </div>
   );
 }
@@ -1091,8 +1088,8 @@ function GuidePopover({ mark, at, phone, onClose, onKeep, onAsk }: { mark: Guide
     <Floating at={at} width={360} label="Reading guide note" phone={phone} onClose={onClose}>
       <div className="grove-chrome" style={{ display: 'flex', alignItems: 'flex-start', gap: 8, padding: '2px 2px 6px 4px' }}>
         <div style={{ minWidth: 0, flex: 1 }}>
-          <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink-2)', whiteSpace: 'nowrap' }}>
-            Reading guide · {kind.label} · p. {mark.page}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 650, color: kind.color, whiteSpace: 'nowrap' }}>
+            <span style={{ width: 9, height: 9, borderRadius: 5, background: kind.color, flex: 'none' }} />{kind.label} · p. {mark.page}
           </div>
           <div style={{ fontSize: 11.5, color: 'var(--ink-3)', marginTop: 2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{mark.section}</div>
         </div>
@@ -1102,7 +1099,7 @@ function GuidePopover({ mark, at, phone, onClose, onKeep, onAsk }: { mark: Guide
       {mark.refs?.length ? <div style={{ padding: '0 4px' }}><Refs ids={mark.refs} /></div> : null}
       <div className="grove-chrome" style={{ display: 'flex', gap: 6, marginTop: 10, flexWrap: 'wrap' }}>
         <button style={{ ...tagBtn, background: 'var(--surface-2)', minHeight: phone ? 44 : 32, flex: phone ? 1 : undefined, justifyContent: 'center' }} onClick={onKeep}><I.highlight size={14} />Keep as my highlight</button>
-        <button style={{ ...tagBtn, background: 'var(--surface-2)', color: 'var(--ink)', minHeight: phone ? 44 : 32, flex: phone ? 1 : undefined, justifyContent: 'center' }} onClick={onAsk}><I.ask size={14} />Ask AI to go deeper</button>
+        <button style={{ ...tagBtn, background: 'var(--surface-2)', color: 'var(--accent)', minHeight: phone ? 44 : 32, flex: phone ? 1 : undefined, justifyContent: 'center' }} onClick={onAsk}><I.ask size={14} />Ask AI to go deeper</button>
       </div>
     </Floating>
   );
@@ -1125,10 +1122,19 @@ function SidePanel({ paper, anns, state, own, phone, onJump, onEdit, onClose, on
   const shownTab = tab === 'guide' && !hasGuideTab ? 'marks' : tab;
   return (
     <aside className="grove-scroll pr-side" role={phone ? 'dialog' : 'complementary'} aria-label="Side panel">
-      <div className="grove-chrome" style={{ position: 'sticky', top: 0, background: 'var(--surface)', zIndex: 2, borderBottom: '1px solid var(--line)', padding: phone ? '4px 6px 0 8px' : '4px 6px 0 8px' }}>
+      <div className="grove-chrome" style={{ position: 'sticky', top: 0, background: 'var(--surface)', zIndex: 2, borderBottom: '1px solid var(--line)', padding: phone ? '6px 12px 10px' : '10px 10px 10px 12px' }}>
         <div className="pr-grab"><Grabber /></div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-          <PanelTabs tabs={tabs} current={shownTab} onTab={onTab} />
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <div role="tablist" aria-label="Side panel" style={{ display: 'flex', flex: 1, minWidth: 0, padding: 2, borderRadius: 10, background: 'var(--surface-2)' }}>
+            {tabs.map(([t, label, n]) => (
+              <button key={t} role="tab" aria-selected={shownTab === t} onClick={() => onTab(t)}
+                style={{ flex: 1, minWidth: 0, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 5, height: phone ? 36 : 30, padding: '0 6px', border: 'none', borderRadius: 8,
+                  fontSize: 12.5, fontWeight: 600, whiteSpace: 'nowrap', background: shownTab === t ? 'var(--surface)' : 'transparent', color: shownTab === t ? 'var(--ink)' : 'var(--ink-3)',
+                  boxShadow: shownTab === t ? '0 1px 2px rgba(0,0,0,0.14)' : 'none' }}>
+                {label}{n ? <span style={{ fontSize: 11, fontWeight: 600, color: shownTab === t ? 'var(--accent)' : 'var(--ink-3)', fontVariantNumeric: 'tabular-nums' }}>{n}</span> : null}
+              </button>
+            ))}
+          </div>
           <button className="pr-icon" aria-label="Close panel" title="Close" style={iconBtn} onClick={onClose}><I.close size={16} /></button>
         </div>
       </div>
@@ -1152,7 +1158,8 @@ function MarksTab({ anns, onJump, onEdit }: { anns: Annotation[]; onJump: (a: An
   if (!anns.length) {
     return (
       <div style={{ padding: '28px 22px', textAlign: 'center', color: 'var(--ink-2)' }}>
-        <div style={{ fontSize: 16, fontWeight: 600, color: 'var(--ink)' }}>No highlights yet</div>
+        <div style={{ display: 'flex', justifyContent: 'center', color: 'var(--ink-3)', marginBottom: 10 }}><I.highlight size={26} /></div>
+        <div style={{ fontFamily: 'var(--read)', fontSize: 18, color: 'var(--ink)' }}>No highlights yet</div>
         <p style={{ fontSize: 13.5, lineHeight: 1.55, margin: '8px 0 0' }}>
           Select text to mark it as a key point, a question, an idea or a doubt, and add a note. You can also keep any of the guide's notes.
         </p>
@@ -1163,7 +1170,7 @@ function MarksTab({ anns, onJump, onEdit }: { anns: Annotation[]; onJump: (a: An
     <div style={{ padding: '10px 10px 24px' }}>
       {used.length > 1 && (
         <div className="grove-chrome" style={{ display: 'flex', gap: 5, flexWrap: 'wrap', margin: '0 2px 8px' }}>
-          <button aria-pressed={!filter} style={pill(!filter)} onClick={() => setFilter('')}>All <span style={{ color: 'var(--ink-3)' }}>{anns.length}</span></button>
+          <button aria-pressed={!filter} style={pill(!filter)} onClick={() => setFilter('')}>All {anns.length}</button>
           {used.map((t) => (
             <button key={t} aria-pressed={filter === t} style={pill(filter === t)} onClick={() => setFilter(filter === t ? '' : t)}>
               <span style={{ width: 9, height: 9, borderRadius: 5, background: PAPER_TAGS[t].color }} />{PAPER_TAGS[t].label} <span style={{ color: 'var(--ink-3)' }}>{anns.filter((a) => a.tag === t).length}</span>
@@ -1220,9 +1227,9 @@ function NotesTab({ paper, anns, state, own, onRemoveOwn, onOwnFile, mine }: {
   return (
     <div style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 14 }}>
       <div>
+        <div className="eyebrow" style={{ fontSize: 10, marginBottom: 6 }}>{topicLabel(paper.topicId)}</div>
         <div style={{ fontFamily: 'var(--read)', fontSize: 18, lineHeight: 1.3 }}>{paper.title}</div>
         <div style={{ fontSize: 12.5, color: 'var(--ink-3)', marginTop: 4 }}>{citeLine(paper)}</div>
-        <div style={{ fontSize: 12.5, color: 'var(--ink-3)', marginTop: 2 }}>{topicLabel(paper.topicId)}</div>
       </div>
       <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, color: 'var(--ink-2)' }}>
         Status
@@ -1234,11 +1241,11 @@ function NotesTab({ paper, anns, state, own, onRemoveOwn, onOwnFile, mine }: {
         {state?.minutes ? <span style={{ color: 'var(--ink-3)', fontSize: 12, marginLeft: 'auto' }}>{Math.round(state.minutes)} min read</span> : null}
       </label>
       {links.length > 0 && (
-        <div className="grove-chrome" style={{ borderTop: '1px solid var(--line)', borderBottom: '1px solid var(--line)' }}>
+        <div className="grove-chrome" style={{ border: '1px solid var(--line)', borderRadius: 12, overflow: 'hidden' }}>
           {links.map(([label, href], i) => (
             <a key={href} href={href} target="_blank" rel="noreferrer" className="pr-row pr-btn"
-              style={{ display: 'flex', alignItems: 'center', gap: 8, minHeight: 44, padding: '0 4px', fontSize: 13.5, color: 'var(--ink)', fontWeight: 500, textDecoration: 'none', borderTop: i ? '1px solid var(--line)' : 'none' }}>
-              <span style={{ flex: 1 }}>{label}</span><span aria-hidden style={{ color: 'var(--ink-3)', display: 'inline-flex' }}><I.external size={15} /></span>
+              style={{ display: 'flex', alignItems: 'center', gap: 8, minHeight: 42, padding: '0 12px', fontSize: 13.5, color: i === 0 && paper.critique ? 'var(--accent)' : 'var(--ink)', fontWeight: i === 0 && paper.critique ? 600 : 500, textDecoration: 'none', borderTop: i ? '1px solid var(--line)' : 'none' }}>
+              <span style={{ flex: 1 }}>{label}</span><span aria-hidden style={{ color: 'var(--ink-3)' }}>↗</span>
             </a>
           ))}
         </div>
@@ -1284,12 +1291,12 @@ function FilePick({ label, onFile, small }: { label: string; onFile: (f: File) =
   );
 }
 
-/** A centred message for the reader's empty and error states: a heading, a line of text and the actions. */
+/** A centred message card for the reader's empty and error states. */
 function StateCard({ title, body, children, footer }: { title: string; body: string; children?: ReactNode; footer?: ReactNode }) {
   return (
     <div style={{ padding: '0 16px' }}>
-      <div role="status" style={{ maxWidth: 500, margin: 'max(40px, 10vh) auto', padding: '28px 8px', textAlign: 'center' }}>
-        <div style={{ fontSize: 19, fontWeight: 600, lineHeight: 1.3 }}>{title}</div>
+      <div role="status" style={{ maxWidth: 500, margin: 'max(40px, 10vh) auto', padding: '28px 24px', borderRadius: 18, background: 'var(--surface)', border: '1px solid var(--line)', textAlign: 'center' }}>
+        <div style={{ fontFamily: 'var(--read)', fontSize: 21, lineHeight: 1.25 }}>{title}</div>
         <p style={{ fontSize: 14, color: 'var(--ink-2)', lineHeight: 1.55, margin: '10px 0 0' }}>{body}</p>
         {children && <div className="grove-chrome" style={{ display: 'flex', gap: 10, justifyContent: 'center', flexWrap: 'wrap', marginTop: 18 }}>{children}</div>}
         {footer}
@@ -1310,10 +1317,10 @@ function Fallback({ paper, error, onFile, onRetry }: { paper: Paper; error: stri
           : 'The publisher may have moved it or blocked the download. Try again, open it at the source, or open a copy from your device to read and annotate it here.')
         : 'Download it from the publisher (your library or employer may have access), then open the file here to read and annotate it.'}
       footer={paper.critique && (
-        <a href={paper.critique} target="_blank" rel="noreferrer" className="pr-btn" style={{ display: 'inline-block', marginTop: 16, fontSize: 13, fontWeight: 600, color: 'var(--ink)', textDecoration: 'none' }}>Read the critique in the interview library<ExternalMark /></a>
+        <a href={paper.critique} target="_blank" rel="noreferrer" className="pr-btn" style={{ display: 'inline-block', marginTop: 16, fontSize: 13, fontWeight: 600, color: 'var(--accent)', textDecoration: 'none' }}>Read the critique in the interview library ↗</a>
       )}>
       {error && <button style={{ ...primaryBtn, fontSize: 13.5, padding: '11px 18px' }} onClick={onRetry}><I.refresh size={15} />Try again</button>}
-      {original && <a href={original} target="_blank" rel="noreferrer" className="pr-btn" style={{ ...secondaryBtn, textDecoration: 'none', fontSize: 13.5, padding: '11px 16px' }}>Open the original<ExternalMark /></a>}
+      {original && <a href={original} target="_blank" rel="noreferrer" className="pr-btn" style={{ ...secondaryBtn, textDecoration: 'none', fontSize: 13.5, padding: '11px 16px' }}>Open the original ↗</a>}
       <FilePick label="Open a PDF from this device" onFile={onFile} />
     </StateCard>
   );
@@ -1366,11 +1373,11 @@ const iconBtn: CSSProperties = {
   width: 40, height: 40, borderRadius: 9, border: 'none', background: 'transparent', color: 'var(--ink-2)',
   display: 'grid', placeItems: 'center', padding: 0, flex: 'none',
 };
-const badge: CSSProperties = {
-  position: 'absolute', top: 2, right: 0, minWidth: 16, height: 16, padding: '0 4px', borderRadius: 8, background: 'var(--ink)', color: 'var(--page)',
-  fontSize: 10, fontWeight: 700, lineHeight: '16px', textAlign: 'center', fontVariantNumeric: 'tabular-nums',
-};
 const tagBtn: CSSProperties = {
   display: 'inline-flex', alignItems: 'center', gap: 6, padding: '6px 9px', borderRadius: 8, border: 'none',
   background: 'transparent', color: 'var(--ink)', fontSize: 12.5, fontWeight: 500,
+};
+const badge: CSSProperties = {
+  position: 'absolute', top: 2, right: 0, minWidth: 16, height: 16, padding: '0 4px', borderRadius: 8, background: 'var(--accent)', color: 'var(--accent-ink)',
+  fontSize: 10, fontWeight: 700, lineHeight: '16px', textAlign: 'center', fontVariantNumeric: 'tabular-nums',
 };

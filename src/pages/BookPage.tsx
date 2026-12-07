@@ -7,7 +7,7 @@ import { loomConnected, sendNoteToLoom, buildReadingDigest } from '../lib/loom';
 import type { BookDetail, Highlight } from '../lib/types';
 import { useStore } from '../lib/store';
 import { Cover, I, TagDot, tagLabel } from '../components/icons';
-import { AppBar, BackLink, Empty, Skeleton, Toast, linkBtn, primaryBtn, secondaryBtn, sectionH, useIsPhone, wrap } from '../components/ui';
+import { AppBar, BackLink, Empty, Skeleton, Stat, Toast, card, linkBtn, primaryBtn, secondaryBtn, useIsPhone, wrap } from '../components/ui';
 import { goBack } from '../lib/nav';
 import type { AiInit } from '../components/AICompanion';
 
@@ -133,7 +133,6 @@ export default function BookPage({ openAI }: { openAI: (init?: AiInit) => void }
   }
 
   const resumeChapter = membership?.currentChapter ?? 1;
-  const noteCount = notes.filter((n) => n.note).length;
   // Long books: a window of chapters around the current one, the rest one tap away.
   const CHAPTER_WINDOW = 12;
   const at = Math.max(0, book.chapters.findIndex((c) => c.no === resumeChapter));
@@ -145,27 +144,39 @@ export default function BookPage({ openAI }: { openAI: (init?: AiInit) => void }
       <AppBar title={book.title} back={{ label: 'Back', onClick: back }} />
       <span className="grove-hide-phone"><BackLink label="Back" onClick={back} style={{ marginBottom: 22 }} /></span>
 
-      <div style={{ display: 'flex', gap: phone ? 16 : 26, alignItems: 'flex-end', marginBottom: phone ? 20 : 28 }}>
+      <div style={{ display: 'flex', gap: phone ? 16 : 26, alignItems: 'flex-end', marginBottom: phone ? 22 : 30 }}>
         <Cover book={book} w={phone ? 96 : 128} h={phone ? 144 : 192} radius={6} />
         <div style={{ minWidth: 0, flex: 1 }}>
-          <h1 style={{ fontFamily: 'var(--read)', fontWeight: 400, fontSize: phone ? 26 : 'clamp(28px, 7vw, 42px)', margin: 0, lineHeight: 1.08, overflowWrap: 'anywhere' }}>{book.title}</h1>
+          <div className="eyebrow" style={{ marginBottom: phone ? 6 : 10 }}>
+            {book.genre}{book.year ? ` · ${book.year < 0 ? `${-book.year} BC` : book.year}` : ''}
+          </div>
+          <h1 style={{ fontFamily: 'var(--read)', fontWeight: 400, fontSize: phone ? 26 : 'clamp(28px, 7vw, 46px)', margin: 0, lineHeight: 1.08, overflowWrap: 'anywhere' }}>{book.title}</h1>
           {book.subtitle && <div style={{ fontFamily: 'var(--read)', fontSize: phone ? 15.5 : 18, color: 'var(--ink-2)', marginTop: 6 }}>{book.subtitle}</div>}
           <div style={{ fontSize: phone ? 14 : 15, color: 'var(--ink-2)', marginTop: phone ? 6 : 10 }}>{book.author}</div>
-          <div style={{ fontSize: 13, color: 'var(--ink-3)', marginTop: 4, fontVariantNumeric: 'tabular-nums' }}>
-            {[book.genre, book.year ? (book.year < 0 ? `${-book.year} BC` : String(book.year)) : '',
-              (membership?.progress ?? 0) > 0 ? `${Math.round((membership?.progress ?? 0) * 100)}% read` : '',
-              notes.length ? `${notes.length} ${notes.length === 1 ? 'highlight' : 'highlights'}` : '',
-              noteCount ? `${noteCount} ${noteCount === 1 ? 'note' : 'notes'}` : ''].filter(Boolean).join(' · ')}
+          <div className="grove-mem-stats grove-hide-phone" style={{ display: 'flex', gap: 28, marginTop: 22, flexWrap: 'wrap' }}>
+            <Stat n={`${Math.round((membership?.progress ?? 0) * 100)}%`} l="Read" />
+            <Stat n={notes.length} l="Highlights" />
+            <Stat n={notes.filter((n) => n.note).length} l="Notes" />
           </div>
         </div>
       </div>
+      {phone && (
+        <div className="grove-chrome" style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', marginBottom: 20, padding: '12px 0', borderTop: '1px solid var(--line)', borderBottom: '1px solid var(--line)' }}>
+          {[[`${Math.round((membership?.progress ?? 0) * 100)}%`, 'Read'], [notes.length, 'Highlights'], [notes.filter((n) => n.note).length, 'Notes']].map(([n, l], i) => (
+            <div key={i} style={{ textAlign: 'center', borderLeft: i ? '1px solid var(--line)' : 'none' }}>
+              <div style={{ fontFamily: 'var(--read)', fontSize: 21, lineHeight: 1 }}>{n}</div>
+              <div style={{ fontSize: 11, color: 'var(--ink-3)', marginTop: 5, textTransform: 'uppercase', letterSpacing: '0.06em', fontFamily: 'var(--mono)' }}>{l}</div>
+            </div>
+          ))}
+        </div>
+      )}
 
       {/* actions */}
       <div style={{ display: 'flex', gap: 10, marginBottom: 14, flexWrap: 'wrap' }}>
         {membership ? (
           <>
             <button onClick={() => navigate(`/read/${bookId}/${resumeChapter}`)} className="press" style={{ ...primaryBtn, ...(phone ? { flex: '1 1 100%', justifyContent: 'center' } : {}) }}>
-              {membership.progress > 0 || resumeChapter > 1 ? `Resume at chapter ${resumeChapter}` : 'Start reading'}
+              <I.book size={16} /> {membership.progress > 0 || resumeChapter > 1 ? `Resume at chapter ${resumeChapter}` : 'Start reading'}
             </button>
             {loomOn && notes.length > 0 && (
               <button onClick={sendToLoom} disabled={sendingLoom} style={{ ...secondaryBtn, opacity: sendingLoom ? 0.6 : 1 }}>
@@ -173,7 +184,7 @@ export default function BookPage({ openAI }: { openAI: (init?: AiInit) => void }
               </button>
             )}
             {serverMode && <button onClick={generateCards} disabled={busyCards} style={{ ...secondaryBtn, opacity: busyCards ? 0.6 : 1 }}>
-              <I.cards size={16} /> {busyCards ? 'Making cards…' : 'Make recall cards'}
+              <I.sparkle size={16} /> {busyCards ? 'Making cards…' : 'Make recall cards'}
             </button>}
             {serverMode && <button onClick={() => openAI({ bookId })} style={secondaryBtn}>
               <I.ask size={16} /> Ask about this book
@@ -182,7 +193,7 @@ export default function BookPage({ openAI }: { openAI: (init?: AiInit) => void }
         ) : (
           <>
             <button onClick={startReading} className="press" style={{ ...primaryBtn, ...(phone ? { flex: 1, justifyContent: 'center' } : {}) }}>
-              Start reading
+              <I.book size={16} /> Start reading
             </button>
             <button onClick={addBook} style={{ ...secondaryBtn, ...(phone ? { flex: 1, justifyContent: 'center' } : {}) }}>
               <I.plus size={16} /> Add to library
@@ -193,7 +204,7 @@ export default function BookPage({ openAI }: { openAI: (init?: AiInit) => void }
 
       {/* status control */}
       {membership && (
-        <div role="radiogroup" aria-label="Status" style={{ display: phone ? 'flex' : 'inline-flex', gap: 4, padding: 4, borderRadius: 12, background: 'var(--surface-2)', border: '1px solid var(--line)', marginBottom: phone ? 24 : 30 }}>
+        <div role="radiogroup" aria-label="Status" style={{ display: phone ? 'flex' : 'inline-flex', gap: 4, padding: 4, borderRadius: 12, background: 'var(--surface-2)', border: '1px solid var(--line)', marginBottom: phone ? 26 : 34 }}>
           {STATUSES.map(([value, label]) => {
             const on = membership.status === value;
             return (
@@ -216,18 +227,19 @@ export default function BookPage({ openAI }: { openAI: (init?: AiInit) => void }
       )}
 
       {book.summary && (
-        <p style={{ fontFamily: 'var(--read)', fontSize: 16.5, lineHeight: 1.6, margin: '0 0 30px', color: 'var(--ink-2)', maxWidth: 720 }}>{book.summary}</p>
+        <div style={{ ...card, marginBottom: 26 }}>
+          <div className="eyebrow" style={{ marginBottom: 12 }}>About</div>
+          <p style={{ fontFamily: 'var(--read)', fontSize: 16.5, lineHeight: 1.6, margin: 0, color: 'var(--ink-2)' }}>{book.summary}</p>
+        </div>
       )}
 
       {/* chapter map */}
-      <section aria-labelledby="book-contents" style={{ marginBottom: 32, maxWidth: 760 }}>
-        <h2 id="book-contents" style={sectionH}>Contents <span style={{ fontSize: 13, fontWeight: 400, color: 'var(--ink-3)' }}>{book.chapters.length} {book.chapters.length === 1 ? 'chapter' : 'chapters'}</span></h2>
-        <div style={{ marginTop: 8 }}>
-          {shownChapters.map((ch, i) => {
+      <div style={{ ...card, marginBottom: 26, padding: 12 }}>
+        <div className="eyebrow" style={{ margin: '10px 12px 12px' }}>Contents · {book.chapters.length} {book.chapters.length === 1 ? 'chapter' : 'chapters'}</div>
+        <div style={{ display: 'grid', gap: 2 }}>
+          {shownChapters.map((ch) => {
             const active = membership && ch.no === membership.currentChapter && membership.status === 'reading';
             const done = membership && ch.no < membership.currentChapter;
-            // The number only when the title does not already carry one ("Chapter 3", "Book II", "1. …").
-            const numbered = /^(chapter|book|part|letter|verses?|canto|act)\b|^[\divxlc]+[.:)\s]/i.test(ch.title.trim());
             return (
               <button
                 key={ch.no}
@@ -235,29 +247,27 @@ export default function BookPage({ openAI }: { openAI: (init?: AiInit) => void }
                 onClick={() => navigate(`/read/${bookId}/${ch.no}`)}
                 aria-current={active ? 'true' : undefined}
                 style={{
-                  display: 'flex', alignItems: 'center', gap: 14, padding: '10px 8px', minHeight: 52,
-                  textAlign: 'left', width: '100%', border: 'none', borderTop: i ? '1px solid var(--line)' : 'none',
-                  background: active ? 'var(--surface-2)' : 'transparent',
+                  display: 'flex', alignItems: 'center', gap: 14, padding: '10px 12px', minHeight: 52, borderRadius: 10,
+                  textAlign: 'left', width: '100%', border: 'none',
+                  background: active ? 'color-mix(in srgb, var(--accent) 10%, transparent)' : 'transparent',
                   color: 'inherit',
                 }}
               >
-                {!numbered && (
-                  <span className="grove-chrome" style={{ fontSize: 13, width: 22, flex: 'none', color: 'var(--ink-3)', fontVariantNumeric: 'tabular-nums', textAlign: 'right' }}>
-                    {ch.no}
-                  </span>
-                )}
+                <span className="grove-chrome" style={{ fontFamily: 'var(--mono)', fontSize: 12, width: 24, flex: 'none', color: active ? 'var(--accent)' : 'var(--ink-3)' }}>
+                  {String(ch.no).padStart(2, '0')}
+                </span>
                 <span style={{ flex: 1, minWidth: 0 }}>
                   <span style={{ display: 'block', fontFamily: 'var(--read)', fontSize: 15.5, lineHeight: 1.25, fontWeight: active ? 600 : 400, opacity: done ? 0.65 : 1 }}>
                     {ch.title}
                   </span>
-                  <span style={{ fontSize: 12, color: 'var(--ink-3)' }}>
+                  <span style={{ fontSize: 11.5, color: 'var(--ink-3)' }}>
                     {ch.estMinutes} min{(ch.marked ?? 0) > 0 ? ` · ${ch.marked} marked` : ''}
                   </span>
                 </span>
                 {active ? (
-                  <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink-2)' }}>Reading</span>
+                  <span style={{ fontSize: 11, fontWeight: 600, color: 'var(--accent)' }}>Reading</span>
                 ) : done ? (
-                  <I.check size={15} style={{ color: 'var(--ink-3)' }} />
+                  <I.check size={15} style={{ color: 'var(--tag-idea)' }} />
                 ) : (
                   <I.chevron size={15} style={{ color: 'var(--ink-3)' }} />
                 )}
@@ -266,43 +276,55 @@ export default function BookPage({ openAI }: { openAI: (init?: AiInit) => void }
           })}
         </div>
         {shownChapters.length < book.chapters.length && (
-          <button onClick={() => setAllChapters(true)} style={{ ...linkBtn, width: '100%', justifyContent: 'center', minHeight: 44, marginTop: 4, borderTop: '1px solid var(--line)' }}>
+          <button onClick={() => setAllChapters(true)} style={{ ...linkBtn, width: '100%', justifyContent: 'center', minHeight: 44, marginTop: 4 }}>
             Show all {book.chapters.length} chapters <I.chevronDown size={15} />
           </button>
         )}
-      </section>
+      </div>
 
-      {/* your highlights */}
+      {/* memory: tag distribution + passages */}
       {notes.length > 0 && (
-        <section aria-labelledby="book-highlights" style={{ marginBottom: 30, maxWidth: 760 }}>
-          <h2 id="book-highlights" style={sectionH}>Your highlights</h2>
-          <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', margin: '8px 0 6px' }}>
-            {Object.entries(tagCounts).map(([t, c]) => (
-              <span key={t} style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 12.5, color: 'var(--ink-2)', fontVariantNumeric: 'tabular-nums' }}>
-                <TagDot tag={t} /> {tagLabel(t)} {c}
-              </span>
-            ))}
+        <>
+          <div style={{ ...card, marginBottom: 26 }}>
+            <div className="eyebrow" style={{ marginBottom: 16 }}>Your highlights</div>
+            <div style={{ display: 'flex', gap: 8, height: 12, borderRadius: 8, overflow: 'hidden', marginBottom: 16 }}>
+              {Object.entries(tagCounts).map(([t, c]) => (
+                <div key={t} style={{ flex: c, background: `var(--tag-${t})`, opacity: 0.85 }} title={`${tagLabel(t)}: ${c}`} />
+              ))}
+            </div>
+            <div style={{ display: 'flex', gap: 18, flexWrap: 'wrap' }}>
+              {Object.entries(tagCounts).map(([t, c]) => (
+                <span key={t} style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 12.5, color: 'var(--ink-2)' }}>
+                  <TagDot tag={t} /> {tagLabel(t)} · {c}
+                </span>
+              ))}
+            </div>
           </div>
-          <div>
+
+          <h2 style={{ fontFamily: 'var(--read)', fontWeight: 400, fontSize: 21, margin: '0 0 16px' }}>Passages you saved</h2>
+          <div style={{ display: 'grid', gap: 14, marginBottom: 30 }}>
             {notes.map((n) => (
-              <div key={n.id} style={{ padding: '16px 0 8px', borderTop: '1px solid var(--line)' }}>
-                <div style={{ fontFamily: 'var(--read)', fontSize: 17, lineHeight: 1.45 }}>“{n.text}”</div>
-                {n.note && (
-                  <div style={{ fontSize: 13.5, color: 'var(--ink-2)', marginTop: 10, paddingLeft: 12, borderLeft: '2px solid var(--line-2)', lineHeight: 1.5 }}>{n.note}</div>
-                )}
-                <div className="grove-chrome" style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 8, fontSize: 12, color: 'var(--ink-3)', flexWrap: 'wrap' }}>
-                  <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                    <TagDot tag={n.tag} size={7} /> {tagLabel(n.tag)}
-                  </span>
-                  · <span>{n.chapterTitle}</span> ·{' '}
-                  <button onClick={() => navigate(`/read/${bookId}/${n.chapterNo}`)} style={{ ...linkBtn, fontSize: 12, minHeight: 40 }}>
-                    Go to chapter <I.arrowRight size={12} />
-                  </button>
+              <div key={n.id} style={{ display: 'flex', gap: 16, padding: '18px 20px', borderRadius: 14, background: 'var(--surface)', border: '1px solid var(--line)' }}>
+                <div style={{ width: 3, borderRadius: 3, background: `var(--tag-${n.tag})`, flex: 'none' }} />
+                <div style={{ flex: 1 }}>
+                  <div style={{ fontFamily: 'var(--read)', fontSize: 17, lineHeight: 1.45 }}>“{n.text}”</div>
+                  {n.note && (
+                    <div style={{ fontSize: 13.5, color: 'var(--ink-2)', marginTop: 10, paddingLeft: 12, borderLeft: '2px solid var(--line-2)', lineHeight: 1.5 }}>{n.note}</div>
+                  )}
+                  <div className="grove-chrome" style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 12, fontSize: 12, color: 'var(--ink-3)', flexWrap: 'wrap' }}>
+                    <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                      <TagDot tag={n.tag} size={7} /> {tagLabel(n.tag)}
+                    </span>
+                    · <span>{n.chapterTitle}</span> ·{' '}
+                    <button onClick={() => navigate(`/read/${bookId}/${n.chapterNo}`)} style={{ ...linkBtn, fontSize: 12, minHeight: 32 }}>
+                      Go to chapter <I.arrowRight size={12} />
+                    </button>
+                  </div>
                 </div>
               </div>
             ))}
           </div>
-        </section>
+        </>
       )}
 
       {toast && <Toast message={toast} />}

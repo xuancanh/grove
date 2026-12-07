@@ -16,6 +16,7 @@ export function ReviewDone({
   const needsPractice = counts.again + counts.hard;
   return (
     <div className="rv-done" style={{ ...cardStyle }}>
+      <div className="rv-done-star" aria-hidden>✦</div>
       <h2>Review done</h2>
       <p className="rv-done-sub">{total} card{total === 1 ? '' : 's'} reviewed.</p>
       <div className="rv-breakdown">

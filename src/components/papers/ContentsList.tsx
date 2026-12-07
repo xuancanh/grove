@@ -54,13 +54,17 @@ export function ContentsList({ outline, current, guide, phone, onJump, onNotes }
   if (!outline || !outline.entries.length) {
     return (
       <div style={{ padding: '28px 22px', textAlign: 'center', color: 'var(--ink-2)' }}>
-        <div style={{ fontSize: 16, fontWeight: 600, color: 'var(--ink)' }}>No sections found</div>
+        <div style={{ display: 'flex', justifyContent: 'center', color: 'var(--ink-3)', marginBottom: 10 }}><I.contents size={24} /></div>
+        <div style={{ fontFamily: 'var(--read)', fontSize: 18, color: 'var(--ink)' }}>No sections found</div>
         <p style={{ fontSize: 13.5, lineHeight: 1.55, margin: '8px 0 0' }}>This document has no bookmarks and no headings Grove could pick out. Type a page number in the toolbar to move around.</p>
       </div>
     );
   }
   return (
     <nav ref={list} aria-label="Contents" style={{ padding: '6px 8px 24px' }}>
+      <div className="grove-chrome" style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: 'var(--ink-3)', padding: '4px 10px 6px' }}>
+        <span style={{ marginLeft: 'auto', fontVariantNumeric: 'tabular-nums' }}>{outline.entries.length}</span>
+      </div>
       {outline.entries.map((e, i) => {
         const here = i === current;
         const s = summaries.get(i);
@@ -79,12 +83,12 @@ export function ContentsList({ outline, current, guide, phone, onJump, onNotes }
                   <span style={{ display: 'block', fontSize: 12, lineHeight: 1.4, color: 'var(--ink-3)', marginTop: 2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{summary}</span>
                 )}
               </span>
-              <span style={{ fontSize: 12, color: 'var(--ink-3)', fontVariantNumeric: 'tabular-nums', flex: 'none' }}>{e.page}</span>
+              <span style={{ fontSize: 11, color: 'var(--ink-3)', fontFamily: 'var(--mono)', fontVariantNumeric: 'tabular-nums', flex: 'none' }}>{e.page}</span>
             </button>
             {summary && (
               <button aria-label={expanded ? 'Hide the summary' : 'Show the summary'} aria-expanded={expanded} title={expanded ? 'Hide the summary' : 'Summary from the reading guide'}
                 onClick={() => setOpen(expanded ? null : i)}
-                style={{ position: 'absolute', right: 2, top: phone ? 1 : 3, width: phone ? 40 : 30, height: phone ? 40 : 30, borderRadius: 8, border: 'none', background: 'transparent', color: 'var(--ink-3)', display: 'grid', placeItems: 'center', padding: 0 }}>
+                style={{ position: 'absolute', right: 2, top: phone ? 5 : 3, width: 30, height: 30, borderRadius: 8, border: 'none', background: 'transparent', color: 'var(--ink-3)', display: 'grid', placeItems: 'center', padding: 0 }}>
                 <span style={{ display: 'inline-flex', transform: expanded ? 'rotate(-90deg)' : 'rotate(90deg)', transition: 'transform .15s' }}><I.chevron size={13} /></span>
               </button>
             )}
@@ -245,10 +249,10 @@ export function HeadingCard({ open, guide, entries, phone, onClose, onNotes, onA
     <Floating at={open.at} width={360} label={`Section: ${open.title}`} phone={phone} onClose={onClose}>
       <div className="grove-chrome" style={{ display: 'flex', alignItems: 'flex-start', gap: 8, padding: '2px 2px 6px 4px' }}>
         <div style={{ minWidth: 0, flex: 1 }}>
-          <div style={{ fontSize: 12, color: 'var(--ink-3)', fontWeight: 600 }}>Section · p. {open.page}</div>
+          <div style={{ fontSize: 11.5, color: 'var(--ink-3)', fontWeight: 600, letterSpacing: '0.02em' }}>Section · p. {open.page}</div>
           <div style={{ fontFamily: 'var(--read)', fontSize: 16, lineHeight: 1.3, color: 'var(--ink)', marginTop: 2 }}>{open.title}</div>
         </div>
-        <button aria-label="Close" onClick={onClose} style={{ width: phone ? 40 : 28, height: phone ? 40 : 28, borderRadius: 8, border: 'none', background: 'transparent', color: 'var(--ink-2)', display: 'grid', placeItems: 'center', padding: 0, flex: 'none' }}><I.close size={14} /></button>
+        <button aria-label="Close" onClick={onClose} style={{ width: 28, height: 28, borderRadius: 8, border: 'none', background: 'transparent', color: 'var(--ink-2)', display: 'grid', placeItems: 'center', padding: 0, flex: 'none' }}><I.close size={14} /></button>
       </div>
       {section ? (
         <>
@@ -264,7 +268,7 @@ export function HeadingCard({ open, guide, entries, phone, onClose, onNotes, onA
         <>
           <div style={{ fontSize: 13, lineHeight: 1.5, color: 'var(--ink-2)', padding: '0 4px' }}>{guide ? 'The reading guide has no summary of this section.' : 'This paper has no reading guide yet.'}</div>
           <div className="grove-chrome" style={{ display: 'flex', gap: 6, marginTop: 10 }}>
-            <button style={btn} onClick={onAsk}><I.ask size={14} />Ask AI to summarise this section</button>
+            <button style={{ ...btn, color: 'var(--accent)' }} onClick={onAsk}><I.ask size={14} />Ask AI to summarise this section</button>
           </div>
         </>
       )}
@@ -272,4 +276,4 @@ export function HeadingCard({ open, guide, entries, phone, onClose, onNotes, onA
   );
 }
 
-const linkish: CSSProperties = { display: 'inline-flex', alignItems: 'center', gap: 4, border: 'none', background: 'none', padding: '4px 0', color: 'var(--ink)', fontSize: 12.5, fontWeight: 600, cursor: 'pointer' };
+const linkish: CSSProperties = { display: 'inline-flex', alignItems: 'center', gap: 4, border: 'none', background: 'none', padding: '4px 0', color: 'var(--accent)', fontSize: 12.5, fontWeight: 600, cursor: 'pointer' };

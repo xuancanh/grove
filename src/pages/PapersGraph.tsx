@@ -22,6 +22,7 @@ interface Node extends SimulationNodeDatum { id: string; p: Paper; r: number; co
 interface Edge { source: string; target: string; kind: EdgeKind }
 interface Placed { nodes: Node[]; top: Set<string>; clusters: { id: string; x: number; y: number; size: number }[]; edges: { a: Node; b: Node; kind: EdgeKind }[] }
 
+const topicColor = new Map(topics.map((t, i) => [t.id, `hsl(${Math.round((i * 137.508) % 360)} ${t.collection === 'library' ? 58 : 42}% ${t.collection === 'library' ? 50 : 46}%)`]));
 /** Layout space: landscape on wide screens, portrait on phones, so the graph fills the screen either way. */
 const LANDSCAPE = { W: 1600, H: 1100 }, PORTRAIT = { W: 1000, H: 1500 };
 
@@ -94,7 +95,7 @@ export default function PapersGraph() {
     }));
     const nodes: Node[] = graph.pool.map((p, i) => {
       const at = anchor.get(p.topicId)!;
-      return { id: p.id, p, r: 3.2 + Math.sqrt(citedByOf(p.id).length) * 1.9, color: 'var(--ink-3)', x: at.x + ((i * 37) % 60) - 30, y: at.y + ((i * 53) % 60) - 30 };
+      return { id: p.id, p, r: 3.2 + Math.sqrt(citedByOf(p.id).length) * 1.9, color: topicColor.get(p.topicId) ?? 'var(--ink-3)', x: at.x + ((i * 37) % 60) - 30, y: at.y + ((i * 53) % 60) - 30 };
     });
     const links = graph.edges.map((e) => ({ ...e }));
     const sim = forceSimulation(nodes)
@@ -203,7 +204,7 @@ export default function PapersGraph() {
       <style>{GRAPH_CSS}</style>
       <header className="pg-bar" style={{ display: 'flex', alignItems: 'center', gap: 8, padding: 'calc(6px + env(safe-area-inset-top)) 12px 6px 6px', borderBottom: '1px solid var(--line)', background: 'var(--surface)' }}>
         <IconButton label="Back" onClick={() => goBack(navigate, '/discover')}><I.back size={20} /></IconButton>
-        <h1 style={{ fontWeight: 600, fontSize: 16, margin: '0 6px 0 0', whiteSpace: 'nowrap' }} className="pg-title">Papers graph</h1>
+        <h1 style={{ fontFamily: 'var(--read)', fontWeight: 400, fontSize: 18, margin: '0 6px 0 0', whiteSpace: 'nowrap' }} className="pg-title">Papers graph</h1>
         <span className="gk-desk" style={{ display: 'contents' }}>
           {findBox}
           <select aria-label="Collection" className="gk-select" value={collection} onChange={(e) => { setCollection(e.target.value as Collection | ''); setTopic(''); }} style={{ height: 36 }}>
@@ -221,8 +222,8 @@ export default function PapersGraph() {
           <button type="button" className="press" style={{ ...secondaryBtn, height: 36, padding: '0 12px', fontSize: 13 }} onClick={fit}>Fit</button>
         </span>
         <span className="gk-phone" style={{ marginLeft: 'auto', display: 'flex', gap: 2 }}>
-          <IconButton label="Find a paper" onClick={() => setSearchOpen((o) => !o)} style={{ color: searchOpen ? 'var(--ink)' : 'var(--ink-2)', background: searchOpen ? 'var(--surface-2)' : 'transparent' }}><I.search size={19} /></IconButton>
-          <IconButton label={`Filters${filterCount ? `, ${filterCount} set` : ''}`} onClick={() => setFiltersOpen(true)} style={{ color: filterCount ? 'var(--ink)' : 'var(--ink-2)', background: filterCount ? 'var(--surface-2)' : 'transparent' }}><FilterIcon size={19} /></IconButton>
+          <IconButton label="Find a paper" onClick={() => setSearchOpen((o) => !o)} style={{ color: searchOpen ? 'var(--accent)' : 'var(--ink-2)' }}><I.search size={19} /></IconButton>
+          <IconButton label={`Filters${filterCount ? `, ${filterCount} set` : ''}`} onClick={() => setFiltersOpen(true)} style={{ color: filterCount ? 'var(--accent)' : 'var(--ink-2)' }}><FilterIcon size={19} /></IconButton>
           <IconButton label="Fit the graph to the screen" onClick={fit}><I.focus size={19} /></IconButton>
         </span>
       </header>
@@ -248,7 +249,7 @@ export default function PapersGraph() {
           </defs>
           <g ref={layer}>
             {!focus && placed.clusters.length > 1 && placed.clusters.filter((c) => c.size >= 3).map((c) => (
-              <text key={c.id} x={c.x} y={c.y} textAnchor="middle" fontSize={labelsAll ? 7 : 12} fontWeight={600} fill="var(--ink-2)"
+              <text key={c.id} x={c.x} y={c.y} textAnchor="middle" fontSize={labelsAll ? 7 : 12} fontWeight={700} fill={topicColor.get(c.id)}
                 opacity={neighbours ? 0.25 : 0.9} stroke="var(--surface-2)" strokeWidth={3} paintOrder="stroke" style={{ pointerEvents: 'none', letterSpacing: '0.02em' }}>
                 {topicLabel(c.id)}
               </text>
@@ -273,8 +274,7 @@ export default function PapersGraph() {
                   onClick={(e) => { e.stopPropagation(); setHover(null); setSelected(n.id); }}>
                   {/* A larger invisible target so small dots are easy to tap. */}
                   <circle r={Math.max(n.r, 9)} fill="transparent" />
-                  {/* Nodes are neutral; the paper in focus and its neighbours take the accent, a chosen topic is ink. */}
-                  <circle r={n.r} fill={neighbours?.has(n.id) ? 'var(--accent)' : topic && n.p.topicId === topic ? 'var(--ink)' : n.color} stroke={n.id === selected ? 'var(--ink)' : 'var(--surface)'} strokeWidth={n.id === selected ? 2 : 1} />
+                  <circle r={n.r} fill={n.color} stroke={n.id === selected ? 'var(--ink)' : 'var(--surface)'} strokeWidth={n.id === selected ? 2 : 1} />
                   {n.p.guide && <circle r={1.4} fill="var(--surface)" />}
                   {label && (
                     <text x={n.r + 3} y={3.5} fontSize={labelsAll ? 6 : 10.5} fill="var(--ink)" stroke="var(--surface-2)" strokeWidth={labelsAll ? 1.6 : 3} paintOrder="stroke"
@@ -303,7 +303,7 @@ export default function PapersGraph() {
         <OptionGroup title="Collection" value={collection} onChange={(v) => { setCollection(v as Collection | ''); setTopic(''); }}
           options={[['', 'Every collection'], ...(Object.keys(COLLECTIONS) as Collection[]).filter((c) => c !== 'open').map((c) => [c, COLLECTIONS[c].label] as [string, string])]} />
         <div style={{ borderTop: '1px solid var(--line)', margin: '6px 0', paddingTop: 6 }}>
-          <div className="eyebrow" style={{ padding: '6px 12px 8px' }}>Links</div>
+          <div className="eyebrow" style={{ fontSize: 10, padding: '6px 12px 8px' }}>Links</div>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', padding: '0 12px 8px' }}>
             <Chip on={kinds.cites} onClick={() => setKinds((k) => ({ ...k, cites: !k.cites }))}>Citations</Chip>
             <Chip on={kinds.related} onClick={() => setKinds((k) => ({ ...k, related: !k.related }))}>Reading guide links</Chip>
@@ -347,22 +347,23 @@ function PaperCard({ p, focused, onFocus, onClose }: { p: Paper; focused: boolea
     <div className="graph-card" role="dialog" aria-label={p.short} style={{ zIndex: 4, position: 'absolute', top: 12, right: 12, width: 340, maxHeight: 'calc(100% - 24px)', overflow: 'auto', background: 'var(--surface)', border: '1px solid var(--line)', borderRadius: 14, boxShadow: '0 16px 40px -18px rgba(0,0,0,0.45)', padding: 14 }}>
       <div style={{ display: 'flex', gap: 8 }}>
         <div style={{ flex: 1 }}>
+          <div className="eyebrow" style={{ fontSize: 10, marginBottom: 4, color: topicColor.get(p.topicId) }}>{topicLabel(p.topicId)}</div>
           <div style={{ fontFamily: 'var(--read)', fontSize: 17, lineHeight: 1.3 }}>{p.title}</div>
-          <div style={{ fontSize: 12, color: 'var(--ink-3)', marginTop: 3 }}>{citeLine(p)} · {topicLabel(p.topicId)}</div>
+          <div style={{ fontSize: 12, color: 'var(--ink-3)', marginTop: 3 }}>{citeLine(p)}</div>
         </div>
-        <IconButton label="Close" onClick={onClose}><I.close size={16} /></IconButton>
+        <IconButton label="Close" onClick={onClose} style={{ width: 36, height: 36 }}><I.close size={16} /></IconButton>
       </div>
       {shown && <p style={{ fontSize: 13, lineHeight: 1.5, color: 'var(--ink-2)', margin: '10px 0 0' }}>{shown.tldr}</p>}
       <div style={{ fontSize: 12, color: 'var(--ink-3)', marginTop: 8 }}>
         Cites {p.cites?.length ?? 0} · cited by {citedByOf(p.id).length} in Grove{p.guide ? '' : ' · no reading guide'}
       </div>
       <div style={{ display: 'flex', gap: 6, marginTop: 12, flexWrap: 'wrap' }}>
-        <Link to={`/paper/${p.id}`} className="press" style={{ ...primaryBtn, textDecoration: 'none', height: 40, padding: '0 16px', fontSize: 13.5 }}>Read</Link>
-        {!focused && <button type="button" className="press" style={{ ...secondaryBtn, height: 40, padding: '0 14px', fontSize: 13.5 }} onClick={onFocus}>Show its neighbourhood</button>}
+        <Link to={`/paper/${p.id}`} className="press" style={{ ...primaryBtn, textDecoration: 'none', height: 38, padding: '0 16px', fontSize: 13.5 }}><I.book size={15} />Read</Link>
+        {!focused && <button type="button" className="press" style={{ ...secondaryBtn, height: 38, padding: '0 14px', fontSize: 13.5 }} onClick={onFocus}>Show its neighbourhood</button>}
       </div>
       {shown && shown.related.length > 0 && (
         <div style={{ marginTop: 12 }}>
-          <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink-2)', marginBottom: 4 }}>Related</div>
+          <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: '0.08em', textTransform: 'uppercase', color: 'var(--ink-3)', marginBottom: 4 }}>Related</div>
           {shown.related.slice(0, 6).map((r) => {
             const q = paperById(r.id);
             return q ? (

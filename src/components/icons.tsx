@@ -82,14 +82,7 @@ export const I: Record<string, (p: IconProps) => ReactNode> = {
   target: (p) => <Icon {...p}><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="4.5"/><circle cx="12" cy="12" r="1" fill="currentColor" stroke="none"/></Icon>,
   link: (p) => <Icon {...p}><path d="M9 13a4 4 0 0 0 6 0l2-2a4 4 0 0 0-6-6l-1 1M15 11a4 4 0 0 0-6 0l-2 2a4 4 0 0 0 6 6l1-1"/></Icon>,
   logout: (p) => <Icon {...p}><path d="M9 4H5v16h4M14 8l4 4-4 4M8 12h10"/></Icon>,
-  /** An outbound link (opens another site). */
-  external: (p) => <Icon {...p}><path d="M14 5h5v5M19 5l-8 8"/><path d="M17 14v5H5V7h5"/></Icon>,
 };
-
-/** The outbound-link mark after a link's label: one glyph for every link that leaves Grove. */
-export const ExternalMark = ({ size = 13 }: { size?: number }) => (
-  <span aria-hidden style={{ display: 'inline-flex', verticalAlign: '-0.12em', marginLeft: 2, opacity: 0.75 }}><I.external size={size} /></span>
-);
 
 /** Render an icon by string name. */
 export const Glyph = ({ name, ...p }: IconProps & { name: string }) => {
@@ -181,17 +174,13 @@ export const CARD_STATUS: Record<string, { label: string; color: string }> = {
   known: { label: 'Known', color: 'var(--tag-idea)' },
 };
 
-/**
- * Book highlight tags, worded and coloured like the paper and article readers' (src/lib/papers/store.ts PAPER_TAGS):
- * one vocabulary across Grove. The stored keys are older names and stay as they are.
- */
 export const TAGS: Record<string, { label: string; color: string }> = {
   // Book highlights keep their own names (paper highlights have theirs in lib/papers/store.ts): renaming a tag would
   // change what readers' existing highlights mean.
-  beautiful: { label: 'Beautiful', color: 'var(--tag-beautiful)' },
-  important: { label: 'Important', color: 'var(--tag-important)' },
-  question: { label: 'Question', color: 'var(--tag-question)' },
-  idea: { label: 'Idea', color: 'var(--tag-idea)' },
+  beautiful: { label: 'Beautiful', color: '#C9764A' },
+  important: { label: 'Important', color: '#3E7C8B' },
+  question: { label: 'Question', color: '#8A6CB0' },
+  idea: { label: 'Idea', color: '#5E8C5A' },
 };
 export const tagLabel = (tag: string) => TAGS[tag]?.label ?? tag;
 

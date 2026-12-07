@@ -8,7 +8,7 @@
 import { useEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
-import { ExternalMark, I } from './icons';
+import { I } from './icons';
 import { BackLink, ScreenHead, card, useIsPhone, wrap } from './ui';
 import { CollectPanel } from './AddToList';
 import type { ListItem } from '../lib/papers/store';
@@ -43,7 +43,6 @@ const KIT_CSS = `
 .gk-row-meta > .gk-meta-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .gk-actions { display: flex; align-items: center; gap: 6px; flex: none; }
 .gk-more { display: none !important; }
-.gk-more.gk-more-desk { display: inline-flex !important; }
 .gk-chev { color: var(--ink-3); flex: none; transition: transform .15s; }
 
 
@@ -110,9 +109,9 @@ export function ListPage({ children, width = 1240 }: { children: ReactNode; widt
  * Header: on desktop a small back link above the ScreenHead; on phones the shared app bar (back, the title once the
  * large title has scrolled under it, one action) above a smaller large title.
  */
-export function ListHeader({ back, title, sub, right, phoneAction, source }: {
+export function ListHeader({ back, eyebrow, title, sub, right, phoneAction, source }: {
   back?: { label: string; to: string };
-  title: string; sub?: string;
+  eyebrow?: string; title: string; sub?: string;
   right?: ReactNode; phoneAction?: ReactNode;
   source?: { label: string; url: string };
 }) {
@@ -120,14 +119,14 @@ export function ListHeader({ back, title, sub, right, phoneAction, source }: {
   const sourceLink = source && (
     <a href={source.url} target="_blank" rel="noreferrer" className="press"
       style={{ display: 'inline-flex', alignItems: 'center', gap: 5, minHeight: 36, fontSize: 12.5, color: 'var(--ink-3)', textDecoration: 'none', whiteSpace: 'nowrap' }}>
-      {source.label}<ExternalMark />
+      {source.label} <span aria-hidden>↗</span>
     </a>
   );
   const goBack = back ? { label: back.label, onClick: () => navigate(back.to) } : undefined;
   return (
     <>
       {back && <span className="gk-desk"><BackLink label={back.label} onClick={goBack!.onClick} style={{ marginBottom: 6 }} /></span>}
-      <ScreenHead bar back={goBack} barAction={phoneAction} title={title} sub={sub}
+      <ScreenHead bar back={goBack} barAction={phoneAction} eyebrow={eyebrow} title={title} sub={sub}
         right={(right || sourceLink) ? <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap', justifyContent: 'flex-end' }}>{sourceLink}{right}</div> : undefined} />
       {source && <div className="gk-phone" style={{ marginTop: -14, marginBottom: 6 }}>{sourceLink}</div>}
     </>
@@ -176,16 +175,15 @@ export function ChipRail({ children, label, style }: { children: ReactNode; labe
   return <div className="grove-chiprow" role="group" aria-label={label} style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 12, ...style }}>{children}</div>;
 }
 
-/** A filter chip. Selected is ink, not accent; a count shows only when there is something to count. */
 export function Chip({ on, onClick, count, children, title }: { on: boolean; onClick: () => void; count?: number; children: ReactNode; title?: string }) {
   return (
     <button type="button" className="gk-chip press" aria-pressed={on} onClick={onClick} title={title}
       style={{
         padding: '6px 13px', borderRadius: 30, fontSize: 12.5, fontWeight: 500, whiteSpace: 'nowrap',
-        border: `1px solid ${on ? 'var(--ink)' : 'var(--line-2)'}`, background: on ? 'var(--ink)' : 'transparent',
-        color: on ? 'var(--page)' : 'var(--ink-2)', display: 'inline-flex', alignItems: 'center', gap: 5,
+        border: `1px solid ${on ? 'var(--accent)' : 'var(--line-2)'}`, background: on ? 'var(--accent)' : 'transparent',
+        color: on ? 'var(--accent-ink)' : 'var(--ink-2)', display: 'inline-flex', alignItems: 'center', gap: 5,
       }}>
-      {children}{count ? <span style={{ opacity: 0.7, fontVariantNumeric: 'tabular-nums' }}>{count}</span> : null}
+      {children}{count !== undefined && <span style={{ opacity: 0.7 }}>{count}</span>}
     </button>
   );
 }
@@ -216,7 +214,7 @@ export function ResultList({ children, label }: { children: ReactNode; label: st
 
 export function GroupHeader({ children, first }: { children: ReactNode; first?: boolean }) {
   return (
-    <div role="presentation" style={{ padding: '10px 16px 6px', fontSize: 12.5, fontWeight: 600, color: 'var(--ink-2)', background: 'var(--surface-2)', borderTop: first ? 'none' : '1px solid var(--line)' }}>
+    <div role="presentation" className="eyebrow" style={{ padding: '12px 16px 6px', fontSize: 10, background: 'var(--surface-2)', borderTop: first ? 'none' : '1px solid var(--line)' }}>
       {children}
     </div>
   );
@@ -243,10 +241,8 @@ export type SheetGroup = { title?: string; actions: SheetAction[] };
  * details), with `actions` and the primary button on the right. Phones: tapping the row runs `onOpen` (read), and
  * every other action moves into a bottom sheet behind the trailing "more" button, with `details` shown at its top.
  */
-export function Row({ title, meta, badges, thumb, onOpen, details, actions, primary, sheet, collect, moreOnDesktop }: {
+export function Row({ title, meta, badges, thumb, onOpen, details, actions, primary, sheet, collect }: {
   title: ReactNode; meta?: ReactNode; badges?: ReactNode; thumb?: ReactNode;
-  /** Show the "more" button (and its sheet) on wider screens too, for actions that are not worth a control per row. */
-  moreOnDesktop?: boolean;
   onOpen: () => void;
   details?: ReactNode;
   actions?: ReactNode;
@@ -280,7 +276,7 @@ export function Row({ title, meta, badges, thumb, onOpen, details, actions, prim
         <div className="gk-actions">
           {actions}
           {primary}
-          <IconButton label="More actions" className={`gk-more gk-keep${moreOnDesktop ? ' gk-more-desk' : ''}`} onClick={() => setSheetOpen(true)}><I.more size={20} /></IconButton>
+          <IconButton label="More actions" className="gk-more gk-keep" onClick={() => setSheetOpen(true)}><I.more size={20} /></IconButton>
         </div>
       </div>
       {open && expandable && (
@@ -301,9 +297,9 @@ export function Row({ title, meta, badges, thumb, onOpen, details, actions, prim
               </div>
             </div>
             <SheetActions groups={groups} onDone={() => setSheetOpen(false)} />
-            {details && phone && (
+            {details && (
               <div style={{ borderTop: '1px solid var(--line)', marginTop: 6, padding: '6px 12px 4px' }}>
-                <div className="eyebrow" style={{ padding: '6px 0 6px' }}>About</div>
+                <div className="eyebrow" style={{ fontSize: 10, padding: '6px 0 8px' }}>About</div>
                 <div style={{ fontSize: 14, lineHeight: 1.55, color: 'var(--ink-2)' }}>{details}</div>
               </div>
             )}
@@ -319,15 +315,15 @@ export function SheetActions({ groups, onDone }: { groups: SheetGroup[]; onDone:
     <>
       {groups.filter((g) => g.actions.length).map((g, gi) => (
         <div key={gi} role="group" aria-label={g.title} style={{ paddingTop: gi ? 6 : 0, marginTop: gi ? 6 : 0, borderTop: gi ? '1px solid var(--line)' : 'none' }}>
-          {g.title && <div className="eyebrow" style={{ padding: '6px 12px 4px' }}>{g.title}</div>}
+          {g.title && <div className="eyebrow" style={{ fontSize: 10, padding: '6px 12px 4px' }}>{g.title}</div>}
           {g.actions.map((a) => {
             const inner = (
               <>
-                <span style={{ width: 22, display: 'grid', placeItems: 'center', color: a.tone === 'danger' ? 'var(--danger)' : 'var(--ink-2)' }}>
-                  {a.checked !== undefined ? (a.checked ? <I.check size={18} style={{ color: 'var(--ink)' }} /> : null) : a.icon}
+                <span style={{ width: 22, display: 'grid', placeItems: 'center', color: a.tone === 'danger' ? 'var(--tag-beautiful)' : 'var(--ink-2)' }}>
+                  {a.checked !== undefined ? (a.checked ? <I.check size={18} style={{ color: 'var(--accent)' }} /> : null) : a.icon}
                 </span>
-                <span style={{ flex: 1, color: a.tone === 'danger' ? 'var(--danger)' : undefined, fontWeight: a.checked ? 600 : 400 }}>{a.label}</span>
-                {a.external && <span aria-hidden style={{ color: 'var(--ink-3)', display: 'inline-flex' }}><I.external size={15} /></span>}
+                <span style={{ flex: 1, color: a.tone === 'danger' ? 'var(--tag-beautiful)' : undefined, fontWeight: a.checked ? 600 : 400 }}>{a.label}</span>
+                {a.external && <span aria-hidden style={{ color: 'var(--ink-3)' }}>↗</span>}
               </>
             );
             return a.href ? (
@@ -386,13 +382,10 @@ export function Sheet({ open, onClose, title, onBack, children }: { open: boolea
 
 // ── buttons used in rows ────────────────────────────────────────────────────────────────────────────────────────
 
-/**
- * The row's main action ("Read"). Outlined in ink, not filled: a list has one per row, and the accent is kept for the
- * screen's single primary action.
- */
+/** The row's one primary action (accent fill). */
 export const rowPrimary: CSSProperties = {
   display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6, height: 34, padding: '0 14px', borderRadius: 10,
-  border: '1px solid var(--line-2)', background: 'transparent', color: 'var(--ink)', fontSize: 13, fontWeight: 600, textDecoration: 'none', whiteSpace: 'nowrap',
+  border: 'none', background: 'var(--accent)', color: 'var(--accent-ink)', fontSize: 13, fontWeight: 600, textDecoration: 'none', whiteSpace: 'nowrap',
 };
 /** Secondary row actions: outlined, same height as the primary button. */
 export const rowSecondary: CSSProperties = {
@@ -402,10 +395,13 @@ export const rowSecondary: CSSProperties = {
 /** Links inside an expanded row's details. */
 export const detailLink: CSSProperties = { color: 'var(--ink-2)', fontWeight: 600, textDecoration: 'none' };
 
-/** A short marker in a row's meta line, for an exception ("No PDF", "Free"); plain text, not a pill. */
-export function Badge({ children, title }: { children: ReactNode; title?: string }) {
+export function Badge({ children, title, tone }: { children: ReactNode; title?: string; tone?: 'accent' }) {
   return (
-    <span title={title} style={{ flex: 'none', display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: 12.5, fontWeight: 500, color: 'var(--ink-2)' }}>{children}</span>
+    <span title={title} style={{
+      flex: 'none', display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: tone ? 10 : 12, fontWeight: tone ? 700 : 500,
+      letterSpacing: tone ? '0.06em' : undefined, color: tone ? 'var(--accent)' : 'var(--ink-3)',
+      border: tone ? '1px solid color-mix(in srgb, var(--accent) 70%, transparent)' : 'none', borderRadius: 5, padding: tone ? '0 5px' : 0, lineHeight: tone ? '16px' : undefined,
+    }}>{children}</span>
   );
 }
 
@@ -431,7 +427,7 @@ export function SkeletonRows({ count = 6, thumb = true }: { count?: number; thum
 export function ListMessage({ title, sub, action }: { title: string; sub?: ReactNode; action?: ReactNode }) {
   return (
     <div style={{ padding: '36px 20px', textAlign: 'center' }}>
-      <div style={{ fontSize: 16, fontWeight: 600, color: 'var(--ink)' }}>{title}</div>
+      <div style={{ fontFamily: 'var(--read)', fontSize: 18, color: 'var(--ink)' }}>{title}</div>
       {sub && <div style={{ fontSize: 13.5, color: 'var(--ink-2)', marginTop: 6, lineHeight: 1.5, maxWidth: 440, marginInline: 'auto' }}>{sub}</div>}
       {action && <div style={{ marginTop: 14, display: 'flex', justifyContent: 'center' }}>{action}</div>}
     </div>
@@ -516,7 +512,7 @@ export function SearchResults<T>({ search, label, empty, noun, children }: {
   const { items, state, firstLoad, error, page, more } = search;
   return (
     <>
-      <ListCount>{firstLoad ? 'Searching…' : (state === 'error' && page === 0) || items.length === 0 ? '' : `${items.length}${more ? '+' : ''} ${noun}`}</ListCount>
+      <ListCount>{firstLoad ? 'Searching…' : state === 'error' && page === 0 ? '' : `${items.length}${more ? '+' : ''} ${noun}`}</ListCount>
       <ResultList label={label}>
         {firstLoad ? <SkeletonRows /> : state === 'error' && page === 0 ? <ErrorMessage message={error} onRetry={search.retry} />
           : items.length === 0 ? empty : items.map(children)}

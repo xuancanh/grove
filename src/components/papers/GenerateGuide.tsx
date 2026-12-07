@@ -58,10 +58,11 @@ export function GenerateGuide({ paper, ready, paperText, paperPdf, onKeySetup, o
   const start = () => { startGuideRun({ paper, model, paperText, paperPdf }); onStarted?.(); };
 
   return (
-    <section aria-labelledby="gg-title" style={{ paddingBottom: 16, borderBottom: '1px solid var(--line)' }}>
+    <section aria-labelledby="gg-title" style={{ ...card, padding: 14 }}>
       <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10 }}>
+        <span aria-hidden style={{ width: 32, height: 32, borderRadius: 9, flex: 'none', display: 'grid', placeItems: 'center', background: 'color-mix(in srgb, var(--accent) 13%, transparent)', color: 'var(--accent)' }}><I.sparkle size={17} /></span>
         <div style={{ flex: 1, minWidth: 0 }}>
-          <h3 id="gg-title" style={{ margin: 0, fontSize: 16, fontWeight: 600, lineHeight: 1.3 }}>
+          <h3 id="gg-title" style={{ margin: 0, fontFamily: 'var(--read)', fontWeight: 400, fontSize: 18, lineHeight: 1.25 }}>
             {replacing === 'own' ? 'Write a new guide' : replacing === 'shipped' ? 'Write your own guide' : 'Write a reading guide'}
           </h3>
           <p style={{ ...muted, marginTop: 5 }}>
@@ -78,7 +79,7 @@ export function GenerateGuide({ paper, ready, paperText, paperPdf, onKeySetup, o
           const on = model === m.id;
           return (
             <label key={m.id} className="pr-row" style={{ display: 'flex', gap: 10, alignItems: 'flex-start', padding: '9px 10px', borderRadius: 10, cursor: 'pointer',
-              border: `1px solid ${on ? 'var(--ink-3)' : 'var(--line)'}`, background: 'transparent' }}>
+              border: `1px solid ${on ? 'color-mix(in srgb, var(--accent) 60%, transparent)' : 'var(--line)'}`, background: on ? 'color-mix(in srgb, var(--accent) 6%, transparent)' : 'transparent' }}>
               <input type="radio" name={`gg-model-${paper.id}`} checked={on} onChange={() => setModel(m.id)} style={{ marginTop: 3, accentColor: 'var(--accent)' }} />
               <span style={{ flex: 1, minWidth: 0 }}>
                 <span style={{ display: 'block', fontSize: 13.5, fontWeight: 600 }}>{m.label} <span style={{ fontWeight: 400, color: 'var(--ink-3)' }}>· {m.name}</span></span>
@@ -99,7 +100,7 @@ export function GenerateGuide({ paper, ready, paperText, paperPdf, onKeySetup, o
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginTop: 12 }}>
         {hasKey ? (
           <button type="button" onClick={start} disabled={!ready || !text} style={{ ...primaryBtn, padding: '10px 16px', fontSize: 13.5, opacity: ready && text ? 1 : 0.55 }}>
-            {replacing ? 'Write the new guide' : 'Generate the guide'}
+            <I.sparkle size={15} />{replacing ? 'Write the new guide' : 'Generate the guide'}
           </button>
         ) : (
           <>
@@ -129,8 +130,8 @@ function Progress({ run, paper, onRetry }: { run: GuideRun; paper: Paper; onRetr
   const elapsed = `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`;
   if (run.stage === 'error') {
     return (
-      <section role="alert" style={{ paddingBottom: 16, borderBottom: '1px solid var(--line)' }}>
-        <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 4, color: 'var(--danger)' }}>The guide was not written</div>
+      <section role="alert" style={{ ...card, padding: 14, borderColor: 'color-mix(in srgb, var(--tag-beautiful) 45%, var(--line))' }}>
+        <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 4 }}>The guide was not written</div>
         <p style={{ ...muted, margin: 0 }}>{run.error} Nothing was saved.</p>
         <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
           <button type="button" onClick={onRetry} style={{ ...primaryBtn, padding: '9px 14px', fontSize: 13.5 }}><I.refresh size={14} />Try again</button>
@@ -142,10 +143,10 @@ function Progress({ run, paper, onRetry }: { run: GuideRun; paper: Paper; onRetr
   const step = ORDER.indexOf(run.stage);
   const steps = STEPS.filter((s) => s.key[0] !== 'repairing' || run.stage === 'repairing' || run.problems > 0);
   return (
-    <section aria-live="polite" aria-busy="true" aria-label="Writing the reading guide" style={{ paddingBottom: 16, borderBottom: '1px solid var(--line)' }}>
+    <section aria-live="polite" aria-busy="true" aria-label="Writing the reading guide" style={{ ...card, padding: 14 }}>
       <div style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
-        <div style={{ fontSize: 16, fontWeight: 600, flex: 1 }}>Writing your reading guide</div>
-        <span style={{ fontSize: 12.5, color: 'var(--ink-3)', fontVariantNumeric: 'tabular-nums' }}>{elapsed}</span>
+        <div style={{ fontFamily: 'var(--read)', fontSize: 17, flex: 1 }}>Writing your reading guide</div>
+        <span style={{ fontSize: 12, color: 'var(--ink-3)', fontFamily: 'var(--mono)', fontVariantNumeric: 'tabular-nums' }}>{elapsed}</span>
       </div>
       <div style={{ fontSize: 12, color: 'var(--ink-3)', marginTop: 2 }}>{modelInfo(run.model).name}</div>
       <ol style={{ listStyle: 'none', margin: '12px 0 0', padding: 0, display: 'grid', gap: 8 }}>
@@ -173,12 +174,13 @@ function Progress({ run, paper, onRetry }: { run: GuideRun; paper: Paper; onRetr
         })}
       </ol>
       <p style={{ ...muted, fontSize: 12.5, marginTop: 12 }}>You can keep reading; the guide appears here when it is ready.</p>
-      <button type="button" onClick={() => cancelGuideRun(paper.id)} style={{ ...linkBtn, marginTop: 4, minHeight: 40, fontSize: 13, color: 'var(--ink-2)' }}><I.close size={13} />Cancel</button>
+      <button type="button" onClick={() => cancelGuideRun(paper.id)} style={{ ...linkBtn, marginTop: 8, fontSize: 13, color: 'var(--ink-2)' }}><I.close size={13} />Cancel</button>
       <style>{'@keyframes ggPulse { 0%, 100% { opacity: .35 } 50% { opacity: 1 } } .gg-pulse { animation: ggPulse 1.2s ease-in-out infinite } @media (prefers-reduced-motion: reduce) { .gg-pulse { animation: none } }'}</style>
     </section>
   );
 }
 
+const card: CSSProperties = { border: '1px solid var(--line)', borderRadius: 14, background: 'var(--surface)' };
 const muted: CSSProperties = { fontSize: 13, lineHeight: 1.55, color: 'var(--ink-2)', margin: 0 };
-const label: CSSProperties = { fontSize: 12.5, fontWeight: 600, color: 'var(--ink-2)', padding: 0 };
-const closeBtn: CSSProperties = { width: 40, height: 40, flex: 'none', borderRadius: 8, border: 'none', background: 'var(--surface-2)', color: 'var(--ink-2)', display: 'grid', placeItems: 'center', cursor: 'pointer' };
+const label: CSSProperties = { fontSize: 10.5, fontWeight: 700, letterSpacing: '0.08em', textTransform: 'uppercase', color: 'var(--ink-3)', padding: 0 };
+const closeBtn: CSSProperties = { width: 30, height: 30, flex: 'none', borderRadius: 8, border: 'none', background: 'var(--surface-2)', color: 'var(--ink-2)', display: 'grid', placeItems: 'center', cursor: 'pointer' };

@@ -80,7 +80,7 @@ export default function Discover() {
         title="Discover"
         sub="Papers with reading guides, free books and public-domain classics."
         right={<button type="button" className="press" style={secondaryBtn} onClick={() => setUploadOpen('any')}><I.upload size={16} /> Upload a paper or book</button>}
-        phoneAction={<IconButton label="Upload a paper or book" onClick={() => setUploadOpen('any')}><I.upload size={20} /></IconButton>}
+        phoneAction={<IconButton label="Upload a paper or book" onClick={() => setUploadOpen('any')} style={{ color: 'var(--accent)' }}><I.upload size={20} /></IconButton>}
       />
 
       {groups.map(([name, note, items, extra]) => (
@@ -89,20 +89,25 @@ export default function Discover() {
           <div className="gk-desk" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))', gap: 12 }}>
             {items.map((c) => (
               <button key={c.id} type="button" className="press dc-card" onClick={() => navigate(`/c/${c.id}`)}
-                style={{ ...card, padding: '16px 18px', textAlign: 'left', color: 'var(--ink)', display: 'flex', flexDirection: 'column', gap: 6, minHeight: 156 }}>
-                <span style={{ fontSize: 16.5, fontWeight: 600, lineHeight: 1.3 }}>{c.title}</span>
+                style={{ ...card, padding: '16px 18px', textAlign: 'left', color: 'var(--ink)', display: 'flex', flexDirection: 'column', gap: 6, minHeight: 176, position: 'relative', overflow: 'hidden' }}>
+                <span aria-hidden style={{ position: 'absolute', right: -24, top: -24, width: 88, height: 88, borderRadius: 44, background: c.accent, opacity: 0.13 }} />
+                <span className="eyebrow" style={{ fontSize: 10, color: c.accent }}>{c.count}</span>
+                <span style={{ fontFamily: 'var(--read)', fontSize: 20, lineHeight: 1.2 }}>{c.title}</span>
                 <span style={{ fontSize: 13, color: 'var(--ink-2)', lineHeight: 1.5 }}>{c.blurb}</span>
-                <span style={{ fontSize: 12.5, color: 'var(--ink-3)', marginTop: 'auto', lineHeight: 1.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{[c.count, sample(c).slice(0, 3).join(', ')].filter(Boolean).join(' · ')}</span>
+                <span style={{ fontSize: 12, color: 'var(--ink-3)', marginTop: 'auto', lineHeight: 1.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{sample(c).join(' · ')}</span>
               </button>
             ))}
           </div>
           <div className="gk-phone gk-list" style={{ ...card, padding: 0, overflow: 'hidden' }}>
             {items.map((c, i) => (
               <button key={c.id} type="button" className="gk-row-main" onClick={() => navigate(`/c/${c.id}`)}
-                style={{ width: '100%', minHeight: 68, padding: '12px 14px 12px 16px', borderTop: i ? '1px solid var(--line)' : 'none' }}>
+                style={{ width: '100%', minHeight: 72, padding: '12px 14px 12px 16px', borderTop: i ? '1px solid var(--line)' : 'none' }}>
+                <span aria-hidden style={{ width: 40, height: 40, borderRadius: 11, flex: 'none', display: 'grid', placeItems: 'center', background: `color-mix(in srgb, ${c.accent} 16%, transparent)`, color: c.accent }}>
+                  {c.kind === 'library' ? <I.notes size={20} /> : c.kind === 'catalog' && c.collection !== 'open' ? <I.doc size={20} /> : <I.book size={20} />}
+                </span>
                 <span style={{ flex: 1, minWidth: 0 }}>
-                  <span style={{ display: 'block', fontSize: 15.5, fontWeight: 600, lineHeight: 1.3 }}>{c.title}</span>
-                  <span style={{ display: 'block', fontSize: 12.5, color: 'var(--ink-3)', marginTop: 2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{[c.count, sample(c).slice(0, 3).join(', ')].filter(Boolean).join(' · ')}</span>
+                  <span style={{ display: 'block', fontFamily: 'var(--read)', fontSize: 16.5, lineHeight: 1.25 }}>{c.title}</span>
+                  <span style={{ display: 'block', fontSize: 12.5, color: 'var(--ink-3)', marginTop: 2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{c.count} · {sample(c).slice(0, 3).join(', ')}</span>
                 </span>
                 <I.chevron size={16} style={{ color: 'var(--ink-3)', flex: 'none' }} />
               </button>
@@ -111,7 +116,7 @@ export default function Discover() {
         </section>
       ))}
 
-      <MyPapers onUpload={() => setUploadOpen('paper')} headingStyle={sectionTitle} />
+      <MyPapers onUpload={() => setUploadOpen('paper')} />
 
       <section style={{ marginBottom: 28 }} aria-labelledby="dg-yours">
         <SectionHead id="dg-yours" title="Your collections" note="Group papers and books your way."
@@ -124,11 +129,13 @@ export default function Discover() {
               {lists.map((l) => (
                 <button key={l.id} type="button" className="press" onClick={() => navigate(`/c/${l.id}`)}
                   style={{ ...card, padding: 16, textAlign: 'left', color: 'var(--ink)', display: 'flex', flexDirection: 'column', gap: 6, minHeight: 116 }}>
-                  <span style={{ fontSize: 15.5, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{l.name}</span>
+                  <span style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
+                    <span style={{ fontFamily: 'var(--read)', fontSize: 17, flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{l.name}</span>
+                    <span style={{ fontSize: 12, color: 'var(--ink-3)', flex: 'none' }}>{l.items.length} {l.items.length === 1 ? 'item' : 'items'}</span>
+                  </span>
                   <span style={{ fontSize: 12.5, color: 'var(--ink-2)', lineHeight: 1.45, overflow: 'hidden', display: '-webkit-box', WebkitLineClamp: 3, WebkitBoxOrient: 'vertical' }}>
                     {l.items.slice(0, 4).map((i) => i.title).join(' · ') || l.note || 'Empty for now: collect any paper or book into it.'}
                   </span>
-                  <span style={{ fontSize: 12.5, color: 'var(--ink-3)', marginTop: 'auto' }}>{l.items.length} {l.items.length === 1 ? 'item' : 'items'}</span>
                 </button>
               ))}
               <NewCollectionCard onCreate={create} />
@@ -137,8 +144,9 @@ export default function Discover() {
               {lists.map((l, i) => (
                 <button key={l.id} type="button" className="gk-row-main" onClick={() => navigate(`/c/${l.id}`)}
                   style={{ width: '100%', minHeight: 60, padding: '10px 14px 10px 16px', borderTop: i ? '1px solid var(--line)' : 'none' }}>
+                  <span aria-hidden style={{ width: 40, height: 40, borderRadius: 11, flex: 'none', display: 'grid', placeItems: 'center', background: 'var(--surface-2)', color: 'var(--ink-2)' }}><I.folder size={20} /></span>
                   <span style={{ flex: 1, minWidth: 0 }}>
-                    <span style={{ display: 'block', fontSize: 15.5, fontWeight: 600, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{l.name}</span>
+                    <span style={{ display: 'block', fontFamily: 'var(--read)', fontSize: 16.5, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{l.name}</span>
                     <span style={{ display: 'block', fontSize: 12.5, color: 'var(--ink-3)', marginTop: 2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                       {l.items.length} {l.items.length === 1 ? 'item' : 'items'}{l.items.length ? ` · ${l.items.slice(0, 3).map((x) => x.title).join(', ')}` : ''}
                     </span>
@@ -147,8 +155,8 @@ export default function Discover() {
                 </button>
               ))}
               <button type="button" className="gk-row-main" onClick={() => setNewOpen(true)}
-                style={{ width: '100%', minHeight: 56, padding: '10px 14px 10px 16px', borderTop: lists.length ? '1px solid var(--line)' : 'none', color: 'var(--ink)' }}>
-                <I.plus size={18} style={{ color: 'var(--ink-3)', flex: 'none' }} />
+                style={{ width: '100%', minHeight: 56, padding: '10px 14px 10px 16px', borderTop: lists.length ? '1px solid var(--line)' : 'none', color: 'var(--accent)' }}>
+                <span aria-hidden style={{ width: 40, height: 40, borderRadius: 11, flex: 'none', display: 'grid', placeItems: 'center', border: '1px dashed var(--line-2)' }}><I.plus size={18} /></span>
                 <span style={{ flex: 1, fontSize: 15, fontWeight: 600 }}>New collection</span>
               </button>
             </div>
@@ -172,9 +180,9 @@ export default function Discover() {
                   <div style={{ fontSize: 12, color: 'var(--ink-3)', marginTop: 3, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{b.author}{b.year ? ` · ${b.year < 0 ? `${-b.year} BC` : b.year}` : ''}</div>
                   <div style={{ marginTop: 'auto', paddingTop: 8 }}>
                     {inLibrary.has(b.id) ? (
-                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minHeight: 40, fontSize: 12.5, color: 'var(--ink-2)' }}><I.check size={14} /> In your library</span>
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, height: 32, fontSize: 12.5, fontWeight: 600, color: 'var(--tag-idea)' }}><I.check size={14} /> In your library</span>
                     ) : (
-                      <button type="button" className="press" disabled={adding === b.id} onClick={() => add(b.id)} style={{ ...secondaryBtn, height: 40, padding: '0 12px', fontSize: 12.5, opacity: adding === b.id ? 0.6 : 1 }}>
+                      <button type="button" className="press" disabled={adding === b.id} onClick={() => add(b.id)} style={{ ...secondaryBtn, height: 32, padding: '0 12px', fontSize: 12.5, opacity: adding === b.id ? 0.6 : 1 }}>
                         <I.plus size={13} /> {adding === b.id ? 'Adding…' : 'Add to library'}
                       </button>
                     )}
@@ -207,7 +215,7 @@ const DISCOVER_CSS = `
 
 function SectionHead({ id, title, note, right }: { id: string; title: string; note?: string; right?: ReactNode }) {
   return (
-    <div style={{ display: 'flex', alignItems: 'baseline', gap: '2px 10px', marginBottom: 8, flexWrap: 'wrap' }}>
+    <div style={{ display: 'flex', alignItems: 'baseline', gap: '2px 10px', marginBottom: 10, flexWrap: 'wrap' }}>
       <h2 id={id} style={sectionTitle}>{title}</h2>
       {note && <span className="gk-desk" style={{ fontSize: 12.5, color: 'var(--ink-3)' }}>{note}</span>}
       {right && <span style={{ marginLeft: 'auto' }}>{right}</span>}
@@ -217,7 +225,7 @@ function SectionHead({ id, title, note, right }: { id: string; title: string; no
 
 function NewCollectionCard({ onCreate }: { onCreate: (name: string) => void }) {
   return (
-    <div style={{ ...card, padding: 16, display: 'flex', flexDirection: 'column', gap: 8, minHeight: 116, borderStyle: 'dashed', background: 'transparent' }}>
+    <div style={{ ...card, padding: 16, display: 'flex', flexDirection: 'column', gap: 8, minHeight: 116, borderStyle: 'dashed' }}>
       <span style={{ fontSize: 13.5, fontWeight: 600 }}>New collection</span>
       <NewCollectionForm onCreate={onCreate} compact />
     </div>
@@ -230,13 +238,13 @@ function NewCollectionForm({ onCreate, compact }: { onCreate: (name: string) => 
     <form onSubmit={(e) => { e.preventDefault(); if (name.trim()) onCreate(name.trim()); }}
       style={{ display: 'flex', flexDirection: compact ? 'column' : 'row', gap: 8, padding: compact ? 0 : '0 12px 8px' }}>
       <input aria-label="New collection name" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Consensus, from Paxos to Raft"
-        style={{ ...fieldStyle, flex: compact ? 'none' : 1, minWidth: 0, height: compact ? 40 : 44, padding: '0 11px', fontSize: compact ? 13 : 15 }} />
-      <button type="submit" className="press" disabled={!name.trim()} style={{ ...(compact ? secondaryBtn : primaryBtn), height: 40, padding: '0 14px', fontSize: 13, alignSelf: compact ? 'flex-start' : undefined, opacity: name.trim() ? 1 : 0.5 }}>
-        Create
+        style={{ ...fieldStyle, flex: 1, height: compact ? 36 : 44, padding: '0 11px', fontSize: compact ? 13 : 15 }} />
+      <button type="submit" className="press" disabled={!name.trim()} style={{ ...primaryBtn, height: compact ? 34 : 44, padding: '0 14px', fontSize: 13, alignSelf: compact ? 'flex-start' : undefined, opacity: name.trim() ? 1 : 0.5 }}>
+        <I.plus size={14} /> Create
       </button>
     </form>
   );
 }
 
-const sectionTitle: CSSProperties = { fontFamily: 'var(--ui)', fontWeight: 600, fontSize: 17, margin: 0 };
-const sectionLink: CSSProperties = { display: 'inline-flex', alignItems: 'center', gap: 5, minHeight: 40, border: 'none', background: 'none', color: 'var(--ink)', fontSize: 13, fontWeight: 600, padding: 0 };
+const sectionTitle: CSSProperties = { fontFamily: 'var(--read)', fontWeight: 400, fontSize: 21, margin: 0 };
+const sectionLink: CSSProperties = { display: 'inline-flex', alignItems: 'center', gap: 5, height: 32, border: 'none', background: 'none', color: 'var(--accent)', fontSize: 13, fontWeight: 600, padding: 0 };

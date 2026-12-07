@@ -56,6 +56,7 @@ export default function Browse() {
     <div className="grove-enter grove-page" style={wrap}>
       <ScreenHead
         back={{ label: 'Library', onClick: () => goBack(navigate, '/library') }}
+        eyebrow="Organise"
         title="Browse"
         right={<SearchField value={query} onChange={setQuery} placeholder="Filter by title or author" style={{ width: 'min(280px, 100%)' }} />}
       />
@@ -64,7 +65,7 @@ export default function Browse() {
       <div className="grove-chiprow" style={{ display: 'flex', gap: 8, marginBottom: 12, flexWrap: 'wrap' }}>
         {STATUS_FILTERS.map(([value, label]) => (
           <button key={value} style={chip(status === value)} aria-pressed={status === value} onClick={() => setStatus(value)}>
-            {label}{(() => { const n = value ? library.books.filter((b) => b.status === value).length : library.books.length; return n ? <span style={{ opacity: 0.7, marginLeft: 6, fontVariantNumeric: 'tabular-nums' }}>{n}</span> : null; })()}
+            {label}{value ? ` · ${library.books.filter((b) => b.status === value).length}` : ` · ${library.books.length}`}
           </button>
         ))}
       </div>
@@ -116,7 +117,7 @@ export default function Browse() {
             : <button style={{ ...linkBtn, minHeight: 40 }} onClick={() => { setStatus(''); setCollId(''); setTopic(''); setQuery(''); }}>Clear filters</button>}
         />
       ) : (
-        <div role="list" style={{ borderRadius: 14, background: 'var(--surface)', border: '1px solid var(--line)' }}>
+        <div style={{ display: 'grid', gap: 10 }}>
           {filtered.map((b) => (
             <BrowseRow
               key={b.id}
@@ -180,12 +181,12 @@ function BrowseRow({
               <button key={c.id} role="menuitemcheckbox" aria-checked={on} className="row-hover" onClick={() => toggleColl(c.id)} style={{ display: 'flex', alignItems: 'center', gap: 10, width: '100%', minHeight: phone ? 48 : 38, padding: '0 8px', borderRadius: 8, border: 'none', background: 'transparent', color: 'var(--ink)', fontSize: phone ? 15 : 13.5, textAlign: 'left' }}>
                 <span style={{ width: 9, height: 9, borderRadius: 6, background: c.color }} />
                 <span style={{ flex: 1 }}>{c.label}</span>
-                {on && <I.check size={15} style={{ color: 'var(--ink)' }} />}
+                {on && <I.check size={15} style={{ color: 'var(--accent)' }} />}
               </button>
             );
           })}
           <div style={{ borderTop: '1px solid var(--line)', marginTop: 8, paddingTop: 8 }}>
-            <button role="menuitem" onClick={remove} style={{ ...linkBtn, color: 'var(--danger)', fontSize: phone ? 15 : 13, minHeight: phone ? 48 : 36, padding: '0 8px', width: '100%' }}>
+            <button role="menuitem" onClick={remove} style={{ ...linkBtn, color: 'var(--tag-beautiful)', fontSize: phone ? 15 : 13, minHeight: phone ? 48 : 36, padding: '0 8px', width: '100%' }}>
               <I.trash size={14} /> Remove from library
             </button>
           </div>
@@ -193,7 +194,7 @@ function BrowseRow({
   );
 
   return (
-    <div role="listitem" className="row-hover browse-row" style={{ display: 'flex', alignItems: 'center', gap: 16, padding: '12px 16px', position: 'relative' }}>
+    <div className="row-hover" style={{ display: 'flex', alignItems: 'center', gap: 16, padding: '13px 16px', borderRadius: 14, background: 'var(--surface)', border: '1px solid var(--line)', position: 'relative' }}>
       <button onClick={onOpen} style={{ display: 'flex', alignItems: 'center', gap: 16, flex: 1, minWidth: 0, border: 'none', background: 'none', padding: 0, textAlign: 'left', color: 'inherit' }}>
         <Cover book={book} w={40} h={60} radius={3} />
         <span style={{ flex: 1, minWidth: 0 }}>
@@ -213,17 +214,15 @@ function BrowseRow({
             })}
           </span>
         )}
-        {book.notes > 0 && (
-          <span className="grove-browse-notes" style={{ fontSize: 12.5, color: 'var(--ink-3)', fontVariantNumeric: 'tabular-nums' }}>
-            {book.notes} {book.notes === 1 ? 'note' : 'notes'}
-          </span>
-        )}
+        <span className="grove-browse-notes" style={{ fontSize: 12.5, color: 'var(--ink-3)', fontFamily: 'var(--mono)' }}>
+          {book.notes} {book.notes === 1 ? 'note' : 'notes'}
+        </span>
         {book.progress > 0 && book.progress < 1 ? (
           <span style={{ width: 70, height: 4, borderRadius: 3, background: 'var(--surface-2)', overflow: 'hidden', display: 'inline-block' }}>
             <span style={{ display: 'block', height: '100%', width: `${book.progress * 100}%`, background: 'var(--accent)' }} />
           </span>
         ) : (
-          <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--ink-3)' }}>
+          <span style={{ fontSize: 11.5, fontWeight: 600, color: book.status === 'finished' ? 'var(--tag-idea)' : 'var(--ink-3)' }}>
             {STATUS_LABEL[book.status] ?? book.status}
           </span>
         )}

@@ -4,7 +4,6 @@ import { useEffect, useRef } from 'react';
 import type { ReviewSession } from '../../hooks/useReviewSession';
 import { RATINGS, RATING_COLOR, RATING_KEY, RATING_LABEL, formatNextReview } from './constants';
 import { linkBtn, primaryBtn } from '../ui';
-import { I } from '../icons';
 
 export function ReviewSessionView({ session }: { session: ReviewSession }) {
   const { queue, current, idx, flipped, slideDir, ratings, counts, progress, flip, rate, goTo } = session;
@@ -120,9 +119,9 @@ export function ReviewSessionView({ session }: { session: ReviewSession }) {
       </div>
 
       <div className="rv-nav">
-        <button onClick={() => goTo(idx - 1, 'right')} disabled={idx === 0} style={{ ...linkBtn, minHeight: 40, opacity: idx === 0 ? 0.4 : 1 }}><I.back size={15} />Previous</button>
+        <button onClick={() => goTo(idx - 1, 'right')} disabled={idx === 0} style={{ ...linkBtn, opacity: idx === 0 ? 0.4 : 1 }}>← Previous</button>
         <span className="rv-nav-hint">swipe or use arrow keys</span>
-        <button onClick={() => goTo(idx + 1, 'left')} disabled={idx === queue.length - 1} style={{ ...linkBtn, minHeight: 40, opacity: idx === queue.length - 1 ? 0.4 : 1 }}>Next<I.chevron size={15} /></button>
+        <button onClick={() => goTo(idx + 1, 'left')} disabled={idx === queue.length - 1} style={{ ...linkBtn, opacity: idx === queue.length - 1 ? 0.4 : 1 }}>Next →</button>
       </div>
     </>
   );

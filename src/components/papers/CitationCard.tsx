@@ -207,9 +207,10 @@ function EntryBlock({ bib, entry, phone, paperId, first, onClose, onGoTo }: {
     <div style={{ padding: phone ? '6px 2px 10px' : '4px 4px 8px', borderTop: first ? undefined : '1px solid var(--line)', marginTop: first ? 0 : 6, paddingTop: first ? undefined : 10 }}>
       <div className="grove-chrome" style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4, fontSize: 11.5, color: 'var(--ink-3)' }}>
         <span style={{ fontFamily: 'var(--mono)', letterSpacing: '0.02em' }}>{entryLabel(bib, entry)}</span>
+        {match && <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, padding: '1px 7px', borderRadius: 10, background: 'color-mix(in srgb, var(--accent) 14%, transparent)', color: 'var(--accent)', fontWeight: 650, fontSize: 11 }}>In Grove</span>}
         {first && (
           <button className="pr-icon" aria-label="Close" onClick={onClose}
-            style={{ marginLeft: 'auto', width: phone ? 40 : 28, height: phone ? 40 : 28, border: 'none', borderRadius: 7, background: 'transparent', color: 'var(--ink-3)', display: 'grid', placeItems: 'center', padding: 0, cursor: 'pointer' }}>
+            style={{ marginLeft: 'auto', width: 26, height: 26, border: 'none', borderRadius: 7, background: 'transparent', color: 'var(--ink-3)', display: 'grid', placeItems: 'center', padding: 0, cursor: 'pointer' }}>
             <I.close size={13} />
           </button>
         )}
@@ -223,13 +224,13 @@ function EntryBlock({ bib, entry, phone, paperId, first, onClose, onGoTo }: {
         {match && (
           <Link to={`/paper/${match.id}`} onClick={onClose} className="cite-act" title={match.title}
             style={{ ...act, background: 'var(--accent)', color: 'var(--accent-ink)' }}>
-            Open in Grove
+            <I.book size={14} />Open in Grove
           </Link>
         )}
         <a href={link.href} target="_blank" rel="noopener noreferrer" className="cite-act" style={act}
           title={link.label === 'Google Scholar' ? 'Search Google Scholar for this title' : link.href}>
           {link.label === 'Google Scholar' ? <I.search size={14} /> : <I.link size={14} />}{link.label === 'Google Scholar' ? 'Search Scholar' : link.label}
-          <span aria-hidden style={{ color: 'var(--ink-3)', display: 'inline-flex' }}><I.external size={13} /></span>
+          <span aria-hidden style={{ color: 'var(--ink-3)', fontWeight: 500 }}>↗</span>
         </a>
         <button className="cite-act" style={act} onClick={() => onGoTo(entry)}><I.contents size={14} />Go to reference</button>
       </div>

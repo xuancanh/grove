@@ -56,6 +56,7 @@ export function AppStatus() {
         </>
       ) : (
         <>
+          <span style={{ width: 8, height: 8, borderRadius: 4, background: 'var(--ink-3)', flex: 'none' }} />
           <span style={{ lineHeight: 1.4 }}>You're offline. Papers you've opened, your library and your notes still work.</span>
           <button aria-label="Dismiss" onClick={() => setOfflineSeen(true)} style={closeBtn}><I.close size={15} /></button>
         </>
@@ -64,7 +65,7 @@ export function AppStatus() {
   );
 }
 
-const closeBtn: CSSProperties = { border: 'none', background: 'none', color: 'var(--ink-3)', width: 40, height: 40, borderRadius: 9, display: 'grid', placeItems: 'center', padding: 0, flex: 'none' };
+const closeBtn: CSSProperties = { border: 'none', background: 'none', color: 'var(--ink-3)', width: 36, height: 36, borderRadius: 9, display: 'grid', placeItems: 'center', padding: 0, flex: 'none' };
 
 /** Online state for the whole app; offlineCount ticks each time the connection drops. */
 let offlineCount = 0;
@@ -178,7 +179,7 @@ export function InstallCard() {
         <div style={{ fontSize: 14, fontWeight: 600 }}>Install Grove</div>
         <div style={{ fontSize: 12.5, color: 'var(--ink-2)', lineHeight: 1.4 }}>Opens full screen and works offline.</div>
       </div>
-      <InstallButton label="Install" style={{ padding: '0 12px', minHeight: 40, background: 'var(--accent)', color: 'var(--accent-ink)', border: 'none' }} />
+      <InstallButton label="Install" style={{ padding: '7px 12px', background: 'var(--accent)', color: 'var(--accent-ink)', border: 'none' }} />
       <button aria-label="Not now" onClick={close} style={closeBtn}><I.close size={15} /></button>
     </div>
   );

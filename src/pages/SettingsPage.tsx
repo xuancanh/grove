@@ -8,14 +8,14 @@ import { InstallButton, useInstall } from '../components/AppStatus';
 import { ScreenHead, Toast, fieldStyle, primaryBtn, secondaryBtn, wrap } from '../components/ui';
 
 const THEME_META: [string, string, string, string][] = [
-  ['paper', 'Paper', '#EEEBE4', '#B5552F'],
+  ['indigo', 'Indigo', '#E9EAF3', '#4B45D1'],
+  ['paper', 'Paper', '#F1EBDD', '#B5552F'],
   ['slate', 'Slate', '#E8EAEC', '#2F6E8B'],
   ['sage', 'Sage', '#E4E8DF', '#5E7A4E'],
   ['night', 'Night', '#16181B', '#C9824E'],
-  ['indigo', 'Indigo', '#E9EAF3', '#4B45D1'],
 ];
 
-const ACCENTS: [string, string][] = [['#B5552F', 'Rust'], ['#2F6E8B', 'Teal'], ['#5E7A4E', 'Moss'], ['#4B45D1', 'Indigo'], ['#8A6CB0', 'Violet']];
+const ACCENTS: [string, string][] = [['#4B45D1', 'Indigo'], ['#B5552F', 'Rust'], ['#2F6E8B', 'Teal'], ['#5E7A4E', 'Moss'], ['#8A6CB0', 'Violet']];
 
 const PROVIDERS: [string, string, string][] = [
   ['', 'Server default', 'Use the default provider.'],
@@ -85,11 +85,12 @@ export default function SettingsPage() {
     <div className="grove-enter grove-page" style={{ ...wrap, maxWidth: 760 }}>
       <ScreenHead
         bar
+        eyebrow="Preferences"
         title="Settings"
       />
 
       {install.mode && (
-        <div style={{ ...rowCard, marginBottom: 8 }}>
+        <div style={{ ...rowCard, marginBottom: 34 }}>
           <img src="/icons/icon-192.png" alt="" width={44} height={44} style={{ borderRadius: 11, flex: 'none' }} />
           <div style={{ flex: '1 1 200px', minWidth: 0 }}>
             <div style={{ fontSize: 15, fontWeight: 600 }}>Install Grove</div>
@@ -100,8 +101,8 @@ export default function SettingsPage() {
       )}
 
       {/* Theme */}
-      <h2 style={{ ...h2, marginTop: 0 }}>Theme</h2>
-      <div role="radiogroup" aria-label="Theme" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(120px, 30%), 1fr))', gap: 10 }}>
+      <div className="eyebrow" style={{ margin: '8px 0 14px' }}>Theme</div>
+      <div role="radiogroup" aria-label="Theme" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(120px, 30%), 1fr))', gap: 10, marginBottom: 34 }}>
         {THEME_META.map(([key, label, bg, ac]) => {
           const on = settings.theme === key;
           return (
@@ -125,8 +126,8 @@ export default function SettingsPage() {
       </div>
 
       {/* Accent */}
-      <h2 style={h2}>Accent</h2>
-      <div role="radiogroup" aria-label="Accent colour" style={{ display: 'flex', gap: 14, flexWrap: 'wrap' }}>
+      <div className="eyebrow" style={{ marginBottom: 14 }}>Accent</div>
+      <div role="radiogroup" aria-label="Accent colour" style={{ display: 'flex', gap: 14, marginBottom: 34, flexWrap: 'wrap' }}>
         {ACCENTS.map(([c, name]) => {
           const on = settings.accent === c;
           return (
@@ -144,7 +145,7 @@ export default function SettingsPage() {
       </div>
 
       {/* Reading & interface */}
-      <h2 style={{ ...h2, marginBottom: 2 }}>Reading</h2>
+      <div className="eyebrow" style={{ marginBottom: 4 }}>Reading</div>
       {seg('Reading face', 'readFont', [['newsreader', 'Newsreader'], ['spectral', 'Spectral'], ['lora', 'Lora'], ['literata', 'Literata'], ['fraunces', 'Fraunces']])}
       {seg('Interface face', 'uiFont', [['hanken', 'Hanken'], ['inter', 'Inter']])}
       {seg('Density', 'density', [['compact', 'Compact'], ['regular', 'Regular'], ['comfy', 'Comfy']])}
@@ -166,9 +167,9 @@ export default function SettingsPage() {
         </div>
       </div>
 
-      {/* AI runs on the backend; offline builds hide it. */}
+      {/* Intelligence — AI runs on the backend; offline builds hide it. */}
       {serverMode && <>
-      <h2 style={h2}>AI</h2>
+      <div className="eyebrow" style={{ margin: '40px 0 8px' }}>AI</div>
       <p style={{ fontSize: 13.5, color: 'var(--ink-2)', lineHeight: 1.5, margin: '0 0 18px' }}>
         AI features use this model. Your key is stored encrypted and can't be viewed again.
         {settings.serverAiProvider && settings.serverAiProvider !== 'none' && (
@@ -230,12 +231,12 @@ export default function SettingsPage() {
 
       {/* Knowledge Loom: only where this build can reach it. */}
       {loomAvailable && <>
-        <h2 style={h2}>Knowledge Loom</h2>
+        <div className="eyebrow" style={{ margin: '40px 0 8px' }}>Knowledge Loom</div>
         <LoomSection flash={flash} />
       </>}
 
       {/* Account */}
-      <h2 style={h2}>{authEnabled ? 'Account' : 'Your data'}</h2>
+      <div className="eyebrow" style={{ margin: '40px 0 12px' }}>{authEnabled ? 'Account' : 'Your data'}</div>
       {authEnabled ? (
         <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' }}>
           <span style={{ fontSize: 14, color: 'var(--ink-2)' }}>{session?.user.email}</span>
@@ -253,9 +254,6 @@ export default function SettingsPage() {
     </div>
   );
 }
-
-/** Section headings: sentence case in the UI face. */
-const h2 = { fontFamily: 'var(--ui)', fontSize: 15, fontWeight: 600, color: 'var(--ink)', margin: '32px 0 12px' } as const;
 
 const rowCard = { display: 'flex', alignItems: 'center', gap: 14, padding: 14, borderRadius: 16, background: 'var(--surface)', border: '1px solid var(--line)', flexWrap: 'wrap' } as const;
 

@@ -50,7 +50,7 @@ export default defineConfig({
       scope: '/',
       display: 'standalone',
       orientation: 'any',
-      background_color: '#EEEBE4',
+      background_color: '#F1EBDD',
       theme_color: '#B5552F',
       categories: ['books', 'education', 'productivity'],
       icons: [
