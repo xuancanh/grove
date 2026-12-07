@@ -203,14 +203,9 @@ function Sidebar() {
                 display: 'flex', alignItems: 'center', gap: 13, padding: '11px 14px', borderRadius: 11,
                 border: 'none', background: on ? 'var(--surface)' : 'transparent',
                 color: on ? 'var(--ink)' : 'var(--ink-2)', fontSize: 14.5, fontWeight: on ? 600 : 500,
-                boxShadow: on ? '0 1px 0 rgba(0,0,0,0.03), inset 0 0 0 1px var(--line)' : 'none',
-                position: 'relative',
               }}
             >
-              {on && (
-                <span style={{ position: 'absolute', left: 0, top: '50%', transform: 'translateY(-50%)', width: 3, height: 18, borderRadius: 3, background: 'var(--accent)' }} />
-              )}
-              <Glyph name={icon} size={19} style={{ color: on ? 'var(--accent)' : 'var(--ink-3)' }} /> {label}
+              <Glyph name={icon} size={19} style={{ color: on ? 'var(--ink)' : 'var(--ink-3)' }} /> {label}
             </button>
           );
         })}
@@ -219,11 +214,8 @@ function Sidebar() {
         <InstallButton style={{ justifyContent: 'center' }} />
         {library.books.length > 0 && (
           <button onClick={() => navigate(libraryPath)} className="row-hover"
-            style={{ textAlign: 'left', padding: '14px 14px', borderRadius: 14, background: 'var(--surface)', border: '1px solid var(--line)', color: 'inherit' }}>
-            <span className="eyebrow" style={{ display: 'block', marginBottom: 6 }}>Your library</span>
-            <span style={{ display: 'block', fontFamily: 'var(--read)', fontSize: 15, lineHeight: 1.35 }}>
-              {library.books.length} {library.books.length === 1 ? 'book' : 'books'}{reading ? ` · ${reading} reading` : ''}
-            </span>
+            style={{ textAlign: 'left', padding: '10px 14px', minHeight: 40, borderRadius: 11, background: 'transparent', border: 'none', color: 'var(--ink-3)', fontSize: 12.5, fontVariantNumeric: 'tabular-nums' }}>
+            {library.books.length} {library.books.length === 1 ? 'book' : 'books'}{reading ? ` · ${reading} reading` : ''}
           </button>
         )}
       </div>
@@ -261,10 +253,10 @@ function BottomTabs() {
             aria-current={on ? 'page' : undefined}
             style={{
               display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 3, height: 58, padding: 0,
-              border: 'none', background: 'transparent', color: on ? 'var(--accent)' : 'var(--ink-3)', minWidth: 0,
+              border: 'none', background: 'transparent', color: on ? 'var(--ink)' : 'var(--ink-3)', minWidth: 0,
             }}
           >
-            <span style={{ display: 'grid', placeItems: 'center', width: 52, height: 28, borderRadius: 14, background: on ? 'color-mix(in srgb, var(--accent) 14%, transparent)' : 'transparent', transition: 'background 0.2s' }}>
+            <span style={{ display: 'grid', placeItems: 'center', width: 52, height: 28, borderRadius: 14, background: on ? 'var(--surface-2)' : 'transparent', transition: 'background 0.2s' }}>
               <Glyph name={icon} size={21} />
             </span>
             <span style={{ fontSize: 11, fontWeight: on ? 600 : 500, color: on ? 'var(--ink)' : 'var(--ink-3)', whiteSpace: 'nowrap' }}>{label}</span>

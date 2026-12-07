@@ -4,7 +4,7 @@
  */
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
-import { I } from './icons';
+import { ExternalMark, I } from './icons';
 import { Skeleton } from './ui';
 import { paperById } from '../lib/papers/catalog';
 import { loadReaderGuide } from '../lib/papers/guide';
@@ -85,11 +85,11 @@ export function LookupCard({ req, onClose, onAskAI, subject = 'paper' }: { req: 
               return (
                 <div key={i} style={{ marginBottom: 8 }}>
                   <p style={body}>{u.meaning}</p>
-                  {p && <Link to={`/paper/${u.id}`} onClick={onClose} style={link}>{p.short} ({u.term}) ↗</Link>}
+                  {p && <Link to={`/paper/${u.id}`} onClick={onClose} style={link}>{p.short} ({u.term})</Link>}
                 </div>
               );
             })}
-            <Link to={`/glossary?q=${encodeURIComponent(term)}`} onClick={onClose} style={{ ...link, color: 'var(--ink-2)', fontWeight: 500 }}>All terms in the glossary ›</Link>
+            <Link to={`/glossary?q=${encodeURIComponent(term)}`} onClick={onClose} style={{ ...link, color: 'var(--ink-2)', fontWeight: 500, display: 'inline-flex', alignItems: 'center', gap: 2 }}>All terms in the glossary<I.chevron size={13} /></Link>
           </Section>
         )}
 
@@ -121,7 +121,7 @@ export function LookupCard({ req, onClose, onAskAI, subject = 'paper' }: { req: 
               <div style={{ minWidth: 0 }}>
                 <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 2 }}>{wiki.title}</div>
                 <p style={{ ...body, display: '-webkit-box', WebkitLineClamp: 5, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{wiki.extract}</p>
-                <a href={wiki.url} target="_blank" rel="noreferrer" style={link}>Read on Wikipedia ↗</a>
+                <a href={wiki.url} target="_blank" rel="noreferrer" style={link}>Read on Wikipedia<ExternalMark size={12} /></a>
               </div>
             </div>
           )}
@@ -143,7 +143,7 @@ export function LookupCard({ req, onClose, onAskAI, subject = 'paper' }: { req: 
 function Section({ title, children }: { title: string; children: ReactNode }) {
   return (
     <section style={{ borderTop: '1px solid var(--line)', padding: '10px 0 4px' }}>
-      <div style={{ fontSize: 10.5, fontWeight: 700, letterSpacing: '0.08em', textTransform: 'uppercase', color: 'var(--ink-3)', marginBottom: 6 }}>{title}</div>
+      <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink-2)', marginBottom: 6 }}>{title}</div>
       {children}
     </section>
   );
@@ -152,7 +152,7 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
 const body: CSSProperties = { fontSize: 13.5, lineHeight: 1.5, color: 'var(--ink)', margin: 0 };
 const muted: CSSProperties = { fontSize: 13, color: 'var(--ink-3)', margin: 0 };
 const credit: CSSProperties = { fontSize: 11, color: 'var(--ink-3)', marginTop: 2 };
-const link: CSSProperties = { display: 'inline-block', padding: '4px 0', fontSize: 12.5, color: 'var(--accent)', fontWeight: 600, textDecoration: 'none' };
+const link: CSSProperties = { display: 'inline-block', padding: '4px 0', minHeight: 32, fontSize: 12.5, color: 'var(--ink)', fontWeight: 600, textDecoration: 'underline', textDecorationColor: 'var(--line-2)', textUnderlineOffset: 3 };
 /** Placeholder lines while a source answers. */
 const Lines = () => (
   <div aria-busy="true" style={{ display: 'flex', flexDirection: 'column', gap: 7, padding: '2px 0 6px' }}>

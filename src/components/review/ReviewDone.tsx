@@ -16,9 +16,8 @@ export function ReviewDone({
   const needsPractice = counts.again + counts.hard;
   return (
     <div className="rv-done" style={{ ...cardStyle }}>
-      <div className="rv-done-star" aria-hidden>✦</div>
-      <h2>Session complete</h2>
-      <p className="rv-done-sub">You went through {total} card{total === 1 ? '' : 's'}. Spacing does the rest.</p>
+      <h2>Review done</h2>
+      <p className="rv-done-sub">{total} card{total === 1 ? '' : 's'} reviewed.</p>
       <div className="rv-breakdown">
         {RATINGS.map((r) => (
           <div key={r} className="rv-cell" style={{ '--rate-color': RATING_COLOR[r] } as React.CSSProperties}>
@@ -29,7 +28,7 @@ export function ReviewDone({
       </div>
       <p className="rv-summary">
         <strong>{counts.good}</strong> mastered · <strong>{needsPractice}</strong> need{needsPractice === 1 ? 's' : ''} practice
-        {counts.again > 0 && <> — the {counts.again} you forgot come back tomorrow.</>}
+        {counts.again > 0 && <>. {counts.again} {counts.again === 1 ? 'card is' : 'cards are'} due tomorrow.</>}
       </p>
       <button onClick={onRestart} style={{ ...primaryBtn }}>Review again</button>
     </div>

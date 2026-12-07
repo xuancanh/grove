@@ -13,7 +13,7 @@ export const card: CSSProperties = {
   background: 'var(--surface)',
   border: '1px solid var(--line)',
 };
-export const sectionH: CSSProperties = { fontFamily: 'var(--read)', fontWeight: 400, fontSize: 22, margin: 0 };
+export const sectionH: CSSProperties = { fontFamily: 'var(--ui)', fontWeight: 600, fontSize: 17, margin: 0, letterSpacing: '-0.005em' };
 export const shelfGrid: CSSProperties = { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(140px, 1fr))', gap: 28 };
 export const primaryBtn: CSSProperties = {
   display: 'inline-flex', alignItems: 'center', gap: 8, padding: '12px 20px', borderRadius: 12,
@@ -25,13 +25,14 @@ export const secondaryBtn: CSSProperties = {
 };
 export const linkBtn: CSSProperties = {
   display: 'inline-flex', alignItems: 'center', gap: 6, background: 'none', border: 'none',
-  color: 'var(--accent)', fontSize: 13.5, fontWeight: 600, padding: 0,
+  color: 'var(--ink)', fontSize: 13.5, fontWeight: 600, padding: 0,
 };
+/** A filter chip: ink when selected, so the accent stays for the screen's one primary action. */
 export const chip = (on: boolean): CSSProperties => ({
   padding: '8px 15px', borderRadius: 30, minHeight: 36, whiteSpace: 'nowrap',
-  border: `1px solid ${on ? 'var(--accent)' : 'var(--line-2)'}`,
-  background: on ? 'var(--accent)' : 'transparent',
-  color: on ? 'var(--accent-ink)' : 'var(--ink-2)', fontSize: 13, fontWeight: 500,
+  border: `1px solid ${on ? 'var(--ink)' : 'var(--line-2)'}`,
+  background: on ? 'var(--ink)' : 'transparent',
+  color: on ? 'var(--page)' : 'var(--ink-2)', fontSize: 13, fontWeight: 500,
 });
 export const fieldStyle: CSSProperties = {
   width: '100%', padding: '11px 13px', borderRadius: 10, border: '1px solid var(--line-2)',
@@ -39,12 +40,12 @@ export const fieldStyle: CSSProperties = {
 };
 
 /**
- * Page header: eyebrow, large title, one or two lines of sub, and an optional action on the right.
+ * Page header: the title in the UI face, one or two lines of sub, and an optional action on the right.
  * `bar` adds the phone app bar (a compact title that appears once the large title scrolls under it), with an
  * optional back button and one action. Desktop is unchanged.
  */
-export function ScreenHead({ eyebrow, title, sub, right, bar, back, barAction }: {
-  eyebrow?: string; title: string; sub?: string; right?: ReactNode;
+export function ScreenHead({ title, sub, right, bar, back, barAction }: {
+  title: string; sub?: string; right?: ReactNode;
   bar?: boolean; back?: { label: string; onClick: () => void }; barAction?: ReactNode;
 }) {
   return (
@@ -52,9 +53,8 @@ export function ScreenHead({ eyebrow, title, sub, right, bar, back, barAction }:
       {(bar || back) && <AppBar title={title} back={back} action={barAction} />}
       <div className="grove-head" style={{ display: 'flex', alignItems: 'flex-end', justifyContent: 'space-between', gap: 20, marginBottom: 30, flexWrap: 'wrap' }}>
         <div style={{ minWidth: 0 }}>
-          {eyebrow && <div className="eyebrow" style={{ marginBottom: 10 }}>{eyebrow}</div>}
-          <h1 style={{ fontFamily: 'var(--read)', fontWeight: 400, fontSize: 'clamp(28px, 7vw, 44px)', margin: 0, letterSpacing: '-0.015em', lineHeight: 1.05 }}>{title}</h1>
-          {sub && <p style={{ fontSize: 14.5, color: 'var(--ink-2)', margin: '12px 0 0', maxWidth: 520, lineHeight: 1.5 }}>{sub}</p>}
+          <h1 style={{ fontFamily: 'var(--ui)', fontWeight: 600, fontSize: 'clamp(24px, 5vw, 28px)', margin: 0, letterSpacing: '-0.01em', lineHeight: 1.15 }}>{title}</h1>
+          {sub && <p style={{ fontSize: 14.5, color: 'var(--ink-2)', margin: '8px 0 0', maxWidth: 560, lineHeight: 1.5 }}>{sub}</p>}
         </div>
         {right && <div className="grove-head-right">{right}</div>}
       </div>
@@ -97,7 +97,7 @@ export function AppBar({ title, back, action, threshold = 64 }: {
     <div className="grove-appbar grove-chrome" data-scrolled={scrolled}>
       <div style={{ minWidth: 72, display: 'flex' }}>
         {back && (
-          <button onClick={back.onClick} aria-label={`Back to ${back.label}`} style={{ display: 'inline-flex', alignItems: 'center', gap: 2, height: 44, minWidth: 44, padding: '0 8px 0 2px', border: 'none', background: 'none', color: 'var(--accent)', fontSize: 15 }}>
+          <button onClick={back.onClick} aria-label={`Back to ${back.label}`} style={{ display: 'inline-flex', alignItems: 'center', gap: 2, height: 44, minWidth: 44, padding: '0 8px 0 2px', border: 'none', background: 'none', color: 'var(--ink)', fontSize: 15 }}>
             <I.back size={20} /><span style={{ whiteSpace: 'nowrap', maxWidth: 110, overflow: 'hidden', textOverflow: 'ellipsis' }}>{back.label}</span>
           </button>
         )}
@@ -209,15 +209,6 @@ export function Overlay({ children, onClose, width = 560, label }: { children: R
   );
 }
 
-export function Stat({ n, l }: { n: string | number; l: string }) {
-  return (
-    <div>
-      <div style={{ fontFamily: 'var(--read)', fontSize: 26, lineHeight: 1 }}>{n}</div>
-      <div style={{ fontSize: 11.5, color: 'var(--ink-3)', marginTop: 6, textTransform: 'uppercase', letterSpacing: '0.06em', fontFamily: 'var(--mono)' }}>{l}</div>
-    </div>
-  );
-}
-
 export function Toast({ message }: { message: string }) {
   return (
     <div role="status" className="grove-toast" style={{
@@ -231,11 +222,12 @@ export function Toast({ message }: { message: string }) {
   );
 }
 
+/** An empty state: plain text and one action, no box. */
 export function Empty({ icon, title, sub, action }: { icon?: ReactNode; title: string; sub?: string; action?: ReactNode }) {
   return (
-    <div style={{ ...card, textAlign: 'center', padding: '48px 24px', color: 'var(--ink-2)' }}>
-      {icon && <div style={{ display: 'flex', justifyContent: 'center', marginBottom: 14, color: 'var(--ink-3)' }}>{icon}</div>}
-      <div style={{ fontFamily: 'var(--read)', fontSize: 20, color: 'var(--ink)' }}>{title}</div>
+    <div style={{ textAlign: 'center', padding: '40px 16px', color: 'var(--ink-2)' }}>
+      {icon && <div style={{ display: 'flex', justifyContent: 'center', marginBottom: 12, color: 'var(--ink-3)' }}>{icon}</div>}
+      <div style={{ fontSize: 17, fontWeight: 600, color: 'var(--ink)' }}>{title}</div>
       {sub && <div style={{ fontSize: 14, marginTop: 8, lineHeight: 1.5 }}>{sub}</div>}
       {action && <div style={{ marginTop: 18, display: 'flex', justifyContent: 'center' }}>{action}</div>}
     </div>

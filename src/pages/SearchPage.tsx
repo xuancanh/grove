@@ -42,9 +42,8 @@ export default function SearchPage() {
     <div className="grove-enter grove-page" style={{ ...wrap, maxWidth: 820 }}>
       <ScreenHead
         bar
-        eyebrow="Ask your library"
-        title="Search your thinking"
-        sub="Ask a question and Grove answers from the passages you've marked, with sources."
+        title="Search highlights"
+        sub="Ask a question; the answer comes from the passages you marked, with sources."
       />
 
       <form onSubmit={(e) => { e.preventDefault(); run(); }} style={{ display: 'flex', gap: 10, marginBottom: 22 }}>
@@ -68,7 +67,7 @@ export default function SearchPage() {
 
       {!result && !busy && recent.length > 0 && (
         <div style={{ marginBottom: 26 }}>
-          <div className="eyebrow" style={{ marginBottom: 12 }}>Recent</div>
+          <h2 className="eyebrow" style={{ margin: '0 0 10px' }}>Recent</h2>
           <div style={{ display: 'grid', gap: 8 }}>
             {recent.map((r) => (
               <button key={r} onClick={() => run(r)} className="row-hover" style={{ display: 'flex', alignItems: 'center', gap: 10, textAlign: 'left', padding: '12px 14px', borderRadius: 12, border: '1px solid var(--line)', background: 'var(--surface)', color: 'var(--ink-2)', fontSize: 14.5, fontFamily: 'var(--read)' }}>
@@ -95,22 +94,16 @@ export default function SearchPage() {
       {result && (
         <div className="grove-enter">
           <div style={{ ...card, padding: 28, marginBottom: 22 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 9, marginBottom: 14 }}>
-              <span style={{ width: 28, height: 28, borderRadius: 9, background: 'var(--accent)', color: 'var(--accent-ink)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                <I.sparkle size={16} />
-              </span>
-              <span className="eyebrow">Synthesis from your highlights</span>
-            </div>
+            <h2 className="eyebrow" style={{ margin: '0 0 10px' }}>Answer from your highlights</h2>
             <p style={{ fontFamily: 'var(--read)', fontSize: 18, lineHeight: 1.62, margin: 0 }}>{result.answer}</p>
           </div>
 
           {result.sources.length > 0 && (
             <>
-              <div className="eyebrow" style={{ marginBottom: 12 }}>Sources · {result.sources.length}</div>
+              <h2 className="eyebrow" style={{ margin: '0 0 10px' }}>Sources <span style={{ color: 'var(--ink-3)', fontWeight: 400 }}>{result.sources.length}</span></h2>
               <div style={{ display: 'grid', gap: 10 }}>
                 {result.sources.map((s, i) => (
                   <div key={i} style={{ display: 'flex', gap: 14, padding: '14px 16px', borderRadius: 12, background: 'var(--surface)', border: '1px solid var(--line)' }}>
-                    <I.quote size={18} style={{ color: 'var(--accent)', opacity: 0.6, flex: 'none', marginTop: 2 }} />
                     <div style={{ flex: 1, minWidth: 0 }}>
                       <div style={{ fontFamily: 'var(--read)', fontSize: 15, lineHeight: 1.5 }}>“{s.text}”</div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 8, fontSize: 12, color: 'var(--ink-3)' }}>

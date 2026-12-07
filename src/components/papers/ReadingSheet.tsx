@@ -65,6 +65,8 @@ export interface SheetActions {
 
 export function ReadingSheet({ prefs, onPrefs, actions, onClose }: { prefs: TextPrefs; onPrefs: (p: TextPrefs) => void; actions: SheetActions; onClose: () => void }) {
   const phone = typeof window !== 'undefined' && window.innerWidth < 640;
+  // The toolbar drops its secondary buttons at 760px and under (pr-wide, lr-wide): only then does the sheet list them.
+  const compact = typeof window !== 'undefined' && window.innerWidth <= 760;
   const set = <K extends keyof TextPrefs>(k: K, v: TextPrefs[K]) => onPrefs({ ...prefs, [k]: v });
   const zoom = actions.zoom ?? 1;
   useEffect(() => {
@@ -83,7 +85,7 @@ export function ReadingSheet({ prefs, onPrefs, actions, onClose }: { prefs: Text
         style={{ ...box, zIndex: 85, overflowY: 'auto', overscrollBehavior: 'contain', background: 'var(--surface)', border: '1px solid var(--line-2)', boxShadow: '0 18px 44px -16px rgba(0,0,0,0.45)', padding: phone ? '6px 16px 12px' : '10px 16px 12px', animation: phone ? 'groveSheetUp .26s cubic-bezier(.2,.8,.2,1) both' : 'groveScaleIn .15s both' }}>
         {phone && <div aria-hidden style={{ width: 36, height: 5, borderRadius: 3, background: 'var(--line-2)', margin: '2px auto 8px' }} />}
         <div style={{ display: 'flex', alignItems: 'center', marginBottom: 4 }}>
-          <span style={{ fontFamily: 'var(--read)', fontSize: 18, flex: 1 }}>Reading options</span>
+          <span style={{ fontSize: 16, fontWeight: 600, flex: 1 }}>Reading options</span>
           <button aria-label="Close" onClick={onClose} style={iconBtn}><I.close size={16} /></button>
         </div>
 
@@ -154,22 +156,18 @@ export function ReadingSheet({ prefs, onPrefs, actions, onClose }: { prefs: Text
           </Row>
         )}
 
-        <div style={{ borderTop: '1px solid var(--line)', marginTop: 8, paddingTop: 10 }}>
-          <div style={label}>Open</div>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 6 }}>
-            {actions.onContents && <button style={tile} onClick={actions.onContents}><I.contents size={16} />Contents</button>}
-            {actions.hasGuide && <button style={tile} onClick={() => actions.onPanel('guide')}><I.layers size={16} />Reading guide</button>}
-            <button style={tile} onClick={() => actions.onPanel('marks')}><I.highlight size={16} />Highlights{actions.highlights ? <span style={{ marginLeft: 'auto', color: 'var(--ink-3)', fontVariantNumeric: 'tabular-nums' }}>{actions.highlights}</span> : null}</button>
-            <button style={tile} onClick={() => actions.onPanel('ask')}><I.ask size={16} />Ask AI</button>
-            <button style={tile} onClick={() => actions.onPanel('paper')}><I.note size={16} />Notes</button>
-            {actions.downloadHref && <a href={actions.downloadHref} download style={{ ...tile, textDecoration: 'none' }}><I.upload size={16} style={{ transform: 'rotate(180deg)' }} />Download PDF</a>}
-            <div style={{ ...tile, padding: '0 6px', gap: 4 }}>{actions.collect}<span>Collect</span></div>
-            {actions.original && <a href={actions.original.href} target="_blank" rel="noopener noreferrer" style={{ ...tile, textDecoration: 'none' }}><I.link size={16} /><span style={{ flex: 1, minWidth: 0 }}>{actions.original.label}</span><span aria-hidden style={{ color: 'var(--ink-3)' }}>↗</span></a>}
-          </div>
-          <p style={{ fontSize: 12, color: 'var(--ink-3)', lineHeight: 1.5, margin: '10px 2px 0' }}>
-            Select text to highlight it, add a note, look a word up or ask AI about it.
-          </p>
-        </div>
+        {compact && (
+          <nav aria-label="Open" style={{ borderTop: '1px solid var(--line)', marginTop: 8 }}>
+            {actions.onContents && <button style={item} onClick={actions.onContents}><I.contents size={17} />Contents</button>}
+            {actions.hasGuide && <button style={item} onClick={() => actions.onPanel('guide')}><I.layers size={17} />Reading guide</button>}
+            <button style={item} onClick={() => actions.onPanel('marks')}><I.highlight size={17} />Highlights{actions.highlights ? <span style={{ marginLeft: 'auto', color: 'var(--ink-3)', fontVariantNumeric: 'tabular-nums' }}>{actions.highlights}</span> : null}</button>
+            <button style={item} onClick={() => actions.onPanel('ask')}><I.ask size={17} />Ask AI</button>
+            <button style={item} onClick={() => actions.onPanel('paper')}><I.note size={17} />Notes</button>
+            {actions.downloadHref && <a href={actions.downloadHref} download style={{ ...item, textDecoration: 'none' }}><I.upload size={17} style={{ transform: 'rotate(180deg)' }} />Download PDF</a>}
+            <div style={{ ...item, gap: 6, paddingLeft: 0 }}>{actions.collect}<span>Collect</span></div>
+            {actions.original && <a href={actions.original.href} target="_blank" rel="noopener noreferrer" style={{ ...item, textDecoration: 'none' }}><I.link size={17} /><span style={{ flex: 1, minWidth: 0 }}>{actions.original.label}</span><span aria-hidden style={{ color: 'var(--ink-3)', display: 'inline-flex' }}><I.external size={15} /></span></a>}
+          </nav>
+        )}
       </div>
     </>
   );
@@ -189,7 +187,7 @@ function Seg({ options, value, onChange }: { options: [string, string][]; value:
     <div role="radiogroup" style={{ display: 'flex', flex: 1, background: 'var(--surface-2)', borderRadius: 10, padding: 3 }}>
       {options.map(([v, l]) => (
         <button key={v} role="radio" aria-checked={value === v} onClick={() => onChange(v)}
-          style={{ flex: 1, border: 'none', borderRadius: 8, padding: '0 4px', minHeight: 32, fontSize: 12.5, fontWeight: value === v ? 600 : 500, background: value === v ? 'var(--surface)' : 'transparent', color: 'var(--ink)', boxShadow: value === v ? '0 1px 2px rgba(0,0,0,0.12)' : 'none' }}>{l}</button>
+          style={{ flex: 1, border: 'none', borderRadius: 8, padding: '0 4px', minHeight: 36, fontSize: 12.5, fontWeight: value === v ? 600 : 500, background: value === v ? 'var(--surface)' : 'transparent', color: 'var(--ink)', boxShadow: value === v ? '0 1px 2px rgba(0,0,0,0.12)' : 'none' }}>{l}</button>
       ))}
     </div>
   );
@@ -198,14 +196,16 @@ function Seg({ options, value, onChange }: { options: [string, string][]; value:
 function Toggle({ on, onChange, label: l }: { on: boolean; onChange: (on: boolean) => void; label: string }) {
   return (
     <button role="switch" aria-checked={on} aria-label={l} onClick={() => onChange(!on)}
-      style={{ width: 44, height: 26, borderRadius: 13, border: 'none', padding: 3, background: on ? 'var(--accent)' : 'var(--line-2)', display: 'flex', justifyContent: on ? 'flex-end' : 'flex-start', transition: 'background .15s' }}>
-      <span style={{ width: 20, height: 20, borderRadius: 10, background: '#fff', boxShadow: '0 1px 2px rgba(0,0,0,0.25)' }} />
+      style={{ height: 40, border: 'none', padding: 0, background: 'none', display: 'flex', alignItems: 'center' }}>
+      <span style={{ width: 44, height: 26, borderRadius: 13, padding: 3, background: on ? 'var(--accent)' : 'var(--line-2)', display: 'flex', justifyContent: on ? 'flex-end' : 'flex-start', transition: 'background .15s' }}>
+        <span style={{ width: 20, height: 20, borderRadius: 10, background: on ? 'var(--accent-ink)' : 'var(--surface)', boxShadow: '0 1px 2px rgba(0,0,0,0.25)' }} />
+      </span>
     </button>
   );
 }
 
 const iconBtn: CSSProperties = { width: 40, height: 40, borderRadius: 9, border: 'none', background: 'transparent', color: 'var(--ink-2)', display: 'grid', placeItems: 'center', padding: 0 };
-const stepBtn: CSSProperties = { width: 38, height: 38, borderRadius: 9, border: '1px solid var(--line-2)', background: 'var(--surface)', color: 'var(--ink)', display: 'grid', placeItems: 'center', padding: 0, fontFamily: 'var(--read)', flex: 'none' };
-const pill = (on: boolean): CSSProperties => ({ border: `1px solid ${on ? 'var(--accent)' : 'var(--line-2)'}`, boxShadow: on ? '0 0 0 1px var(--accent)' : 'none', borderRadius: 9, padding: '0 10px', minHeight: 34, background: 'var(--surface)', color: 'var(--ink)', fontSize: 13.5 });
-const tile: CSSProperties = { display: 'flex', alignItems: 'center', gap: 8, border: '1px solid var(--line)', borderRadius: 10, padding: '9px 10px', background: 'var(--surface)', color: 'var(--ink)', fontSize: 13, fontWeight: 500, minHeight: 40, cursor: 'pointer' };
-const label: CSSProperties = { fontSize: 10.5, fontWeight: 700, letterSpacing: '0.08em', textTransform: 'uppercase', color: 'var(--ink-3)', marginBottom: 6 };
+const stepBtn: CSSProperties = { width: 40, height: 40, borderRadius: 9, border: '1px solid var(--line-2)', background: 'var(--surface)', color: 'var(--ink)', display: 'grid', placeItems: 'center', padding: 0, fontFamily: 'var(--read)', flex: 'none' };
+const pill = (on: boolean): CSSProperties => ({ border: `1px solid ${on ? 'var(--accent)' : 'var(--line-2)'}`, boxShadow: on ? '0 0 0 1px var(--accent)' : 'none', borderRadius: 9, padding: '0 10px', minHeight: 40, background: 'var(--surface)', color: 'var(--ink)', fontSize: 13.5 });
+/** A plain menu row (phones and narrow windows): icon and label, hairlines between. */
+const item: CSSProperties = { display: 'flex', alignItems: 'center', gap: 12, width: '100%', border: 'none', borderBottom: '1px solid var(--line)', padding: '0 2px', background: 'none', color: 'var(--ink)', fontSize: 14.5, fontWeight: 400, minHeight: 46, cursor: 'pointer', textAlign: 'left' };

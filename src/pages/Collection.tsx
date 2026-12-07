@@ -4,11 +4,11 @@
  */
 import { useEffect, useState } from 'react';
 import { Navigate, useNavigate, useParams } from 'react-router-dom';
-import { BookThumb, I } from '../components/icons';
+import { BookThumb, ExternalMark, I } from '../components/icons';
 import { refCover } from '../lib/books/covers';
 import { primaryBtn, secondaryBtn } from '../components/ui';
 import {
-  DownloadGlyph, IconButton, ListHeader, ListMessage, ListPage, ResultList, Row, Sheet, SheetActions, SkeletonRows, UndoBar,
+  DownloadGlyph, IconButton, ListCount, ListHeader, ListMessage, ListPage, ResultList, Row, Sheet, SheetActions, SkeletonRows, UndoBar,
   rowPrimary, rowSecondary, type SheetAction,
 } from '../components/CollectionKit';
 import { builtInById } from '../lib/collections';
@@ -55,7 +55,7 @@ function describe(item: ListItem) {
     : open ? { label: 'Download PDF', icon: <DownloadGlyph />, href: openPdfUrl(open, true), download: true }
     : se ? { label: 'Download from standardebooks.org', icon: <DownloadGlyph />, href: sePage(se), external: true }
     : pg !== null ? { label: 'Download EPUB', icon: <DownloadGlyph />, href: epubUrl(pg), download: true } : null;
-  const short = paper?.pdfSource || open ? 'PDF' : se ? 'Download ↗' : pg !== null ? 'EPUB' : '';
+  const short = paper?.pdfSource || open ? 'PDF' : se ? 'Download' : pg !== null ? 'EPUB' : '';
   const external = paper && !paper.pdfSource && paper.readUrl ? paper.readUrl : undefined;
   return { paper, meta, download, short, external, lib: null };
 }
@@ -80,7 +80,7 @@ function MyCollection({ id }: { id: string }) {
   if (list === undefined) {
     return (
       <ListPage>
-        <ListHeader back={{ label: 'Discover', to: '/discover' }} eyebrow="Your collection" title="…" />
+        <ListHeader back={{ label: 'Discover', to: '/discover' }} title="…" />
         <ResultList label="Loading"><SkeletonRows count={3} /></ResultList>
       </ListPage>
     );
@@ -158,22 +158,23 @@ function MyCollection({ id }: { id: string }) {
 
   return (
     <ListPage>
-      <ListHeader back={{ label: 'Discover', to: '/discover' }} eyebrow={`Your collection · ${count}`} title={list.name}
+      <ListHeader back={{ label: 'Discover', to: '/discover' }} title={list.name}
         sub={list.note || undefined}
-        phoneAction={<IconButton label="Collection actions" onClick={() => setSheet('menu')} style={{ color: 'var(--accent)' }}><I.more size={20} /></IconButton>}
+        phoneAction={<IconButton label="Collection actions" onClick={() => setSheet('menu')}><I.more size={20} /></IconButton>}
         right={
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             <button type="button" className="press" style={secondaryBtn} onClick={() => setSheet('edit')}><I.type size={15} />Rename</button>
             <button type="button" className="press" style={secondaryBtn} onClick={copy}><I.doc size={15} />{copied ? 'Copied' : 'Copy as Markdown'}</button>
           </div>
         } />
-      {error && <div role="alert" style={{ fontSize: 13.5, color: 'var(--tag-beautiful)', margin: '0 0 12px', padding: '10px 14px', borderRadius: 12, background: 'color-mix(in srgb, var(--tag-beautiful) 10%, transparent)' }}>{error}</div>}
+      {error && <div role="alert" style={{ fontSize: 13.5, color: 'var(--danger)', margin: '0 0 12px', padding: '10px 14px', borderRadius: 12, background: 'color-mix(in srgb, var(--danger) 10%, transparent)' }}>{error}</div>}
+      {list.items.length > 0 && <ListCount>{count}</ListCount>}
 
       <ResultList label={list.name}>
         {list.items.length === 0 && (
           <ListMessage title="Nothing here yet"
-            sub="Open a collection in Discover and use the collect button on any paper or book to add it here."
-            action={<button type="button" className="press" style={{ ...rowPrimary, height: 40, padding: '0 18px' }} onClick={() => navigate('/discover')}><I.compass size={16} /> Browse Discover</button>} />
+            sub="Add any paper or book from its row in Discover."
+            action={<button type="button" className="press" style={{ ...rowPrimary, height: 40, padding: '0 18px' }} onClick={() => navigate('/discover')}>Browse Discover</button>} />
         )}
         {list.items.map((item, i) => {
           const d = describe(item);
@@ -205,7 +206,7 @@ function MyCollection({ id }: { id: string }) {
                 </span>
                 {d.download && d.short && (
                   <a href={d.download.href} download={d.download.download || undefined} target={d.download.external ? '_blank' : undefined}
-                    rel={d.download.external ? 'noreferrer' : undefined} className="press" style={rowSecondary}>{d.short}</a>
+                    rel={d.download.external ? 'noreferrer' : undefined} className="press" style={rowSecondary}>{d.short}{d.download.external ? <ExternalMark /> : null}</a>
                 )}
                 <IconButton label={`Remove ${item.title} from this collection`} onClick={() => remove(item, i)} style={{ width: 34, height: 34, color: 'var(--ink-3)' }}>
                   <I.trash size={16} />
@@ -213,7 +214,7 @@ function MyCollection({ id }: { id: string }) {
               </>}
               primary={
                 <button type="button" onClick={() => open(item)} disabled={busy !== null} className="press gk-keep gk-primary" style={{ ...rowPrimary, minWidth: 84 }}>
-                  <I.book size={14} /> {label}{d.external ? ' ↗' : ''}
+                  {label}{d.external ? <ExternalMark /> : null}
                 </button>
               }
             />
@@ -240,7 +241,7 @@ function MyCollection({ id }: { id: string }) {
           </p>
           <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
             <button type="button" className="press" style={secondaryBtn} onClick={() => setSheet(null)}>Cancel</button>
-            <button type="button" className="press" style={{ ...primaryBtn, background: 'var(--tag-beautiful)' }}
+            <button type="button" className="press" style={{ ...primaryBtn, background: 'var(--danger)', color: 'var(--page)' }}
               onClick={async () => { await deleteList(id); navigate('/discover'); }}>
               <I.trash size={15} />Delete
             </button>

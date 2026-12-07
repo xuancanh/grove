@@ -4,7 +4,7 @@
  */
 import { useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { BookThumb, I } from '../components/icons';
+import { BookThumb, ExternalMark, I } from '../components/icons';
 import { seCover } from '../lib/books/covers';
 import { AddToList } from '../components/AddToList';
 import {
@@ -51,8 +51,8 @@ export default function StandardEbooks() {
 
   return (
     <ListPage>
-      <ListHeader back={{ label: 'Discover', to: '/discover' }} eyebrow={`Collection · ${meta.count}`} title={meta.title}
-        sub="Standard Ebooks proofreads public-domain books, modernises their typography and gives the result to the public domain. Read any of them here with highlights and study cards, or download the EPUB from their site."
+      <ListHeader back={{ label: 'Discover', to: '/discover' }} title={meta.title}
+        sub="Public-domain books proofread and typeset by Standard Ebooks."
         source={{ label: 'Support Standard Ebooks', url: 'https://standardebooks.org/donate' }} />
 
       <Toolbar>
@@ -83,7 +83,7 @@ export default function StandardEbooks() {
                     {[subjects.join(', '), b.words ? `${b.words.toLocaleString('en-GB')} words, about ${readingTime(b.words)} of reading` : ''].filter(Boolean).join(' · ')}
                   </p>
                   <div className="gk-desk" style={{ fontSize: 13 }}>
-                    <a href={sePage(b.slug)} target="_blank" rel="noreferrer" style={detailLink}>EPUB, Kindle and Kobo editions on standardebooks.org ↗</a>
+                    <a href={sePage(b.slug)} target="_blank" rel="noreferrer" style={detailLink}>EPUB, Kindle and Kobo editions on standardebooks.org<ExternalMark /></a>
                   </div>
                 </>
               }
@@ -93,13 +93,13 @@ export default function StandardEbooks() {
                 { actions: [{ label: 'Download from standardebooks.org', icon: <DownloadGlyph />, href: sePage(b.slug), external: true }] },
               ]}
               actions={<>
-                <a href={sePage(b.slug)} target="_blank" rel="noreferrer" title="Download EPUB, Kindle or Kobo editions from standardebooks.org" className="press" style={rowSecondary}>Download ↗</a>
+                <a href={sePage(b.slug)} target="_blank" rel="noreferrer" title="Download EPUB, Kindle or Kobo editions from standardebooks.org" className="press" style={rowSecondary}>Download<ExternalMark /></a>
                 <AddToList compact item={{ ref: `se:${b.slug}`, title: b.title, by: seByline(b) }} />
               </>}
               primary={
                 <button type="button" onClick={() => read(b)} disabled={opening !== null} className="press gk-keep gk-primary"
                   style={{ ...rowPrimary, minWidth: 84, opacity: opening !== null && !isOpening ? 0.5 : 1 }}>
-                  <I.book size={14} /> {label}
+                  {label}
                 </button>
               }
             />
@@ -110,4 +110,4 @@ export default function StandardEbooks() {
   );
 }
 
-const alertStyle = { fontSize: 13.5, color: 'var(--tag-beautiful)', margin: '0 0 12px', padding: '10px 14px', borderRadius: 12, background: 'color-mix(in srgb, var(--tag-beautiful) 10%, transparent)' } as const;
+const alertStyle = { fontSize: 13.5, color: 'var(--danger)', margin: '0 0 12px', padding: '10px 14px', borderRadius: 12, background: 'color-mix(in srgb, var(--danger) 10%, transparent)' } as const;

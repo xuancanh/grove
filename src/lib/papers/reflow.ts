@@ -168,6 +168,8 @@ const SUP = '⁰¹²³⁴⁵⁶⁷⁸⁹';
 /** A venue, track or version banner set among the authors. */
 const VENUE = /\b(track|session|industry paper|research paper|extended version|full version|technical report|preprint|accepted (at|to|for)|to appear|camera[- ]ready|invited (paper|talk|plenary)|plenary|regular paper|short paper|demo paper|keynote|artifact)\b/i;
 /** Permission and copyright boxes, reference-format blocks and venue banners: not part of the paper's text. */
+/** Publisher cover-page banners (USENIX and others put one on a page of its own before the paper). */
+const COVER = /^this paper is (included|published) in the proceedings\b/i;
 const BOILER = /^(permission to make digital|permission to copy|copyright|©|\(c\)\s*\d{4}|acm reference format|pvldb reference format|proceedings of the vldb endowment|this work is licensed|licensed under|publication rights licensed|request permissions|this paper is included in|open access to the proceedings|isbn\b|https?:\/\/doi\.org\/|[\d*∗†‡§¶]?\s*(the authors? can be reached|authors?[’'] (e-?mail )?addresses|authors? e-?mails?|e-?mail addresses|correspondence to|corresponding authors?\b))/i;
 
 /**
@@ -1279,9 +1281,12 @@ export async function reflowPage(page: PageLike, ops?: OpsLike, hint?: ReflowHin
       // (A reference-format block may run on into the next column until its page count and DOI.)
       const unfinished = !!boiler && /reference format/i.test(boiler[0].text) && !/doi\.org|\bpages\b/i.test(boiler.map((b) => b.text).join(' '));
       const below = !!lastB && ((l.y > lastB.y && span(l.x, l.x2)[0] === span(lastB.x, lastB.x2)[0]) || (unfinished && span(l.x, l.x2)[0] !== span(lastB.x, lastB.x2)[0]));
-      const cont = !!lastB && below && (l.y < lastB.y || l.y - lastB.y < Math.max(lineGap, lastB.size * 1.1) * 1.6) && Math.abs(l.size - lastB.size) < body * 0.12
+      // (A cover banner's lines step down in size: the venue, then its dates and place.)
+      const cover = !!boiler && COVER.test(boiler[0].text);
+      const cont = !!lastB && below && (l.y < lastB.y || l.y - lastB.y < Math.max(lineGap, lastB.size * 1.1) * 1.6) && (Math.abs(l.size - lastB.size) < body * 0.12 || cover)
         && !/^(\d{1,2}(\.\d+)*\.?|[IVX]+\.)\s+[A-Z]/.test(text) && !REF_START.test(text);
-      if (cont || (BOILER.test(text) && l.size <= body * 1.1)) {
+      // A publisher's cover page sets its banner large ("This paper is included in the Proceedings of …"): any size.
+      if (cont || (BOILER.test(text) && (l.size <= body * 1.1 || COVER.test(text)))) {
         if (!cont) noteGroups.push(boiler = []);
         boiler!.push(l);
         continue;

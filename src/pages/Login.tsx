@@ -41,12 +41,9 @@ export default function Login() {
   return (
     <div style={{ minHeight: '100dvh', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 'calc(24px + env(safe-area-inset-top, 0px)) 20px calc(24px + env(safe-area-inset-bottom, 0px))' }}>
       <div className="grove-enter" style={{ width: 400, maxWidth: '100%' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 10 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 28 }}>
           <Logo />
           <span style={{ fontFamily: 'var(--read)', fontSize: 26, fontWeight: 500 }}>Grove</span>
-        </div>
-        <div style={{ fontFamily: 'var(--read)', fontSize: 19, color: 'var(--ink-2)', marginBottom: 28 }}>
-          Read as thinking.
         </div>
 
         <div style={{ padding: 26, borderRadius: 18, background: 'var(--surface)', border: '1px solid var(--line)' }}>
@@ -73,7 +70,7 @@ export default function Login() {
           <form onSubmit={submit} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             <input style={field} type="email" required autoComplete="email" aria-label="Email" placeholder="you@example.com" value={email} onChange={(e) => setEmail(e.target.value)} />
             <input style={field} type="password" required minLength={6} autoComplete={mode === 'signin' ? 'current-password' : 'new-password'} aria-label="Password" placeholder="Password" value={password} onChange={(e) => setPassword(e.target.value)} />
-            {error && <div role="alert" style={{ fontSize: 13.5, color: 'var(--tag-beautiful)' }}>{error}</div>}
+            {error && <div role="alert" style={{ fontSize: 13.5, color: 'var(--danger)' }}>{error}</div>}
             {info && <div style={{ fontSize: 13.5, color: 'var(--tag-idea)' }}>{info}</div>}
             <button
               type="submit"

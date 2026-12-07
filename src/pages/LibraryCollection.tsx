@@ -1,17 +1,17 @@
 /**
  * /c/interview: the interview library as a Grove collection. Shelves (chips), then groups, then articles, with
  * search over titles and summaries. Free articles open in Grove for everyone; the rest need a connected interview
- * account whose plan includes them (the reader page explains which). A card at the top connects or disconnects.
+ * account whose plan includes them (the reader page explains which). A line under the header connects or manages it.
  *
  * The address keeps the view: ?shelf=, ?group=, ?q=, ?free=1. After connecting, the Worker sends the reader back
  * with ?connected=1 or ?connect_error=<why>.
  */
-import { useEffect, useMemo, useState, type CSSProperties, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useMemo, useState, type CSSProperties, type ReactNode } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { I } from '../components/icons';
-import { Toast, card, primaryBtn, secondaryBtn } from '../components/ui';
+import { ExternalMark, I } from '../components/icons';
+import { Toast, primaryBtn, secondaryBtn } from '../components/ui';
 import {
-  Badge, Chip, ChipRail, ErrorMessage, GroupHeader, ListCount, ListHeader, ListMessage, ListPage, LoadMore, ResultList, Row,
+  Chip, ChipRail, ErrorMessage, GroupHeader, ListCount, ListHeader, ListMessage, ListPage, LoadMore, ResultList, Row,
   SearchBar, Sheet, SheetActions, SkeletonRows, Toolbar, detailLink, rowPrimary, useSearchParam, type SheetGroup,
 } from '../components/CollectionKit';
 import { AddToList } from '../components/AddToList';
@@ -22,6 +22,9 @@ import { libRoute } from '../lib/library/routes';
 
 const STEP = 60;
 const HOME = '/c/interview';
+
+/** Whether an interview account is connected: rows mark access only while it is not (null while unknown). */
+const ConnectedContext = createContext<boolean | null>(null);
 
 type Load<T> = { state: 'loading' } | { state: 'ready'; data: T } | { state: 'error'; error: LibraryError };
 type Status = LibraryStatus | 'loading' | 'unavailable' | 'error';
@@ -100,6 +103,7 @@ export default function LibraryCollection() {
   }, [data, q, shelf, freeOnly]);
   const shelfTitle = data?.shelves.find((s) => s.id === shelf)?.title;
 
+  const connected = typeof status === 'object' ? status.connected : null;
   const connectCard = (
     <ConnectCard status={status} onRetry={recheck} error={connectError ? CONNECT_ERRORS[connectError] ?? CONNECT_ERRORS.failed : ''}
       onDismissError={() => set({ connect_error: '' })} />
@@ -111,18 +115,19 @@ export default function LibraryCollection() {
     return (
       <ListPage>
         <ListHeader back={{ label: data?.shelves.find((s) => s.id === group.shelf)?.title ?? 'Interview library', to: `${HOME}?shelf=${encodeURIComponent(group.shelf)}` }}
-          eyebrow={`Interview library · ${group.articles.length} ${group.articles.length === 1 ? 'article' : 'articles'}`}
           title={group.title} sub={group.blurb} source={INTERVIEW_LIBRARY.source} />
         {connectCard}
         <ChipRail label="Show">
           <Chip on={!freeOnly} onClick={() => set({ free: '' })} count={group.articles.length}>All</Chip>
           <Chip on={freeOnly} onClick={() => set({ free: '1' })} count={group.articles.filter((a) => a.access === 'free').length}>Free to read</Chip>
         </ChipRail>
-        <ResultList label={group.title}>
-          {shown.length === 0
-            ? <ListMessage title="No free articles in this group" sub="Connect your interview account to read the others here." action={<button type="button" className="press" style={{ ...rowPrimary, height: 40, padding: '0 18px' }} onClick={() => set({ free: '' })}>Show all</button>} />
-            : <GroupArticles group={group} articles={shown} />}
-        </ResultList>
+        <ConnectedContext.Provider value={connected}>
+          <ResultList label={group.title}>
+            {shown.length === 0
+              ? <ListMessage title="No free articles in this group" sub="Connect your interview account to read the others here." action={<button type="button" className="press" style={{ ...rowPrimary, height: 40, padding: '0 18px' }} onClick={() => set({ free: '' })}>Show all</button>} />
+              : <GroupArticles group={group} articles={shown} />}
+          </ResultList>
+        </ConnectedContext.Provider>
         {toast && <Toast message={toast} />}
       </ListPage>
     );
@@ -131,7 +136,6 @@ export default function LibraryCollection() {
   return (
     <ListPage>
       <ListHeader back={{ label: 'Discover', to: '/discover' }}
-        eyebrow={`Collection · ${data ? `${total.toLocaleString('en-GB')} articles` : INTERVIEW_LIBRARY.count}`}
         title={INTERVIEW_LIBRARY.title} sub={INTERVIEW_LIBRARY.blurb} source={INTERVIEW_LIBRARY.source} />
       {connectCard}
 
@@ -163,7 +167,7 @@ export default function LibraryCollection() {
       )}
 
       {data && q && (
-        <>
+        <ConnectedContext.Provider value={connected}>
           <ListCount>{results.length.toLocaleString('en-GB')} {results.length === 1 ? 'article' : 'articles'}{shelfTitle ? ` in ${shelfTitle}` : ''}</ListCount>
           <ResultList label="Search results">
             {results.length === 0
@@ -172,10 +176,10 @@ export default function LibraryCollection() {
               : results.slice(0, limit).map((h) => <ArticleRow key={h.article.path} article={h.article} group={h.group} showGroup />)}
           </ResultList>
           <LoadMore more={results.length > limit} loading={false} onMore={() => setLimit((l) => l + STEP)} label="Show more" />
-        </>
+        </ConnectedContext.Provider>
       )}
 
-      {data && !q && <ShelfGroups catalog={data} shelf={shelf} freeOnly={freeOnly} onOpen={(g) => set({ group: g.id }, true)} />}
+      {data && !q && <ShelfGroups catalog={data} shelf={shelf} freeOnly={freeOnly} total={shelf ? undefined : total} onOpen={(g) => set({ group: g.id }, true)} />}
 
       {toast && <Toast message={toast} />}
     </ListPage>
@@ -183,7 +187,7 @@ export default function LibraryCollection() {
 }
 
 /** Groups as rows, under a header per shelf when every shelf is shown. */
-function ShelfGroups({ catalog, shelf, freeOnly, onOpen }: { catalog: LibraryCatalog; shelf: string; freeOnly: boolean; onOpen: (g: CatalogGroup) => void }) {
+function ShelfGroups({ catalog, shelf, freeOnly, total, onOpen }: { catalog: LibraryCatalog; shelf: string; freeOnly: boolean; total?: number; onOpen: (g: CatalogGroup) => void }) {
   const shelves = shelf ? catalog.shelves.filter((s) => s.id === shelf) : catalog.shelves;
   const sections = shelves.map((s) => ({ shelf: s, groups: catalog.groups.filter((g) => g.shelf === s.id && (!freeOnly || g.articles.some((a) => a.access === 'free'))) }))
     .filter((s) => s.groups.length);
@@ -193,7 +197,7 @@ function ShelfGroups({ catalog, shelf, freeOnly, onOpen }: { catalog: LibraryCat
   }
   return (
     <>
-      <ListCount>{count} {count === 1 ? 'group' : 'groups'}{shelf ? '' : ` on ${sections.length} shelves`}</ListCount>
+      <ListCount>{count} {count === 1 ? 'group' : 'groups'}{shelf ? '' : ` on ${sections.length} shelves`}{total ? ` · ${total.toLocaleString('en-GB')} articles` : ''}</ListCount>
       <ResultList label="Groups">
         {sections.map((sec, si) => (
           <div key={sec.shelf.id} role="presentation">
@@ -241,7 +245,7 @@ function GroupArticles({ group, articles }: { group: CatalogGroup; articles: Cat
               <div className="gk-item" role="listitem">
                 <button type="button" className="gk-row-main" aria-expanded={shown}
                   onClick={() => setOpen((s) => { const n = new Set(s); if (n.has(a.path)) n.delete(a.path); else n.add(a.path); return n; })}
-                  style={{ width: '100%', minHeight: 44, padding: '6px 16px 6px 34px', fontSize: 13, fontWeight: 600, color: 'var(--accent)' }}>
+                  style={{ width: '100%', minHeight: 44, padding: '6px 16px 6px 34px', fontSize: 13, fontWeight: 600, color: 'var(--ink-2)' }}>
                   {shown ? <I.chevronDown size={13} style={{ flex: 'none' }} /> : <I.chevron size={13} style={{ flex: 'none' }} />}
                   {shown ? 'Hide' : 'Show'} {dives.length} {dives.length === 1 ? 'deep dive' : 'deep dives'}
                 </button>
@@ -255,22 +259,14 @@ function GroupArticles({ group, articles }: { group: CatalogGroup; articles: Cat
   );
 }
 
-const LockGlyph = () => (
-  <svg width={11} height={11} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" aria-hidden>
-    <rect x="5" y="11" width="14" height="9" rx="2" /><path d="M8 11V8a4 4 0 0 1 8 0v3" />
-  </svg>
-);
-
-export function AccessBadge({ access }: { access: 'free' | 'paid' }) {
-  return access === 'free'
-    ? <Badge tone="accent" title="Free: reads in Grove without an account">FREE</Badge>
-    : <Badge title="For subscribers: connect an interview account whose plan includes it"><LockGlyph />Subscriber</Badge>;
-}
-
 function ArticleRow({ article: a, group, showGroup, nested }: { article: CatalogArticle; group: CatalogGroup; showGroup?: boolean; nested?: boolean }) {
   const navigate = useNavigate();
+  const connected = useContext(ConnectedContext);
   const read = () => navigate(libRoute(a.path));
-  const meta = [showGroup ? group.title : '', a.minutes ? `${a.minutes} min` : '', nested ? 'Deep dive' : '', a.summary ?? ''].filter(Boolean).join(' · ');
+  // Access is marked only while no account is connected: "Free" on the free rows, "Connect to read" on the others.
+  const free = connected === false && a.access === 'free';
+  const locked = connected === false && a.access === 'paid';
+  const meta = [free ? 'Free' : '', showGroup ? group.title : '', a.minutes ? `${a.minutes} min` : '', nested ? 'Deep dive' : '', a.summary ?? ''].filter(Boolean).join(' · ');
   const outside: SheetGroup = { actions: [
     { label: 'Open on the interview site', icon: <I.link size={18} />, href: articleUrl(a), external: true },
     ...(a.hasLecture ? [{ label: 'Lecture on the interview site', icon: <I.layers size={18} />, href: lectureUrl(a.path), external: true }] : []),
@@ -280,23 +276,24 @@ function ArticleRow({ article: a, group, showGroup, nested }: { article: Catalog
   return (
     <Row
       title={a.title}
-      badges={<AccessBadge access={a.access} />}
       meta={meta}
       onOpen={read}
       details={(a.summary || a.hasLecture || a.hasLesson) ? (
         <>
           {a.summary && <p style={{ margin: '0 0 8px' }}>{a.summary}</p>}
           <div style={{ display: 'flex', gap: '6px 16px', flexWrap: 'wrap', fontSize: 13 }}>
-            <a href={articleUrl(a)} target="_blank" rel="noopener noreferrer" style={detailLink}>On the interview site ↗</a>
-            {a.hasLecture && <a href={lectureUrl(a.path)} target="_blank" rel="noopener noreferrer" style={{ ...detailLink, color: 'var(--accent)' }}>Narrated lecture ↗</a>}
-            {a.hasLesson && <a href={lessonUrl(a.path)} target="_blank" rel="noopener noreferrer" style={detailLink}>Interactive lesson ↗</a>}
+            <a href={articleUrl(a)} target="_blank" rel="noopener noreferrer" style={detailLink}>On the interview site<ExternalMark /></a>
+            {a.hasLecture && <a href={lectureUrl(a.path)} target="_blank" rel="noopener noreferrer" style={detailLink}>Narrated lecture<ExternalMark /></a>}
+            {a.hasLesson && <a href={lessonUrl(a.path)} target="_blank" rel="noopener noreferrer" style={detailLink}>Interactive lesson<ExternalMark /></a>}
           </div>
         </>
       ) : undefined}
       collect={item}
       sheet={[{ actions: [{ label: 'Read in Grove', icon: <I.book size={18} />, onSelect: read }] }, outside]}
       actions={<AddToList compact item={item} />}
-      primary={<button type="button" onClick={read} className="press gk-keep gk-primary" style={rowPrimary}><I.book size={14} /> Read</button>}
+      primary={locked
+        ? <a href={connectHref(libRoute(a.path))} className="press gk-keep gk-primary" style={rowPrimary}>Connect to read</a>
+        : <button type="button" onClick={read} className="press gk-keep gk-primary" style={rowPrimary}>Read</button>}
     />
   );
 }
@@ -306,35 +303,29 @@ function ConnectCard({ status, error, onRetry, onDismissError }: { status: Statu
   const [sheet, setSheet] = useState(false);
   const errorBox = error && (
     <div role="alert" style={{ display: 'flex', alignItems: 'flex-start', gap: 10, fontSize: 13.5, lineHeight: 1.45, color: 'var(--ink)', padding: '10px 12px', borderRadius: 12, marginBottom: 10,
-      background: 'color-mix(in srgb, var(--tag-beautiful) 12%, transparent)', border: '1px solid color-mix(in srgb, var(--tag-beautiful) 40%, transparent)' }}>
+      background: 'color-mix(in srgb, var(--danger) 10%, transparent)', border: '1px solid color-mix(in srgb, var(--danger) 35%, transparent)' }}>
       <span style={{ flex: 1 }}><b style={{ fontWeight: 600 }}>Not connected.</b> {error}</span>
       <button type="button" aria-label="Dismiss" className="press" onClick={onDismissError} style={{ border: 'none', background: 'none', color: 'var(--ink-2)', width: 32, height: 32, margin: '-6px -6px -6px 0', display: 'grid', placeItems: 'center', flex: 'none' }}><I.close size={15} /></button>
     </div>
   );
   let body: ReactNode;
   if (status === 'loading') {
-    body = (
-      <div aria-busy="true" style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-        <span className="grove-skel" style={{ width: 36, height: 36, borderRadius: 10, flex: 'none' }} />
-        <span style={{ flex: 1, display: 'grid', gap: 7 }}><span className="grove-skel" style={{ height: 13, width: '40%' }} /><span className="grove-skel" style={{ height: 10, width: '65%' }} /></span>
-      </div>
-    );
+    body = <span aria-busy="true" className="grove-skel" style={{ display: 'block', height: 13, width: 'min(360px, 70%)', margin: '12px 0' }} />;
   } else if (status === 'unavailable') {
     return error ? <>{errorBox}</> : null;
   } else if (status === 'error') {
     body = (
-      <Line icon={<I.link size={18} />} title="Could not check your connection" sub="Free articles still open. Check your connection and try again."
+      <Line text="Could not check your interview account. Free articles still open."
         action={<button type="button" className="press" onClick={onRetry} style={smallSecondary}><I.refresh size={14} />Try again</button>} />
     );
   } else if (status.connected) {
     body = (
       <>
-        <Line icon={<I.check size={18} />} tone="ok" title={`Connected as ${status.name ?? 'your account'}`}
-          sub={planLabel(status.plan) ? `Articles your ${planLabel(status.plan)} includes open here. Read only.` : 'Library articles open here. Read only.'}
+        <Line text={`Connected as ${status.name ?? 'your account'}${planLabel(status.plan) ? ` (${planLabel(status.plan)})` : ''}`}
           action={<button type="button" className="press" onClick={() => setSheet(true)} style={smallSecondary}>Manage</button>} />
         <Sheet open={sheet} onClose={() => setSheet(false)} title="Interview account">
           <p style={{ fontSize: 14, color: 'var(--ink-2)', lineHeight: 1.5, margin: '0 12px 12px' }}>
-            Grove can read the library articles your interview plan includes, and nothing else: no records, billing or account details. Highlights and notes stay on this device.
+            Grove can read the library articles your interview plan includes, and nothing else: no records, billing or account details.
           </p>
           <SheetActions onDone={() => setSheet(false)} groups={[{ actions: [
             { label: 'Manage on the interview site', icon: <I.settings size={18} />, href: 'https://interview.xuancanh.dev/settings', external: true },
@@ -345,31 +336,26 @@ function ConnectCard({ status, error, onRetry, onDismissError }: { status: Statu
     );
   } else {
     body = (
-      <Line icon={<I.link size={18} />} title="Connect your interview account"
-        sub="Free articles open without it. Connect to read what your plan includes, here in Grove. Read only."
-        action={<a href={connectHref(HOME)} className="press" style={{ ...primaryBtn, height: 38, padding: '0 16px', fontSize: 13.5, textDecoration: 'none' }}>Connect</a>} />
+      <Line text="Connect your interview account to read the articles your plan includes."
+        action={<a href={connectHref(HOME)} className="press" style={{ ...primaryBtn, height: 40, padding: '0 16px', fontSize: 13.5, textDecoration: 'none' }}>Connect</a>} />
     );
   }
   return (
     <div className="grove-chrome" style={{ marginBottom: 14 }}>
       {errorBox}
-      <div style={{ ...card, padding: '12px 14px' }}>{body}</div>
+      {body}
     </div>
   );
 }
 
-function Line({ icon, title, sub, action, tone }: { icon: ReactNode; title: string; sub: string; action: ReactNode; tone?: 'ok' }) {
+/** One line of account status under the header, with its action at the end; no box. */
+function Line({ text, action }: { text: string; action: ReactNode }) {
   return (
-    <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
-      <span aria-hidden style={{ width: 36, height: 36, borderRadius: 10, flex: 'none', display: 'grid', placeItems: 'center',
-        background: `color-mix(in srgb, ${tone === 'ok' ? 'var(--tag-idea)' : 'var(--accent)'} 14%, transparent)`, color: tone === 'ok' ? 'var(--tag-idea)' : 'var(--accent)' }}>{icon}</span>
-      <span style={{ flex: '1 1 220px', minWidth: 0 }}>
-        <span style={{ display: 'block', fontFamily: 'var(--read)', fontSize: 16.5, lineHeight: 1.3 }}>{title}</span>
-        <span style={{ display: 'block', fontSize: 12.5, color: 'var(--ink-3)', marginTop: 2, lineHeight: 1.45 }}>{sub}</span>
-      </span>
-      <span style={{ flex: 'none', marginLeft: 'auto' }}>{action}</span>
+    <div style={{ display: 'flex', alignItems: 'center', gap: '8px 14px', flexWrap: 'wrap' }}>
+      <span style={{ flex: '1 1 240px', minWidth: 0, fontSize: 13.5, color: 'var(--ink-2)', lineHeight: 1.45 }}>{text}</span>
+      <span style={{ flex: 'none' }}>{action}</span>
     </div>
   );
 }
 
-const smallSecondary: CSSProperties = { ...secondaryBtn, height: 38, padding: '0 14px', fontSize: 13.5 };
+const smallSecondary: CSSProperties = { ...secondaryBtn, height: 40, padding: '0 14px', fontSize: 13.5 };

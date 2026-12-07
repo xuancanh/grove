@@ -4,6 +4,7 @@ import { useEffect, useRef } from 'react';
 import type { ReviewSession } from '../../hooks/useReviewSession';
 import { RATINGS, RATING_COLOR, RATING_KEY, RATING_LABEL, formatNextReview } from './constants';
 import { linkBtn, primaryBtn } from '../ui';
+import { I } from '../icons';
 
 export function ReviewSessionView({ session }: { session: ReviewSession }) {
   const { queue, current, idx, flipped, slideDir, ratings, counts, progress, flip, rate, goTo } = session;
@@ -76,8 +77,8 @@ export function ReviewSessionView({ session }: { session: ReviewSession }) {
               <div className="rv-foot">
                 {current.repetitions > 0 && (
                   <span className="rv-sr">
-                    {current.stability !== undefined && current.stability > 0 && `S ${current.stability.toFixed(1)}d · `}
-                    Interval {current.intervalDays}d · Reps {current.repetitions}
+                    Interval {current.intervalDays} {current.intervalDays === 1 ? 'day' : 'days'} · reviewed {current.repetitions} {current.repetitions === 1 ? 'time' : 'times'}
+                    {current.stability !== undefined && current.stability > 0 && ` · stability ${current.stability.toFixed(1)} days`}
                   </span>
                 )}
                 <span style={{ flex: 1 }} />
@@ -119,9 +120,9 @@ export function ReviewSessionView({ session }: { session: ReviewSession }) {
       </div>
 
       <div className="rv-nav">
-        <button onClick={() => goTo(idx - 1, 'right')} disabled={idx === 0} style={{ ...linkBtn, opacity: idx === 0 ? 0.4 : 1 }}>← Previous</button>
+        <button onClick={() => goTo(idx - 1, 'right')} disabled={idx === 0} style={{ ...linkBtn, minHeight: 40, opacity: idx === 0 ? 0.4 : 1 }}><I.back size={15} />Previous</button>
         <span className="rv-nav-hint">swipe or use arrow keys</span>
-        <button onClick={() => goTo(idx + 1, 'left')} disabled={idx === queue.length - 1} style={{ ...linkBtn, opacity: idx === queue.length - 1 ? 0.4 : 1 }}>Next →</button>
+        <button onClick={() => goTo(idx + 1, 'left')} disabled={idx === queue.length - 1} style={{ ...linkBtn, minHeight: 40, opacity: idx === queue.length - 1 ? 0.4 : 1 }}>Next<I.chevron size={15} /></button>
       </div>
     </>
   );

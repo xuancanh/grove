@@ -42,7 +42,7 @@ export function CollectPanel({ item }: { item: Omit<ListItem, 'addedAt'> }) {
     <div className="gk-ui">
       {lists.length === 0 && (
         <div style={{ fontSize: 13.5, color: 'var(--ink-2)', padding: '2px 10px 10px', lineHeight: 1.45 }}>
-          Group papers and books into your own collections. They stay on this device.
+          Group papers and books into your own collections.
         </div>
       )}
       <div style={{ display: 'grid', gap: 2 }}>
@@ -84,7 +84,7 @@ export function AddToList({ item, compact }: { item: Omit<ListItem, 'addedAt'>; 
       <button ref={button} type="button" aria-label={label} aria-expanded={open} aria-haspopup="dialog" title={label}
         className="press"
         onClick={(e) => { e.stopPropagation(); setOpen((o) => !o); }}
-        style={{ ...trigger, color: count ? 'var(--accent)' : 'var(--ink-2)', padding: compact ? 0 : '0 10px', width: compact ? 34 : 'auto' }}>
+        style={{ ...trigger, color: count ? 'var(--ink)' : 'var(--ink-2)', padding: compact ? 0 : '0 10px', width: compact ? 34 : 'auto' }}>
         {count ? <FolderTick /> : <I.folderPlus size={17} />}
         {!compact && <span style={{ fontSize: 12.5, fontWeight: 600 }}>{count ? `In ${count}` : 'Collect'}</span>}
       </button>
@@ -156,7 +156,7 @@ function Popover({ anchor, onClose, children }: { anchor: RefObject<HTMLButtonEl
   return createPortal(
     <div ref={box} role="dialog" aria-label="Your collections" onClick={(e) => e.stopPropagation()} style={{ ...menu, ...pos }}>
       <KitStyle />
-      <div className="eyebrow" style={{ fontSize: 10, padding: '4px 10px 6px' }}>Your collections</div>
+      <div className="eyebrow" style={{ padding: '4px 10px 6px' }}>Your collections</div>
       <div className="grove-scroll" style={{ maxHeight: 260, overflow: 'auto' }}>{children}</div>
     </div>,
     host,

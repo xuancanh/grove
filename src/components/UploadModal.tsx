@@ -124,10 +124,9 @@ export function UploadModal({ onClose, onDone, onPaper, start = 'any' }: {
       <div style={{ padding: 24 }}>
         <div style={{ display: 'flex', alignItems: 'center', marginBottom: 18 }}>
           <div>
-            <div className="eyebrow" style={{ marginBottom: 6 }}>Upload</div>
-            <div style={{ fontFamily: 'var(--read)', fontSize: 24 }}>{pdf ? 'Add your paper' : start === 'paper' ? 'Bring your own paper' : 'Bring your own book or paper'}</div>
+            <div style={{ fontSize: 19, fontWeight: 600 }}>{pdf ? 'Add your paper' : start === 'paper' ? 'Upload a paper' : 'Upload a paper or book'}</div>
           </div>
-          <button onClick={onClose} aria-label="Close" style={{ marginLeft: 'auto', width: 34, height: 34, borderRadius: 9, border: 'none', background: 'var(--surface-2)', color: 'var(--ink-2)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+          <button onClick={onClose} aria-label="Close" style={{ marginLeft: 'auto', width: 40, height: 40, borderRadius: 9, border: 'none', background: 'var(--surface-2)', color: 'var(--ink-2)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
             <I.close size={19} />
           </button>
         </div>
@@ -161,12 +160,10 @@ export function UploadModal({ onClose, onDone, onPaper, start = 'any' }: {
               <div style={{ display: 'flex', alignItems: 'baseline', gap: 10, flexWrap: 'wrap' }}>
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13.5, fontWeight: 600, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '100%' }}><I.doc size={15} />{pdf.file.name}</span>
                 <span style={{ fontSize: 12.5, color: 'var(--ink-3)' }}>{pdf.guess.pages} {pdf.guess.pages === 1 ? 'page' : 'pages'} · {mb >= 1 ? `${mb.toFixed(1)} MB` : `${Math.max(1, Math.round(mb * 1024))} KB`}</span>
-                <button onClick={clearFile} style={{ marginLeft: 'auto', border: 'none', background: 'none', color: 'var(--accent)', fontSize: 12.5, fontWeight: 600, padding: 0 }}>Remove</button>
+                <button onClick={clearFile} style={{ marginLeft: 'auto', border: 'none', background: 'none', color: 'var(--ink)', fontSize: 12.5, fontWeight: 600, padding: 0, minHeight: 40 }}>Remove</button>
               </div>
               <p style={{ fontSize: 13, color: 'var(--ink-2)', lineHeight: 1.5, margin: '8px 0 0' }}>
-                The title, authors and year were read from the file: check them. The paper stays on this device and opens in the paper reader with
-                highlights, notes, look-up and Ask AI. You can have Claude write a reading guide for it with your own API key, which sends the paper's
-                text to Anthropic.
+                Check the title, authors and year. The paper is saved on this device only.
               </p>
             </div>
           ) : epub ? (
@@ -174,7 +171,7 @@ export function UploadModal({ onClose, onDone, onPaper, start = 'any' }: {
               <div style={{ display: 'flex', alignItems: 'baseline', gap: 10, flexWrap: 'wrap' }}>
                 <span style={{ fontFamily: 'var(--read)', fontSize: 17 }}>{epub.title}</span>
                 <span style={{ fontSize: 12.5, color: 'var(--ink-3)' }}>{[epub.author, epub.language, epub.year].filter(Boolean).join(' · ')}</span>
-                <button onClick={clearFile} style={{ marginLeft: 'auto', border: 'none', background: 'none', color: 'var(--accent)', fontSize: 12.5, fontWeight: 600, padding: 0 }}>Remove</button>
+                <button onClick={clearFile} style={{ marginLeft: 'auto', border: 'none', background: 'none', color: 'var(--ink)', fontSize: 12.5, fontWeight: 600, padding: 0, minHeight: 40 }}>Remove</button>
               </div>
               <div style={{ fontSize: 13, color: 'var(--ink-2)', margin: '6px 0 10px' }}>
                 {epub.chapters.length} {epub.chapters.length === 1 ? 'chapter' : 'chapters'} found · {totalWords.toLocaleString('en-GB')} words · about {hours >= 1 ? `${Math.round(hours)}\u00a0h` : `${Math.max(1, Math.round(hours * 60))}\u00a0min`} of reading
@@ -182,7 +179,7 @@ export function UploadModal({ onClose, onDone, onPaper, start = 'any' }: {
               <ol className="grove-scroll" style={{ margin: 0, padding: '0 0 0 2px', listStyle: 'none', maxHeight: 168, overflowY: 'auto', display: 'grid', gap: 2 }}>
                 {epub.chapters.map((c, i) => (
                   <li key={i} style={{ display: 'flex', gap: 10, fontSize: 12.5, lineHeight: 1.5 }}>
-                    <span style={{ fontFamily: 'var(--mono)', fontSize: 11, color: 'var(--ink-3)', width: 24, flex: 'none' }}>{String(i + 1).padStart(2, '0')}</span>
+                    <span style={{ fontSize: 12, color: 'var(--ink-3)', width: 22, flex: 'none', textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>{i + 1}</span>
                     <span style={{ flex: 1, minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{c.title}</span>
                     <span style={{ color: 'var(--ink-3)', flex: 'none' }}>{c.words.toLocaleString('en-GB')} w</span>
                   </li>
@@ -193,11 +190,11 @@ export function UploadModal({ onClose, onDone, onPaper, start = 'any' }: {
             <textarea
               value={text}
               onChange={(e) => setText(e.target.value)}
-              placeholder={'Paste the full text. Chapters are detected from lines like "Chapter 1" or markdown headings; paragraphs from blank lines.'}
+              placeholder={'Paste the text. Start each chapter with a line such as "Chapter 1".'}
               style={{ ...fieldStyle, minHeight: 180, resize: 'vertical', fontFamily: 'var(--read)', lineHeight: 1.5 }}
             />
           )}
-          {error && <div role="alert" style={{ fontSize: 13, color: 'var(--tag-beautiful)' }}>{error}</div>}
+          {error && <div role="alert" style={{ fontSize: 13, color: 'var(--danger)' }}>{error}</div>}
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
             <button onClick={onClose} style={secondaryBtn}>Cancel</button>
             {(pdf || start !== 'paper') && (

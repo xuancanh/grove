@@ -9,7 +9,8 @@
  */
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { I } from '../components/icons';
+import { ExternalMark, I } from '../components/icons';
+import { PanelTabs } from '../components/papers/PanelTabs';
 import { Skeleton, Toast, fieldStyle, linkBtn, primaryBtn, secondaryBtn, useIsPhone } from '../components/ui';
 import { useStore } from '../lib/store';
 import { goBack } from '../lib/nav';
@@ -377,16 +378,15 @@ function ArticleReader({ path }: { path: string | null }) {
             <article style={{ maxWidth: TEXT_WIDTHS[prefs.width], margin: '0 auto', padding: phone ? '16px 16px calc(96px + env(safe-area-inset-bottom, 0px))' : '28px 24px 120px' }}>
               {(located?.article.hasLecture || located?.article.hasLesson || doc.interactive > 0) && (
                 <div className="grove-chrome" style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 14 }}>
-                  {located?.article.hasLecture && <a className="lr-pill" href={lectureUrl(located.article.path)} target="_blank" rel="noopener noreferrer"><I.layers size={13} />Narrated lecture ↗</a>}
-                  {located?.article.hasLesson && <a className="lr-pill" href={lessonUrl(located.article.path)} target="_blank" rel="noopener noreferrer"><I.cards size={13} />Interactive lesson ↗</a>}
-                  {doc.interactive > 0 && <a className="lr-pill" href={url} target="_blank" rel="noopener noreferrer"><I.spark size={13} />{doc.interactive} interactive {doc.interactive === 1 ? 'piece' : 'pieces'} on the interview site ↗</a>}
+                  {located?.article.hasLecture && <a className="lr-pill" href={lectureUrl(located.article.path)} target="_blank" rel="noopener noreferrer"><I.layers size={13} />Narrated lecture<ExternalMark /></a>}
+                  {located?.article.hasLesson && <a className="lr-pill" href={lessonUrl(located.article.path)} target="_blank" rel="noopener noreferrer"><I.cards size={13} />Interactive lesson<ExternalMark /></a>}
+                  {doc.interactive > 0 && <a className="lr-pill" href={url} target="_blank" rel="noopener noreferrer">{doc.interactive} interactive {doc.interactive === 1 ? 'piece' : 'pieces'} on the interview site<ExternalMark /></a>}
                 </div>
               )}
               <div ref={body} className="lib-prose" data-justify={prefs.justify} data-indent={prefs.paragraphs === 'indented'} style={textStyle}
                 onClick={onClick} dangerouslySetInnerHTML={html} />
               <div className="grove-chrome" style={{ marginTop: 40, paddingTop: 16, borderTop: `1px solid ${theme.line}`, display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', fontSize: 13, color: theme.ink2 }}>
-                <span style={{ flex: '1 1 240px' }}>From the interview prep library. Highlights and notes stay on this device; the article is not kept offline.</span>
-                <a href={url} target="_blank" rel="noopener noreferrer" style={{ ...secondaryBtn, padding: '0 14px', height: 38, fontSize: 13, textDecoration: 'none', color: theme.ink, borderColor: theme.line }}>Open on the interview site ↗</a>
+                <a href={url} target="_blank" rel="noopener noreferrer" style={{ ...secondaryBtn, padding: '0 14px', height: 40, fontSize: 13, textDecoration: 'none', color: theme.ink, borderColor: theme.line }}>Open on the interview site<ExternalMark /></a>
               </div>
             </article>
           )}
@@ -515,19 +515,10 @@ function SidePanel({ tab, onTab, phone, toc, section, onJump, marks, onJumpMark,
   const shown = tab === 'toc' && !toc.length ? 'marks' : tab;
   return (
     <aside className="grove-scroll lr-side" role={phone ? 'dialog' : 'complementary'} aria-label="Side panel">
-      <div className="grove-chrome" style={{ position: 'sticky', top: 0, background: 'var(--surface)', zIndex: 2, borderBottom: '1px solid var(--line)', padding: phone ? '6px 12px 10px' : '10px 10px 10px 12px' }}>
+      <div className="grove-chrome" style={{ position: 'sticky', top: 0, background: 'var(--surface)', zIndex: 2, borderBottom: '1px solid var(--line)', padding: '4px 6px 0 8px' }}>
         <div className="lr-grab"><Grabber /></div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-          <div role="tablist" aria-label="Side panel" style={{ display: 'flex', flex: 1, minWidth: 0, padding: 2, borderRadius: 10, background: 'var(--surface-2)' }}>
-            {tabs.map(([t, label, n]) => (
-              <button key={t} role="tab" aria-selected={shown === t} onClick={() => onTab(t)}
-                style={{ flex: 1, minWidth: 0, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 5, height: phone ? 36 : 30, padding: '0 6px', border: 'none', borderRadius: 8,
-                  fontSize: 12.5, fontWeight: 600, whiteSpace: 'nowrap', background: shown === t ? 'var(--surface)' : 'transparent', color: shown === t ? 'var(--ink)' : 'var(--ink-3)',
-                  boxShadow: shown === t ? '0 1px 2px rgba(0,0,0,0.14)' : 'none' }}>
-                {label}{n ? <span style={{ fontSize: 11, color: shown === t ? 'var(--accent)' : 'var(--ink-3)', fontVariantNumeric: 'tabular-nums' }}>{n}</span> : null}
-              </button>
-            ))}
-          </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+          <PanelTabs tabs={tabs} current={shown} onTab={onTab} />
           <button className="lr-icon" aria-label="Close panel" title="Close" style={iconBtn} onClick={onClose}><I.close size={16} /></button>
         </div>
       </div>
@@ -536,7 +527,7 @@ function SidePanel({ tab, onTab, phone, toc, section, onJump, marks, onJumpMark,
           {toc.map((t) => (
             <button key={t.id} className="lr-row" aria-current={section === t.id ? 'location' : undefined} onClick={() => onJump(t.id)}
               style={{ display: 'block', width: '100%', textAlign: 'left', border: 'none', background: section === t.id ? 'var(--surface-2)' : 'transparent', borderRadius: 9,
-                padding: t.depth === 2 ? '9px 10px' : '7px 10px 7px 24px', minHeight: 38, color: section === t.id ? 'var(--ink)' : t.depth === 2 ? 'var(--ink)' : 'var(--ink-2)',
+                padding: t.depth === 2 ? '9px 10px' : '7px 10px 7px 24px', minHeight: 40, color: section === t.id ? 'var(--ink)' : t.depth === 2 ? 'var(--ink)' : 'var(--ink-2)',
                 fontSize: t.depth === 2 ? 14 : 13, fontWeight: section === t.id ? 600 : t.depth === 2 ? 500 : 400, lineHeight: 1.35 }}>
               {t.text}
             </button>
@@ -566,9 +557,8 @@ function MarksTab({ marks, root, onJump, onEdit }: { marks: Annotation[]; root: 
   if (!marks.length) {
     return (
       <div style={{ padding: '28px 22px', textAlign: 'center', color: 'var(--ink-2)' }}>
-        <div style={{ display: 'flex', justifyContent: 'center', color: 'var(--ink-3)', marginBottom: 10 }}><I.highlight size={26} /></div>
-        <div style={{ fontFamily: 'var(--read)', fontSize: 18, color: 'var(--ink)' }}>No highlights yet</div>
-        <p style={{ fontSize: 13.5, lineHeight: 1.55, margin: '8px 0 0' }}>Select text to mark it as a key point, a question, an idea or a doubt, and add a note. Highlights stay on this device.</p>
+        <div style={{ fontSize: 16, fontWeight: 600, color: 'var(--ink)' }}>No highlights yet</div>
+        <p style={{ fontSize: 13.5, lineHeight: 1.55, margin: '8px 0 0' }}>Select text to mark it as a key point, a question, an idea or a doubt, and add a note.</p>
       </div>
     );
   }
@@ -576,7 +566,7 @@ function MarksTab({ marks, root, onJump, onEdit }: { marks: Annotation[]; root: 
     <div style={{ padding: '10px 10px 24px' }}>
       {used.length > 1 && (
         <div className="grove-chrome" style={{ display: 'flex', gap: 5, flexWrap: 'wrap', margin: '0 2px 8px' }}>
-          <button aria-pressed={!filter} style={pill(!filter)} onClick={() => setFilter('')}>All {marks.length}</button>
+          <button aria-pressed={!filter} style={pill(!filter)} onClick={() => setFilter('')}>All <span style={{ color: 'var(--ink-3)' }}>{marks.length}</span></button>
           {used.map((t) => (
             <button key={t} aria-pressed={filter === t} style={pill(filter === t)} onClick={() => setFilter(filter === t ? '' : t)}>
               <span style={{ width: 9, height: 9, borderRadius: 5, background: PAPER_TAGS[t].color }} />{PAPER_TAGS[t].label} <span style={{ color: 'var(--ink-3)' }}>{marks.filter((a) => a.tag === t).length}</span>
@@ -638,16 +628,15 @@ function NotesTab({ path, title, group, url, located, marks, onCopied }: { path:
   return (
     <div style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 14 }}>
       <div>
-        <div className="eyebrow" style={{ fontSize: 10, marginBottom: 6 }}>{located?.shelf?.title ?? 'Interview library'}</div>
         <div style={{ fontFamily: 'var(--read)', fontSize: 18, lineHeight: 1.3 }}>{title}</div>
-        {group && <div style={{ fontSize: 12.5, color: 'var(--ink-3)', marginTop: 4 }}>{group}</div>}
+        <div style={{ fontSize: 12.5, color: 'var(--ink-3)', marginTop: 4 }}>{[located?.shelf?.title ?? 'Interview library', group].filter(Boolean).join(' · ')}</div>
         {located?.article.summary && <p style={{ fontSize: 13.5, lineHeight: 1.55, color: 'var(--ink-2)', margin: '8px 0 0' }}>{located.article.summary}</p>}
       </div>
-      <div className="grove-chrome" style={{ border: '1px solid var(--line)', borderRadius: 12, overflow: 'hidden' }}>
+      <div className="grove-chrome" style={{ borderTop: '1px solid var(--line)', borderBottom: '1px solid var(--line)' }}>
         {links.map(([label, href], i) => (
           <a key={href} href={href} target="_blank" rel="noopener noreferrer" className="lr-row"
-            style={{ display: 'flex', alignItems: 'center', gap: 8, minHeight: 42, padding: '0 12px', fontSize: 13.5, color: 'var(--ink)', fontWeight: 500, textDecoration: 'none', borderTop: i ? '1px solid var(--line)' : 'none' }}>
-            <span style={{ flex: 1 }}>{label}</span><span aria-hidden style={{ color: 'var(--ink-3)' }}>↗</span>
+            style={{ display: 'flex', alignItems: 'center', gap: 8, minHeight: 44, padding: '0 4px', fontSize: 13.5, color: 'var(--ink)', fontWeight: 500, textDecoration: 'none', borderTop: i ? '1px solid var(--line)' : 'none' }}>
+            <span style={{ flex: 1 }}>{label}</span><span aria-hidden style={{ color: 'var(--ink-3)', display: 'inline-flex' }}><I.external size={15} /></span>
           </a>
         ))}
       </div>
@@ -683,7 +672,7 @@ function ErrorState({ status, path, url, title, summary, onRetry, onLibrary }: {
   const offline = status === 0 && typeof navigator !== 'undefined' && navigator.onLine === false;
   const back = <button style={{ ...secondaryBtn, fontSize: 13.5, padding: '11px 16px' }} onClick={onLibrary}>Back to the library</button>;
   const external = (label: string, primary = false) => (
-    <a href={url} target="_blank" rel="noopener noreferrer" style={{ ...(primary ? primaryBtn : secondaryBtn), textDecoration: 'none', fontSize: 13.5, padding: '11px 16px' }}>{label} ↗</a>
+    <a href={url} target="_blank" rel="noopener noreferrer" style={{ ...(primary ? primaryBtn : secondaryBtn), textDecoration: 'none', fontSize: 13.5, padding: '11px 16px' }}>{label}<ExternalMark /></a>
   );
   const preview = (title || summary) && (
     <div style={{ textAlign: 'left', margin: '16px 0 0', padding: '12px 14px', borderRadius: 12, background: 'var(--surface-2)' }}>
@@ -748,8 +737,8 @@ function ErrorState({ status, path, url, title, summary, onRetry, onLibrary }: {
 function StateCard({ title, body, children, extra }: { title: string; body: string; children?: ReactNode; extra?: ReactNode }) {
   return (
     <div style={{ padding: '0 16px' }}>
-      <div role="status" style={{ maxWidth: 520, margin: 'max(40px, 10vh) auto', padding: '28px 24px', borderRadius: 18, background: 'var(--surface)', border: '1px solid var(--line)', textAlign: 'center' }}>
-        <div style={{ fontFamily: 'var(--read)', fontSize: 21, lineHeight: 1.25 }}>{title}</div>
+      <div role="status" style={{ maxWidth: 520, margin: 'max(40px, 10vh) auto', padding: '28px 8px', textAlign: 'center' }}>
+        <div style={{ fontSize: 19, fontWeight: 600, lineHeight: 1.3 }}>{title}</div>
         <p style={{ fontSize: 14, color: 'var(--ink-2)', lineHeight: 1.55, margin: '10px 0 0' }}>{body}</p>
         {extra}
         {children && <div className="grove-chrome" style={{ display: 'flex', gap: 10, justifyContent: 'center', flexWrap: 'wrap', marginTop: 18 }}>{children}</div>}
@@ -770,11 +759,11 @@ const barStyle: CSSProperties = {
   borderBottom: '1px solid var(--line)', background: 'var(--surface)', flex: 'none', transition: 'transform .22s cubic-bezier(.2,.8,.2,1)',
 };
 const iconBtn: CSSProperties = { width: 40, height: 40, borderRadius: 9, border: 'none', background: 'transparent', color: 'var(--ink-2)', display: 'grid', placeItems: 'center', padding: 0, flex: 'none', textDecoration: 'none' };
+
 const badge: CSSProperties = {
-  position: 'absolute', top: 2, right: 0, minWidth: 16, height: 16, padding: '0 4px', borderRadius: 8, background: 'var(--accent)', color: 'var(--accent-ink)',
+  position: 'absolute', top: 2, right: 0, minWidth: 16, height: 16, padding: '0 4px', borderRadius: 8, background: 'var(--ink)', color: 'var(--page)',
   fontSize: 10, fontWeight: 700, lineHeight: '16px', textAlign: 'center', fontVariantNumeric: 'tabular-nums',
 };
-
 /**
  * The reader's chrome (as the paper reader's) and the article's typography. Prose colours come from the reading
  * theme (--lp-*); code, tables, diagrams and highlights follow it. Diagram class names are the interview app's.
@@ -839,12 +828,13 @@ const READER_CSS = `
 .lib-prose tr:last-child td { border-bottom: none; }
 .lib-prose .lib-image-link { font-family: var(--ui); font-size: 0.85em; }
 .lib-prose .lib-interactive { border: 1px solid var(--lp-line); border-radius: 12px; padding: 12px 14px; background: var(--lp-code); font-family: var(--ui); line-height: 1.45; margin: 1.2em 0; }
-.lib-prose .lib-interactive-kind { font-size: 10.5px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: var(--lp-ink2); }
+.lib-prose .lib-interactive-kind { font-size: 12.5px; font-weight: 600; color: var(--lp-ink2); }
 .lib-prose .lib-interactive-title { font-family: var(--read); font-size: 17px; margin-top: 4px; color: var(--lp-ink); }
 .lib-prose .lib-interactive-detail { font-size: 13px; color: var(--lp-ink2); margin-top: 2px; }
-.lib-prose .lib-interactive-link { display: inline-flex; align-items: center; min-height: 36px; margin-top: 10px; padding: 0 14px; border-radius: 10px; background: var(--accent);
-  color: var(--accent-ink); font-size: 13px; font-weight: 600; text-decoration: none; -webkit-user-select: none; user-select: none; }
-.lib-prose .lib-interactive-link::after { content: ' ↗'; white-space: pre; }
+.lib-prose .lib-interactive-link { display: inline-flex; align-items: center; gap: 4px; min-height: 40px; margin-top: 10px; padding: 0 14px; border-radius: 10px; border: 1px solid var(--lp-line);
+  color: var(--lp-ink); font-size: 13px; font-weight: 600; text-decoration: none; -webkit-user-select: none; user-select: none; }
+.lib-prose .lib-interactive-link::after { content: ''; width: 13px; height: 13px; opacity: 0.75; background: currentColor;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M14 5h5v5M19 5l-8 8'/%3E%3Cpath d='M17 14v5H5V7h5'/%3E%3C/svg%3E") center / contain no-repeat; mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M14 5h5v5M19 5l-8 8'/%3E%3Cpath d='M17 14v5H5V7h5'/%3E%3C/svg%3E") center / contain no-repeat; }
 .lib-prose mark[data-hl] { color: inherit; border-radius: 3px; cursor: pointer; padding: 0 1px; transition: outline .2s; }
 .lib-prose mark[data-note]::after { content: ''; display: inline-block; width: 6px; height: 6px; border-radius: 3px; background: var(--mk); margin-left: 2px; vertical-align: super; }
 .lib-prose ::selection { background: var(--hl); }

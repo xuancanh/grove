@@ -3,7 +3,7 @@
  * selected passage, a guide note or a guide question. Answers can be saved into your notes on the paper.
  */
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
-import { I } from '../icons';
+import { ExternalMark, I } from '../icons';
 import { fieldStyle, linkBtn, primaryBtn, secondaryBtn } from '../ui';
 import type { Paper } from '../../lib/papers/catalog';
 import { AI_MODELS, AiError, ask, conversationFor, getApiKey, getModel, setApiKey, setModel, type AiModel } from '../../lib/papers/ai';
@@ -103,7 +103,7 @@ export function AskPanel({ paper, page, seed, paperText, paperPdf, guideSummary,
                 ? <>Ask anything about this article. Claude reads the whole article and names the sections it draws on. You can also select text and choose <b>Ask AI</b>.</>
                 : <>Ask anything about this paper. Claude reads the whole PDF and cites pages. You can also select text on a page and choose <b>Ask AI</b>.</>}
             </p>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <div style={{ display: 'flex', flexDirection: 'column', borderBottom: '1px solid var(--line)' }}>
               {suggestions.map((s) => (
                 <button key={s} className="pr-row" onClick={() => send(s)} style={suggestion}><I.ask size={14} style={{ color: 'var(--ink-3)', flex: 'none', marginTop: 1 }} />{s}</button>
               ))}
@@ -116,7 +116,7 @@ export function AskPanel({ paper, page, seed, paperText, paperPdf, guideSummary,
           ) : (
             <div key={i} style={answer}>
               <Markdown text={t.text} />
-              <button style={{ ...linkBtn, fontSize: 12, padding: '4px 0', color: saved === i ? 'var(--ink-3)' : 'var(--accent)' }} onClick={async () => { await onSaveNote(t.text); setSaved(i); window.setTimeout(() => setSaved(null), 1600); }}>
+              <button style={{ ...linkBtn, fontSize: 12.5, minHeight: 40, color: saved === i ? 'var(--ink-3)' : 'var(--ink-2)' }} onClick={async () => { await onSaveNote(t.text); setSaved(i); window.setTimeout(() => setSaved(null), 1600); }}>
                 {saved === i ? <I.check size={13} /> : <I.note size={13} />}{saved === i ? 'Saved to your notes' : 'Save to my notes'}
               </button>
             </div>
@@ -132,7 +132,7 @@ export function AskPanel({ paper, page, seed, paperText, paperPdf, guideSummary,
             )}
           </div>
         )}
-        {error && <div role="alert" style={{ fontSize: 13, color: 'var(--tag-beautiful)', lineHeight: 1.5 }}>{error}</div>}
+        {error && <div role="alert" style={{ fontSize: 13, color: 'var(--danger)', lineHeight: 1.5 }}>{error}</div>}
         <div ref={scroll} />
       </div>
 
@@ -146,13 +146,12 @@ export function AskPanel({ paper, page, seed, paperText, paperPdf, guideSummary,
             ? <button type="button" style={{ ...secondaryBtn, height: 40, padding: '0 12px', fontSize: 12.5 }} onClick={() => abort.current?.abort()}>Stop</button>
             : <button type="submit" aria-label="Send" title="Send (Enter)" disabled={!input.trim()} style={{ ...primaryBtn, width: 40, height: 40, padding: 0, justifyContent: 'center', opacity: input.trim() ? 1 : 0.45 }}><I.send size={16} /></button>}
         </form>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 6, fontSize: 11.5, color: 'var(--ink-3)' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 6, fontSize: 12, color: 'var(--ink-3)' }}>
           <select aria-label="Model" value={model} onChange={(e) => { setModel(e.target.value as AiModel); setModelState(e.target.value as AiModel); }}
-            style={{ ...fieldStyle, width: 'auto', padding: '3px 6px', fontSize: 11.5 }}>
+            style={{ ...fieldStyle, width: 'auto', minWidth: 0, maxWidth: '70%', padding: '3px 6px', fontSize: 12 }}>
             {AI_MODELS.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
           </select>
-          <span style={{ flex: 1, minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>Billed to your key</span>
-          <button style={{ ...linkBtn, fontSize: 11.5, padding: '4px 0' }} onClick={() => setEditingKey(true)}>API key</button>
+          <button style={{ ...linkBtn, fontSize: 12, minHeight: 32, marginLeft: 'auto', color: 'var(--ink-2)' }} onClick={() => setEditingKey(true)}>API key</button>
         </div>
       </div>
     </div>
@@ -162,31 +161,33 @@ export function AskPanel({ paper, page, seed, paperText, paperPdf, guideSummary,
 function KeySetup({ pending, editing, onDone, subject }: { pending: string | null; editing: boolean; onDone: (saved: boolean) => void; subject: 'paper' | 'article' }) {
   const [key, setKey] = useState('');
   const [model, setModelState] = useState<AiModel>(getModel);
+  const [tried, setTried] = useState(false);
   const valid = /^sk-ant-[\w-]{20,}$/.test(key.trim());
   return (
     <div style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>
-      <div style={{ fontFamily: 'var(--read)', fontSize: 18 }}>Ask Claude about this {subject}</div>
+      <div style={{ fontSize: 16, fontWeight: 600 }}>Ask Claude about this {subject}</div>
       {pending && <div style={{ ...userBubble, alignSelf: 'stretch' }}>{pending.length > 200 ? `${pending.slice(0, 200)}…` : pending}</div>}
       <p style={{ fontSize: 13.5, color: 'var(--ink-2)', lineHeight: 1.55, margin: 0 }}>
-        The AI features use your own Anthropic API key. It is stored only in this browser, and questions go straight from
-        here to Anthropic: Grove's server never sees the key or the conversation. Usage is billed to your Anthropic account.
+        Ask AI uses your Anthropic API key and is billed to your Anthropic account. The key is saved in this browser
+        only; questions go to Anthropic, not to Grove.
       </p>
       <p style={{ fontSize: 13, color: 'var(--ink-3)', lineHeight: 1.5, margin: 0 }}>
-        Create a key at <a href="https://console.anthropic.com/settings/keys" target="_blank" rel="noreferrer" style={{ color: 'var(--accent)', fontWeight: 600, textDecoration: 'none' }}>console.anthropic.com ↗</a>. {subject === 'article' ? 'A question about a typical article costs a few cents on Opus; follow-ups reuse the cached article and cost less.' : 'A question about a typical 15-page paper costs a few cents on Opus; follow-ups reuse the cached paper and cost less.'}
+        Create a key at <a href="https://console.anthropic.com/settings/keys" target="_blank" rel="noreferrer" style={{ color: 'var(--ink)', fontWeight: 600 }}>console.anthropic.com<ExternalMark size={12} /></a>. A question costs a few cents; follow-ups cost less.
       </p>
-      <form onSubmit={(e) => { e.preventDefault(); if (!valid) return; setApiKey(key); setModel(model); onDone(true); }} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-        <input type="password" autoComplete="off" aria-label="Anthropic API key" placeholder="sk-ant-…" value={key}
+      <form onSubmit={(e) => { e.preventDefault(); setTried(true); if (!valid) return; setApiKey(key); setModel(model); onDone(true); }} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+        <input type="password" autoComplete="off" aria-label="Anthropic API key" placeholder="sk-ant-…" value={key} aria-invalid={tried && !valid} aria-describedby="ask-key-error"
           onChange={(e) => setKey(e.target.value)} style={{ ...fieldStyle, fontSize: 13.5, fontFamily: 'var(--mono)' }} />
-        <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, color: 'var(--ink-2)' }}>
+        {tried && !valid && <div id="ask-key-error" role="alert" style={{ fontSize: 12.5, color: 'var(--danger)' }}>That isn't an Anthropic key (it starts with sk-ant-).</div>}
+        <label style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 13, color: 'var(--ink-2)', minWidth: 0 }}>
           Model
-          <select value={model} onChange={(e) => setModelState(e.target.value as AiModel)} style={{ ...fieldStyle, width: 'auto', padding: '5px 8px', fontSize: 13 }}>
+          <select value={model} onChange={(e) => setModelState(e.target.value as AiModel)} style={{ ...fieldStyle, width: '100%', minWidth: 0, padding: '8px 8px', fontSize: 13 }}>
             {AI_MODELS.map((m) => <option key={m.id} value={m.id}>{m.label}: {m.note}</option>)}
           </select>
         </label>
-        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-          <button type="submit" disabled={!valid} title={valid ? undefined : 'Paste a key that starts with sk-ant-'} style={{ ...primaryBtn, padding: '10px 18px', opacity: valid ? 1 : 0.5 }}>Save key</button>
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+          <button type="submit" style={{ ...primaryBtn, padding: '10px 18px' }}>Save key</button>
           {editing && <button type="button" style={{ ...secondaryBtn, padding: '10px 16px' }} onClick={() => onDone(false)}>Cancel</button>}
-          {editing && <button type="button" style={{ ...linkBtn, marginLeft: 'auto', color: 'var(--ink-3)' }} onClick={() => { setApiKey(null); onDone(false); }}><I.trash size={14} />Forget key</button>}
+          {editing && <button type="button" style={{ ...linkBtn, marginLeft: 'auto', minHeight: 40, color: 'var(--ink-3)' }} onClick={() => { setApiKey(null); onDone(false); }}><I.trash size={14} />Forget key</button>}
         </div>
       </form>
     </div>
@@ -194,8 +195,8 @@ function KeySetup({ pending, editing, onDone, subject }: { pending: string | nul
 }
 
 const suggestion: CSSProperties = {
-  display: 'flex', alignItems: 'flex-start', gap: 8, textAlign: 'left', fontSize: 13, padding: '10px 11px', minHeight: 40, borderRadius: 10, border: '1px solid var(--line)',
-  background: 'var(--surface)', color: 'var(--ink)', cursor: 'pointer', lineHeight: 1.4,
+  display: 'flex', alignItems: 'flex-start', gap: 8, textAlign: 'left', fontSize: 13, padding: '10px 4px', minHeight: 40, border: 'none', borderTop: '1px solid var(--line)',
+  background: 'transparent', color: 'var(--ink)', cursor: 'pointer', lineHeight: 1.4,
 };
 const userBubble: CSSProperties = {
   alignSelf: 'flex-end', maxWidth: '90%', background: 'var(--surface-2)', borderRadius: 12, padding: '8px 11px',

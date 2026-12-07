@@ -9,7 +9,7 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState, useSyncExt
 import { useNavigate, useParams } from 'react-router-dom';
 import { api, serverMode } from '../lib/data';
 import type { BookDetail, ChapterContent, Highlight } from '../lib/types';
-import { Glyph, I } from '../components/icons';
+import { Glyph, I, TAGS } from '../components/icons';
 import { useStore } from '../lib/store';
 import { LookupCard, type LookupRequest } from '../components/LookupCard';
 import type { AiInit } from '../components/AICompanion';
@@ -93,12 +93,7 @@ function useViewport() {
   return { w, h };
 }
 
-const TAG_LIST: [string, string][] = [
-  ['beautiful', 'Beautiful'],
-  ['important', 'Important'],
-  ['question', 'Question'],
-  ['idea', 'Idea'],
-];
+const TAG_LIST: [string, string][] = Object.entries(TAGS).map(([t, { label }]) => [t, label]);
 
 export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) {
   const { bookId = '', chapterNo: chapterParam } = useParams();
@@ -410,7 +405,7 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
     try {
       setThreadState({ key: chapterKey, ...(await api.aiThread(bookId, chapterNo)) });
     } catch (err) {
-      showToast('sparkle', (err as Error).message);
+      showToast('ask', (err as Error).message);
       setDigestKey(null);
     } finally {
       setThreadBusy(false);
@@ -627,13 +622,10 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
 
   const chromeVisible = wide || showChrome;
   const chapterTitle = content?.chapter.title ?? '';
-  // "Chapter 2" over a heading that already says "Chapter I" reads as a contradiction; count instead.
-  const eyebrow = /^(chapter|letter|book|part)\b/i.test(chapterTitle) ? `${chapterNo} of ${chapters.length || '…'}` : `Chapter ${chapterNo}`;
   const textClass = `reader-text${prefs.justify ? ' reader-justify' : ''}${prefs.paragraphs === 'indented' ? ' reader-indented' : ''}`;
 
   const chapterHead = (
     <div ref={titleRef} className="reader-head" style={{ marginBottom: paged ? 36 : 44, animation: 'groveFade 0.6s both' }}>
-      <div className="eyebrow" style={{ color: 'var(--accent)', marginBottom: 14 }}>{eyebrow}</div>
       <h1 style={{ fontFamily: 'var(--read)', fontWeight: 400, fontSize: 'clamp(28px, 5vw, 40px)', lineHeight: 1.12, margin: 0, letterSpacing: '-0.01em' }}>
         {content?.chapter.title ?? <span className="grove-skel" style={{ display: 'inline-block', width: '60%', height: '0.9em', opacity: isDark ? 0.25 : 1 }} />}
       </h1>
@@ -695,10 +687,11 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
 
   const endOfChapter = content && (
     <div className="reader-end" style={{ marginTop: paged ? 40 : 64, paddingTop: 32, borderTop: `1px solid ${isDark ? 'rgba(255,255,255,0.08)' : 'var(--line)'}`, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 16, textAlign: 'center', fontSize: 14 }}>
-      <div className="eyebrow">End of chapter</div>
-      <div style={{ fontFamily: 'var(--read)', fontSize: 19, maxWidth: 360, lineHeight: 1.4 }}>
-        You marked {highlights.length} passage{highlights.length === 1 ? '' : 's'} here.
-      </div>
+      {highlights.length > 0 && (
+        <div style={{ fontFamily: 'var(--read)', fontSize: 19, maxWidth: 360, lineHeight: 1.4 }}>
+          You marked {highlights.length} passage{highlights.length === 1 ? '' : 's'} here.
+        </div>
+      )}
       {nextChapter ? (
         <button
           onClick={(e) => { e.stopPropagation(); goChapter(nextChapter.no); }}
@@ -797,8 +790,8 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
   const tocBody = (
     <>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 14 }}>
-              <div className="eyebrow">Contents</div>
-              <span style={{ fontFamily: 'var(--mono)', fontSize: 11, color: muted }}>{book?.chapters.length} chapters</span>
+              <div style={{ fontSize: 15, fontWeight: 600 }}>Contents</div>
+              <span style={{ fontSize: 12.5, color: muted, fontVariantNumeric: 'tabular-nums' }}>{book?.chapters.length} chapters</span>
             </div>
             <div style={{ display: 'grid', gap: 2 }}>
               {(book?.chapters ?? []).map((ch) => {
@@ -818,8 +811,8 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
                       color: 'inherit',
                     }}
                   >
-                    <span style={{ fontFamily: 'var(--mono)', fontSize: 12, width: 22, flex: 'none', color: active ? 'var(--accent)' : muted }}>
-                      {String(ch.no).padStart(2, '0')}
+                    <span style={{ fontSize: 13, width: 22, flex: 'none', textAlign: 'right', fontVariantNumeric: 'tabular-nums', color: muted }}>
+                      {ch.no}
                     </span>
                     <span style={{ flex: 1, minWidth: 0 }}>
                       <span style={{ display: 'block', fontFamily: 'var(--read)', fontSize: 15, lineHeight: 1.25, fontWeight: active ? 600 : 400, opacity: done ? 0.6 : 1, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
@@ -900,7 +893,7 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
               {book?.title ?? '…'}
             </div>
             <div style={{ fontSize: 11.5, color: muted, marginTop: 2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-              {digest === 'thread' ? 'Thread digest' : content ? `Ch. ${chapterNo} · ${content.chapter.title}` : 'Loading…'}
+              {digest === 'thread' ? 'Chapter summary' : content ? `Ch. ${chapterNo} · ${content.chapter.title}` : 'Loading…'}
             </div>
           </div>
           {wide && !digest && (
@@ -911,8 +904,8 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
           <button
             onClick={() => (digest ? setDigestKey(null) : openThread())}
             style={iconBtn(digest === 'thread')}
-            title={digest ? 'Back to the text' : 'Thread digest: the chapter in a few beats (AI)'}
-            aria-label={digest ? 'Back to the text' : 'Thread digest'}
+            title={digest ? 'Back to the text' : 'Chapter summary (AI)'}
+            aria-label={digest ? 'Back to the text' : 'Chapter summary'}
             aria-pressed={digest === 'thread'}
           >
             <I.thread size={19} />
@@ -945,7 +938,7 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
 
         {showType && wide && (
           <div className="grove-enter grove-scroll" role="dialog" aria-label="Reading options" style={{ ...popover(isDark), left: 'auto', right: 16, width: 400, maxHeight: '74vh', overflowY: 'auto' }}>
-            <div className="eyebrow" style={{ marginBottom: 12 }}>Reading options</div>
+            <div style={{ fontSize: 16, fontWeight: 600, marginBottom: 12 }}>Reading options</div>
             {optionsBody}
           </div>
         )}
@@ -998,7 +991,7 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
                     background: active ? 'color-mix(in srgb, var(--accent) 13%, transparent)' : 'transparent',
                   }}
                 >
-                  <span style={{ fontFamily: 'var(--mono)', fontSize: 10.5, color: active ? 'var(--accent)' : muted }}>{String(i + 1).padStart(2, '0')}</span>
+                  <span style={{ fontSize: 12, textAlign: 'right', fontVariantNumeric: 'tabular-nums', color: muted }}>{i + 1}</span>
                   <span style={{ minWidth: 0 }}>
                     <span style={{ display: 'block', fontFamily: 'var(--read)', fontSize: 14, lineHeight: 1.3, fontWeight: active ? 600 : 400, opacity: done ? 0.62 : 1, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                       {ch.title}
@@ -1134,7 +1127,7 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
             <div style={{ position: 'sticky', top: 0, zIndex: 1, background: 'inherit', padding: '8px 0 10px', display: 'flex', flexDirection: 'column' }}>
               <span aria-hidden style={{ alignSelf: 'center', width: 38, height: 5, borderRadius: 3, background: isDark ? 'rgba(255,255,255,0.18)' : 'var(--line-2)', marginBottom: 8 }} />
               <div style={{ display: 'flex', alignItems: 'center' }}>
-                <span style={{ fontFamily: 'var(--read)', fontSize: 19, flex: 1 }}>{showType ? 'Reading options' : book?.title ?? 'Contents'}</span>
+                <span style={{ fontSize: 16, fontWeight: 600, flex: 1 }}>{showType ? 'Reading options' : book?.title ?? 'Contents'}</span>
                 <button onClick={() => { setShowType(false); setShowTOC(false); }} aria-label="Close" style={{ ...iconBtn(false), color: muted }}><I.close size={18} /></button>
               </div>
             </div>
@@ -1202,7 +1195,7 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
                     }}
                     style={{ ...barBtn(), flex: 1, justifyContent: 'center' }}
                   >
-                    <I.sparkle size={17} /> Ask
+                    <I.ask size={17} /> Ask
                   </button>
                 )}
               </div>
@@ -1263,9 +1256,10 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
           boxShadow: '0 8px 26px -8px color-mix(in srgb, var(--accent) 70%, black)',
           animation: 'groveScaleIn 0.3s both',
         }}
-        title="Ask Grove"
+        title="Ask about this book"
+        aria-label="Ask about this book"
       >
-        <I.sparkle size={23} />
+        <I.ask size={23} />
       </button>}
     </div>
   );
@@ -1297,10 +1291,10 @@ function ThreadView({ title, chapterNo, thread, busy, isDark }: { title: string;
   return (
     <div style={{ maxWidth: '40rem', margin: '0 auto', padding: '52px 24px 200px' }}>
       <div style={{ marginBottom: 36 }}>
-        <div className="eyebrow" style={{ color: 'var(--accent)', marginBottom: 12 }}>Thread · Chapter {chapterNo}</div>
+        <div style={{ fontSize: 12.5, fontWeight: 600, opacity: 0.7, marginBottom: 10 }}>Chapter {chapterNo} summary</div>
         <h1 style={{ fontFamily: 'var(--read)', fontWeight: 400, fontSize: 'clamp(26px, 4.5vw, 34px)', margin: 0, lineHeight: 1.15 }}>{title}</h1>
         <p style={{ fontSize: 14, color: isDark ? '#9A958A' : 'var(--ink-2)', marginTop: 12 }}>
-          {busy ? 'Condensing the chapter with your AI companion…' : thread ? `The chapter in ${thread.beats.length} beats, about a 2-minute review.` : ''}
+          {busy ? 'Summarising the chapter…' : thread ? `${thread.beats.length} key points` : ''}
         </p>
       </div>
       {busy && (
@@ -1319,7 +1313,6 @@ function ThreadView({ title, chapterNo, thread, busy, isDark }: { title: string;
                 <div style={{ position: 'absolute', left: -30, top: 4, width: 16, height: 16, borderRadius: 10, background: isDark ? '#15171A' : 'var(--page)', border: '2px solid var(--accent)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                   <span style={{ width: 5, height: 5, borderRadius: 5, background: 'var(--accent)' }} />
                 </div>
-                <div style={{ fontFamily: 'var(--mono)', fontSize: 11, color: 'var(--accent)', marginBottom: 5 }}>{String(i + 1).padStart(2, '0')}</div>
                 <div style={{ fontFamily: 'var(--read)', fontSize: 18, lineHeight: 1.5 }}>{beat}</div>
               </div>
             ))}
@@ -1404,7 +1397,7 @@ function ToggleRow({ label, hint, on, onChange, isDark }: {
 
 function Stepper({ label, value, onMinus, onPlus, isDark }: { label: string; value: string; onMinus: () => void; onPlus: () => void; isDark: boolean }) {
   const stepBtn = {
-    width: 38, height: 38, borderRadius: 9, display: 'flex', alignItems: 'center', justifyContent: 'center',
+    width: 40, height: 40, borderRadius: 9, display: 'flex', alignItems: 'center', justifyContent: 'center',
     border: `1px solid ${isDark ? 'rgba(255,255,255,0.14)' : 'var(--line-2)'}`, background: 'transparent', color: 'inherit',
   } as const;
   return (
@@ -1412,7 +1405,7 @@ function Stepper({ label, value, onMinus, onPlus, isDark }: { label: string; val
       <span style={{ fontSize: 13.5 }}>{label}</span>
       <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
         <button onClick={onMinus} style={stepBtn} aria-label={`Smaller ${label.toLowerCase()}`}><I.minus size={16} /></button>
-        <span style={{ fontFamily: 'var(--mono)', fontSize: 12, minWidth: 48, textAlign: 'center' }}>{value}</span>
+        <span style={{ fontSize: 13, minWidth: 48, textAlign: 'center', fontVariantNumeric: 'tabular-nums' }}>{value}</span>
         <button onClick={onPlus} style={stepBtn} aria-label={`Larger ${label.toLowerCase()}`}><I.plus size={16} /></button>
       </div>
     </div>

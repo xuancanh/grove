@@ -4,7 +4,7 @@
  */
 import { useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { BookThumb, I } from '../components/icons';
+import { BookThumb, ExternalMark, I } from '../components/icons';
 import { pgCover } from '../lib/books/covers';
 import { AddToList } from '../components/AddToList';
 import {
@@ -54,8 +54,8 @@ export default function Classics() {
 
   return (
     <ListPage>
-      <ListHeader back={{ label: 'Discover', to: '/discover' }} eyebrow={`Collection · ${meta.count}`} title={meta.title}
-        sub="Every book in Project Gutenberg. Read any of them here with highlights and study cards, or download the EPUB for any e-reader. They are public domain in the USA; check your country's rules before downloading."
+      <ListHeader back={{ label: 'Discover', to: '/discover' }} title={meta.title}
+        sub="Every book in Project Gutenberg. Public domain in the USA; check your country's rules before downloading."
         source={{ label: 'Support Project Gutenberg', url: 'https://www.gutenberg.org/donate/' }} />
 
       <Toolbar>
@@ -64,7 +64,7 @@ export default function Classics() {
           {LANGUAGES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
         </SelectField>
         <button type="button" className="gk-phone press" onClick={() => setLangSheet(true)} aria-label={`Language: ${langLabel}`}
-          style={{ ...rowSecondary, height: 44, color: lang !== 'en' ? 'var(--accent)' : 'var(--ink)', borderColor: lang !== 'en' ? 'var(--accent)' : 'var(--line-2)' }}>
+          style={{ ...rowSecondary, height: 44, color: 'var(--ink)', borderColor: lang !== 'en' ? 'var(--ink)' : 'var(--line-2)' }}>
           <FilterIcon size={17} />{lang !== 'en' ? langLabel : null}
         </button>
       </Toolbar>
@@ -92,12 +92,13 @@ export default function Classics() {
                 <>
                   {subjects.length > 0 && <p style={{ margin: '0 0 8px', userSelect: 'text' }}>{[...new Set(subjects)].slice(0, 8).join(' · ')}</p>}
                   <div style={{ display: 'flex', gap: '6px 16px', flexWrap: 'wrap', fontSize: 13 }} className="gk-desk">
-                    <a href={gutenbergPage(b.id)} target="_blank" rel="noreferrer" style={detailLink}>On gutenberg.org ↗</a>
+                    <a href={gutenbergPage(b.id)} target="_blank" rel="noreferrer" style={detailLink}>On gutenberg.org<ExternalMark /></a>
                     {b.issued && <span style={{ color: 'var(--ink-3)' }}>Released on Gutenberg {String(b.issued).slice(0, 4)}</span>}
                   </div>
                 </>
               }
               collect={{ ref: `pg:${b.id}`, title: b.title, by: byline(b) }}
+              moreOnDesktop
               sheet={[
                 { actions: [{ label, icon: <I.book size={18} />, onSelect: () => read(b) }] },
                 { actions: [
@@ -108,22 +109,18 @@ export default function Classics() {
               ]}
               actions={<>
                 <a href={epubUrl(b.id)} download title="Download the EPUB" className="press" style={rowSecondary}>EPUB</a>
-                <a href={textUrl(b.id)} target="_blank" rel="noreferrer" title="Plain text" className="press" style={rowSecondary}>TXT</a>
                 <AddToList compact item={{ ref: `pg:${b.id}`, title: b.title, by: byline(b) }} />
               </>}
               primary={
                 <button type="button" onClick={() => read(b)} disabled={opening !== null} className="press gk-keep gk-primary"
                   style={{ ...rowPrimary, minWidth: 84, opacity: opening !== null && !isOpening ? 0.5 : 1 }}>
-                  <I.book size={14} /> {label}
+                  {label}
                 </button>
               }
             />
           );
         }}
       </SearchResults>
-      <p style={{ fontSize: 12, color: 'var(--ink-3)', marginTop: 18, lineHeight: 1.5 }}>
-        Grove keeps a copy of each book the first time someone opens it, so Project Gutenberg serves each file once.
-      </p>
 
       <Sheet open={langSheet} onClose={() => setLangSheet(false)} title="Language">
         <OptionGroup title="Show books in" value={lang} options={LANGUAGES} onChange={(v) => { set('lang', v, 'en'); setLangSheet(false); }} />
@@ -132,4 +129,4 @@ export default function Classics() {
   );
 }
 
-const alertStyle = { fontSize: 13.5, color: 'var(--tag-beautiful)', margin: '0 0 12px', padding: '10px 14px', borderRadius: 12, background: 'color-mix(in srgb, var(--tag-beautiful) 10%, transparent)' } as const;
+const alertStyle = { fontSize: 13.5, color: 'var(--danger)', margin: '0 0 12px', padding: '10px 14px', borderRadius: 12, background: 'color-mix(in srgb, var(--danger) 10%, transparent)' } as const;

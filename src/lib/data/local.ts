@@ -57,7 +57,7 @@ class GroveDb extends Dexie {
   }
 }
 
-const NEEDS_ACCOUNT = 'AI and learning features need an account — they run on the Grove server.';
+const NEEDS_ACCOUNT = 'AI features and study cards need an account. Sign in to use them.';
 
 const db = new GroveDb();
 const uid = () => crypto.randomUUID();

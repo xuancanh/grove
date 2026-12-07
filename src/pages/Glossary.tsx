@@ -49,8 +49,8 @@ export default function Glossary() {
 
   return (
     <ListPage>
-      <ListHeader eyebrow="Glossary" title="Terms, explained"
-        sub={`${all ? all.length.toLocaleString('en-GB') : 'Every'} terms defined by the reading guides, each with what it means in the papers that use it. Look up any other word in the dictionary.`} />
+      <ListHeader title="Glossary"
+        sub={`${all ? all.length.toLocaleString('en-GB') : 'The'} terms the reading guides define, with what each means in the papers that use it.`} />
 
       <Toolbar>
         <SearchBar label="Search terms" value={query} placeholder="Search a term, e.g. quorum…"
@@ -85,7 +85,7 @@ export default function Glossary() {
               <span style={{ fontSize: 12, color: 'var(--ink-3)' }}>{t.uses.length} {t.uses.length === 1 ? 'paper' : 'papers'}</span>
               <button type="button" className="press" aria-label={`Look up ${t.term} in the dictionary`}
                 onClick={(e) => lookUp(t.term, e.clientX, e.clientY)}
-                style={{ marginLeft: 'auto', height: 36, padding: '0 10px', borderRadius: 10, border: 'none', background: 'none', color: 'var(--accent)', fontSize: 12.5, fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                style={{ marginLeft: 'auto', height: 36, padding: '0 10px', borderRadius: 10, border: 'none', background: 'none', color: 'var(--ink-2)', fontSize: 12.5, fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                 <I.search size={13} />Dictionary
               </button>
             </div>

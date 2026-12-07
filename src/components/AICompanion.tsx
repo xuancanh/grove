@@ -45,7 +45,7 @@ export function AICompanion({
   // When invoked with a passage, prefill the composer.
   useEffect(() => {
     if (open && initial?.passage) {
-      setInput(`About this passage: “${initial.passage}” — `);
+      setInput(`About this passage: “${initial.passage}”\n\n`);
     }
   }, [open, initial]);
 
@@ -99,14 +99,10 @@ export function AICompanion({
       >
         {/* header */}
         <div style={{ display: 'flex', alignItems: 'center', gap: 11, padding: '16px 18px', borderBottom: '1px solid var(--line)' }}>
-          <span style={{ width: 32, height: 32, borderRadius: 10, background: 'var(--accent)', color: 'var(--accent-ink)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-            <I.sparkle size={18} />
-          </span>
           <div style={{ flex: 1 }}>
-            <div style={{ fontFamily: 'var(--read)', fontSize: 16.5, fontWeight: 500 }}>Ask Grove</div>
-            <div style={{ fontSize: 11.5, color: 'var(--ink-3)' }}>Grounded in your book and highlights</div>
+            <div style={{ fontSize: 16, fontWeight: 600 }}>Ask about this book</div>
           </div>
-          <button onClick={onClose} style={{ width: 34, height: 34, borderRadius: 9, border: 'none', background: 'var(--surface-2)', color: 'var(--ink-2)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+          <button onClick={onClose} aria-label="Close" style={{ width: 40, height: 40, borderRadius: 9, border: 'none', background: 'var(--surface-2)', color: 'var(--ink-2)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
             <I.close size={19} />
           </button>
         </div>
@@ -114,12 +110,12 @@ export function AICompanion({
         {/* messages */}
         <div ref={scrollRef} className="grove-scroll" style={{ flex: 1, overflowY: 'auto', padding: 18, display: 'flex', flexDirection: 'column', gap: 14 }}>
           {configured === false && (
-            <div style={{ padding: '14px 16px', borderRadius: 12, background: 'color-mix(in srgb, var(--accent) 8%, var(--surface-2))', fontSize: 13.5, lineHeight: 1.5 }}>
-              No AI provider is configured yet. Add one in{' '}
-              <button onClick={() => { onClose(); navigate('/settings'); }} style={{ border: 'none', background: 'none', padding: 0, color: 'var(--accent)', fontWeight: 600, fontSize: 13.5 }}>
-                Settings → Intelligence
+            <div style={{ fontSize: 13.5, lineHeight: 1.5, color: 'var(--ink-2)' }}>
+              Add an AI provider in{' '}
+              <button onClick={() => { onClose(); navigate('/settings'); }} style={{ border: 'none', background: 'none', padding: 0, color: 'var(--ink)', fontWeight: 600, fontSize: 13.5, textDecoration: 'underline', textUnderlineOffset: 3 }}>
+                Settings
               </button>{' '}
-              — Anthropic, OpenAI, Gemini, or any OpenAI-compatible endpoint (Ollama, OpenRouter…).
+              to ask about this book.
             </div>
           )}
           {messages.length === 0 && configured !== false && (

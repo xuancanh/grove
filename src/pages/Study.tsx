@@ -7,7 +7,7 @@ import { useReviewSession } from '../hooks/useReviewSession';
 import { ReviewSessionView } from '../components/review/ReviewSession';
 import { ReviewDone } from '../components/review/ReviewDone';
 import type { Card, Highlight } from '../lib/types';
-import { CARD_STATUS, Glyph, I, TagDot, TAGS } from '../components/icons';
+import { CARD_STATUS, Glyph, I, TagDot, TAGS, tagLabel } from '../components/icons';
 import { Empty, ScreenHead, SkeletonRows, Toast, card as cardStyle, chip, linkBtn, wrap } from '../components/ui';
 
 const STUDY_TABS: [string, string, string][] = [
@@ -27,7 +27,7 @@ export default function Study() {
       : { title: 'Your highlights', sub: "Every passage you've marked, across all your books." };
   return (
     <div className="grove-enter grove-page" style={{ ...wrap, paddingBottom: 0 }}>
-      <ScreenHead bar eyebrow="Study" title={head.title} sub={head.sub} />
+      <ScreenHead bar title={head.title} sub={head.sub} />
       {tabs.length > 1 && (
         <div role="tablist" aria-label="Study" style={{ display: 'flex', gap: 4, padding: 4, borderRadius: 12, background: 'var(--surface-2)', border: '1px solid var(--line)', marginBottom: 22, maxWidth: 420 }}>
           {tabs.map(([k, l, ic]) => {
@@ -44,7 +44,7 @@ export default function Study() {
                   color: on ? 'var(--ink)' : 'var(--ink-2)', boxShadow: on ? '0 1px 3px rgba(0,0,0,0.12)' : 'none',
                 }}
               >
-                <Glyph name={ic} size={17} style={{ color: on ? 'var(--accent)' : 'var(--ink-3)' }} /> {l}
+                <Glyph name={ic} size={17} style={{ color: on ? 'var(--ink)' : 'var(--ink-3)' }} /> {l}
               </button>
             );
           })}
@@ -76,12 +76,15 @@ function Notes() {
   return (
     <div className="grove-enter" style={tabBody}>
       <div className="grove-chiprow" style={{ display: loaded && notes.length === 0 ? 'none' : 'flex', gap: 8, marginBottom: 22, flexWrap: 'wrap' }}>
-        <button style={chip(!tagFilter)} aria-pressed={!tagFilter} onClick={() => setTagFilter('')}>All · {notes.length}</button>
-        {Object.keys(TAGS).map((t) => (
-          <button key={t} style={{ ...chip(tagFilter === t), display: 'inline-flex', alignItems: 'center', gap: 7 }} aria-pressed={tagFilter === t} onClick={() => setTagFilter(tagFilter === t ? '' : t)}>
-            <TagDot tag={t} size={8} /> {t[0].toUpperCase() + t.slice(1)} · {notes.filter((n) => n.tag === t).length}
-          </button>
-        ))}
+        <button style={chip(!tagFilter)} aria-pressed={!tagFilter} onClick={() => setTagFilter('')}>All</button>
+        {Object.keys(TAGS).map((t) => {
+          const n = notes.filter((x) => x.tag === t).length;
+          return (
+            <button key={t} style={{ ...chip(tagFilter === t), display: 'inline-flex', alignItems: 'center', gap: 7 }} aria-pressed={tagFilter === t} onClick={() => setTagFilter(tagFilter === t ? '' : t)}>
+              <TagDot tag={t} size={8} /> {tagLabel(t)}{n ? <span style={{ opacity: 0.7, fontVariantNumeric: 'tabular-nums' }}>{n}</span> : null}
+            </button>
+          );
+        })}
       </div>
       {!loaded ? (
         <SkeletonRows count={4} cover={false} rowHeight={96} />
@@ -90,15 +93,14 @@ function Notes() {
           ? <Empty icon={<I.notes size={30} />} title="No highlights with this tag" sub="Pick another tag, or All." action={<button style={{ ...linkBtn, minHeight: 40 }} onClick={() => setTagFilter('')}>Show all</button>} />
           : <Empty icon={<I.notes size={30} />} title="No highlights yet" sub="Tap a sentence while reading to highlight it. Your highlights and margin notes collect here." />
       ) : (
-        <div style={{ display: 'grid', gap: 14 }}>
-          {filtered.map((n) => (
-            <div key={n.id} style={{ display: 'flex', gap: 14, padding: '16px 14px 10px 16px', borderRadius: 14, background: 'var(--surface)', border: '1px solid var(--line)' }}>
-              <div style={{ width: 3, borderRadius: 3, background: `var(--tag-${n.tag})`, flex: 'none' }} />
-              <div style={{ flex: 1, minWidth: 0 }}>
+        <div>
+          {filtered.map((n, i) => (
+            <div key={n.id} style={{ padding: '16px 0 8px', borderTop: i ? '1px solid var(--line)' : 'none' }}>
+              <div style={{ minWidth: 0, maxWidth: 760 }}>
                 <div style={{ fontFamily: 'var(--read)', fontSize: 17, lineHeight: 1.45 }}>“{n.text}”</div>
                 {n.note && <div style={{ fontSize: 13.5, color: 'var(--ink-2)', marginTop: 10, paddingLeft: 12, borderLeft: '2px solid var(--line-2)', lineHeight: 1.5 }}>{n.note}</div>}
                 <div className="grove-chrome" style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 10, fontSize: 12, color: 'var(--ink-3)', flexWrap: 'wrap' }}>
-                  <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}><TagDot tag={n.tag} size={7} /> {n.tag[0].toUpperCase() + n.tag.slice(1)}</span>
+                  <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}><TagDot tag={n.tag} size={7} /> {tagLabel(n.tag)}</span>
                   · <span style={{ minWidth: 0 }}>{n.bookTitle} · {n.chapterTitle}</span>
                   <span style={{ flex: 1 }} />
                   <button onClick={() => navigate(`/read/${n.bookId}/${n.chapterNo}`)} style={{ ...linkBtn, fontSize: 12.5, minHeight: 36 }}>
@@ -165,7 +167,7 @@ function Cards() {
                 {syncing ? 'Syncing…' : 'Sync to Loom'}
               </button>
             )}
-            {due > 0 && <span style={{ fontSize: 13.5, color: 'var(--accent)', fontWeight: 600 }}>{due} ready to review</span>}
+            {due > 0 && <span style={{ fontSize: 13.5, color: 'var(--ink-2)', fontWeight: 600 }}>{due} ready to review</span>}
           </span>
       ) : null}
       {!loaded ? (
@@ -179,7 +181,7 @@ function Cards() {
             return (
               <button
                 key={c.id}
-                className="hover-lift"
+                className="press"
                 onClick={() => { setOpen(c); setRevealed(false); }}
                 style={{ ...cardStyle, textAlign: 'left', cursor: 'pointer', display: 'flex', flexDirection: 'column', gap: 12 }}
               >
@@ -188,9 +190,11 @@ function Cards() {
                     <span style={{ width: 6, height: 6, borderRadius: 4, background: st.color }} /> {st.label}
                   </span>
                   <span style={{ flex: 1 }} />
-                  <span style={{ fontSize: 11, color: 'var(--ink-3)', fontFamily: 'var(--mono)' }}>
-                    {c.intervalDays > 0 ? `${c.intervalDays}d` : '—'}
-                  </span>
+                  {c.intervalDays > 0 && (
+                    <span style={{ fontSize: 12, color: 'var(--ink-3)', fontVariantNumeric: 'tabular-nums' }}>
+                      every {c.intervalDays} {c.intervalDays === 1 ? 'day' : 'days'}
+                    </span>
+                  )}
                 </div>
                 <div style={{ fontFamily: 'var(--read)', fontSize: 16.5, lineHeight: 1.4, fontWeight: 500 }}>{c.front}</div>
                 <div style={{ fontSize: 12, color: 'var(--ink-3)', marginTop: 'auto' }}>{c.bookTitle}{c.chapterTitle ? ` · ${c.chapterTitle}` : ''}</div>
@@ -204,10 +208,8 @@ function Cards() {
         <div onClick={() => setOpen(null)} className="grove-overlay" style={{ position: 'fixed', inset: 0, zIndex: 80, background: 'rgba(0,0,0,0.36)', display: 'flex', justifyContent: 'center', alignItems: 'flex-start', padding: 16, animation: 'groveFadeIn 0.22s both' }}>
           <div onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-label="Recall card" className="grove-overlay-panel" style={{ marginTop: 'min(11vh, 86px)', width: 'min(540px, 100%)', background: 'var(--surface)', border: '1px solid var(--line)', borderRadius: 20, boxShadow: '0 30px 80px -30px rgba(0,0,0,0.55)', animation: 'groveScaleIn 0.26s both', padding: 22 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 16 }}>
-              <span style={{ width: 30, height: 30, borderRadius: 9, background: 'color-mix(in srgb, var(--accent) 14%, transparent)', color: 'var(--accent)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}><I.cards size={18} /></span>
               <div style={{ flex: 1 }}>
-                <div className="eyebrow">Recall card</div>
-                <div style={{ fontSize: 12.5, color: 'var(--ink-3)', marginTop: 3 }}>{open.bookTitle}{open.chapterTitle ? ` · ${open.chapterTitle}` : ''}</div>
+                <div style={{ fontSize: 12.5, color: 'var(--ink-3)' }}>{open.bookTitle}{open.chapterTitle ? ` · ${open.chapterTitle}` : ''}</div>
               </div>
               <button
                 onClick={() => { api.deleteCard(open.id).then(() => { setCards((prev) => prev.filter((x) => x.id !== open.id)); setOpen(null); }); }}
@@ -222,17 +224,15 @@ function Cards() {
               </button>
             </div>
             <div style={{ padding: 22, borderRadius: 14, background: 'var(--page)', border: '1px solid var(--line)' }}>
-              <div className="eyebrow" style={{ marginBottom: 10 }}>Prompt</div>
               <div style={{ fontFamily: 'var(--read)', fontSize: 20, lineHeight: 1.4, fontWeight: 500 }}>{open.front}</div>
             </div>
             {revealed ? (
-              <div className="grove-enter" style={{ marginTop: 12, padding: 22, borderRadius: 14, background: 'color-mix(in srgb, var(--accent) 7%, var(--surface))', border: '1px solid color-mix(in srgb, var(--accent) 22%, var(--line))' }}>
-                <div className="eyebrow" style={{ marginBottom: 10 }}>Answer</div>
+              <div className="grove-enter" style={{ marginTop: 12, padding: '18px 22px', borderTop: '1px solid var(--line)' }}>
                 <div style={{ fontFamily: 'var(--read)', fontSize: 18, lineHeight: 1.55 }}>{open.back}</div>
               </div>
             ) : (
               <button onClick={() => setRevealed(true)} style={{ width: '100%', marginTop: 12, padding: 18, borderRadius: 14, border: '1px dashed var(--line-2)', background: 'transparent', color: 'var(--ink-2)', fontSize: 14, fontWeight: 500, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8 }}>
-                <I.spark size={16} style={{ color: 'var(--accent)' }} /> Reveal answer
+                Reveal answer
               </button>
             )}
           </div>

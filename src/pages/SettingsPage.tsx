@@ -8,17 +8,17 @@ import { InstallButton, useInstall } from '../components/AppStatus';
 import { ScreenHead, Toast, fieldStyle, primaryBtn, secondaryBtn, wrap } from '../components/ui';
 
 const THEME_META: [string, string, string, string][] = [
-  ['indigo', 'Indigo', '#E9EAF3', '#4B45D1'],
-  ['paper', 'Paper', '#F1EBDD', '#B5552F'],
+  ['paper', 'Paper', '#EEEBE4', '#B5552F'],
   ['slate', 'Slate', '#E8EAEC', '#2F6E8B'],
   ['sage', 'Sage', '#E4E8DF', '#5E7A4E'],
   ['night', 'Night', '#16181B', '#C9824E'],
+  ['indigo', 'Indigo', '#E9EAF3', '#4B45D1'],
 ];
 
-const ACCENTS: [string, string][] = [['#4B45D1', 'Indigo'], ['#B5552F', 'Rust'], ['#2F6E8B', 'Teal'], ['#5E7A4E', 'Moss'], ['#8A6CB0', 'Violet']];
+const ACCENTS: [string, string][] = [['#B5552F', 'Rust'], ['#2F6E8B', 'Teal'], ['#5E7A4E', 'Moss'], ['#4B45D1', 'Indigo'], ['#8A6CB0', 'Violet']];
 
 const PROVIDERS: [string, string, string][] = [
-  ['', 'Server default', 'Use the provider configured by the server administrator.'],
+  ['', 'Server default', 'Use the default provider.'],
   ['anthropic', 'Anthropic', 'Claude models via the Anthropic API.'],
   ['openai', 'OpenAI', 'GPT models via the OpenAI API.'],
   ['gemini', 'Google Gemini', 'Gemini models via the Generative Language API.'],
@@ -73,7 +73,7 @@ export default function SettingsPage() {
         ...(apiKey ? { aiApiKey: apiKey } : {}),
       });
       setApiKey('');
-      flash('Intelligence settings saved');
+      flash('AI settings saved');
     } catch (err) {
       flash((err as Error).message);
     } finally {
@@ -85,13 +85,11 @@ export default function SettingsPage() {
     <div className="grove-enter grove-page" style={{ ...wrap, maxWidth: 760 }}>
       <ScreenHead
         bar
-        eyebrow="Preferences"
         title="Settings"
-        sub={authEnabled ? 'How Grove looks, reads and thinks. Changes sync to your account.' : 'How Grove looks and reads. Settings are saved on this device.'}
       />
 
       {install.mode && (
-        <div style={{ ...rowCard, marginBottom: 34 }}>
+        <div style={{ ...rowCard, marginBottom: 8 }}>
           <img src="/icons/icon-192.png" alt="" width={44} height={44} style={{ borderRadius: 11, flex: 'none' }} />
           <div style={{ flex: '1 1 200px', minWidth: 0 }}>
             <div style={{ fontSize: 15, fontWeight: 600 }}>Install Grove</div>
@@ -102,8 +100,8 @@ export default function SettingsPage() {
       )}
 
       {/* Theme */}
-      <div className="eyebrow" style={{ margin: '8px 0 14px' }}>Theme</div>
-      <div role="radiogroup" aria-label="Theme" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(120px, 30%), 1fr))', gap: 10, marginBottom: 34 }}>
+      <h2 style={{ ...h2, marginTop: 0 }}>Theme</h2>
+      <div role="radiogroup" aria-label="Theme" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(120px, 30%), 1fr))', gap: 10 }}>
         {THEME_META.map(([key, label, bg, ac]) => {
           const on = settings.theme === key;
           return (
@@ -127,8 +125,8 @@ export default function SettingsPage() {
       </div>
 
       {/* Accent */}
-      <div className="eyebrow" style={{ marginBottom: 14 }}>Accent</div>
-      <div role="radiogroup" aria-label="Accent colour" style={{ display: 'flex', gap: 14, marginBottom: 34, flexWrap: 'wrap' }}>
+      <h2 style={h2}>Accent</h2>
+      <div role="radiogroup" aria-label="Accent colour" style={{ display: 'flex', gap: 14, flexWrap: 'wrap' }}>
         {ACCENTS.map(([c, name]) => {
           const on = settings.accent === c;
           return (
@@ -146,7 +144,7 @@ export default function SettingsPage() {
       </div>
 
       {/* Reading & interface */}
-      <div className="eyebrow" style={{ marginBottom: 4 }}>Reading &amp; interface</div>
+      <h2 style={{ ...h2, marginBottom: 2 }}>Reading</h2>
       {seg('Reading face', 'readFont', [['newsreader', 'Newsreader'], ['spectral', 'Spectral'], ['lora', 'Lora'], ['literata', 'Literata'], ['fraunces', 'Fraunces']])}
       {seg('Interface face', 'uiFont', [['hanken', 'Hanken'], ['inter', 'Inter']])}
       {seg('Density', 'density', [['compact', 'Compact'], ['regular', 'Regular'], ['comfy', 'Comfy']])}
@@ -168,12 +166,11 @@ export default function SettingsPage() {
         </div>
       </div>
 
-      {/* Intelligence — AI runs on the backend; offline builds hide it. */}
+      {/* AI runs on the backend; offline builds hide it. */}
       {serverMode && <>
-      <div className="eyebrow" style={{ margin: '40px 0 8px' }}>Intelligence</div>
+      <h2 style={h2}>AI</h2>
       <p style={{ fontSize: 13.5, color: 'var(--ink-2)', lineHeight: 1.5, margin: '0 0 18px' }}>
-        Grove's companion, thread digests, card generation, and library search run on the model you choose.
-        Your API key is encrypted at rest and never shown again.
+        AI features use this model. Your key is stored encrypted and can't be viewed again.
         {settings.serverAiProvider && settings.serverAiProvider !== 'none' && (
           <> The server default is <strong>{settings.serverAiProvider}</strong>.</>
         )}
@@ -226,19 +223,19 @@ export default function SettingsPage() {
         </div>
       )}
       <button onClick={saveAi} disabled={savingAi} style={{ ...primaryBtn, opacity: savingAi ? 0.6 : 1 }}>
-        {savingAi ? 'Saving…' : 'Save intelligence settings'}
+        {savingAi ? 'Saving…' : 'Save AI settings'}
       </button>
 
       </>}
 
       {/* Knowledge Loom: only where this build can reach it. */}
       {loomAvailable && <>
-        <div className="eyebrow" style={{ margin: '40px 0 8px' }}>Knowledge Loom</div>
+        <h2 style={h2}>Knowledge Loom</h2>
         <LoomSection flash={flash} />
       </>}
 
       {/* Account */}
-      <div className="eyebrow" style={{ margin: '40px 0 12px' }}>{authEnabled ? 'Account' : 'Your data'}</div>
+      <h2 style={h2}>{authEnabled ? 'Account' : 'Your data'}</h2>
       {authEnabled ? (
         <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' }}>
           <span style={{ fontSize: 14, color: 'var(--ink-2)' }}>{session?.user.email}</span>
@@ -248,8 +245,7 @@ export default function SettingsPage() {
         </div>
       ) : (
         <p style={{ fontSize: 13.5, color: 'var(--ink-2)', lineHeight: 1.5, margin: 0 }}>
-          Your library, reading places, highlights and notes are kept in this browser on this device, not on a Grove
-          server. Clearing this site's data removes them.
+          Your library, highlights and notes are saved in this browser only. Clearing the site's data deletes them.
         </p>
       )}
 
@@ -257,6 +253,9 @@ export default function SettingsPage() {
     </div>
   );
 }
+
+/** Section headings: sentence case in the UI face. */
+const h2 = { fontFamily: 'var(--ui)', fontSize: 15, fontWeight: 600, color: 'var(--ink)', margin: '32px 0 12px' } as const;
 
 const rowCard = { display: 'flex', alignItems: 'center', gap: 14, padding: 14, borderRadius: 16, background: 'var(--surface)', border: '1px solid var(--line)', flexWrap: 'wrap' } as const;
 
@@ -323,7 +322,6 @@ function LoomSection({ flash }: { flash: (msg: string) => void }) {
     <div style={{ display: 'flex', flexDirection: 'column', gap: 10, maxWidth: 420 }}>
       <p style={{ fontSize: 13.5, color: 'var(--ink-2)', lineHeight: 1.5, margin: 0 }}>
         Have a Knowledge Loom account? Connect it to send reading notes and recall cards into your vault.
-        Your Grove library stays on this device.
       </p>
       <input value={email} onChange={(e) => setEmail(e.target.value)} placeholder="Email" aria-label="Loom email" type="email" autoComplete="email" style={fieldStyle} />
       <input value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Password" aria-label="Loom password" type="password" autoComplete="current-password" style={fieldStyle} />

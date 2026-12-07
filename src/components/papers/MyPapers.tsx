@@ -6,7 +6,7 @@ import { useEffect, useState, type CSSProperties } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { I } from '../icons';
 import { primaryBtn, secondaryBtn } from '../ui';
-import { Badge, IconButton, KitStyle, ResultList, Row, Sheet, rowPrimary } from '../CollectionKit';
+import { IconButton, KitStyle, ResultList, Row, Sheet, rowPrimary } from '../CollectionKit';
 import { allMine, allOwnGuideIds, deleteMine, onPapersChange, type MinePaper } from '../../lib/papers/store';
 
 export function useMinePapers() {
@@ -30,9 +30,8 @@ export function MyPapers({ title = 'Your papers', onUpload, headingStyle }: { ti
     <section aria-labelledby="my-papers" style={{ marginBottom: 28 }}>
       <KitStyle />
       <div style={{ display: 'flex', alignItems: 'baseline', gap: '2px 10px', marginBottom: 10, flexWrap: 'wrap' }}>
-        <h2 id="my-papers" style={{ fontFamily: 'var(--read)', fontWeight: 400, fontSize: 21, margin: 0, ...headingStyle }}>{title}</h2>
-        <span className="grove-hide-phone" style={{ fontSize: 12.5, color: 'var(--ink-3)' }}>PDFs you uploaded. They stay on this device.</span>
-        <button type="button" className="press" onClick={onUpload} style={{ marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 5, height: 32, border: 'none', background: 'none', color: 'var(--accent)', fontSize: 13, fontWeight: 600, padding: 0 }}>
+        <h2 id="my-papers" style={{ fontFamily: 'var(--ui)', fontWeight: 600, fontSize: 17, margin: 0, ...headingStyle }}>{title}</h2>
+        <button type="button" className="press" onClick={onUpload} style={{ marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 5, minHeight: 40, border: 'none', background: 'none', color: 'var(--ink)', fontSize: 13, fontWeight: 600, padding: 0 }}>
           <I.upload size={15} /> Upload a paper
         </button>
       </div>
@@ -40,12 +39,11 @@ export function MyPapers({ title = 'Your papers', onUpload, headingStyle }: { ti
         <ResultList label={title}>
           {mine.papers.map((p) => {
             const open = () => navigate(`/paper/${p.id}`);
-            const meta = [p.authors, p.year, `${p.pages} ${p.pages === 1 ? 'page' : 'pages'}`].filter(Boolean).join(' · ');
+            const meta = [p.authors, p.year, `${p.pages} ${p.pages === 1 ? 'page' : 'pages'}`, mine.guides.has(p.id) ? 'Reading guide' : ''].filter(Boolean).join(' · ');
             return (
               <Row key={p.id}
                 title={p.title}
                 meta={meta}
-                badges={mine.guides.has(p.id) ? <Badge tone="accent" title="Claude wrote a reading guide for this paper">Guide</Badge> : undefined}
                 onOpen={open}
                 collect={{ ref: `paper:${p.id}`, title: p.title, by: p.authors }}
                 sheet={[
@@ -53,7 +51,7 @@ export function MyPapers({ title = 'Your papers', onUpload, headingStyle }: { ti
                   { actions: [{ label: 'Delete from this device', icon: <I.trash size={18} />, tone: 'danger', onSelect: () => setDeleting(p) }] },
                 ]}
                 actions={<IconButton label={`Delete ${p.title}`} onClick={() => setDeleting(p)} style={{ width: 34, height: 34, color: 'var(--ink-3)' }}><I.trash size={16} /></IconButton>}
-                primary={<button type="button" onClick={open} className="press gk-keep gk-primary" style={{ ...rowPrimary, minWidth: 84 }}><I.book size={14} /> Read</button>}
+                primary={<button type="button" onClick={open} className="press gk-keep gk-primary" style={{ ...rowPrimary, minWidth: 84 }}>Read</button>}
               />
             );
           })}
@@ -68,7 +66,7 @@ export function MyPapers({ title = 'Your papers', onUpload, headingStyle }: { ti
             </p>
             <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end' }}>
               <button type="button" style={{ ...secondaryBtn, padding: '10px 16px' }} onClick={() => setDeleting(null)}>Keep it</button>
-              <button type="button" style={{ ...primaryBtn, padding: '10px 16px', background: 'var(--tag-beautiful)' }}
+              <button type="button" style={{ ...primaryBtn, padding: '10px 16px', background: 'var(--danger)', color: 'var(--page)' }}
                 onClick={async () => { const id = deleting.id; setDeleting(null); await deleteMine(id); }}>
                 <I.trash size={15} /> Delete
               </button>

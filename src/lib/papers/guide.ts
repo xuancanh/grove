@@ -47,15 +47,20 @@ export const questionAnswer = (q: GuideQuestion) => (typeof q === 'string' ? '' 
 /** A note with its position in the guide, used as a stable key. */
 export interface GuideMark extends GuideNote { key: string; section: string }
 
+/**
+ * Guide note kinds. Every kind is drawn the same way (one colour, --guide, with a dotted underline) so the reading
+ * guide's notes read as one layer, apart from your own highlights; the kind is said in words where the note opens.
+ */
+const GUIDE_STYLE = { color: 'var(--guide)', wash: 'var(--guide-wash)' };
 export const GUIDE_KINDS: Record<GuideKind, { label: string; color: string; wash: string }> = {
-  key: { label: 'Key idea', color: '#C98A00', wash: 'rgba(240, 180, 20, 0.22)' },
-  method: { label: 'How it works', color: '#2F6FCC', wash: 'rgba(60, 130, 230, 0.16)' },
-  result: { label: 'Result', color: '#23925A', wash: 'rgba(40, 170, 100, 0.17)' },
-  definition: { label: 'Definition', color: '#7D4FC9', wash: 'rgba(140, 90, 220, 0.15)' },
-  limitation: { label: 'Limitation', color: '#C9392F', wash: 'rgba(220, 70, 60, 0.14)' },
-  context: { label: 'Context', color: '#66737F', wash: 'rgba(110, 125, 140, 0.15)' },
-  critique: { label: 'Critique', color: '#B4466E', wash: 'rgba(200, 70, 120, 0.14)' },
-  hindsight: { label: 'Hindsight', color: '#1E8A8A', wash: 'rgba(30, 150, 150, 0.15)' },
+  key: { label: 'Key idea', ...GUIDE_STYLE },
+  method: { label: 'How it works', ...GUIDE_STYLE },
+  result: { label: 'Result', ...GUIDE_STYLE },
+  definition: { label: 'Definition', ...GUIDE_STYLE },
+  limitation: { label: 'Limitation', ...GUIDE_STYLE },
+  context: { label: 'Context', ...GUIDE_STYLE },
+  critique: { label: 'Critique', ...GUIDE_STYLE },
+  hindsight: { label: 'Hindsight', ...GUIDE_STYLE },
 };
 
 const cache = new Map<string, Promise<Guide | null>>();

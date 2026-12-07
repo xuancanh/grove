@@ -4,7 +4,7 @@
  */
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { BookThumb, I } from '../components/icons';
+import { BookThumb, ExternalMark, I } from '../components/icons';
 import { docCover } from '../lib/books/covers';
 import { card } from '../components/ui';
 import { COLLECTIONS, citedByOf, citeLine, downloadAddress, papers, searchText, topicLabel, topics, type Collection, type Paper } from '../lib/papers/catalog';
@@ -12,7 +12,7 @@ import { loadGuide, type Guide } from '../lib/papers/guide';
 import { builtInFor } from '../lib/collections';
 import { AddToList } from '../components/AddToList';
 import {
-  Badge, Chip, ChipRail, DownloadGlyph, FilterIcon, GroupHeader, IconButton, ListCount, ListHeader, ListMessage, ListPage, LoadMore, OptionGroup,
+  Chip, ChipRail, DownloadGlyph, FilterIcon, GroupHeader, IconButton, ListCount, ListHeader, ListMessage, ListPage, LoadMore, OptionGroup,
   ResultList, Row, SearchBar, SelectField, Sheet, Toolbar, detailLink, rowPrimary, rowSecondary, type SheetGroup,
 } from '../components/CollectionKit';
 import {
@@ -108,15 +108,16 @@ export default function Papers({ fixed }: { fixed?: Collection }) {
     <ListPage>
       <ListHeader
         back={{ label: 'Discover', to: '/discover' }}
-        eyebrow={meta ? `Collection · ${meta.count}` : 'Every collection'}
         title={meta?.title ?? 'Everything in the catalog'}
         sub={meta ? meta.blurb : `${papers.length} documents across every collection.`}
         source={meta?.source}
-        phoneAction={graph && <IconButton label="Graph of how they connect" onClick={graph} style={{ color: 'var(--accent)' }}><I.layers size={20} /></IconButton>}
+        phoneAction={graph && <IconButton label="Graph of how they connect" onClick={graph}><I.layers size={20} /></IconButton>}
       />
 
       {reading.length > 0 && shelf === 'all' && !query && !topic && (
-        <div className="grove-chiprow" style={{ display: 'flex', flexWrap: 'wrap', gap: 10, marginBottom: 18 }} aria-label="Continue reading">
+        <section aria-label="Continue reading" style={{ marginBottom: 18 }}>
+        <div className="eyebrow" style={{ marginBottom: 8 }}>Continue reading</div>
+        <div className="grove-chiprow" style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
           {reading.map((s) => {
             const p = papers.find((x) => x.id === s.paperId);
             if (!p) return null;
@@ -124,7 +125,6 @@ export default function Papers({ fixed }: { fixed?: Collection }) {
             return (
               <button key={p.id} type="button" className="press" onClick={() => navigate(`/paper/${p.id}`)}
                 style={{ ...card, width: 280, padding: '12px 14px', textAlign: 'left', color: 'var(--ink)', display: 'flex', flexDirection: 'column', gap: 5 }}>
-                <span className="eyebrow" style={{ fontSize: 10 }}>Continue reading</span>
                 <span style={{ fontFamily: 'var(--read)', fontSize: 16.5, lineHeight: 1.25, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '100%' }}>{p.short}</span>
                 <span style={{ fontSize: 12.5, color: 'var(--ink-3)' }}>Page {s.page}{s.pages ? ` of ${s.pages}` : ''}{counts.get(p.id) ? ` · ${counts.get(p.id)} highlights` : ''}</span>
                 <span style={{ height: 3, borderRadius: 3, background: 'var(--line)', overflow: 'hidden', width: '100%' }}>
@@ -134,6 +134,7 @@ export default function Papers({ fixed }: { fixed?: Collection }) {
             );
           })}
         </div>
+        </section>
       )}
 
       <Toolbar>
@@ -153,9 +154,9 @@ export default function Papers({ fixed }: { fixed?: Collection }) {
           {graph && <button type="button" className="press" onClick={graph} style={{ ...rowSecondary, height: 40, color: 'var(--ink)', fontSize: 13.5 }}><I.layers size={16} /> Graph</button>}
         </span>
         <button type="button" className="gk-phone press" onClick={() => setFilters(true)} aria-label={`Sort and topic${filtered ? `, ${filtered} set` : ''}`}
-          style={{ ...rowSecondary, height: 44, width: 44, padding: 0, position: 'relative', color: filtered ? 'var(--accent)' : 'var(--ink)', borderColor: filtered ? 'var(--accent)' : 'var(--line-2)' }}>
+          style={{ ...rowSecondary, height: 44, width: 44, padding: 0, position: 'relative', color: 'var(--ink)', borderColor: filtered ? 'var(--ink)' : 'var(--line-2)' }}>
           <FilterIcon size={19} />
-          {filtered > 0 && <span style={{ position: 'absolute', top: -5, right: -5, minWidth: 18, height: 18, borderRadius: 9, background: 'var(--accent)', color: 'var(--accent-ink)', fontSize: 11, display: 'grid', placeItems: 'center' }}>{filtered}</span>}
+          {filtered > 0 && <span style={{ position: 'absolute', top: -5, right: -5, minWidth: 18, height: 18, borderRadius: 9, background: 'var(--ink)', color: 'var(--page)', fontSize: 11, display: 'grid', placeItems: 'center' }}>{filtered}</span>}
         </button>
       </Toolbar>
       {!fixed && (
@@ -173,8 +174,8 @@ export default function Papers({ fixed }: { fixed?: Collection }) {
         {SHELVES.map(([s, l]) => <Chip key={s} on={shelf === s} count={shelfCount(s)} onClick={() => set('shelf', s, 'all')}>{l}</Chip>)}
       </ChipRail>
 
-      <ListCount right={topic ? <button type="button" className="press" onClick={() => set('topic', '')} style={{ ...rowSecondary, height: 28, fontSize: 12 }}>{topicLabel(topic)} <I.close size={12} /></button> : undefined}>
-        {list.length} {list.length === 1 ? noun : `${noun}s`}
+      <ListCount right={topic ? <button type="button" className="press" onClick={() => set('topic', '')} aria-label={`Clear topic ${topicLabel(topic)}`} style={{ ...rowSecondary, height: 28, fontSize: 12 }}>{topicLabel(topic)} <I.close size={12} /></button> : undefined}>
+        {list.length ? `${list.length} ${list.length === 1 ? noun : `${noun}s`}` : ''}
       </ListCount>
       <ResultList label={meta?.title ?? 'Catalog'}>
         {list.length === 0 && (
@@ -214,6 +215,16 @@ function PaperRow({ paper: p, state, notes, showTopic, onRead }: {
   const external = !p.pdfSource && p.readUrl ? p.readUrl : undefined;
   const read = () => (external ? window.open(external, '_blank', 'noopener') : onRead());
   const readLabel = external ? 'Read online' : status === 'reading' ? 'Continue' : 'Read';
+  // Exceptions only: the shelf when one is set, highlights you made, and papers that do not open here.
+  const metaBits = [
+    citeLine(p),
+    showTopic ? topicLabel(p.topicId) : '',
+    cited ? `cited by ${cited}` : '',
+    status ? STATUS_LABEL[status] : '',
+    notes ? `${notes} ${notes === 1 ? 'highlight' : 'highlights'}` : '',
+    !p.pdfSource ? (p.readUrl ? 'Reads on the web' : 'No PDF') : '',
+    !p.guide && p.kind !== 'book' ? 'No reading guide' : '',
+  ].filter(Boolean);
   const graphLink = p.cites?.length || cited || p.related?.length;
 
   const sheet: SheetGroup[] = [
@@ -221,6 +232,7 @@ function PaperRow({ paper: p, state, notes, showTopic, onRead }: {
     {
       title: 'Shelf',
       actions: [
+        { label: 'No shelf', checked: !status, onSelect: () => setStatus(p.id, null) },
         ...(Object.keys(STATUS_LABEL) as PaperStatus[]).map((s) => ({ label: STATUS_LABEL[s], checked: status === s, onSelect: () => setStatus(p.id, status === s ? null : s) })),
       ],
     },
@@ -240,47 +252,35 @@ function PaperRow({ paper: p, state, notes, showTopic, onRead }: {
     <Row
       title={p.title}
       thumb={p.kind === 'book' ? <BookThumb src={docCover(p)} /> : undefined}
-      badges={<>
-        {p.guide && <Badge tone="accent" title="Has a reading guide pinned to the text">GUIDE</Badge>}
-        {cited > 0 && <Badge title={`Cited by ${cited} papers in this catalog`}><I.link size={12} />{cited}</Badge>}
-        {notes > 0 && <Badge title={`${notes} highlights`}><I.highlight size={13} />{notes}</Badge>}
-        {!p.pdfSource && <Badge title="No open PDF found; you can open your own copy">{p.readUrl ? 'WEB' : 'NO PDF'}</Badge>}
-      </>}
-      meta={`${citeLine(p)}${showTopic ? ` · ${topicLabel(p.topicId)}` : ''}`}
+      meta={metaBits.join(' · ')}
       onOpen={read}
-      details={<PaperDetails p={p} state={state} graphLink={!!graphLink} />}
+      details={<PaperDetails p={p} state={state} graphLink={!!graphLink} cited={cited} />}
       collect={{ ref: `paper:${p.id}`, title: p.title, by: p.authors }}
       sheet={sheet}
-      actions={<>
-        <select aria-label={`Shelf for ${p.short}`} className="gk-select" value={status ?? ''}
-          onChange={(e) => setStatus(p.id, (e.target.value || null) as PaperStatus | null)}
-          style={{ height: 34, fontSize: 12.5, backgroundPosition: 'calc(100% - 15px) 15px, calc(100% - 10px) 15px', paddingRight: 26, backgroundColor: status ? 'var(--surface-2)' : 'transparent', color: status ? 'var(--ink)' : 'var(--ink-2)' }}>
-          <option value="">Not saved</option>
-          {(Object.keys(STATUS_LABEL) as PaperStatus[]).map((s) => <option key={s} value={s}>{STATUS_LABEL[s]}</option>)}
-        </select>
-        <AddToList compact item={{ ref: `paper:${p.id}`, title: p.title, by: p.authors }} />
-      </>}
+      moreOnDesktop
+      actions={<AddToList compact item={{ ref: `paper:${p.id}`, title: p.title, by: p.authors }} />}
       primary={external ? (
-        <a href={external} target="_blank" rel="noreferrer" className="press gk-keep gk-primary" style={rowPrimary}><I.book size={14} /> Read online ↗</a>
+        <a href={external} target="_blank" rel="noreferrer" className="press gk-keep gk-primary" style={rowPrimary}>Read online<ExternalMark /></a>
       ) : (
-        <button type="button" onClick={onRead} className="press gk-keep gk-primary" style={rowPrimary}><I.book size={14} /> {readLabel}</button>
+        <button type="button" onClick={onRead} className="press gk-keep gk-primary" style={rowPrimary}>{readLabel}</button>
       )}
     />
   );
 }
 
-function PaperDetails({ p, state, graphLink }: { p: Paper; state?: PaperState; graphLink: boolean }) {
+function PaperDetails({ p, state, graphLink, cited }: { p: Paper; state?: PaperState; graphLink: boolean; cited: number }) {
   return (
     <>
       <Summary paper={p} />
       <div className="gk-desk" style={{ display: 'flex', gap: '6px 16px', flexWrap: 'wrap', fontSize: 13 }}>
-        {p.critique && <a href={p.critique} target="_blank" rel="noreferrer" style={{ ...detailLink, color: 'var(--accent)' }}>Critique in the interview library ↗</a>}
-        {p.landing && <a href={p.landing} target="_blank" rel="noreferrer" style={detailLink}>Paper page ↗</a>}
+        {p.critique && <a href={p.critique} target="_blank" rel="noreferrer" style={detailLink}>Critique in the interview library<ExternalMark /></a>}
+        {p.landing && <a href={p.landing} target="_blank" rel="noreferrer" style={detailLink}>Paper page<ExternalMark /></a>}
         {p.pdfSource && <a href={downloadAddress(p)} download style={detailLink}>Download PDF</a>}
-        {p.pdfSource && <a href={p.pdfSource} target="_blank" rel="noreferrer" style={detailLink}>Original PDF ↗</a>}
-        {!p.pdfSource && p.listLink && <a href={p.listLink} target="_blank" rel="noreferrer" style={detailLink}>Where the list points ↗</a>}
+        {p.pdfSource && <a href={p.pdfSource} target="_blank" rel="noreferrer" style={detailLink}>Original PDF<ExternalMark /></a>}
+        {!p.pdfSource && p.listLink && <a href={p.listLink} target="_blank" rel="noreferrer" style={detailLink}>Where the list points<ExternalMark /></a>}
         {graphLink && <a href={`/papers/graph?focus=${p.id}`} style={detailLink}>Its connections in the graph</a>}
         {p.licence && <span style={{ color: 'var(--ink-3)' }}>{p.licence}</span>}
+        {cited > 0 && <span style={{ color: 'var(--ink-3)' }}>Cited by {cited} {cited === 1 ? 'paper' : 'papers'} in Grove</span>}
         {p.citations != null && <span style={{ color: 'var(--ink-3)' }}>{p.citations.toLocaleString('en-GB')} citations</span>}
         {state?.minutes ? <span style={{ color: 'var(--ink-3)' }}>{Math.round(state.minutes)} min read so far</span> : null}
       </div>

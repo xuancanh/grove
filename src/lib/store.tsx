@@ -19,8 +19,8 @@ import type { LibraryState, Settings } from './types';
 const DEFAULT_SETTINGS: Settings = {
   userId: '',
   displayName: '',
-  theme: 'indigo',
-  accent: '#4B45D1',
+  theme: 'paper',
+  accent: '#B5552F',
   readFont: 'newsreader',
   uiFont: 'hanken',
   density: 'regular',

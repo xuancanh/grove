@@ -86,9 +86,9 @@ export function NewHighlight({ at, short, phone, onPick, onCancel, onAsk, onLook
         ))}
       </div>
       <div className="grove-chrome" style={{ display: 'flex', alignItems: 'center', gap: 2, borderTop: '1px solid var(--line)', marginTop: 4, paddingTop: 4 }}>
-        <button onClick={() => onPick('key', true)} style={{ ...tagBtn, ...big, color: 'var(--accent)' }}><I.note size={15} />Note</button>
-        <button onClick={onAsk} style={{ ...tagBtn, ...big, color: 'var(--accent)' }}><I.ask size={15} />Ask AI</button>
-        {short && <button onClick={onLookup} style={{ ...tagBtn, ...big, color: 'var(--accent)' }}><I.search size={15} />Look up</button>}
+        <button onClick={() => onPick('key', true)} style={{ ...tagBtn, ...big, color: 'var(--ink)' }}><I.note size={15} />Note</button>
+        <button onClick={onAsk} style={{ ...tagBtn, ...big, color: 'var(--ink)' }}><I.ask size={15} />Ask AI</button>
+        {short && <button onClick={onLookup} style={{ ...tagBtn, ...big, color: 'var(--ink)' }}><I.search size={15} />Look up</button>}
         <button onClick={onCancel} aria-label="Cancel" title="Cancel (Esc)" style={{ ...tagBtn, ...big, marginLeft: 'auto', color: 'var(--ink-3)', width: phone ? 44 : 32, justifyContent: 'center', padding: 0 }}><I.close size={15} /></button>
       </div>
     </Floating>
