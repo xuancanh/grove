@@ -13,10 +13,11 @@ function papersPdf(): Plugin {
     name: 'grove-papers-pdf',
     configureServer(server) {
       server.middlewares.use(async (req, res, next) => {
-        const m = /^\/api\/papers\/([a-z0-9-]{1,80})\/pdf$/.exec(req.url ?? '');
+        const m = /^\/api\/papers\/([a-z0-9-]{1,80})\/pdf(?:\?.*)?$/.exec(req.url ?? '');
         if (!m) return next();
         const catalog = JSON.parse(readFileSync(new URL('./src/assets/papers.json', import.meta.url), 'utf8'));
-        const paper = catalog.papers.find((p: { id: string }) => p.id === m[1]);
+        const id = catalog.aliases?.[m[1]] ?? m[1];
+        const paper = catalog.papers.find((p: { id: string }) => p.id === id);
         const list: string[] = paper?.pdfSource ? [paper.pdfSource, ...(paper.pdfAlternates ?? [])] : [];
         if (!list.length) { res.statusCode = 404; return res.end('No PDF for this paper'); }
         for (const source of list) {

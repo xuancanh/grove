@@ -17,6 +17,12 @@
 //            R2. `cover` is an official cover image (the book's own site, its publisher, or Open Library by ISBN); the
 //            worker fetches it once and serves it from R2 at /api/cover/doc/<id>.
 // --citations optional {id: [cited ids]} from scripts/build-paper-citations.mjs.
+// --corrections optional {papers: [{id, title, short, authors, venue, year, pdfRev}], aliases: [{from, to}]}: fixes for
+//            entries whose library row or list row describes them wrongly (a PDF that is a different version, a heading
+//            the parser misreads), applied last. `pdfRev` goes up when an entry's PDF is replaced, so the app asks for the
+//            PDF at a new address and never shows a copy of the old document cached on the device. `aliases` keep old ids
+//            working after two entries are merged: the app and the worker resolve `from` to `to`, and citations and
+//            guides that name `from` are pointed at `to`.
 // --guides   optional folder of reading guides (<id>.json, served from /guides/); marks papers that have one and
 //            takes each guide's related papers.
 // Only public facts go in: titles, authors, venues, years, abstracts, links. The critiques' own text stays in the
@@ -36,6 +42,7 @@ const swpFile = arg('swp');
 const citationsFile = arg('citations');
 const openBooksFile = arg('open-books');
 const guidesDir = arg('guides');
+const correctionsFile = arg('corrections');
 const origin = arg('origin', 'https://interview.xuancanh.dev');
 if (!libraryDir) throw new Error('--library is required');
 
@@ -44,6 +51,8 @@ const strip = (s) => s.replace(/\*\*|`/g, '').replace(/\[([^\]]+)\]\([^)]*\)/g, 
 // Same rule as the library's heading ids (src/shared/lib/slug.ts there).
 const headingId = (s) => s.toLowerCase().replace(/<[^>]+>/g, '').replace(/&[a-z]+;/g, '').replace(/[^a-z0-9\s-]/g, '').trim().replace(/\s+/g, '-');
 const idSlug = (s) => s.toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 48).replace(/-$/, '');
+// Library tables abbreviate some titles ("Relational DBMS") that the paper's heading spells out.
+const matchable = (s) => s.toLowerCase().replace(/\bdbms\b/g, 'database management system');
 const words = (s) => new Set(s.toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').split(/\s+/).filter((w) => w.length > 2));
 
 const links = new Map((linksFile ? JSON.parse(readFileSync(linksFile, 'utf8')) : []).map((r) => [r.id, r]));
@@ -58,7 +67,7 @@ for (const f of readdirSync(libraryDir).filter((f) => f.endsWith('.md') && f !==
   const lines = readFileSync(`${libraryDir}/${f}`, 'utf8').split('\n');
   const topicId = f.replace(/\.md$/, '');
   topics.push({ id: topicId, label: lines[0].replace(/^#\s*/, '').split(':')[0].trim(), collection: 'library' });
-  const h2s = lines.filter((l) => /^## /.test(l)).map((l) => l.slice(3).trim()).filter((h) => /\(.*\d{4}\)\s*$/.test(h));
+  const h2s = lines.filter((l) => /^## /.test(l)).map((l) => l.slice(3).trim()).filter((h) => /\(.*\d{4}[^()]*\)\s*$/.test(h));
   const at = lines.findIndex((l) => /^## The papers at a glance/.test(l));
   let i = lines.findIndex((l, k) => k > at && l.startsWith('| Paper')) + 2;
   for (; i < lines.length && lines[i].startsWith('|'); i++) {
@@ -72,8 +81,8 @@ for (const f of readdirSync(libraryDir).filter((f) => f.endsWith('.md') && f !==
     const tableAuthors = first ? cite.slice(0, first.index).replace(/[;,]\s*$/, '').trim() : '';
     // Ids use the row's last year (stable since the first catalog; the PDF search is keyed by them).
     const idYear = +(cite.match(/(\d{4})(?!.*\d{4})/)?.[1] ?? 0) || '';
-    const key = short.toLowerCase().split(/[:(]/)[0].trim();
-    const heading = h2s.find((h) => h.toLowerCase().startsWith(key)) || h2s.find((h) => h.toLowerCase().includes(key));
+    const key = matchable(short).split(/[:(]/)[0].trim();
+    const heading = h2s.find((h) => matchable(h).startsWith(key)) || h2s.find((h) => matchable(h).includes(key));
 
     let id = `${idSlug(short)}-${idYear}`;
     const n = seen.get(id) ?? 0;
@@ -81,7 +90,7 @@ for (const f of readdirSync(libraryDir).filter((f) => f.endsWith('.md') && f !==
     if (n) id += `-${n + 1}`;
 
     // Title: the library heading without its "(VENUE YEAR)" (and without a second work joined by "and").
-    let title = (heading ?? short).replace(/\s*\([^()]*\d{4}\)\s+and\s+.*$/, '').replace(/\s*\([^()]*\d{4}\)\s*$/, '');
+    let title = (heading ?? short).replace(/\s*\([^()]*\d{4}[^()]*\)\s+and\s+.*$/, '').replace(/\s*\([^()]*\d{4}[^()]*\)\s*$/, '');
 
     // Semantic Scholar: only trusted when the titles share most words and the years agree.
     const hit = meta[`${topicId}|${short}`]?.hit;
@@ -150,16 +159,35 @@ if (openBooksFile && existsSync(openBooksFile)) {
   }
 }
 
+// Corrections: metadata the library or list rows get wrong, and ids kept alive after a merge.
+const corrections = correctionsFile && existsSync(correctionsFile) ? JSON.parse(readFileSync(correctionsFile, 'utf8')) : {};
+const FIXABLE = ['title', 'short', 'authors', 'venue', 'year', 'pdfRev'];
+for (const c of corrections.papers ?? []) {
+  const p = papers.find((x) => x.id === c.id);
+  if (!p) throw new Error(`corrections: no paper ${c.id}`);
+  for (const k of FIXABLE) if (c[k] !== undefined) p[k] = c[k];
+}
+const aliases = Object.fromEntries((corrections.aliases ?? []).map((a) => [a.from, a.to]));
+for (const [from, to] of Object.entries(aliases)) {
+  if (papers.some((p) => p.id === from)) throw new Error(`corrections: alias ${from} is still a catalog id`);
+  if (!papers.some((p) => p.id === to)) throw new Error(`corrections: alias ${from} points at unknown ${to}`);
+}
+const canonical = (id) => aliases[id] ?? id;
+
 // Links between papers: citations found in the PDFs, and the related papers each reading guide names.
 const ids = new Set(papers.map((p) => p.id));
-const citations = citationsFile && existsSync(citationsFile) ? JSON.parse(readFileSync(citationsFile, 'utf8')) : {};
+const citations = {};
+for (const [id, cited] of Object.entries(citationsFile && existsSync(citationsFile) ? JSON.parse(readFileSync(citationsFile, 'utf8')) : {})) {
+  const key = canonical(id);
+  citations[key] = [...new Set([...(citations[key] ?? []), ...cited.map(canonical)])];
+}
 for (const p of papers) {
   const cites = (citations[p.id] ?? []).filter((c) => ids.has(c) && c !== p.id);
   if (cites.length) p.cites = cites;
   const file = guidesDir && `${guidesDir}/${p.id}.json`;
   if (file && existsSync(file)) {
     p.guide = true;
-    const related = (JSON.parse(readFileSync(file, 'utf8')).related ?? []).map((r) => r.id).filter((r) => ids.has(r) && r !== p.id);
+    const related = [...new Set((JSON.parse(readFileSync(file, 'utf8')).related ?? []).map((r) => canonical(r.id)))].filter((r) => ids.has(r) && r !== p.id);
     if (related.length) p.related = related;
   }
 }
@@ -183,6 +211,6 @@ if (guidesDir) {
 }
 
 const out = new URL('../src/assets/papers.json', import.meta.url);
-writeFileSync(out, JSON.stringify({ generatedAt: new Date().toISOString().slice(0, 10), libraryOrigin: origin, topics, papers }, null, 1) + '\n');
+writeFileSync(out, JSON.stringify({ generatedAt: new Date().toISOString().slice(0, 10), libraryOrigin: origin, topics, papers, aliases }, null, 1) + '\n');
 const withPdf = papers.filter((p) => p.pdfSource).length;
 console.log(`${papers.length} papers in ${topics.length} topics; ${withPdf} with a PDF, ${papers.filter((p) => p.abstract).length} with an abstract, ${papers.filter((p) => p.guide).length} with a guide, ${papers.reduce((n, p) => n + (p.cites?.length ?? 0), 0)} citations.`);

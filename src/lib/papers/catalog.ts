@@ -21,6 +21,8 @@ export interface Paper {
   pdfSource?: string;
   /** Other copies, tried in order when the first host refuses. */
   pdfAlternates?: string[];
+  /** Goes up when the PDF is replaced by a different document, so the app asks for it at a new address. */
+  pdfRev?: number;
   landing?: string;
   doi?: string;
   arxiv?: string;
@@ -61,7 +63,7 @@ export const COLLECTIONS: Record<Collection, { label: string; long: string; sour
 
 export interface Topic { id: string; label: string; count: number; collection: Collection }
 
-interface CatalogFile { generatedAt: string; libraryOrigin: string; topics: Omit<Topic, 'count'>[]; papers: Paper[] }
+interface CatalogFile { generatedAt: string; libraryOrigin: string; topics: Omit<Topic, 'count'>[]; papers: Paper[]; aliases?: Record<string, string> }
 const file = data as CatalogFile;
 
 export const papers: Paper[] = file.papers;
@@ -69,13 +71,16 @@ export const papers: Paper[] = file.papers;
 export const topics: Topic[] = file.topics.map((t) => ({ ...t, label: t.label.replace(/\s+papers$/i, ''), count: papers.filter((p) => p.topicId === t.id).length }));
 export const libraryOrigin = file.libraryOrigin;
 
+/** Old ids of merged entries and the id each now lives under (links, highlights and collections may still name them). */
+export const aliases: Record<string, string> = file.aliases ?? {};
 const byId = new Map(papers.map((p) => [p.id, p]));
-export const paperById = (id: string) => byId.get(id);
-export const topicLabel = (id: string) => topics.find((t) => t.id === id)?.label ?? id;
+export const paperById = (id: string) => byId.get(id) ?? byId.get(aliases[id]);
+export const topicLabel = (id: string) => (id === 'mine' ? 'Your paper' : topics.find((t) => t.id === id)?.label ?? id);
 
 /** Same-origin PDF address served by the Grove worker (or the Vite dev middleware). */
-export const pdfAddress = (p: Paper) => p.pdfUrl ?? `/api/papers/${p.id}/pdf`;
-export const downloadAddress = (p: Paper) => `${pdfAddress(p)}?download=1`;
+// `?v=` changes only when the catalog swaps the PDF for another document, which skips copies cached on the device.
+export const pdfAddress = (p: Paper) => p.pdfUrl ?? `/api/papers/${p.id}/pdf${p.pdfRev ? `?v=${p.pdfRev}` : ''}`;
+export const downloadAddress = (p: Paper) => { const a = pdfAddress(p); return `${a}${a.includes('?') ? '&' : '?'}download=1`; };
 
 /** Papers in the catalog that cite each paper. */
 const citedBy = new Map<string, string[]>();

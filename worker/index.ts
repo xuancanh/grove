@@ -43,6 +43,8 @@ interface Ctx { waitUntil(promise: Promise<unknown>): void }
 
 interface Doc { id: string; pdfSource?: string; pdfAlternates?: string[]; redistributable?: boolean; cover?: string }
 const docs = new Map((catalog.papers as Doc[]).filter((p) => p.pdfSource).map((p) => [p.id, p]));
+// Old ids of merged entries keep serving the entry's PDF (cached links, downloads, offline copies).
+for (const [from, to] of Object.entries((catalog as { aliases?: Record<string, string> }).aliases ?? {})) { const d = docs.get(to); if (d) docs.set(from, d); }
 const docCovers = new Map((catalog.papers as Doc[]).filter((p) => p.cover).map((p) => [p.id, p.cover!]));
 const MAX_BYTES = 80 * 1024 * 1024;
 const DAY = 86_400;
@@ -81,13 +83,13 @@ async function docPdf(id: string, download: boolean, env: Env, ctx: Ctx): Promis
   const headers = pdfHeaders(id, download);
 
   // Openly licensed files live in R2 for good; everything else is cached at the edge.
-  const r2Key = `docs/${id}.pdf`;
+  const r2Key = `docs/${doc.id}.pdf`;
   if (doc.redistributable && env.FILES) {
     const stored = await env.FILES.get(r2Key);
     if (stored) return new Response(stored.body, { headers });
   }
   const cache = (caches as unknown as { default: Cache }).default;
-  const key = new Request(`https://grove-cache.internal/papers/${id}.pdf?src=${encodeURIComponent(list.join(' '))}`);
+  const key = new Request(`https://grove-cache.internal/papers/${doc.id}.pdf?src=${encodeURIComponent(list.join(' '))}`);
   const hit = await cache.match(key);
   if (hit) return download ? new Response(hit.body, { headers }) : hit;
 

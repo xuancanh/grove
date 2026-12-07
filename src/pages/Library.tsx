@@ -6,6 +6,8 @@ import { api } from '../lib/data';
 import type { Book, Highlight, LibraryBook, Rhythm } from '../lib/types';
 import { Cover, CoverImage, Glyph, I } from '../components/icons';
 import { bookCoverUrl } from '../lib/books/covers';
+import { UploadModal } from '../components/UploadModal';
+import { MyPapers } from '../components/papers/MyPapers';
 import { ScreenHead, wrap, card, sectionH, shelfGrid, primaryBtn, secondaryBtn, linkBtn, Empty, Skeleton, useIsPhone } from '../components/ui';
 
 export default function Library() {
@@ -18,6 +20,7 @@ export default function Library() {
   // Ready-to-read books, offered when the library is empty.
   const [starters, setStarters] = useState<Book[] | null>(null);
   const [adding, setAdding] = useState('');
+  const [uploadOpen, setUploadOpen] = useState<false | 'any' | 'paper'>(false);
   const empty = library.books.length === 0;
 
   useEffect(() => {
@@ -89,13 +92,19 @@ export default function Library() {
             <div style={{ flex: '1 1 240px', minWidth: 0 }}>
               <div style={{ fontFamily: 'var(--read)', fontSize: 21, lineHeight: 1.2 }}>Nothing on your shelves yet</div>
               <div style={{ fontSize: 13.5, color: 'var(--ink-2)', marginTop: 5, lineHeight: 1.5 }}>
-                Start with a book below, find papers and every public-domain classic in Discover, or upload an EPUB of your own.
+                Start with a book below, find papers and every public-domain classic in Discover, or upload a paper (PDF) or an EPUB of your own.
               </div>
             </div>
-            <button style={{ ...primaryBtn, ...(phone ? { flex: 1, justifyContent: 'center' } : {}) }} onClick={() => navigate('/discover')}>
-              Discover <I.arrowRight size={16} />
-            </button>
+            <div style={{ display: 'flex', gap: 10, ...(phone ? { flexBasis: '100%' } : {}) }}>
+              <button style={{ ...secondaryBtn, ...(phone ? { flex: 1, justifyContent: 'center' } : {}) }} onClick={() => setUploadOpen('any')}>
+                <I.upload size={16} /> Upload
+              </button>
+              <button style={{ ...primaryBtn, ...(phone ? { flex: 1, justifyContent: 'center' } : {}) }} onClick={() => navigate('/discover')}>
+                Discover <I.arrowRight size={16} />
+              </button>
+            </div>
           </div>
+          <MyPapers onUpload={() => setUploadOpen('paper')} />
           <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 12, marginBottom: 14 }}>
             <h2 style={{ ...sectionH, fontSize: 21 }}>Ready to read</h2>
             <span style={{ fontSize: 12.5, color: 'var(--ink-3)' }}>Classics with chapter summaries</span>
@@ -163,8 +172,11 @@ export default function Library() {
             <ResurfacedCard note={resurfaced} onGoto={() => navigate('/study')} />
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', marginBottom: 16 }}>
-            <h2 style={{ ...sectionH, fontSize: 21 }}>On your shelves <span style={{ fontFamily: 'var(--ui)', fontSize: 13, color: 'var(--ink-3)' }}>{library.books.length}</span></h2>
+          <MyPapers onUpload={() => setUploadOpen('paper')} />
+
+          <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', marginBottom: 16, gap: 16 }}>
+            <h2 style={{ ...sectionH, fontSize: 21, marginRight: 'auto' }}>On your shelves <span style={{ fontFamily: 'var(--ui)', fontSize: 13, color: 'var(--ink-3)' }}>{library.books.length}</span></h2>
+            <button onClick={() => setUploadOpen('any')} style={{ ...linkBtn, minHeight: 40 }}><I.upload size={15} /> Upload</button>
             <button onClick={() => navigate('/browse')} style={{ ...linkBtn, minHeight: 40 }}>Organise <I.arrowRight size={15} /></button>
           </div>
           <div style={{ ...shelfGrid, gridTemplateColumns: `repeat(auto-fill, minmax(${phone ? 100 : 140}px, 1fr))`, gap: phone ? '20px 14px' : 28 }}>
@@ -174,6 +186,8 @@ export default function Library() {
           </div>
         </>
       )}
+      {uploadOpen && <UploadModal start={uploadOpen} onClose={() => setUploadOpen(false)} onDone={(id) => { setUploadOpen(false); refreshLibrary(); navigate(`/book/${id}`); }}
+        onPaper={(id) => { setUploadOpen(false); navigate(`/paper/${id}`); }} />}
     </div>
   );
 }

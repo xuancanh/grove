@@ -19,9 +19,11 @@ import { Skeleton, fieldStyle, linkBtn, primaryBtn, secondaryBtn, useIsPhone } f
 import { useStore } from '../lib/store';
 import { citeLine, citedByOf, downloadAddress, paperById, pdfAddress, topicLabel, type Paper } from '../lib/papers/catalog';
 import { isOpenId, openRowToPaper, type OpenRow } from '../lib/books/open';
-import { GUIDE_KINDS, anchorMarks, guideMarks, loadGuide, type Guide, type GuideMark } from '../lib/papers/guide';
+import { GUIDE_KINDS, anchorMarks, guideMarks, loadGuide, loadReaderGuide, type Guide, type GuideMark } from '../lib/papers/guide';
 import { documentText } from '../lib/papers/ai';
 import { GuidePanel, Refs } from '../components/papers/GuidePanel';
+import { GenerateGuide } from '../components/papers/GenerateGuide';
+import { mineToPaper } from '../lib/papers/mine';
 import { AskPanel, type AskSeed } from '../components/papers/AskPanel';
 import { TextView } from '../components/papers/TextView';
 import { ContentsList, HeadingCard, entryForHeading, textHeadingFor, useCurrentEntry, useHeadingHover, type HeadingOpen } from '../components/papers/ContentsList';
@@ -36,12 +38,15 @@ import { AddToList } from '../components/AddToList';
 import { builtInFor } from '../lib/collections';
 import { goBack } from '../lib/nav';
 import {
-  PAPER_TAGS, STATUS_LABEL, TAG_WASH, addAnnotation, addMinutes, annotationsFor, deleteAnnotation, getFile, getNote,
-  getState, notesMarkdown, onPapersChange, recordProgress, removeFile, saveFile, saveNote, setStatus, toPageRects,
-  updateAnnotation, type Annotation, type PaperState, type PaperStatus, type PaperTag, type Rect,
+  PAPER_TAGS, STATUS_LABEL, TAG_WASH, addAnnotation, addMinutes, annotationsFor, deleteAnnotation, deleteOwnGuide, fileBytes, getFile, getMine, getNote,
+  getOwnGuide, getState, isMineId, notesMarkdown, onPapersChange, recordProgress, removeFile, saveFile, saveNote, setStatus, toPageRects,
+  updateAnnotation, type Annotation, type GuideMeta, type OwnGuide, type PaperState, type PaperStatus, type PaperTag, type Rect,
 } from '../lib/papers/store';
 
 pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
+
+/** The guide the contents fall back on: the reader's own, else the shipped one (when there is one). */
+const ownGuideFirst = (p: Paper) => (p.guide ? loadReaderGuide(p.id) : getOwnGuide(p.id).then((g) => g?.guide ?? null, () => null));
 
 /**
  * Scanned papers keep their page images as CCITT fax, JBIG2 or JPEG 2000, which pdf.js decodes with WebAssembly it
@@ -139,9 +144,21 @@ const READER_CSS = `
 
 export default function PaperReader() {
   const { id = '' } = useParams();
-  // Catalog documents are bundled; open textbooks and open-access books come from the server's index.
+  // Catalog documents are bundled; open textbooks and open-access books come from the server's index; papers the
+  // reader uploaded are on this device.
   const fromCatalog = paperById(id);
   const [remote, setRemote] = useState<Paper | null | undefined>(undefined);
+  useEffect(() => {
+    if (fromCatalog || !isMineId(id)) return;
+    // Every change on the device is announced; keep the same paper object unless its details changed, or the
+    // document would reopen.
+    const read = () => getMine(id).then((m) => {
+      const next = m ? mineToPaper(m) : null;
+      setRemote((cur) => (cur && next && JSON.stringify(cur) === JSON.stringify(next) ? cur : next));
+    }, () => setRemote(null));
+    read();
+    return onPapersChange(read);
+  }, [id, fromCatalog]);
   useEffect(() => {
     if (fromCatalog || !isOpenId(id)) return;
     let live = true;
@@ -257,7 +274,23 @@ export default function PaperReader() {
     loadGuide(paper.id).then((g) => { if (live) setGuide(g); });
     return () => { live = false; };
   }, [paper]);
-  const guideData = paper?.guide ? guide : null;
+  // A guide Claude wrote for this reader wins over the shipped one; it is read from the device (undefined until then).
+  const [ownGuide, setOwnGuide] = useState<OwnGuide | null | undefined>(undefined);
+  useEffect(() => {
+    if (!paper) return;
+    let live = true;
+    const read = () => getOwnGuide(paper.id).then((g) => { if (live) setOwnGuide((cur) => (cur?.meta.createdAt === g?.meta.createdAt && cur !== undefined ? cur : g ?? null)); });
+    read();
+    const off = onPapersChange(read);
+    return () => { live = false; off(); };
+  }, [paper]);
+  const guideData = ownGuide === undefined ? undefined : ownGuide ? ownGuide.guide : paper?.guide ? guide : null;
+  // A different guide pins different notes: forget the old guide's anchors (highlights found by quote stay).
+  const [anchorsFor, setAnchorsFor] = useState(guideData);
+  if (anchorsFor !== guideData) {
+    setAnchorsFor(guideData);
+    setAnchors((prev) => new Map([...prev].filter(([k]) => k.startsWith('a:'))));
+  }
   const marks = useMemo(() => (guideData ? guideMarks(guideData) : []), [guideData]);
   const marksByPage = useMemo(() => {
     const m = new Map<number, GuideMark[]>();
@@ -318,7 +351,7 @@ export default function PaperReader() {
         if (!own && !paper.pdfSource) { setLoad({ kind: 'missing' }); return; }
         const task = own
           // fontExtraProperties keeps real font names (bold, italic) for the text view's reflow.
-          ? pdfjs.getDocument({ data: new Uint8Array(await own.blob.arrayBuffer()), fontExtraProperties: true, BinaryDataFactory: BinaryData })
+          ? pdfjs.getDocument({ data: await fileBytes(own), fontExtraProperties: true, BinaryDataFactory: BinaryData })
           : pdfjs.getDocument({ url: pdfAddress(paper), disableRange: true, disableStream: true, fontExtraProperties: true, BinaryDataFactory: BinaryData });
         // Show how much of the file has arrived (a few times a second at most).
         let shown = 0;
@@ -350,7 +383,7 @@ export default function PaperReader() {
     const doc = load.doc;
     const key = `${paper.id}:${doc.fingerprints[0] ?? ''}`;
     const off = onOutlineUpdate(key, (o) => { if (live) setOutlineOf({ doc, outline: o }); });
-    outlineFor(key, doc as never, pdfjs.OPS, paper.guide ? loadGuide(paper.id) : Promise.resolve(null), () => doc.loadingTask.destroyed)
+    outlineFor(key, doc as never, pdfjs.OPS, ownGuideFirst(paper), () => doc.loadingTask.destroyed)
       .then((o) => { if (live) setOutlineOf({ doc, outline: o }); }, () => { if (live) setOutlineOf({ doc, outline: null }); });
     return () => { live = false; off(); };
   }, [load, paper]);
@@ -631,7 +664,7 @@ export default function PaperReader() {
   };
 
   if (!paper) {
-    const looking = isOpenId(id) && remote === undefined;
+    const looking = (isOpenId(id) || isMineId(id)) && remote === undefined;
     return (
       <div className="paper-reader" style={{ ...rootStyle, ['--pr-bar-offset' as string]: barShown ? 'var(--pr-bar-h)' : '0px' }}
 >
@@ -646,9 +679,15 @@ export default function PaperReader() {
           {looking
             ? <ReaderSkeleton view={view} width={Math.min(MAX_PAGE_WIDTH, window.innerWidth - 88)} label="Opening the book" detail="Looking it up in the open-book index." />
             : (
-              <StateCard title="This paper isn't in the catalogue" body="The link may be out of date, or the paper was renamed. Find it again in Discover.">
-                <button style={primaryBtn} onClick={() => navigate('/discover')}>Go to Discover</button>
-              </StateCard>
+              isMineId(id) ? (
+                <StateCard title="This paper isn't on this device" body="Papers you upload stay on the device you uploaded them on, and this one may have been deleted. Upload it again to read it here.">
+                  <button style={primaryBtn} onClick={() => navigate('/library')}>Go to your library</button>
+                </StateCard>
+              ) : (
+                <StateCard title="This paper isn't in the catalogue" body="The link may be out of date, or the paper was renamed. Find it again in Discover.">
+                  <button style={primaryBtn} onClick={() => navigate('/discover')}>Go to Discover</button>
+                </StateCard>
+              )
             )}
         </div>
       </div>
@@ -664,7 +703,15 @@ export default function PaperReader() {
   const quoteAnns = new Map<number, { key: string; quote: string }[]>();
   for (const a of anns) if (!a.rects.length) quoteAnns.set(a.page, [...(quoteAnns.get(a.page) ?? []), { key: `a:${a.id}`, quote: a.text.slice(0, 300) }]);
   const ready = load.kind === 'ready';
-  const backTo = `/c/${builtInFor(paper.collections[0])?.id ?? (isOpenId(paper.id) ? 'open-library' : 'systems-papers')}`;
+  const mine = isMineId(paper.id);
+  const backTo = mine ? '/library' : `/c/${builtInFor(paper.collections[0])?.id ?? (isOpenId(paper.id) ? 'open-library' : 'systems-papers')}`;
+  // Any paper can have a guide written for it (books and the open-book index cannot).
+  const canGenerate = paper.kind !== 'book' && !isOpenId(paper.id);
+  const generator = canGenerate
+    ? (o: { onClose?: () => void; onStarted: () => void; replacing?: 'own' | 'shipped' }) => (
+      <GenerateGuide paper={paper} ready={ready} paperText={paperText} paperPdf={paperPdf} onKeySetup={() => { setTab('ask'); setPanel(true); }} {...o} />
+    )
+    : undefined;
   const downloadHref = paper.pdfSource && ready && !load.own ? downloadAddress(paper) : undefined;
   // The minus/plus pair zooms the printed page, and sets the text size in the text view.
   const sizeTo = (n: number) => setTextPrefs({ ...textPrefs, size: Math.min(2, Math.max(0.75, +n.toFixed(2))) });
@@ -769,6 +816,7 @@ export default function PaperReader() {
         {panel && (
           <SidePanel paper={paper} anns={anns} state={state} own={ready ? load.own : null} phone={phone}
             tab={tab} onTab={setTab} guide={guideData} marks={marks} anchored={new Set(anchors.keys())} onJumpMark={jumpToMark}
+            ownMeta={ownGuide?.meta ?? null} generator={generator} onDeleteOwn={() => deleteOwnGuide(paper.id)} mine={mine}
             guideFocus={guideFocus}
             contents={<ContentsList outline={ready ? outline : undefined} current={currentEntry} guide={guideData} phone={phone} onJump={jumpToEntry} onNotes={showGuideSection} />}
             onAsk={askAI} onLookup={(term, x, y) => setLookup({ term, x, y, paperId: paper.id, hint: 'computing' })} askSeed={askSeed} page={page} paperText={paperText} paperPdf={paperPdf} guideSummary={guideSummary} onSaveNote={appendNote}
@@ -808,7 +856,7 @@ export default function PaperReader() {
         onLookup={() => {
           const text = pending.parts.map((p) => p.text).join(' ');
           window.getSelection()?.removeAllRanges();
-          setLookup({ term: text, x: pending.x, y: pending.y, paperId: paper.guide ? paper.id : undefined, hint: paper.kind === 'book' && !paper.collections.length ? '' : 'computing' });
+          setLookup({ term: text, x: pending.x, y: pending.y, paperId: paper.guide || ownGuide ? paper.id : undefined, hint: paper.kind === 'book' && !paper.collections.length ? '' : 'computing' });
           setPending(null);
         }}
         onAsk={() => {
@@ -894,6 +942,13 @@ function PdfPage({ doc, n, width, size, dark, bib, anns, flash, active, onMarker
   const text = useRef<HTMLDivElement>(null);
   const [near, setNear] = useState(false);
   const height = Math.round((width * size.h) / size.w);
+  // A guide that arrives after the page has rendered (one just generated) is pinned to the text layer already there.
+  const markSig = marks.map((m) => `${m.key}:${m.quote}`).join('|');
+  useEffect(() => {
+    const container = text.current;
+    if (!markSig || !container?.querySelector('.endOfContent') || !box.current) return;
+    anchorsRef.current(n, anchorMarks(container, box.current, marksRef.current));
+  }, [markSig, n]);
 
   useEffect(() => {
     const el = box.current;
@@ -1050,7 +1105,7 @@ function GuidePopover({ mark, at, phone, onClose, onKeep, onAsk }: { mark: Guide
   );
 }
 
-function SidePanel({ paper, anns, state, own, phone, onJump, onEdit, onClose, onRemoveOwn, onOwnFile, tab, onTab, guide, marks, anchored, onJumpMark, onAsk, onLookup, askSeed, page, paperText, paperPdf, guideSummary, onSaveNote, ready, contents, guideFocus }: {
+function SidePanel({ paper, anns, state, own, phone, onJump, onEdit, onClose, onRemoveOwn, onOwnFile, tab, onTab, guide, marks, anchored, onJumpMark, onAsk, onLookup, askSeed, page, paperText, paperPdf, guideSummary, onSaveNote, ready, contents, guideFocus, ownMeta, generator, onDeleteOwn, mine }: {
   paper: Paper; anns: Annotation[]; state?: PaperState; own: string | null; phone: boolean;
   onJump: (a: Annotation) => void; onEdit: (a: Annotation, r: DOMRect) => void; onClose: () => void;
   onRemoveOwn: () => void; onOwnFile: (f: File) => void;
@@ -1059,9 +1114,10 @@ function SidePanel({ paper, anns, state, own, phone, onJump, onEdit, onClose, on
   onAsk: (q: string) => void; onLookup: (term: string, x: number, y: number) => void; askSeed: AskSeed | null; page: number; paperText: () => Promise<string>; paperPdf: () => Promise<string | null>; guideSummary: string;
   onSaveNote: (text: string) => Promise<void>; ready: boolean;
   contents: ReactNode; guideFocus: { section: number; at: number } | null;
+  ownMeta: GuideMeta | null; generator?: Parameters<typeof GuidePanel>[0]['generator']; onDeleteOwn: () => void; mine: boolean;
 }) {
-  // Books and documents with no guide and no links to other papers have nothing for a Guide tab to show.
-  const hasGuideTab = !!(paper.guide || paper.related?.length || paper.cites?.length || citedByOf(paper.id).length);
+  // Books and documents with no guide, nothing to generate one with and no links to other papers have nothing for a Guide tab to show.
+  const hasGuideTab = !!(paper.guide || guide || generator || paper.related?.length || paper.cites?.length || citedByOf(paper.id).length);
   const tabs: [PanelTab, string, number?][] = [['contents', 'Contents'], ...(hasGuideTab ? [['guide', 'Guide'] as [PanelTab, string]] : []), ['marks', 'Highlights', anns.length], ['ask', 'Ask AI'], ['paper', 'Notes']];
   const shownTab = tab === 'guide' && !hasGuideTab ? 'marks' : tab;
   return (
@@ -1083,12 +1139,13 @@ function SidePanel({ paper, anns, state, own, phone, onJump, onEdit, onClose, on
         </div>
       </div>
       {shownTab === 'contents' && contents}
-      {shownTab === 'guide' && <GuidePanel paper={paper} guide={guide} marks={marks} anchored={anchored} onJump={onJumpMark} onAsk={onAsk} onLookup={onLookup} focus={guideFocus} />}
+      {shownTab === 'guide' && <GuidePanel paper={paper} guide={guide} marks={marks} anchored={anchored} onJump={onJumpMark} onAsk={onAsk} onLookup={onLookup} focus={guideFocus}
+        own={ownMeta} generator={generator} onDeleteOwn={onDeleteOwn} />}
       {shownTab === 'marks' && <MarksTab anns={anns} onJump={onJump} onEdit={onEdit} />}
       {shownTab === 'ask' && (ready
         ? <AskPanel paper={paper} page={page} seed={askSeed} paperText={paperText} paperPdf={paperPdf} guideSummary={guideSummary} onSaveNote={onSaveNote} />
         : <p style={{ fontSize: 13.5, color: 'var(--ink-2)', lineHeight: 1.55, margin: 16 }}>Ask AI reads the open PDF, so it is ready once the paper has opened (or once you open your own copy).</p>)}
-      {shownTab === 'paper' && <NotesTab paper={paper} anns={anns} state={state} own={own} onRemoveOwn={onRemoveOwn} onOwnFile={onOwnFile} />}
+      {shownTab === 'paper' && <NotesTab paper={paper} anns={anns} state={state} own={own} onRemoveOwn={onRemoveOwn} onOwnFile={onOwnFile} mine={mine} />}
     </aside>
   );
 }
@@ -1138,8 +1195,8 @@ function MarksTab({ anns, onJump, onEdit }: { anns: Annotation[]; onJump: (a: An
   );
 }
 
-function NotesTab({ paper, anns, state, own, onRemoveOwn, onOwnFile }: {
-  paper: Paper; anns: Annotation[]; state?: PaperState; own: string | null; onRemoveOwn: () => void; onOwnFile: (f: File) => void;
+function NotesTab({ paper, anns, state, own, onRemoveOwn, onOwnFile, mine }: {
+  paper: Paper; anns: Annotation[]; state?: PaperState; own: string | null; onRemoveOwn: () => void; onOwnFile: (f: File) => void; mine: boolean;
 }) {
   const [note, setNote] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
@@ -1210,7 +1267,9 @@ function NotesTab({ paper, anns, state, own, onRemoveOwn, onOwnFile }: {
         <button style={{ ...secondaryBtn, padding: '8px 12px', fontSize: 13 }} onClick={download}><I.upload size={14} style={{ transform: 'rotate(180deg)' }} />Download .md</button>
       </div>
       <div style={{ fontSize: 12.5, color: 'var(--ink-3)', lineHeight: 1.5, borderTop: '1px solid var(--line)', paddingTop: 12 }}>
-        {own ? (
+        {mine ? (
+          <>Your upload ({own ?? 'PDF'}), kept on this device only. Generating a guide or asking Claude sends its text to Anthropic with your key.</>
+        ) : own ? (
           <>Showing your own copy ({own}). <button style={{ ...linkBtn, fontSize: 12.5 }} onClick={onRemoveOwn}>Use the online PDF</button></>
         ) : (
           <>Have a better copy? <FilePick label="Open a PDF from this device" onFile={onOwnFile} small /></>

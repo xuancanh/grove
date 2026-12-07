@@ -12,7 +12,7 @@ import {
   rowPrimary, rowSecondary, type SheetAction,
 } from '../components/CollectionKit';
 import { builtInById } from '../lib/collections';
-import { citeLine, paperById } from '../lib/papers/catalog';
+import { citeLine, downloadAddress, paperById } from '../lib/papers/catalog';
 import { deleteList, getList, moveInList, onPapersChange, setInList, updateList, type ListItem, type ReadingList } from '../lib/papers/store';
 import { epubUrl, gutenbergPage, openInGrove, type PgBook } from '../lib/books/gutenberg';
 import { useStore } from '../lib/store';
@@ -48,9 +48,10 @@ function describe(item: ListItem) {
   const pg = item.ref.startsWith('pg:') ? +item.ref.slice(3) : null;
   const se = item.ref.startsWith('se:') ? item.ref.slice(3) : null;
   const open = !paper && item.ref.startsWith('paper:') && isOpenId(item.ref.slice(6)) ? item.ref.slice(6) : null;
-  const kind = paper ? (paper.kind === 'book' ? 'Book' : 'Paper') : open ? 'Open book' : se ? 'Standard Ebooks' : 'Classic';
+  const mine = item.ref.startsWith('paper:mine-');
+  const kind = paper ? (paper.kind === 'book' ? 'Book' : 'Paper') : mine ? 'Your paper' : open ? 'Open book' : se ? 'Standard Ebooks' : 'Classic';
   const meta = paper ? `${kind} · ${citeLine(paper)}` : `${kind}${item.by ? ` · ${item.by}` : ''}`;
-  const download: SheetAction | null = paper?.pdfSource ? { label: 'Download PDF', icon: <DownloadGlyph />, href: `/api/papers/${paper.id}/pdf?download=1`, download: true }
+  const download: SheetAction | null = paper?.pdfSource ? { label: 'Download PDF', icon: <DownloadGlyph />, href: downloadAddress(paper), download: true }
     : open ? { label: 'Download PDF', icon: <DownloadGlyph />, href: openPdfUrl(open, true), download: true }
     : se ? { label: 'Download from standardebooks.org', icon: <DownloadGlyph />, href: sePage(se), external: true }
     : pg !== null ? { label: 'Download EPUB', icon: <DownloadGlyph />, href: epubUrl(pg), download: true } : null;
@@ -181,7 +182,7 @@ function MyCollection({ id }: { id: string }) {
           return (
             <Row key={item.ref}
               title={item.title}
-              thumb={d.lib ? undefined : (!d.paper || d.paper.kind === 'book') ? <BookThumb src={refCover(item.ref, d.paper)} /> : undefined}
+              thumb={d.lib || item.ref.startsWith('paper:mine-') ? undefined : (!d.paper || d.paper.kind === 'book') ? <BookThumb src={refCover(item.ref, d.paper)} /> : undefined}
               meta={busy === item.ref ? 'Opening…' : d.meta}
               onOpen={() => open(item)}
               sheet={[

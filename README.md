@@ -87,7 +87,12 @@ node scripts/build-papers-catalog.mjs --library <interview_prep_react>/private/d
 
 `papers-sources/` keeps the inputs: the PDF links found per paper (each
 checked to serve `%PDF-`), extra copies for hosts that refuse Cloudflare,
-arXiv abstracts, and Semantic Scholar matches.
+arXiv abstracts, and Semantic Scholar matches. `corrections.json` fixes entries the
+library rows describe wrongly (title, authors, venue, year), raises `pdfRev` when a
+PDF is replaced by a different document (the app then asks for `?v=<rev>`, so
+copies cached on devices are not reused), and lists `aliases` for merged entries:
+an old id keeps working in links, the worker and on-device highlights, notes and
+collections, which move to the new id at start-up.
 
 It holds public facts only (titles, authors, venues, years, abstracts,
 links). PDFs are served same-origin by `GET /api/papers/:id/pdf`

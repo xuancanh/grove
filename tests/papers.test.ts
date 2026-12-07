@@ -4,8 +4,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import catalog from '../src/assets/papers.json' with { type: 'json' };
 import {
-  _resetPapersDb, addAnnotation, allStates, annotationsFor, deleteAnnotation, getNote, getState,
-  notesMarkdown, recordProgress, saveNote, setStatus, toPageRects, updateAnnotation,
+  _resetPapersDb, addAnnotation, allStates, annotationsFor, createList, deleteAnnotation, getList, getNote, getState,
+  moveAliasedPapers, notesMarkdown, recordProgress, saveNote, setInList, setStatus, toPageRects, updateAnnotation,
 } from '../src/lib/papers/store';
 
 test('catalog: unique ids, known topics, PDF sources are web addresses (the worker fetches them server-side) and public facts only', () => {
@@ -71,6 +71,32 @@ test('store: status, progress, highlights, notes and Markdown export', async () 
   assert.equal(await getNote(id), '');
   await setStatus(id, null);
   assert.equal((await allStates()).length, 0);
+});
+
+test('aliases: merged ids point at catalog papers, and what the device kept under an old id moves to the new one', async () => {
+  const ids = new Set(catalog.papers.map((p) => p.id));
+  for (const [from, to] of Object.entries((catalog as { aliases?: Record<string, string> }).aliases ?? {})) {
+    assert.ok(!ids.has(from) && ids.has(to), `${from} -> ${to}`);
+  }
+  await _resetPapersDb();
+  const [to, other] = catalog.papers.map((p) => p.id);
+  const from = 'old-merged-id-1999';
+  await setStatus(to, 'want');
+  await recordProgress(from, 4, 10);
+  await setStatus(from, 'read');
+  await addAnnotation({ paperId: from, page: 4, rects: [[0.1, 0.1, 0.2, 0.02]], text: 'kept', tag: 'key' });
+  await saveNote(from, 'old note');
+  const list = await createList('L');
+  await setInList(list.id, { ref: `paper:${from}`, title: 'Old' }, true);
+  await setInList(list.id, { ref: `paper:${other}`, title: 'Other' }, true);
+  await setInList(list.id, { ref: `paper:${to}`, title: 'New' }, true);
+  await moveAliasedPapers({ [from]: to });
+  assert.equal(await getState(from), undefined);
+  assert.equal((await getState(to))?.status, 'read', 'the more advanced status wins');
+  assert.deepEqual((await annotationsFor(to)).map((a) => a.text), ['kept']);
+  assert.equal(await getNote(to), 'old note');
+  assert.deepEqual((await getList(list.id))?.items.map((i) => i.ref), [`paper:${to}`, `paper:${other}`], 'renamed in place, no duplicate');
+  await _resetPapersDb();
 });
 
 test('reading guides: every shipped guide is well formed and links only to catalog papers', async () => {

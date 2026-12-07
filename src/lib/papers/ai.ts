@@ -119,14 +119,25 @@ export async function ask({ paper, paperText, paperPdf, guideSummary, question, 
   } catch (e) {
     if (e instanceof AiError) throw e;
     if (e instanceof Anthropic.APIUserAbortError) throw new AiError('Stopped.', text);
-    if (e instanceof Anthropic.AuthenticationError) throw new AiError('Anthropic rejected that API key. Check it in the key settings below.');
-    if (e instanceof Anthropic.PermissionDeniedError) throw new AiError('This key is not allowed to use that model. Try another model.');
-    if (e instanceof Anthropic.RateLimitError) throw new AiError('Rate limited by Anthropic. Wait a moment and try again.');
-    if (e instanceof Anthropic.BadRequestError) throw new AiError(`The request was rejected: ${e.message}`);
-    if (e instanceof Anthropic.APIConnectionError) throw new AiError('Could not reach Anthropic. Check your connection.');
-    if (e instanceof Anthropic.APIError) throw new AiError(`Anthropic returned an error (${e.status ?? 'unknown'}). Try again.`);
+    const message = apiErrorMessage(e, 'in the key settings below');
+    if (message) throw new AiError(message);
     throw e;
   }
+}
+
+/** A reader-facing explanation of an Anthropic API failure, or null when it is not one. */
+export function apiErrorMessage(e: unknown, keyWhere = 'in the Ask AI tab'): string | null {
+  if (e instanceof Anthropic.AuthenticationError) return `Anthropic rejected that API key. Check it ${keyWhere}.`;
+  if (e instanceof Anthropic.PermissionDeniedError) return 'This key is not allowed to use that model. Try another model.';
+  if (e instanceof Anthropic.RateLimitError) return 'Rate limited by Anthropic. Wait a moment and try again.';
+  if (e instanceof Anthropic.BadRequestError) return /credit balance/i.test(e.message) ? 'Your Anthropic account is out of credit. Add some in the Anthropic console.' : `The request was rejected: ${e.message}`;
+  if (e instanceof Anthropic.APIConnectionTimeoutError) return 'Anthropic took too long to answer. Try again.';
+  if (e instanceof Anthropic.APIConnectionError) return 'Could not reach Anthropic. Check your connection.';
+  if (e instanceof Anthropic.OverloadedError || (e instanceof Anthropic.APIError && e.status === 529)) return 'Anthropic is overloaded right now. Try again in a minute.';
+  if (e instanceof Anthropic.PaymentRequiredError) return 'Your Anthropic account is out of credit. Add some in the Anthropic console.';
+  if (e instanceof Anthropic.ContentTooLargeError) return 'This paper is too large to send in one request.';
+  if (e instanceof Anthropic.APIError) return `Anthropic returned an error (${e.status ?? 'unknown'}). Try again.`;
+  return null;
 }
 
 /** Puts the scanned PDF at the start of the first user message, cached, so every turn sees the same prefix. */

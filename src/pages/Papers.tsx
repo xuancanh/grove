@@ -7,7 +7,7 @@ import { useNavigate, useSearchParams } from 'react-router-dom';
 import { BookThumb, I } from '../components/icons';
 import { docCover } from '../lib/books/covers';
 import { card } from '../components/ui';
-import { COLLECTIONS, citedByOf, citeLine, papers, searchText, topicLabel, topics, type Collection, type Paper } from '../lib/papers/catalog';
+import { COLLECTIONS, citedByOf, citeLine, downloadAddress, papers, searchText, topicLabel, topics, type Collection, type Paper } from '../lib/papers/catalog';
 import { loadGuide, type Guide } from '../lib/papers/guide';
 import { builtInFor } from '../lib/collections';
 import { AddToList } from '../components/AddToList';
@@ -226,7 +226,7 @@ function PaperRow({ paper: p, state, notes, showTopic, onRead }: {
     },
     {
       actions: [
-        ...(p.pdfSource ? [{ label: 'Download PDF', icon: <DownloadGlyph />, href: `/api/papers/${p.id}/pdf?download=1`, download: true }] : []),
+        ...(p.pdfSource ? [{ label: 'Download PDF', icon: <DownloadGlyph />, href: downloadAddress(p), download: true }] : []),
         ...(graphLink ? [{ label: 'Its connections in the graph', icon: <I.layers size={18} />, href: `/papers/graph?focus=${p.id}` }] : []),
         ...(p.critique ? [{ label: 'Critique in the interview library', icon: <I.doc size={18} />, href: p.critique, external: true }] : []),
         ...(p.landing ? [{ label: 'Paper page', icon: <I.link size={18} />, href: p.landing, external: true }] : []),
@@ -276,7 +276,7 @@ function PaperDetails({ p, state, graphLink }: { p: Paper; state?: PaperState; g
       <div className="gk-desk" style={{ display: 'flex', gap: '6px 16px', flexWrap: 'wrap', fontSize: 13 }}>
         {p.critique && <a href={p.critique} target="_blank" rel="noreferrer" style={{ ...detailLink, color: 'var(--accent)' }}>Critique in the interview library ↗</a>}
         {p.landing && <a href={p.landing} target="_blank" rel="noreferrer" style={detailLink}>Paper page ↗</a>}
-        {p.pdfSource && <a href={`/api/papers/${p.id}/pdf?download=1`} download style={detailLink}>Download PDF</a>}
+        {p.pdfSource && <a href={downloadAddress(p)} download style={detailLink}>Download PDF</a>}
         {p.pdfSource && <a href={p.pdfSource} target="_blank" rel="noreferrer" style={detailLink}>Original PDF ↗</a>}
         {!p.pdfSource && p.listLink && <a href={p.listLink} target="_blank" rel="noreferrer" style={detailLink}>Where the list points ↗</a>}
         {graphLink && <a href={`/papers/graph?focus=${p.id}`} style={detailLink}>Its connections in the graph</a>}

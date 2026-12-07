@@ -11,9 +11,11 @@ import { I } from '../icons';
 import { linkBtn } from '../ui';
 import { citedByOf, paperById, type Paper } from '../../lib/papers/catalog';
 import { GUIDE_KINDS, questionAnswer, questionText, type Guide, type GuideMark, type GuidePoint } from '../../lib/papers/guide';
+import type { GuideMeta } from '../../lib/papers/store';
+import { modelInfo, useGuideRun } from '../../lib/papers/guideGen';
 import { Markdown } from './Markdown';
 
-export function GuidePanel({ paper, guide, marks, anchored, onJump, onAsk, onLookup, focus }: {
+export function GuidePanel({ paper, guide, marks, anchored, onJump, onAsk, onLookup, focus, own, generator, onDeleteOwn }: {
   paper: Paper;
   guide: Guide | null | undefined;
   marks: GuideMark[];
@@ -23,8 +25,16 @@ export function GuidePanel({ paper, guide, marks, anchored, onJump, onAsk, onLoo
   onLookup?: (term: string, x: number, y: number) => void;
   /** Open this section and scroll to it (a new `at` asks again). */
   focus?: { section: number; at: number } | null;
+  /** The guide shown was written for this reader by Claude: how and when. */
+  own?: GuideMeta | null;
+  /** "Generate a reading guide" (papers that can have one written); given a way to close and a hook for when it starts. */
+  generator?: (o: { onClose?: () => void; onStarted: () => void; replacing?: 'own' | 'shipped' }) => ReactNode;
+  onDeleteOwn?: () => void;
 }) {
   const [open, setOpen] = useState<number | null>(focus?.section ?? 0);
+  const run = useGuideRun(paper.id);
+  const [rewrite, setRewrite] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const box = useRef<HTMLDivElement>(null);
   // A new focus opens its section (set while rendering, so the section is open when the effect scrolls to it).
   const [seenFocus, setSeenFocus] = useState(focus);
@@ -77,7 +87,29 @@ export function GuidePanel({ paper, guide, marks, anchored, onJump, onAsk, onLoo
           {[100, 96, 100, 74].map((w, i) => <div key={i} className="grove-skel" style={{ height: 11, width: `${w}%` }} />)}
         </div>
       )}
-      {guide === null && <p style={muted}>There is no reading guide for this paper yet. Its links to other papers are below.</p>}
+      {generator && (guide === null || run || rewrite)
+        ? generator({ onStarted: () => setRewrite(false), onClose: guide ? () => setRewrite(false) : undefined, replacing: guide ? (own ? 'own' : 'shipped') : undefined })
+        : guide === null && <p style={muted}>There is no reading guide for this paper yet. Its links to other papers are below.</p>}
+      {guide && own && (
+        <div className="grove-chrome" style={{ display: 'flex', alignItems: 'center', gap: '4px 10px', flexWrap: 'wrap', fontSize: 12, color: 'var(--ink-3)', padding: '7px 10px', borderRadius: 10, background: 'var(--surface-2)' }}>
+          <I.sparkle size={13} style={{ color: 'var(--accent)' }} />
+          <span style={{ flex: '1 1 160px', minWidth: 0 }} title={ownSummary(own)}>
+            Generated for you by Claude ({modelInfo(own.model).name.replace('Claude ', '')}, {new Date(own.createdAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })}, ${own.cost.toFixed(2)})
+          </span>
+          {confirmDelete ? (
+            <span style={{ display: 'inline-flex', gap: 10, alignItems: 'center' }}>
+              <span style={{ color: 'var(--ink-2)' }}>Delete this guide?</span>
+              <button style={{ ...linkBtn, fontSize: 12, color: 'var(--tag-beautiful)', padding: '4px 0' }} onClick={() => { setConfirmDelete(false); onDeleteOwn?.(); }}>Delete</button>
+              <button style={{ ...linkBtn, fontSize: 12, color: 'var(--ink-2)', padding: '4px 0' }} onClick={() => setConfirmDelete(false)}>Keep</button>
+            </span>
+          ) : (
+            <span style={{ display: 'inline-flex', gap: 12 }}>
+              {generator && !run && <button style={{ ...linkBtn, fontSize: 12, padding: '4px 0' }} onClick={() => setRewrite(true)}><I.refresh size={12} />Regenerate</button>}
+              {onDeleteOwn && <button style={{ ...linkBtn, fontSize: 12, padding: '4px 0', color: 'var(--ink-2)' }} onClick={() => setConfirmDelete(true)}><I.trash size={12} />Delete</button>}
+            </span>
+          )}
+        </div>
+      )}
       {guide && (
         <>
           <section>
@@ -207,6 +239,11 @@ export function GuidePanel({ paper, guide, marks, anchored, onJump, onAsk, onLoo
       )}
 
       <Connections paper={paper} guide={guide ?? null} />
+      {guide && !own && generator && !run && !rewrite && (
+        <button type="button" onClick={() => { setRewrite(true); box.current?.scrollIntoView({ block: 'start' }); }} style={{ ...linkBtn, fontSize: 12.5, alignSelf: 'flex-start' }}>
+          <I.sparkle size={13} />Write your own guide with Claude
+        </button>
+      )}
     </div>
   );
 }
@@ -277,6 +314,15 @@ function Points({ title, tone, items }: { title: string; tone: string; items: Gu
       ))}
     </div>
   );
+}
+
+/** What a generated guide cost and what the checks did, for the line's tooltip. */
+function ownSummary(own: GuideMeta) {
+  const read = own.usage.input + own.usage.cacheWrite + own.usage.cacheRead;
+  const lines = [`${read.toLocaleString('en-GB')} tokens read, ${own.usage.output.toLocaleString('en-GB')} written, about $${own.cost.toFixed(2)}.`];
+  if (own.repaired) lines.push('A second pass fixed what the checks found.');
+  if (own.dropped) lines.push(`${own.dropped} ${own.dropped === 1 ? 'note was' : 'notes were'} dropped: the passage could not be found on the page.`);
+  return [...lines, ...own.warnings].join('\n');
 }
 
 export const Dot = ({ color }: { color: string }) => <span style={{ width: 8, height: 8, borderRadius: 4, background: color, flex: 'none', display: 'inline-block' }} />;

@@ -7,7 +7,7 @@ import { Link } from 'react-router-dom';
 import { I } from './icons';
 import { Skeleton } from './ui';
 import { paperById } from '../lib/papers/catalog';
-import { loadGuide } from '../lib/papers/guide';
+import { loadReaderGuide } from '../lib/papers/guide';
 import { define, findInGlossary, termKey, wikipedia, type DictEntry, type GlossaryTerm, type WikiSummary } from '../lib/lookup';
 
 export interface LookupRequest { term: string; x: number; y: number; paperId?: string; hint?: string }
@@ -24,7 +24,7 @@ export function LookupCard({ req, onClose, onAskAI, subject = 'paper' }: { req: 
     let live = true;
     const key = termKey(term);
     if (req.paperId) {
-      loadGuide(req.paperId).then((g) => {
+      loadReaderGuide(req.paperId).then((g) => {
         if (!live) return;
         const hit = g?.terms.find((t) => termKey(t.term) === key || termKey(t.term).replace(/s$/, '') === key.replace(/s$/, ''));
         setOwn(hit?.meaning ?? null);

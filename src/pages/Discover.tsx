@@ -8,13 +8,14 @@ import { api } from '../lib/data';
 import { useStore } from '../lib/store';
 import type { Book } from '../lib/types';
 import { Cover, I } from '../components/icons';
-import { Overlay, Toast, card, fieldStyle, primaryBtn, secondaryBtn } from '../components/ui';
+import { Toast, card, fieldStyle, primaryBtn, secondaryBtn } from '../components/ui';
+import { UploadModal } from '../components/UploadModal';
+import { MyPapers } from '../components/papers/MyPapers';
 import { IconButton, ListHeader, ListPage, Sheet, SkeletonRows } from '../components/CollectionKit';
 import { BUILT_IN, type BuiltIn } from '../lib/collections';
 import { papers } from '../lib/papers/catalog';
 import { createList } from '../lib/papers/store';
 import { useLists } from '../components/AddToList';
-import type { EpubBook } from '../lib/books/epub';
 
 /** A few well-known titles per collection, as a taste of what is inside. */
 const SAMPLES: Record<string, string[]> = {
@@ -35,7 +36,7 @@ export default function Discover() {
   const navigate = useNavigate();
   const lists = useLists();
   const [catalog, setCatalog] = useState<Book[]>([]);
-  const [uploadOpen, setUploadOpen] = useState(false);
+  const [uploadOpen, setUploadOpen] = useState<false | 'any' | 'paper'>(false);
   const [newOpen, setNewOpen] = useState(false);
   const [toast, setToast] = useState('');
   const [adding, setAdding] = useState<string | null>(null);
@@ -78,9 +79,9 @@ export default function Discover() {
       <ListHeader
         eyebrow="Discover"
         title="Find something worth reading"
-        sub="Papers with reading guides, free books from their authors, and every public-domain classic. Read here with highlights and notes, ask Claude about what you read, or download a copy."
-        right={<button type="button" className="press" style={secondaryBtn} onClick={() => setUploadOpen(true)}><I.upload size={16} /> Upload a book</button>}
-        phoneAction={<IconButton label="Upload a book" onClick={() => setUploadOpen(true)} style={{ color: 'var(--accent)' }}><I.upload size={20} /></IconButton>}
+        sub="Papers with reading guides, free books from their authors, and every public-domain classic. Read here with highlights and notes, ask Claude about what you read, or bring your own paper and have Claude write it a guide."
+        right={<button type="button" className="press" style={secondaryBtn} onClick={() => setUploadOpen('any')}><I.upload size={16} /> Upload a paper or book</button>}
+        phoneAction={<IconButton label="Upload a paper or book" onClick={() => setUploadOpen('any')} style={{ color: 'var(--accent)' }}><I.upload size={20} /></IconButton>}
       />
 
       {groups.map(([name, note, items, extra]) => (
@@ -115,6 +116,8 @@ export default function Discover() {
           </div>
         </section>
       ))}
+
+      <MyPapers onUpload={() => setUploadOpen('paper')} />
 
       <section style={{ marginBottom: 28 }} aria-labelledby="dg-yours">
         <SectionHead id="dg-yours" title="Your collections" note="Group papers and books your way. They stay on this device."
@@ -193,7 +196,8 @@ export default function Discover() {
       )}
 
       <style>{DISCOVER_CSS}</style>
-      {uploadOpen && <UploadModal onClose={() => setUploadOpen(false)} onDone={(id) => { setUploadOpen(false); refreshLibrary(); navigate(`/book/${id}`); }} />}
+      {uploadOpen && <UploadModal start={uploadOpen} onClose={() => setUploadOpen(false)} onDone={(id) => { setUploadOpen(false); refreshLibrary(); navigate(`/book/${id}`); }}
+        onPaper={(id) => { setUploadOpen(false); navigate(`/paper/${id}`); }} />}
       <Sheet open={newOpen} onClose={() => setNewOpen(false)} title="New collection"><NewCollectionForm onCreate={create} /></Sheet>
       {toast && <Toast message={toast} />}
     </ListPage>
@@ -245,131 +249,3 @@ function NewCollectionForm({ onCreate, compact }: { onCreate: (name: string) => 
 
 const sectionTitle: CSSProperties = { fontFamily: 'var(--read)', fontWeight: 400, fontSize: 21, margin: 0 };
 const sectionLink: CSSProperties = { display: 'inline-flex', alignItems: 'center', gap: 5, height: 32, border: 'none', background: 'none', color: 'var(--accent)', fontSize: 13, fontWeight: 600, padding: 0 };
-
-/** Upload a book: an EPUB (title, author and chapters come from the file) or plain text / markdown. */
-function UploadModal({ onClose, onDone }: { onClose: () => void; onDone: (bookId: string) => void }) {
-  const [title, setTitle] = useState('');
-  const [author, setAuthor] = useState('');
-  const [genre, setGenre] = useState('');
-  const [text, setText] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-  // A parsed EPUB waiting for "Import": shown as a summary instead of a wall of text.
-  const [epub, setEpub] = useState<(EpubBook & { file: string }) | null>(null);
-  const [reading, setReading] = useState(false);
-
-  const onFile = async (file: File | undefined) => {
-    if (!file) return;
-    setError('');
-    if (/\.epub$/i.test(file.name) || file.type === 'application/epub+zip') {
-      setReading(true);
-      try {
-        // Loaded on demand: the parser is only needed when someone actually uploads an EPUB.
-        const { epubToBook } = await import('../lib/books/epub');
-        const book = await epubToBook(await file.arrayBuffer());
-        setEpub({ ...book, file: file.name });
-        setTitle(book.title);
-        setAuthor(book.author);
-        setText(book.text);
-      } catch (err) {
-        setEpub(null);
-        setError((err as Error).message || 'This EPUB could not be read.');
-      } finally {
-        setReading(false);
-      }
-      return;
-    }
-    setEpub(null);
-    setText(await file.text());
-    if (!title) setTitle(file.name.replace(/\.(txt|md)$/i, ''));
-  };
-
-  const clearEpub = () => { setEpub(null); setText(''); setTitle(''); setAuthor(''); };
-
-  const submit = async () => {
-    if (!title.trim() || !text.trim()) {
-      setError('A title and some text are required.');
-      return;
-    }
-    setBusy(true);
-    setError('');
-    try {
-      const book = await api.importBook({
-        title: title.trim(), author: author.trim(), genre: genre.trim() || 'Uploaded', text,
-        ...(epub ? { year: epub.year ?? null, summary: epub.summary ?? `Imported from ${epub.file}.` } : {}),
-      });
-      onDone(book.id);
-    } catch (err) {
-      setError((err as Error).message);
-      setBusy(false);
-    }
-  };
-
-  const totalWords = epub ? epub.chapters.reduce((n, c) => n + c.words, 0) : 0;
-  const hours = totalWords / 230 / 60;
-
-  return (
-    <Overlay onClose={onClose} width={620} label="Upload a book">
-      <div style={{ padding: 24 }}>
-        <div style={{ display: 'flex', alignItems: 'center', marginBottom: 18 }}>
-          <div>
-            <div className="eyebrow" style={{ marginBottom: 6 }}>Upload</div>
-            <div style={{ fontFamily: 'var(--read)', fontSize: 24 }}>Bring your own book</div>
-          </div>
-          <button onClick={onClose} aria-label="Close" style={{ marginLeft: 'auto', width: 34, height: 34, borderRadius: 9, border: 'none', background: 'var(--surface-2)', color: 'var(--ink-2)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-            <I.close size={19} />
-          </button>
-        </div>
-        <div style={{ display: 'grid', gap: 12 }}>
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10 }} className="grove-cols">
-            <input style={fieldStyle} aria-label="Title" placeholder="Title *" value={title} onChange={(e) => setTitle(e.target.value)} />
-            <input style={fieldStyle} aria-label="Author" placeholder="Author" value={author} onChange={(e) => setAuthor(e.target.value)} />
-            <input style={fieldStyle} aria-label="Genre" placeholder="Genre" value={genre} onChange={(e) => setGenre(e.target.value)} />
-          </div>
-          <label
-            style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, padding: 14, borderRadius: 12, border: '1px dashed var(--line-2)', color: 'var(--ink-2)', fontSize: 13.5, cursor: 'pointer' }}
-          >
-            <I.upload size={16} /> {reading ? 'Reading the EPUB…' : epub ? 'Choose a different file' : 'Choose an EPUB, .txt or .md file, or paste below'}
-            <input type="file" accept=".epub,.txt,.md,application/epub+zip,text/plain,text/markdown" style={{ display: 'none' }}
-              onChange={(e) => { onFile(e.target.files?.[0]); e.target.value = ''; }} />
-          </label>
-          {epub ? (
-            <div data-testid="epub-summary" style={{ border: '1px solid var(--line)', borderRadius: 12, background: 'var(--surface-2)', padding: 14 }}>
-              <div style={{ display: 'flex', alignItems: 'baseline', gap: 10, flexWrap: 'wrap' }}>
-                <span style={{ fontFamily: 'var(--read)', fontSize: 17 }}>{epub.title}</span>
-                <span style={{ fontSize: 12.5, color: 'var(--ink-3)' }}>{[epub.author, epub.language, epub.year].filter(Boolean).join(' · ')}</span>
-                <button onClick={clearEpub} style={{ marginLeft: 'auto', border: 'none', background: 'none', color: 'var(--accent)', fontSize: 12.5, fontWeight: 600, padding: 0 }}>Remove</button>
-              </div>
-              <div style={{ fontSize: 13, color: 'var(--ink-2)', margin: '6px 0 10px' }}>
-                {epub.chapters.length} {epub.chapters.length === 1 ? 'chapter' : 'chapters'} found · {totalWords.toLocaleString('en-GB')} words · about {hours >= 1 ? `${Math.round(hours)}\u00a0h` : `${Math.max(1, Math.round(hours * 60))}\u00a0min`} of reading
-              </div>
-              <ol className="grove-scroll" style={{ margin: 0, padding: '0 0 0 2px', listStyle: 'none', maxHeight: 168, overflowY: 'auto', display: 'grid', gap: 2 }}>
-                {epub.chapters.map((c, i) => (
-                  <li key={i} style={{ display: 'flex', gap: 10, fontSize: 12.5, lineHeight: 1.5 }}>
-                    <span style={{ fontFamily: 'var(--mono)', fontSize: 11, color: 'var(--ink-3)', width: 24, flex: 'none' }}>{String(i + 1).padStart(2, '0')}</span>
-                    <span style={{ flex: 1, minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{c.title}</span>
-                    <span style={{ color: 'var(--ink-3)', flex: 'none' }}>{c.words.toLocaleString('en-GB')} w</span>
-                  </li>
-                ))}
-              </ol>
-            </div>
-          ) : (
-            <textarea
-              value={text}
-              onChange={(e) => setText(e.target.value)}
-              placeholder={'Paste the full text. Chapters are detected from lines like "Chapter 1" or markdown headings; paragraphs from blank lines.'}
-              style={{ ...fieldStyle, minHeight: 180, resize: 'vertical', fontFamily: 'var(--read)', lineHeight: 1.5 }}
-            />
-          )}
-          {error && <div role="alert" style={{ fontSize: 13, color: 'var(--tag-beautiful)' }}>{error}</div>}
-          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
-            <button onClick={onClose} style={secondaryBtn}>Cancel</button>
-            <button onClick={submit} disabled={busy || reading} style={{ ...primaryBtn, opacity: busy || reading ? 0.6 : 1 }}>
-              {busy ? 'Importing…' : epub ? `Import ${epub.chapters.length} chapters` : 'Import book'}
-            </button>
-          </div>
-        </div>
-      </div>
-    </Overlay>
-  );
-}

@@ -4,7 +4,8 @@
  * Guides are static files at /guides/<id>.json. Each note names its page and a short quote from that page; the
  * reader finds the quote in the page's text layer at run time and highlights it, so no geometry is stored.
  */
-import { toPageRects, type Rect } from './store';
+import { getOwnGuide, toPageRects, type Rect } from './store';
+import { fold } from './guideCheck';
 
 export type GuideKind = 'key' | 'method' | 'result' | 'definition' | 'limitation' | 'context' | 'critique' | 'hindsight';
 
@@ -36,6 +37,8 @@ export interface Guide {
   future?: string;
   /** Catalog papers the long-form parts mention. */
   refs?: string[];
+  /** The PDF is a scan: quotes were read from the page images and cannot be highlighted. */
+  textLayer?: 'garbled';
 }
 
 export const questionText = (q: GuideQuestion) => (typeof q === 'string' ? q : q.q);
@@ -65,11 +68,15 @@ export function loadGuide(id: string): Promise<Guide | null> {
   return cache.get(id)!;
 }
 
+/** The guide a reader sees for a paper: one Claude wrote for them on this device, else the shipped one. */
+export async function loadReaderGuide(id: string): Promise<Guide | null> {
+  const own = await getOwnGuide(id).catch(() => undefined);
+  return own?.guide ?? (id.startsWith('mine-') ? null : loadGuide(id));
+}
+
 export const guideMarks = (g: Guide): GuideMark[] =>
   g.sections.flatMap((s, si) => s.notes.map((n, ni) => ({ ...n, key: `${si}.${ni}`, section: s.title })));
 
-/** Letters and digits only, lower case: spacing, hyphenation and ligatures differ between extractions. */
-const fold = (s: string) => s.normalize('NFKD').toLowerCase().replace(/[^a-z0-9]/g, '');
 
 /**
  * Finds each quote in a rendered text layer and returns its line rectangles as page fractions. The text is folded

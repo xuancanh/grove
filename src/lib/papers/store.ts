@@ -6,6 +6,8 @@
  * place at any zoom level, plus the quoted text so they read well in lists and exports.
  */
 import Dexie, { type Table } from 'dexie';
+import type { Guide } from './guide';
+import { aliases } from './catalog';
 
 export type PaperStatus = 'want' | 'reading' | 'read';
 export type PaperTag = 'key' | 'question' | 'idea' | 'doubt';
@@ -59,7 +61,43 @@ export interface PaperNote { paperId: string; text: string; updatedAt: string }
  */
 export interface ListItem { ref: string; title: string; by?: string; addedAt: string }
 export interface ReadingList { id: string; name: string; note: string; items: ListItem[]; createdAt: string; updatedAt: string }
-export interface PaperFile { paperId: string; name: string; blob: Blob; addedAt: string }
+/**
+ * A PDF the reader supplied. Kept as bytes (`data`): WebKit cannot store a Blob in IndexedDB in some sessions
+ * (private browsing, some embedded views), while an ArrayBuffer always works. Older rows hold a `blob`.
+ */
+export interface PaperFile { paperId: string; name: string; blob?: Blob; data?: ArrayBuffer; addedAt: string }
+export const fileBytes = async (f: PaperFile) => new Uint8Array(f.data ?? (await f.blob!.arrayBuffer()));
+
+/** A paper the reader uploaded: its PDF is in `files` under the same id (`mine-…`). */
+export interface MinePaper {
+  id: string;
+  title: string;
+  authors: string;
+  year: number | null;
+  venue: string;
+  abstract: string;
+  pages: number;
+  fileName: string;
+  size: number;
+  addedAt: string;
+}
+
+/** What a generated guide cost and how it was made, shown under the guide. */
+export interface GuideMeta {
+  model: string;
+  /** The model that actually answered, when a fallback served the request. */
+  servedBy?: string;
+  createdAt: string;
+  usage: { input: number; cacheWrite: number; cacheRead: number; output: number };
+  /** In US dollars, at the list price of `model`. */
+  cost: number;
+  repaired: boolean;
+  dropped: number;
+  words: number;
+  warnings: string[];
+}
+/** A reading guide Claude wrote for this reader, kept on the device; it wins over a shipped guide for the same id. */
+export interface OwnGuide { paperId: string; guide: Guide; meta: GuideMeta }
 
 class PapersDb extends Dexie {
   states!: Table<PaperState, string>;
@@ -67,6 +105,8 @@ class PapersDb extends Dexie {
   notes!: Table<PaperNote, string>;
   files!: Table<PaperFile, string>;
   lists!: Table<ReadingList, string>;
+  mine!: Table<MinePaper, string>;
+  guides!: Table<OwnGuide, string>;
   constructor() {
     super('grove-papers');
     this.version(1).stores({
@@ -76,6 +116,7 @@ class PapersDb extends Dexie {
       files: 'paperId',
     });
     this.version(2).stores({ lists: 'id, updatedAt' });
+    this.version(3).stores({ mine: 'id, addedAt', guides: 'paperId' });
   }
 }
 
@@ -154,7 +195,7 @@ export const allNotes = () => db.notes.toArray();
 // ── a PDF the reader supplied from their device ──────────────────────────────
 export const getFile = (paperId: string) => db.files.get(paperId);
 export async function saveFile(paperId: string, file: File) {
-  await db.files.put({ paperId, name: file.name, blob: file, addedAt: now() });
+  await db.files.put({ paperId, name: file.name, data: await file.arrayBuffer(), addedAt: now() });
   changed();
 }
 export async function removeFile(paperId: string) {
@@ -207,7 +248,7 @@ export function toPageRects(
 
 /** Reset everything (tests only). */
 export async function _resetPapersDb() {
-  await Promise.all([db.states.clear(), db.annotations.clear(), db.notes.clear(), db.files.clear(), db.lists.clear()]);
+  await Promise.all([db.states.clear(), db.annotations.clear(), db.notes.clear(), db.files.clear(), db.lists.clear(), db.mine.clear(), db.guides.clear()]);
 }
 
 // ── your collections ──
@@ -252,5 +293,112 @@ export async function moveInList(id: string, ref: string, by: -1 | 1) {
   const items = [...list.items];
   [items[i], items[j]] = [items[j], items[i]];
   await db.lists.update(id, { items, updatedAt: now() });
+  changed();
+}
+
+// ── merged catalog entries ──
+
+const STATUS_RANK: Record<PaperStatus, number> = { want: 0, reading: 1, read: 2 };
+
+/**
+ * When the catalog merges two entries, the old id becomes an alias. What this device kept under the old id (reading
+ * state, highlights, notes, an attached PDF, collection items) moves to the id it now points at, merged with anything
+ * already kept there. Runs at start-up; with nothing under an old id it only looks.
+ */
+export async function moveAliasedPapers(map: Record<string, string> = aliases) {
+  const pairs = Object.entries(map);
+  if (!pairs.length) return;
+  let moved = false;
+  await db.transaction('rw', [db.states, db.annotations, db.notes, db.files, db.lists], async () => {
+    for (const [from, to] of pairs) {
+      const state = await db.states.get(from);
+      if (state) {
+        const cur = await db.states.get(to);
+        await db.states.put(cur ? {
+          ...cur,
+          status: STATUS_RANK[state.status] > STATUS_RANK[cur.status] ? state.status : cur.status,
+          minutes: cur.minutes + state.minutes,
+          addedAt: state.addedAt < cur.addedAt ? state.addedAt : cur.addedAt,
+        } : { ...state, paperId: to });
+        await db.states.delete(from);
+        moved = true;
+      }
+      if (await db.annotations.where('paperId').equals(from).modify({ paperId: to })) moved = true;
+      const note = await db.notes.get(from);
+      if (note) {
+        const cur = await db.notes.get(to);
+        await db.notes.put(cur?.text.trim() ? { ...cur, text: `${cur.text}\n\n${note.text}`, updatedAt: now() } : { ...note, paperId: to });
+        await db.notes.delete(from);
+        moved = true;
+      }
+      const file = await db.files.get(from);
+      if (file) {
+        if (!(await db.files.get(to))) await db.files.put({ ...file, paperId: to });
+        await db.files.delete(from);
+        moved = true;
+      }
+      for (const l of await db.lists.toArray()) {
+        if (!l.items.some((i) => i.ref === `paper:${from}`)) continue;
+        const seen = new Set<string>();
+        const items = l.items.map((i) => (i.ref === `paper:${from}` ? { ...i, ref: `paper:${to}` } : i)).filter((i) => !seen.has(i.ref) && !!seen.add(i.ref));
+        await db.lists.update(l.id, { items, updatedAt: now() });
+        moved = true;
+      }
+    }
+  });
+  if (moved) changed();
+}
+if (typeof indexedDB !== 'undefined') void moveAliasedPapers().catch(() => undefined);
+
+// ── your own papers ──
+
+export const isMineId = (id: string) => id.startsWith('mine-');
+export const allMine = () => db.mine.orderBy('addedAt').reverse().toArray();
+export const getMine = (id: string) => db.mine.get(id);
+
+/** Keeps an uploaded PDF and what is known about it; returns the new paper's id. */
+export async function addMine(meta: Omit<MinePaper, 'id' | 'addedAt' | 'fileName' | 'size'>, file: Blob & { name?: string }) {
+  const id = `mine-${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+  const name = file.name ?? 'paper.pdf';
+  const data = await file.arrayBuffer();
+  await db.transaction('rw', db.mine, db.files, async () => {
+    await db.files.put({ paperId: id, name, data, addedAt: now() });
+    await db.mine.put({ ...meta, id, fileName: name, size: file.size, addedAt: now() });
+  });
+  changed();
+  return id;
+}
+
+export async function updateMine(id: string, patch: Partial<Pick<MinePaper, 'title' | 'authors' | 'year' | 'venue'>>) {
+  await db.mine.update(id, patch);
+  changed();
+}
+
+/** Removes an uploaded paper and everything kept for it: the PDF, the guide, highlights, notes and its place in collections. */
+export async function deleteMine(id: string) {
+  await db.transaction('rw', [db.mine, db.files, db.guides, db.states, db.annotations, db.notes, db.lists], async () => {
+    await db.mine.delete(id);
+    await db.files.delete(id);
+    await db.guides.delete(id);
+    await db.states.delete(id);
+    await db.notes.delete(id);
+    await db.annotations.where('paperId').equals(id).delete();
+    for (const l of await db.lists.toArray()) {
+      if (l.items.some((i) => i.ref === `paper:${id}`)) await db.lists.update(l.id, { items: l.items.filter((i) => i.ref !== `paper:${id}`), updatedAt: now() });
+    }
+  });
+  changed();
+}
+
+// ── reading guides Claude wrote for you ──
+
+export const getOwnGuide = (paperId: string) => db.guides.get(paperId);
+export const allOwnGuideIds = async () => new Set(await db.guides.toCollection().primaryKeys());
+export async function saveOwnGuide(row: OwnGuide) {
+  await db.guides.put(row);
+  changed();
+}
+export async function deleteOwnGuide(paperId: string) {
+  await db.guides.delete(paperId);
   changed();
 }

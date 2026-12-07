@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import { Navigate, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { useStore } from './lib/store';
 import { serverMode } from './lib/data';
+import { aliases } from './lib/papers/catalog';
 import { Glyph, Logo } from './components/icons';
 import { AICompanion, type AiInit } from './components/AICompanion';
 import Login from './pages/Login';
@@ -161,7 +162,10 @@ export default function App() {
 
 /** Remount the reader per paper so its document, scroll and selection state start fresh. */
 function PaperRoute() {
-  const { id } = useParams();
+  const { id = '' } = useParams();
+  const location = useLocation();
+  // A merged entry's old id: open the entry it now lives under.
+  if (aliases[id]) return <Navigate to={{ pathname: `/paper/${aliases[id]}`, search: location.search, hash: location.hash }} replace />;
   return <PaperReader key={id} />;
 }
 
