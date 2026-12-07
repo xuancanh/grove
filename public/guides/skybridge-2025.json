@@ -1,216 +1,226 @@
 {
  "id": "skybridge-2025",
- "tldr": "Skybridge is a second, lightweight replication stream at Meta that carries only write metadata (key and hybrid logical clock), is allowed to lose or reorder data as long as it can detect the loss, and tells the TAO cache which items were recently written. With it, TAO can prove most cached items fresh and enforce a 2-second staleness bound by default without turning the cache into a proxy.",
- "why": "Meta replicates asynchronously, so eventual consistency leaks into products as bugs, retry loops and outages when a shard lags. Strong consistency would cost too much at Meta's scale, and per-user read-your-writes only covers a user's own writes in one region. The paper asks for a bound on staleness that is on by default for every read, and shows that the trick is a precise staleness oracle, not a faster main pipeline.",
+ "version": 2,
+ "tldr": "Skybridge gives Meta's TAO caches a two-second staleness bound by running a second, deliberately weak replication stream beside the main one: it carries only (key, HLC) pairs for recent writes, tolerates reordering and loss, but always knows when it is missing data. When a shard's main stream lags, TAO asks Skybridge whether a cached item changed recently and refetches only the few that did, or everything if Skybridge admits a gap. Leases on writers, sealed through a consensus-backed service and enforced by MySQL aborting out-of-bounds transactions, are what make gaps detectable. Verdict: a clever and cheap way to bound the tail of an eventually consistent pipeline, whose headline numbers depend on opt-in fail-closed reads, loose clocks and a short memory.",
+ "why": "Every large read-heavy system with asynchronous caches eventually gets the question \"how stale can this be?\", and Skybridge is the clearest production answer: separate knowing what changed from shipping the data, and make missing knowledge detectable so the system can fall back safely. The idea of a metadata-only side channel with gap detection transfers to search indexes, CDNs, feature stores and read replicas. It is also an unusually candid operational paper, with metastable failure loops, circuit breakers and a fail-open default that interviewers like to probe.",
+ "context": "Meta's serving stack in 2025 still follows the shape described in the TAO paper twelve years earlier. User data lives in MySQL, partitioned into millions of shards, each with one primary region and asynchronous secondaries elsewhere. Reads are served by TAO, an in-memory graph cache in every region, split into write tiers that talk to the database and read tiers that cache. Caches learn about writes through **Wormhole** (NSDI 2015), a pub/sub system that tails each shard's MySQL replication log and delivers updates to subscribers in order and at least once.\n\nThat design gives eventual consistency with no bound. In-order delivery means a hot shard, an overloaded publisher or a congested link delays every update behind it, and the paper says lag ranges from milliseconds to hours. Product teams felt this as bugs: a user added to a closed group who cannot post, an asynchronous job that cannot see the row its request just wrote and retries until it clogs its queue, a retry loop polling the datastore for forty minutes. Their question, \"what is the maximum replication lag?\", had no honest answer.\n\nMeta had already shipped partial fixes. Write-through caching in TAO gives read-after-write inside one tier. **FlightTracker** (OSDI 2020) gives read-your-writes by tracking a user's recent writes in a side store, but only for the user's own writes and, by default, only within a region. **RAMP-TAO** (VLDB 2021) adds atomic visibility for multi-item writes on request. Outside Meta, Cosmos DB and Spanner offer bounded staleness, but for database replicas that can throttle or block, not for caches serving billions of reads per second; Bailis's **probabilistically bounded staleness** (VLDB 2012) predicted staleness for quorum systems rather than enforcing it.\n\nThe obvious mechanism already existed. MySQL stamps every transaction with a hybrid logical clock and injects a heartbeat into each shard's stream every 500 ms, so a TAO host knows a per-shard **watermark**: everything up to that HLC has arrived. If the watermark is within two seconds of now, every cached item from that shard is fresh enough. The problem is what to do when it is not. Treating the whole shard as stale sends almost every read upstream, and nearly all of those refetches return unchanged data, because the workload is overwhelmingly reads. During exactly the incidents that cause lag, the cache would turn into a proxy and pile load on the primaries.\n\nThe bet in this paper is that the missing piece is not faster replication but finer knowledge: a cheap per-item oracle that can say which keys on a lagging shard were written recently, built so that it is fast because it promises less than Wormhole does.",
  "contributions": [
-  "An argument for 2-second bounded staleness as the default consistency level for a large cache, and why linearizability, causal and read-your-writes were not chosen.",
-  "A replication guarantee called replication with gap detection: metadata only, known data loss and out-of-order delivery using a CRDT set.",
-  "Leases, heartbeats and sealing watermarks that let the system know whether its picture of a shard's writes is complete.",
-  "A read path with watermark checks, streamed bloom filters and a fallback query, tuned to keep almost all checks local.",
-  "Production results: 2-second consistency from 99.993 per cent to 99.99998 per cent for fail-closed reads, at 0.54 per cent of TAO's server footprint."
+  "An argument, grounded in Meta's product incidents, for bounded staleness on by default as the right cache guarantee, alongside read-your-writes, instead of stronger models.",
+  "Replication with gap detection (RGD): a replication semantic that ships only write metadata, allows reordering and duplication, and allows loss provided the receiver can always tell that data is missing.",
+  "A write-path design that makes gaps detectable: per-shard writer leases sealed through a consensus-backed lease service, HLC bounds enforced by MySQL, and heartbeats published only when no in-flight write can still land in them.",
+  "A read path that proves most items fresh locally, using watermarks, streamed Bloom filters for lagging shards and in-region queries, falling back to HLC-conditional upstream fills.",
+  "Production results across tens of regions: two-second consistency raised from 99.993% to 99.9993% by default and 99.99998% for fail-closed reads, at 0.54% of TAO's server footprint.",
+  "An operations account covering circuit breakers, fail-open versus fail-closed reads, and two metastable failure loops and their fixes."
  ],
  "sections": [
   {
-   "title": "1-2 Introduction and background",
+   "title": "Abstract and 1 Introduction",
    "page": 2,
-   "summary": "TAO caches are fed by Wormhole, a reliable ordered pub-sub stream over MySQL replication. Reliability and ordering mean a hot shard or overloaded publisher delays many subscribers. HLC versions and heartbeats give the cache a watermark saying it is up to date as of some time.",
+   "summary": "The introduction frames the problem as unbounded staleness under asynchronous replication at Meta's scale, where it is practically impossible to remove every source of lag. It gives product examples (visibility controls, an asynchronous enforcement job whose retries caused an outage) and the developer workarounds they produced. The core claim is that a replication stream with weaker guarantees than the main pipeline can let the overall system enforce a stronger end-to-end guarantee, because it targets only the long tail of lagging shards. Skybridge is on by default for all TAO reads.",
    "notes": [
     {
      "page": 2,
-     "quote": "Eventual consistency is prob-",
-     "kind": "context",
-     "note": "Eventual consistency has no bound on lag, and at Meta's size some shard is always lagging. Developers cope with retries, racy state machines and, in one case, a 40 minute polling loop."
+     "quote": "helps provide 2-second bounded staleness for 99.99998% of",
+     "kind": "critique",
+     "note": "The headline number is the fail-closed figure, which applies only to clients that opt to receive errors instead of stale data. The default, fail-open path reaches 99.9993%, ten times better than without Skybridge but about 35 times more violations than the abstract's number implies. The distinction matters because a bound that is silently waived under load is a best-effort target, not a guarantee. Read the evaluation's three lines (none, blind, fail-closed) before quoting any of them."
     },
     {
      "page": 3,
-     "quote": "The weaker semantic,",
+     "quote": "Our core insight is that Skybridge can implement replication",
      "kind": "key",
-     "note": "The central idea is to weaken the replication guarantee, allowing out-of-order delivery and known data loss, so the new pipeline avoids the causes of lag in the main one. Correctness then comes from detection of what is missing."
-    },
-    {
-     "page": 4,
-     "quote": "While average replication",
-     "kind": "limitation",
-     "note": "Wormhole gives at-least-once, in-order delivery but no bound on maximum lag. Strict ordering is exactly what makes one slow shard hold back its subscribers.",
-     "refs": [
-      "kafka-2011"
-     ]
-    },
-    {
-     "page": 4,
-     "quote": "TAO tracks per-shard heartbeats as monotonically increas-",
-     "kind": "definition",
-     "note": "MySQL stamps writes with hybrid logical clocks and emits a heartbeat every 500 ms. Because delivery is in order, a heartbeat at time T means every earlier update has been processed, so the watermark says the cache is up to date as of T."
+     "note": "The insight is an end-to-end argument. Wormhole must be ordered and reliable because it carries the data that caches apply; that is what makes it slow in the tail. Skybridge carries only the fact that a key changed, and the cache already has a correct way to get the data (an upstream fill). So the side channel can drop, reorder and duplicate freely, as long as it never claims \"nothing changed\" when it does not know. Weak transport plus a safe fallback yields a stronger system guarantee than the strong transport alone."
     }
    ]
   },
   {
-   "title": "2.2 Bounded staleness and the baseline",
-   "page": 4,
-   "summary": "The paper defines bounded staleness, justifies a 2 second bound, and shows that the obvious implementation, comparing watermarks to the bound, would turn TAO into a proxy whenever a shard lags.",
+   "title": "2.1 Meta's system architecture",
+   "page": 3,
+   "summary": "MySQL holds user data in millions of shards with one primary region each and asynchronous secondaries. TAO, in every region, is split into write tiers (which own database connections and proxy writes to the primary region) and read tiers (which cache), with an upstream path for misses that tries the local replica, then the primary region's read tier, then the primary database. Wormhole tails MySQL's replication log and delivers updates in order, at least once, to cache tiers. Failover tiers subscribe to a shard's stream only when traffic crosses a threshold. Writes carry HLCs minted by MySQL, and a heartbeat every 500 ms lets subscribers track a per-shard watermark.",
    "notes": [
     {
-     "page": 4,
-     "quote": "bounded staleness guarantees that reads will observe",
-     "kind": "definition",
-     "note": "If a write happens at T and the bound is S, any read at or after T plus S must see it. Fresher data is allowed, older data is not."
-    },
-    {
-     "page": 4,
-     "quote": "While RYW is enabled for all TAO reads, we observed several",
-     "kind": "context",
-     "note": "FlightTracker's read-your-writes covers only a user's own writes, mostly within a region, and is hard to integrate in every product. Bounded staleness covers all writers and regions, and the two combine well.",
+     "page": 3,
+     "quote": "read and write tiers, which allows specialization (DB con-",
+     "kind": "hindsight",
+     "note": "Compare this with the 2013 TAO paper's leader and follower tiers. The roles survived under new names, but the consistency story moved: in 2013 cache freshness depended on write-through to the leader plus asynchronous invalidations, and the paper admitted cross-region staleness. In 2025 invalidation flows through Wormhole, and consistency is layered on by separate systems (FlightTracker for read-your-writes, RAMP-TAO for atomic visibility, Skybridge for bounded staleness) rather than built into the cache topology. The paper's own remark that relying on a fixed topology for consistency blocks architectural change explains why.",
      "refs": [
       "tao-2013"
      ]
     },
     {
      "page": 4,
-     "quote": "Setting the bound to 2 seconds",
-     "kind": "method",
-     "note": "Two seconds is human-scale and achievable given cross-region speed-of-light delay. A tighter bound would fail more often."
+     "quote": "While Wormhole’s strong guarantees ensure the system can",
+     "kind": "critique",
+     "note": "The paper attributes tail lag to Wormhole's ordering and delivery guarantees, which is plausible since in-order delivery means one stuck update blocks everything behind it on that shard. But it gives no breakdown of lag causes (hot shards, publisher overload, network) and does not consider fixing the main pipeline: more partitions per shard stream, faster failover of publishers, or prioritising subscribers. An interviewer can fairly ask whether Skybridge treats the symptom. The authors' answer, implied but not argued, is that at Meta's scale some lag is unavoidable, so a mechanism that copes with it is needed regardless."
     },
     {
-     "page": 5,
-     "quote": "It is not fine-grained",
-     "kind": "limitation",
-     "note": "With only a shard watermark, a lagging shard makes every cached item look stale, so TAO would refill everything from upstream, adding latency and a thundering herd on the primary. Almost all these misses are false positives since most data on a shard has not changed."
-    },
-    {
-     "page": 5,
-     "quote": "What TAO needs is a staleness oracle to identify",
-     "kind": "key",
-     "note": "The need is an oracle for which items changed recently, not a way to repair them. The cache already knows how to refill, so the oracle only has to answer yes with a version, or no recent writes."
-    }
-   ]
-  },
-  {
-   "title": "3.1-3.2 Replication with gap detection and architecture",
-   "page": 5,
-   "summary": "Three properties define the replication semantic: replicate only metadata, tolerate loss that is detectable, and allow out-of-order delivery because the data is a CRDT. The system has a write path that ingests metadata, a pull-based replication layer and a read path integrated into TAO.",
-   "notes": [
-    {
-     "page": 5,
-     "quote": "RGD systems only need the write",
-     "kind": "method",
-     "note": "A key and an HLC are enough to tell the cache what is stale. Skipping the data cuts CPU, memory and network use, and most of that data would never be read."
-    },
-    {
-     "page": 6,
-     "quote": "RGD allows data loss as long as it is detectable.",
-     "kind": "key",
-     "note": "If the oracle can say that it is missing data, the cache assumes stale and refills. The only unsafe case is a false report of no recent writes, so gap detection is the correctness requirement."
-    },
-    {
-     "page": 6,
-     "quote": "RGD replication streams are add-only set CRDTs",
-     "kind": "method",
-     "note": "A set of key and HLC pairs that only grows can be merged in any order and duplicates collapse. Reads take the highest HLC for a key, so ordering and retries do not matter.",
-     "refs": [
-      "conflict-free-replicated-data-types-2011"
-     ]
-    },
-    {
-     "page": 6,
-     "quote": "Skybridge uses a pull-based model for",
-     "kind": "method",
-     "note": "Readers pull batches, so they can fetch newest data first, retry from another source and give up on old windows. A push model would need publishers to learn what subscribers are missing."
-    }
-   ]
-  },
-  {
-   "title": "3.3 Read path",
-   "page": 7,
-   "summary": "TAO first tries to prove a cached item fresh from the watermark or item version, then from local bloom filters, then by asking Skybridge. If completeness cannot be shown it refills from upstream.",
-   "notes": [
-    {
-     "page": 7,
-     "quote": "First, TAO checks whether the item is in cache;",
-     "kind": "method",
-     "note": "The flow is a ladder of cheaper checks: cache miss needs none, fresh watermark needs none, then bloom filter, then a call to Skybridge, and only then an upstream fill. Each step removes more spurious refills."
-    },
-    {
-     "page": 7,
-     "quote": "Instead, Skybridge uses bloom filters",
-     "kind": "method",
-     "note": "Bloom filters have no false negatives, so a clean result proves freshness, and false positives only cost an extra query. Recent writes are sparse, so the filters are tiny and can be preloaded without hurting cache hit rate."
-    },
-    {
-     "page": 7,
-     "quote": "TAO monitors replication lag across all shards and opens a bloom",
-     "kind": "method",
-     "note": "A stream opens for a shard once its watermark is 1.5 seconds old, so the filters are ready before lag reaches the 2-second bound."
-    },
-    {
-     "page": 8,
-     "quote": "Skybridge has complete data if:",
+     "page": 4,
+     "quote": "Meta’s MySQL deployment mints HLCs as part of com-",
      "kind": "definition",
-     "note": "A query is answerable only if the lag interval is fully covered by indexed write windows and each of them is marked complete. Otherwise the answer is indeterminate."
+     "note": "A hybrid logical clock is a timestamp whose high part tracks physical time and whose low part breaks ties, so it respects causality like a Lamport clock while staying close to wall-clock time. Two subtleties matter for this paper. Freshness checks compare an HLC minted on a database host with the physical clock of a TAO host elsewhere, so clock skew between machines translates directly into error in the bound. And the per-shard heartbeat turns the in-order stream into a watermark: seeing heartbeat T means every write below T has been applied, which is what lets a host prove an unchanged item fresh.",
+     "refs": [
+      "time-clocks-and-the-ordering-of-events-1978"
+     ]
     }
    ]
   },
   {
-   "title": "3.4-3.5 Write path and cross-region replication",
-   "page": 8,
-   "summary": "Writers hold leases per shard and send heartbeats listing their writes. Skybridge declares a window complete only when it has heartbeats from every lease holder. Cross-region replication pulls short streams of windows, newest first.",
+   "title": "2.2 Bounded staleness",
+   "page": 4,
+   "summary": "Bounded staleness with bound S promises that any read issued at least S after a write observes it, on any replica. The authors chose it because it covers everyone's writes, matches users' mental model, and is cheap enough to enable by default; linearizability, sequential and causal consistency are dismissed as too costly at Meta's scale. FlightTracker's read-your-writes is kept but is limited to a user's own writes and to one region. Two seconds is chosen as human-scale and achievable over intercontinental links. The section ends with the naive watermark-based check and why it fails: a lagging shard makes every item look stale, almost all of those refetches are wasted, and the resulting herd hits the primary databases.",
    "notes": [
     {
-     "page": 8,
-     "quote": "Leases are a contract between TAO writers and",
-     "kind": "key",
-     "note": "A writer may write to a shard only with an open lease and must send heartbeats for it. A missing heartbeat is therefore visible as a gap, which is how known data loss is achieved."
+     "page": 4,
+     "quote": "bounded staleness guarantees that reads will observe",
+     "kind": "critique",
+     "note": "The definition is stated for a write, and the implementation enforces it per key: each read individually reflects every write to that key older than two seconds. It does not give a consistent snapshot across keys. Two reads in one request can reflect different moments, so an edge can appear whose endpoint object is still old, and a privacy setting and the content it guards can be fresh to different degrees. That is the problem RAMP-TAO addresses with atomic visibility; Skybridge composes with it but does not replace it. The bound is also measured on the reading host's clock, so it is exactly as good as clock synchronisation."
     },
     {
-     "page": 8,
-     "quote": "Skylease periodically seals leases on a shard",
+     "page": 4,
+     "quote": "are only provided guarantees about their own writes; they still",
+     "kind": "context",
+     "note": "FlightTracker keeps, per user, tickets describing that user's recent writes and attaches them to reads, so a read can demand a version at least as new. That solves the most visible anomaly, not seeing your own post, but not the group example from the introduction, where Alice writes and Bob reads. Combining the two gives a model close to what Cosmos DB calls session consistency plus bounded staleness: your writes immediately, everyone else's within two seconds. The paper's stated reason for not extending FlightTracker, the effort of integrating it into many services, is organisational rather than technical, and probably decisive."
+    },
+    {
+     "page": 4,
+     "quote": "starters as defaults at Meta’s scale as they introduce too",
+     "kind": "critique",
+     "note": "Causal consistency is dismissed in a sentence, although COPS (2011) and Eiger (2013) showed it can be provided with local reads and asynchronous replication by tracking dependencies. The real obstacle at Meta is probably not theory but plumbing: dependency metadata would have to cross MySQL, Wormhole, TAO, indexes and asynchronous jobs, each owned by a different team. Bounded staleness needs only timestamps that already exist. That is a good engineering reason, and it would have been more convincing stated as such; it also explains why the paper later emulates a limited causal read by waiting out the bound."
+    },
+    {
+     "page": 5,
+     "quote": "Importantly, almost all cache misses due to staleness in this",
+     "kind": "key",
+     "note": "This is the design's real motivation. The watermark is per shard, so lag makes the host ignorant about every item on the shard, although only a handful were written in the lag window. Without finer information the only safe action is to refetch everything, which turns the cache into a proxy, sends traffic across regions and hits the primaries during the very incidents that caused the lag. The fix is information, not bandwidth: a list of recently written keys, which is tiny compared with the data, converts nearly all those refetches into local hits."
+    }
+   ]
+  },
+  {
+   "title": "3 Design and 3.1 Replication with gap detection",
+   "page": 5,
+   "summary": "Skybridge is a staleness oracle consulted only when a shard's watermark is behind the bound. It must answer from the local region in milliseconds, avoid as many upstream fills as possible, and cost far less than TAO or Wormhole. Its semantic, replication with gap detection, has three properties. It replicates only write metadata, the key and HLC, because filling caches is TAO's job. It allows data loss provided the loss is detectable, since an \"indeterminate\" answer makes the cache refill conservatively. And it allows out-of-order delivery because the stream is a grow-only set of (key, HLC) tuples, queried by taking the maximum HLC per key.",
+   "notes": [
+    {
+     "page": 5,
+     "quote": "They leave the responsibility of refilling cache to others,",
      "kind": "method",
-     "note": "Sealing advances a watermark below which no new lease can start. This closes the race where a new lease holder appears after Skybridge read the holder list.",
+     "note": "Separating detection from repair is what makes the side channel cheap. Shipping values would cost about as much as Wormhole and would mostly be wasted, since few of the changed keys are read before the main stream catches up. Metadata-only streams have precedent: Facebook's memcache invalidations (mcsqueal, 2013) shipped keys rather than values for the same reason. The measured result is 4.8 to 7.9 GB/s of metadata against 170 to 300 GB/s for Wormhole, roughly a fortieth.",
      "refs": [
-      "chubby-2006"
+      "memcache-at-facebook-2013"
      ]
     },
     {
-     "page": 9,
-     "quote": "if the HLC minted",
+     "page": 6,
+     "quote": "data loss as long as it is detectable. When using an RGD",
+     "kind": "key",
+     "note": "This is the safety rule of the whole system. Skybridge has three possible answers: a write at HLC X, no recent writes, or unknown. Only the second lets TAO skip a refill, so only the second must be trustworthy; a gap must always surface as unknown, never as silence. Distinguishing absence of evidence from evidence of absence is the same discipline as sequence numbers in a reliable transport or heartbeats in failure detection. Everything on the write path, leases, sealing, HLC bounds, in-flight write counts, exists to make \"no recent writes\" provable."
+    },
+    {
+     "page": 6,
+     "quote": "RGD replication streams are add-only set CRDTs [55]",
+     "kind": "key",
+     "note": "Calling the stream a CRDT is accurate but explains only the easy half. A grow-only set is trivially order-insensitive, which is why delivery can be reordered and retried. The answer TAO needs, that no write to this key happened in this interval, is a negative, non-monotonic fact, and the CALM theorem (2020) says such facts cannot be established without coordination. That is precisely where Skybridge spends its coordination: Skylease's consensus-backed leases and seals decide which writers exist for an interval, so completeness can be checked. The data path is coordination-free; the completeness proof is not.",
+     "refs": [
+      "conflict-free-replicated-data-types-2011",
+      "keeping-calm-2020"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "3.2 Architecture and 3.3 Read path",
+   "page": 6,
+   "summary": "Skybridge has a write path inside TAO writers that batches write metadata into heartbeats, a replication layer that pulls write windows from primary regions into every read region, and a read path that indexes recent writes per shard. On a cache hit TAO takes the newer of the watermark and the item's HLC; if that is within the bound the item is served. Otherwise TAO checks Bloom filters of recent writes, which Skybridge streams for any shard lagging more than 1.5 seconds, and if they cannot prove freshness, asks Skybridge with getWrites. A newer write triggers an HLC-conditional upstream fill; incomplete data or an error triggers a fill conditioned on the staleness bound. Only the first cache host consults Skybridge.",
+   "notes": [
+    {
+     "page": 7,
+     "quote": "than the cache HLC, TAO sends an HLC-conditional request",
      "kind": "method",
-     "note": "TAO attaches HLC bounds to the MySQL transaction, which aborts if its HLC falls outside them. This is why leases can use physical clocks and writes still fall in the promised interval."
+     "note": "The upstream fill asks for any copy at least as new as a given HLC, so the nearest host that is fresh enough can answer, often without leaving the region. This is the same contract as PNUTS's read-critical with a required version, fifteen years later and automated: the version comes from Skybridge instead of from the application. Only the first host checks Skybridge, which keeps latency down; hosts further upstream simply compare their own HLC with the condition. Correctness therefore rests on every tier honouring HLC conditions, not on Skybridge being consulted repeatedly.",
+     "refs": [
+      "pnuts-2008"
+     ]
+    },
+    {
+     "page": 7,
+     "quote": "The bloom filters do not, however, have false nega-",
+     "kind": "method",
+     "note": "The filter is used in the safe direction: a miss proves no recent write, a hit only means \"ask Skybridge\". Because recent writes per shard are sparse, filters stay small enough to preload on TAO hosts without displacing cache. Streaming starts at 1.5 seconds of lag, before the two-second bound is crossed, so filters are usually in place when needed. The weakness is that filters are sent only for complete windows; when gaps appear, TAO falls back to the more expensive per-key query, which is the seed of the feedback loop described in Section 4."
+    }
+   ]
+  },
+  {
+   "title": "3.4 Write path",
+   "page": 8,
+   "summary": "To know it has every write for a shard and interval, Skybridge must know every host that may write that shard and receive a complete heartbeat from each. TAO writers open leases on their shards through Skylease, which batches and sequences lease changes onto consensus systems such as ZooKeeper or Delos, and periodically seals each shard by advancing a watermark below which no new lease may start. A writer attaches HLC bounds from a pending heartbeat to every MySQL transaction, and MySQL aborts any transaction whose minted HLC falls outside them. Heartbeats are reference-counted by in-flight writes and published only when none can still land in them, out of order if necessary. Skybridge combines heartbeats into write windows, publishing incomplete windows on timeout and republishing when data arrives.",
+   "notes": [
+    {
+     "page": 8,
+     "quote": "seals leases on a shard by bumping a monotonically",
+     "kind": "method",
+     "note": "Sealing closes a race that would otherwise produce silent gaps: Skybridge reads the lease holders for an interval, then a new writer opens a lease that covers part of that interval and writes into it. By advancing a sealed watermark through consensus and rejecting leases that start below it, Skylease makes the holder set for any sealed interval final. It is the same idea as epoch fencing in replication protocols. The cost is a consensus dependency on the write path, which Skylease amortises with batching, sharding and delta-compressed lease sets, and which shows up as a failure mode in Section 4."
     },
     {
      "page": 9,
-     "quote": "The client periodically",
-     "kind": "method",
-     "note": "A heartbeat is sent only when it is old enough and has no write in flight that could land inside it. Once sent it is sealed and later writes are kept out by HLC bounds, so heartbeats are complete."
+     "quote": "by the DB for a transaction does not fall within the bounds,",
+     "kind": "key",
+     "note": "This is the fence that makes physical-time leases safe. Leases are minted from Skylease hosts' clocks, which may disagree with the database's, but the database itself refuses to commit a transaction outside the writer's bounds, so every committed write is guaranteed to land in a heartbeat the writer will report. The enforcement point is the source of truth, not the cache or the lease service. It requires a modified MySQL that can check HLC bounds, which ties the design to Meta's fork and adds a new source of aborts when bounds are too tight."
     },
     {
      "page": 10,
-     "quote": "Instead, Skybridge’s replication layer opens short seconds-",
+     "quote": "crashed shortly after opening a long lease, Skybridge would",
      "kind": "limitation",
-     "note": "Early long-lived per-shard streams suffered head-of-line blocking and load imbalance. Short streams let subscribers prioritise new data and rebalance across publishers."
+     "note": "This is the standard lease trade-off from Gray and Cheriton (1989): short leases cost renewal traffic, long leases extend the damage of a crash. Here a writer crash leaves its shards incomplete until its lease expires, tens of seconds by the paper's tuning, and every read of a lagging shard in that window falls back to an upstream fill. HLC bounds of hundreds of milliseconds make the same trade at finer grain, between straggler writes blocking heartbeats and spurious aborts. The paper gives the chosen values but no sensitivity data, so the reader cannot judge how close to the edge they sit."
     }
    ]
   },
   {
-   "title": "4 Implementation and failure handling",
+   "title": "3.5 Cross-region replication",
+   "page": 10,
+   "summary": "Subscribers in every read region pull write windows from each shard's primary region, newest first, through short streams lasting seconds. An earlier design with one long-lived stream per shard suffered head-of-line blocking behind old windows and load imbalance as hosts rotated through maintenance. Short streams let subscribers skip or defer old windows, re-fetch incomplete ones later, and fetch from either of two replicas in the primary region or from peers in their own region. Global leases, opened implicitly when regional leases are, tell subscribers which region is primary for each shard.",
+   "notes": [
+    {
+     "page": 10,
+     "quote": "Using a pull model gives subscribers the ability to quickly detect gaps",
+     "kind": "method",
+     "note": "Pull suits a stream whose value decays with age. The subscriber knows what it lacks and can ask for the newest window first, from whichever source answers, while a push publisher would need per-subscriber state to know what each one is missing. This inverts Wormhole's priorities: Wormhole must deliver every update in order, so an old update blocks new ones, whereas Skybridge prefers to abandon old data. The lesson from the abandoned long-lived streams, head-of-line blocking and imbalance accumulating on hosts that stay up longest, applies to any streaming RPC design."
+    }
+   ]
+  },
+  {
+   "title": "4 Implementation",
    "page": 11,
-   "summary": "TAO fails open when rate limits or circuit breakers trip, with an opt-in fail-closed mode. Several operational failures, mostly priority inversions, shaped the final design.",
+   "summary": "Circuit breakers protect TAO: too many writes waiting for leases, or too many reads needing Skybridge queries or upstream fills, and TAO fails open, serving what it has and raising alarms. Clients can instead request fail-closed reads, which return errors when the bound cannot be guaranteed and get a reserved share of the rate limit. Retention adapts to memory, with extended retention for persistently lagging shards. Clock skew is handled by moving the bound 50 ms earlier. A fail-closed read issued after sleeping two seconds acts as a cheap linearizable read, and a similar wait after a known write HLC gives a limited causal read. The section ends with three production failure modes: two priority-inversion loops in Skybridge and a Skylease overload caused by a buggy TAO release.",
    "notes": [
     {
      "page": 11,
-     "quote": "TAO “fails open” when tripping circuit breakers.",
-     "kind": "method",
-     "note": "A guarantee that can add upstream load must not harm availability, so by default the cache serves what it has. Fail-closed requests, which can return an error, get a reserved budget."
+     "quote": "TAO “fails open” when tripping circuit breakers. TAO fires",
+     "kind": "critique",
+     "note": "Failing open is the right default for a social product's availability, and the paper is honest about it, but it changes what the system promises. A blind read cannot tell the caller whether it was checked or waved through, so the bound is a statistical target under load and a guarantee only for fail-closed reads. A caller that needs certainty must opt in and handle errors. A useful improvement would be to return a flag with each read saying whether the bound was enforced, so callers could decide per use; the paper describes alarms for operators but nothing for callers."
     },
     {
      "page": 11,
-     "quote": "When clients call this replacement API,",
-     "kind": "key",
-     "note": "A fail-closed read after sleeping 2 seconds emulates a primary read. Bounded staleness gives cheap linearizable-looking reads without hitting the database."
+     "quote": "but for now we move the staleness bound forward by 50ms to",
+     "kind": "critique",
+     "note": "The paper says in the preceding sentence that NTP skew can be hundreds of milliseconds and, in a footnote on page 5, that skew beyond the allowance silently violates the bound. A fixed 50 ms margin therefore covers typical but not worst-case skew, with no monitoring of actual skew described. Spanner (2012) handled the same problem by making clock uncertainty an explicit, bounded quantity and waiting it out. Meta has deployed PTP (described publicly in 2022), and using its error bounds in place of a constant would turn an assumption into a measured quantity.",
+     "refs": [
+      "spanner-2012"
+     ]
+    },
+    {
+     "page": 11,
+     "quote": "the web server sleeps for 2 seconds to wait out the staleness",
+     "kind": "context",
+     "note": "This is Spanner's commit wait turned around. Spanner makes the writer wait out clock uncertainty so later readers are safe; here the reader waits out the staleness bound so that every write completed before the read began must be visible. With fail-closed enforcement and correct clocks that gives linearizable reads at the price of two seconds' latency and no extra database load, a sensible trade for background jobs and the asynchronous actions from the introduction. It is not a replacement for interactive strong reads, and its correctness inherits every caveat about skew and fail-closed availability.",
+     "refs": [
+      "spanner-2012",
+      "linearizability-1990"
+     ]
     },
     {
      "page": 12,
-     "quote": "Skybridge gets stuck in a metastable failure state",
-     "kind": "limitation",
-     "note": "Incomplete data led to more getWrites calls, which starved replication, causing more incomplete data. A priority queue ranks replication first, bloom streams second and queries last.",
+     "quote": "bridge gets stuck in a metastable failure state [29] in which",
+     "kind": "hindsight",
+     "note": "The loop is instructive: gaps stop Bloom filters, TAO falls back to per-key queries, those queries take CPU from replication, replication falls further behind, and more gaps appear. The fallback path cost more than the normal path, which is the textbook sustaining effect described in the metastable-failure papers (HotOS 2021, OSDI 2022). The fix, a priority queue putting replication before filters before queries, follows the general rule that the work that restores health must never compete equally with the work that degraded health creates. The write path had a mirror-image loop and the same fix.",
      "refs": [
       "metastable-failures-2022"
      ]
@@ -218,103 +228,244 @@
    ]
   },
   {
-   "title": "5-8 Evaluation, limits and related work",
+   "title": "5 Evaluation",
    "page": 12,
-   "summary": "A checker samples writes, waits 2 seconds and reads from every tier to measure consistency. Skybridge raises it sharply while remaining small.",
+   "summary": "All results are from production across tens of regions. A checker samples writes, waits two seconds after each write's HLC, and reads the item from every TAO tier in every region with bounded staleness off, on with fail-open (blind), and fail-closed. Over seven days two-second consistency is 99.993% without Skybridge, 99.9993% blind and 99.99998% fail-closed. Fail-open reads are mostly shards lagging beyond Skybridge's retention. Watermarks alone prove 99.96% of reads fresh, local Bloom filters 99.98%, and in-region queries 99.9996%, leaving 0.0004% for upstream. Skybridge's p99 replication lag is about 700 ms, it retains 93 to 109 seconds of writes, and it costs 0.54% of TAO's servers.",
    "notes": [
     {
      "page": 12,
-     "quote": "By default, TAO provides 99.993% 2-second consistency relying solely on",
+     "quote": "provides 99.993% 2-second consistency relying solely on",
      "kind": "result",
-     "note": "Without Skybridge, consistency is 99.993 per cent and often drops below 99.985 per cent. A normal read with Skybridge reaches 99.9993 per cent and a fail-closed read 99.99998 per cent."
+     "note": "Convert the nines into violation rates to compare them: 70 per million reads without Skybridge, 7 per million blind, 0.2 per million fail-closed. So the default mode removes about 90% of violations and fail-closed about 99.7%. Figure 5 also shows that the baseline regularly dips below 99.985%, meaning the problem is bursty, tied to lag incidents, which is the regime Skybridge targets. Missing is the availability cost of fail-closed reads: how many errors those clients received to get their 0.2 per million."
     },
     {
      "page": 13,
-     "quote": "The biggest cause of inconsistency was",
-     "kind": "limitation",
-     "note": "Long shard lag causes 95.9 per cent of fail-open reads, since Skybridge keeps only 93 to 109 seconds of writes in memory. Shards with no subscription are the next cause."
+     "quote": "Skybridge’s retention cannot cover shards that are lagging",
+     "kind": "critique",
+     "note": "Table 1 puts 95.9% of fail-open reads on shards lagging longer than Skybridge's roughly 100 seconds of memory. In other words, Skybridge fixes the moderate tail, lag of a few seconds to a minute or so, and the far tail of minutes to hours, the one that produced forty-minute retry loops, still falls through to rate-limited upstream fills. The authors propose spilling indexes to flash to reach tens of minutes, which looks cheap given the metadata volumes. Until then, the cases developers complained about most are the ones least covered."
     },
     {
      "page": 13,
-     "quote": "Using Wormhole watermarks allows TAO to prove 99.96% of reads up to date.",
+     "quote": "this number has proven to be high enough to be used by products",
+     "kind": "critique",
+     "note": "Two measurement caveats sit right next to the headline. The checker observes writes after the fact and cannot place them under leases, so it may sample writes that Skybridge does not track, and at this level clock skew starts to show. More broadly, Meta's earlier consistency study (Existential Consistency, SOSP 2015) found anomaly rates that differ by orders of magnitude depending on whether reads are sampled from real traffic or injected right after writes, as the related-work section notes. The checker measures a worst-case-shaped workload, which is the right choice, but no confidence intervals or per-region breakdowns are given."
+    },
+    {
+     "page": 13,
+     "quote": "Using Wormhole watermarks allows TAO to prove 99.96%",
      "kind": "result",
-     "note": "Bloom filters raise that to 99.98 per cent and queries to Skybridge to 99.9996 per cent, leaving only 0.0004 per cent needing an upstream fetch."
+     "note": "Read Figure 6 as a funnel. Only 0.04% of reads land on a lagging shard, but at billions of reads per second that is hundreds of thousands per second, enough to hurt the primaries if all went upstream. Local Bloom filters clear half of them with no network hop, in-region queries taking milliseconds clear almost all the rest, and 0.0004% go upstream. The percentages exclude shards without a subscription, which always go upstream, so the end-to-end upstream rate is somewhat higher than shown."
     },
     {
      "page": 14,
-     "quote": "The entire Skybridge ecosystem",
+     "quote": "write window. P99 replication lag is stable at around 700ms.",
      "kind": "result",
-     "note": "The full system uses 0.54 per cent of TAO's servers and 4.8 to 7.9 GB/s of network against 170 to 300 GB/s for Wormhole. P99 replication lag is about 700 ms."
-    },
+     "note": "The side channel delivers 99% of windows worldwide in about 0.7 seconds and 99.99% in about 1.5 seconds, while Wormhole has an unbounded tail; that gap is what a metadata-only, reorderable stream buys. Lag is measured from the Skybridge host's clock to the window's upper HLC, so it includes clock skew in both directions. Resource numbers, 0.54% of TAO's fleet and a fortieth of Wormhole's bandwidth, make the case that the design is cheap. Memory, not CPU or network, is the binding resource, which is why retention is the main limitation."
+    }
+   ]
+  },
+  {
+   "title": "6 Limitations and future work, 7 Related work",
+   "page": 14,
+   "summary": "The authors list three gaps: retention limited by memory (spill to flash is proposed), static sharding (dynamic resharding would need integration with the lease system), and global secondary indexes, which aggregate updates from potentially millions of shards and have no repair path comparable to a cache fill. Related work contrasts opt-in strong reads in Riak, Cassandra and RAMP with Skybridge's on-by-default bound; contrasts Cosmos DB and Spanner, which block or throttle stale replicas, with a cache-oriented design; and places FlightTracker, Antipode, PolarDB-SCC and probabilistically bounded staleness at other points of the spectrum.",
+   "notes": [
     {
      "page": 15,
-     "quote": "Both datastores provide bounded staleness as an opt-in mechanism and backpressure",
+     "quote": "PolarDB-SCC [64], similarly to Skybridge, uses granular",
      "kind": "context",
-     "note": "Cosmos DB and Spanner offer bounded staleness for replicas as an opt-in that throttles when stale. Skybridge applies it to caches, on by default, which are far higher traffic.",
-     "refs": [
-      "spanner-2012"
-     ]
+     "note": "PolarDB-SCC (VLDB 2023) is the closest relative: a read replica serves strongly consistent reads by checking fine-grained modification information from the primary, and waits when it is behind. The contrast clarifies Skybridge's choices. PolarDB-SCC targets one database with fast networks and can afford to ask the primary on each read; Skybridge targets millions of shards across continents, so it replicates the change metadata ahead of time and refills from upstream instead of waiting. Both rest on the observation that most data on a lagging replica is not actually stale."
     }
    ]
   }
  ],
+ "evaluation": "Everything is measured in production, which is the paper's strength and its limit. TAO serves billions of reads and millions of writes per second across tens of regions, and the numbers are seven-day figures from that traffic. There is no testbed, no controlled fault injection and no comparison with an alternative design.\n\nThe **staleness checker** samples writes in each region, waits two seconds past each write's HLC and reads the item from every TAO tier in every region, in three modes. The results to remember are 99.993% without Skybridge (often under 99.985% during incidents), 99.9993% with default fail-open enforcement and 99.99998% fail-closed. Expressed as violations per million reads that is roughly 70, 7 and 0.2. The checker deliberately reads right after the bound, the hardest case, so these are pessimistic relative to organic traffic, as the contrast with Meta's 2015 Existential Consistency study shows.\n\n**Table 1** explains the residue in fail-open mode: 95.9% of fail-open reads are shards lagging longer than Skybridge's 93 to 109 seconds of retention, and 3.3% are shards with no replication subscription. Skybridge's own failings (its replication lag, missing heartbeats, request errors) are under 1%. So the system works as designed and its remaining failures are about coverage, not correctness.\n\n**Figure 6** is the efficiency case: watermarks prove 99.96% of reads fresh, Bloom filters add 0.02 points, in-region queries reach 99.9996%, and only 0.0004% of reads go upstream. **Figure 7** shows Skybridge's p99 window replication lag near 700 ms and p99.99 near 1.5 s, with millisecond query latencies. **Cost** is 0.54% of TAO's server footprint and 4.8 to 7.9 GB/s of network against Wormhole's 170 to 300 GB/s.\n\nWhat is missing:\n\n- **The cost of fail-closed reads.** How often did those clients get errors instead of data, and in what situations? The 99.99998% is meaningless without its availability price.\n- **Latency impact on TAO reads** that hit lagging shards, beyond Skybridge's own request latency.\n- **Clock skew data.** The bound depends on a 50 ms allowance against NTP skew the paper says can reach hundreds of milliseconds; measured skew distributions would show how often the allowance is exceeded.\n- **Sensitivity** to lease duration, HLC bound width, Bloom filter thresholds and retention.\n- **Alternatives.** No comparison with making Wormhole faster, with TTL-based expiry, or with the naive watermark-only scheme's actual upstream load.\n- **Excluded populations.** Figure 6 leaves out unsubscribed shards.\n\nThe claims that follow: a metadata side channel removes about 90% of two-second violations at negligible cost, and fail-closed clients get near-certain freshness. The claim of a guarantee does not, by default, follow.",
+ "strengths": [
+  {
+   "point": "Weak transport, strong end-to-end property",
+   "detail": "By shipping only keys and HLCs, tolerating loss and reordering, and relying on the cache's existing refill path, Skybridge reaches p99 lag of 700 ms where the ordered main stream has an unbounded tail. It is a clean application of the end-to-end argument and transfers to any cache or derived store with a safe fallback."
+  },
+  {
+   "point": "Safety reduced to one checkable rule",
+   "detail": "Correctness depends only on never reporting \"no recent writes\" when data is missing. Leases, sealing, database-enforced HLC bounds and in-flight write counting all serve that rule, which makes the design easy to reason about and to audit."
+  },
+  {
+   "point": "Cheap enough to be on by default",
+   "detail": "At 0.54% of TAO's fleet and a fortieth of Wormhole's bandwidth, with 99.98% of lagging-shard checks resolved without leaving the host or the region, the bound applies to every read without developer action. Default-on is what makes the guarantee matter to the long tail of products."
+  },
+  {
+   "point": "Honest operational account",
+   "detail": "The paper reports fail-open circuit breakers, two metastable loops in Skybridge and a lease-service overload caused by a bad TAO release, with fixes. Few consistency papers say this much about how their mechanism fails in production."
+  },
+  {
+   "point": "Composes with existing guarantees",
+   "detail": "It sits alongside FlightTracker's read-your-writes and RAMP-TAO's atomic visibility without changing TAO's topology or Wormhole. The combined promise, your writes immediately and everyone else's within two seconds, is one product developers can reason about."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "The default bound is not a guarantee",
+   "detail": "Under rate limits TAO fails open and serves unchecked data, and a blind read cannot tell whether it was checked. The 99.99998% figure applies only to clients that accept errors, and the paper does not report how many errors they received."
+  },
+  {
+   "point": "Correctness rests on loose clocks",
+   "detail": "Freshness compares database HLCs with a reader's physical clock, with a fixed 50 ms skew allowance against NTP skew that can reach hundreds of milliseconds; beyond it, violations are silent. Spanner-style bounded uncertainty or Meta's own PTP would make the error explicit."
+  },
+  {
+   "point": "Short memory leaves the worst tail uncovered",
+   "detail": "Retention of about 100 seconds means shards lagging minutes or hours, which caused the worst developer pain, fall back to rate-limited upstream fills; they are 95.9% of fail-open reads. Spilling to flash is proposed but not evaluated."
+  },
+  {
+   "point": "Per-item, not per-snapshot",
+   "detail": "Each read is individually bounded, but reads of related items can reflect different moments, so cross-object anomalies like the PNUTS-era privacy-and-photo example remain unless RAMP-TAO is also used. The paper does not discuss the interaction."
+  },
+  {
+   "point": "Heavy, Meta-specific dependencies",
+   "detail": "The design needs HLC-stamped writes, a MySQL fork that aborts transactions outside HLC bounds, a consensus-backed lease service handling millions of leases, and a primary stream that is usually fast. Each is a large prerequisite outside Meta, and Skylease's own overload showed how the dependency can fail."
+  },
+  {
+   "point": "No alternatives or sensitivity analysis",
+   "detail": "The paper never quantifies the naive watermark scheme's upstream load, never compares with making Wormhole faster, and gives no data on lease duration, bound width or filter thresholds. The design choices are plausible but not shown to be well tuned."
+  }
+ ],
+ "hindsight": "The paper is too recent for adoption history outside Meta, but it closes a line of work that is worth reading as a sequence. The 2013 memcache and TAO papers accepted eventual consistency across regions and fixed only read-after-write within a tier. Wormhole (NSDI 2015) made cache invalidation a reliable, ordered stream. Existential Consistency (SOSP 2015) measured how often anomalies actually occurred and showed that the answer depends heavily on how you measure. FlightTracker (OSDI 2020) added read-your-writes across stores, RAMP-TAO (VLDB 2021) added atomic visibility for multi-item writes, and Meta's 2022 \"Cache made consistent\" work attacked caches that never converge. Skybridge adds the missing dimension, time: how long anyone else's write may take to appear. Each step layered a guarantee onto the existing pipeline instead of replacing it, which is the realistic path for a system that cannot be stopped.\n\nSeveral things look likely to age well:\n\n- **Metadata-only side channels with detectable gaps.** The pattern needs only versioned writes, a safe refill path and a way to enumerate writers, and it generalises to search indexes, CDN purges, feature stores and read replicas.\n- **Fail-open by default, fail-closed on request.** It is the same split as DynamoDB's eventually and strongly consistent reads, applied to a bound rather than to linearizability, and it puts the availability cost on the callers who ask for it.\n- **Waiting out a bound as a consistency primitive.** Sleep-then-read is the reader-side counterpart of Spanner's commit wait, and it gives background work linearizable reads without loading the primaries.\n\nThe weak points look predictable. Clock handling is the most obvious: Meta has deployed PTP with bounded error, and a staleness bound with a fixed NTP allowance invites a follow-up that consumes clock-error bounds as Spanner does with TrueTime. Retention will probably move to flash as the authors suggest, since the metadata volume is small. The fail-open default means the number that matters to an engineer debugging an incident is closer to 99.9993% than the abstract's figure, and callers still cannot tell which reads were checked.\n\nIn the wider field, bounded staleness remains an opt-in mode in databases (Cosmos DB, Spanner's bounded-staleness reads, read-replica lag limits in managed MySQL and Postgres). Skybridge is the first published case of making it the default for a cache at this scale. Compared with PNUTS, which handed staleness decisions to every application call in 2008, the industry's answer seventeen years later is to make one sensible bound automatic and let a few callers ask for more.",
+ "future": "Rebuilding Skybridge today, I would keep the RGD contract (metadata only, reorderable, loss allowed but always detectable) and the read funnel of watermark, local filter, in-region query, conditional fill. Those are the parts that make it cheap and safe.\n\nI would change four things:\n\n- **Clocks with stated error.** Use PTP or a TrueTime-like service and compute the allowance from the current uncertainty bound instead of a constant 50 ms, failing closed or widening the bound when uncertainty is high. The bound then has a stated error instead of a silent one.\n- **Tiered retention.** Keep recent windows in memory and older ones on flash, so the minutes-to-hours lag that causes the worst incidents is covered. The metadata volume (a few GB/s globally) makes this cheap.\n- **Per-read enforcement status.** Return whether each read was checked, waived or refilled, so callers and tracing can tell a bounded read from a fail-open one and products can make their own decisions.\n- **Snapshot-aware checks.** For multi-item reads, ask Skybridge for a common HLC across the items and condition fills on it, combining bounded staleness with RAMP-TAO-style atomic visibility instead of leaving them separate.\n\nOpen problems remain. Derived data such as global secondary indexes has high fan-in and no cheap per-entry repair, so it needs a different mechanism. Dynamic resharding has to move leases and windows atomically with data. The lease service is a consensus dependency on every write path; making its failure modes cheaper, perhaps by deriving writer sets from the database's own replication configuration, would reduce the blast radius seen in the Skylease overload. And a principled way to choose the bound from the refill budget, rather than picking two seconds, is still missing.",
+ "refs": [
+  "tao-2013",
+  "memcache-at-facebook-2013",
+  "pnuts-2008",
+  "spanner-2012",
+  "metastable-failures-2022",
+  "conflict-free-replicated-data-types-2011",
+  "keeping-calm-2020",
+  "linearizability-1990",
+  "time-clocks-and-the-ordering-of-events-1978",
+  "dynamodb-2022",
+  "craq-2009"
+ ],
  "terms": [
   {
    "term": "Bounded staleness",
-   "meaning": "A guarantee that any read at least S after a write must observe that write."
-  },
-  {
-   "term": "Hybrid logical clock (HLC)",
-   "meaning": "A version with a physical and a logical part, giving causality and rough wall-clock meaning."
-  },
-  {
-   "term": "Watermark",
-   "meaning": "A per-shard heartbeat HLC showing the cache has processed all updates before that time."
+   "meaning": "A read issued at least S after a write commits must observe it; here S is two seconds, enforced per item and measured on the reader's clock."
   },
   {
    "term": "Replication with gap detection (RGD)",
-   "meaning": "Replication that sends only write metadata, may lose or reorder data, but must know when data is missing."
+   "meaning": "The paper's replication semantic: ship only write metadata, allow reordering and duplication, allow loss, but always be able to tell the reader that data is missing."
+  },
+  {
+   "term": "Staleness oracle",
+   "meaning": "A service that answers, for a key and an interval, whether a write happened, none did, or it cannot say. Skybridge's role for TAO."
+  },
+  {
+   "term": "Hybrid logical clock (HLC)",
+   "meaning": "A timestamp combining a physical-time component with a logical counter, monotonic per shard and minted by MySQL at commit; used to version cache items and bound staleness."
+  },
+  {
+   "term": "Watermark",
+   "meaning": "The latest heartbeat HLC a TAO host has processed for a shard; because Wormhole is in order, every write below it has been applied."
+  },
+  {
+   "term": "Lag interval",
+   "meaning": "The span between an item's freshness HLC (the newer of its own HLC and the shard watermark) and the staleness bound, within which TAO must rule out writes."
+  },
+  {
+   "term": "Wormhole",
+   "meaning": "Meta's pub/sub system that tails MySQL's replication log and delivers updates to caches in order and at least once."
+  },
+  {
+   "term": "Skylease",
+   "meaning": "The lease service that records which TAO writers may write each shard, batching lease changes onto consensus systems and sealing intervals so the writer set becomes final."
+  },
+  {
+   "term": "Seal watermark",
+   "meaning": "A per-shard point in HLC time below which no new lease may begin, so that the set of writers for any sealed interval is known."
+  },
+  {
+   "term": "Heartbeat (Skybridge)",
+   "meaning": "A writer's report of all writes it committed to a shard within an HLC interval; complete by construction, published only when no in-flight write can still land in it."
   },
   {
    "term": "Write window",
-   "meaning": "A range of HLCs for a shard plus the metadata of all writes within it and a completeness flag."
+   "meaning": "Skybridge's per-shard record of all writes in an HLC interval, assembled from every lease holder's heartbeats and marked complete or incomplete."
   },
   {
-   "term": "Fail open and fail closed",
-   "meaning": "Whether a read serves possibly stale data when the bound cannot be proven, or returns an error."
+   "term": "HLC-conditional fill",
+   "meaning": "An upstream cache request that any host may answer if its copy is at least as new as a given HLC."
+  },
+  {
+   "term": "Fail-open and fail-closed",
+   "meaning": "When the bound cannot be checked within rate limits, fail-open serves cached data anyway (the default) and fail-closed returns an error (opt-in)."
+  },
+  {
+   "term": "Load-based subscription",
+   "meaning": "A failover tier's practice of subscribing to a shard's replication stream only once traffic crosses a threshold; unsubscribed shards have no watermark."
   }
  ],
  "questions": [
-  "Why does the naive watermark-only check turn TAO into a proxy, and how does a staleness oracle fix this?",
-  "Why is it safe for Skybridge to lose or reorder data, and what is the one failure it must never have?",
-  "How do leases, heartbeats and sealing work together so Skybridge knows a window is complete?",
-  "Why use bloom filters, and what property makes them safe here?",
-  "What does the 2 second sleep followed by a fail-closed read give a developer, and what does it cost?"
+  {
+   "q": "Why can't TAO enforce the two-second bound with the per-shard watermark alone?",
+   "a": "It can, safely, but not affordably. When a shard lags, the watermark tells the host nothing about which items changed, so every read of every item on the shard must refetch from upstream. Almost all of those refetches return unchanged data, the cache becomes a proxy, reads cross regions, and the primaries get a herd during the very incidents that caused the lag. Skybridge adds per-key knowledge so only the few changed items are refetched."
+  },
+  {
+   "q": "Skybridge allows data loss. Why is that safe, and what kind of loss would break it?",
+   "a": "Loss is safe when it is known: if Skybridge reports that it lacks complete data for an interval, TAO assumes the item may be stale and refills it, which costs latency and load but preserves the bound. Unknown loss would break it, because Skybridge would answer \"no recent writes\" and TAO would serve stale data. Leases, sealing, MySQL-enforced HLC bounds and in-flight write tracking exist to make every gap visible."
+  },
+  {
+   "q": "The stream is a CRDT, so why does Skybridge need a consensus-backed lease service at all?",
+   "a": "The grow-only set of (key, HLC) handles positive facts, a write happened, and needs no coordination. TAO needs a negative fact, that nothing happened to a key in an interval, which requires knowing the complete set of writers for that interval. The CALM theorem says non-monotonic conclusions like this need coordination. Skylease provides it once per lease change and seal rather than per write, which keeps consensus off the hot path."
+  },
+  {
+   "q": "Is two-second bounded staleness a guarantee in Skybridge?",
+   "a": "Only for fail-closed reads, and only if clock skew stays within the 50 ms allowance. Default reads fail open when TAO's rate limits for Skybridge queries and upstream fills are hit, and the caller cannot tell. Measured results are 99.9993% for default reads and 99.99998% fail-closed, but the paper does not report how many errors fail-closed clients received. I would describe it as a strongly enforced target with an opt-in guarantee."
+  },
+  {
+   "q": "How does sleep-then-read give a linearizable read, and when would you use it?",
+   "a": "Any write that completed before the read was issued has an HLC no later than the issue time, so after waiting two seconds a fail-closed bounded read must reflect it, and a later read cannot see less than an earlier one. It mirrors Spanner's commit wait with the waiting moved to the reader. It costs two seconds of latency but no primary-database load, so it suits background jobs and asynchronous actions, not interactive requests. It inherits the clock-skew caveat."
+  },
+  {
+   "q": "Why replicate metadata out of band instead of making Wormhole faster?",
+   "a": "Wormhole must deliver every update in order because caches apply the data, so one stuck update blocks the shard, and its tail is unbounded by construction. A metadata stream can drop or reorder freely because it never fills caches, which lets it reach p99 lag of 700 ms at a fortieth of Wormhole's bandwidth. Making Wormhole faster would help the average but cannot remove ordering-induced blocking. The paper does not, however, quantify what tuning Wormhole would have achieved."
+  },
+  {
+   "q": "What does Skybridge not protect against that an application might still hit?",
+   "a": "Cross-item anomalies: two reads in one request can be fresh to different moments, so a reader may see a new edge with an old object or new content with an old permission. Shards lagging beyond about 100 seconds of retention, and shards without a replication subscription, fall back to rate-limited upstream fills. Clock skew beyond 50 ms causes silent violations, and fail-open reads under load are unchecked. Atomic visibility (RAMP-TAO) and read-your-writes (FlightTracker) cover parts of this."
+  },
+  {
+   "q": "Describe the metastable failure Skybridge hit and the general lesson.",
+   "a": "Gaps in data stopped Bloom filter streaming, so TAO hosts sent per-key getWrites queries, which consumed the CPU Skybridge needed for replication, creating more gaps. The degraded mode cost more than the normal mode, so the system could not recover without intervention. The fix was a priority queue: replication first, then filters, then queries. The lesson is that recovery work must be prioritised over the extra work a degraded state generates, and fallback paths should be cheaper than the paths they replace."
+  },
+  {
+   "q": "How would you adapt this design to give bounded staleness for a search index built from a database's change stream?",
+   "a": "The detection half carries over: a metadata stream of changed document IDs with complete windows lets the index know which results might be stale. The repair half does not: an index cannot cheaply refetch one entry, and its freshness depends on a watermark across many source shards, so one lagging shard holds everything back. Practical options are to post-filter query results against the oracle and re-check flagged documents at the source, or to mark results as possibly stale. The paper lists this as open."
+  }
  ],
  "related": [
   {
    "id": "tao-2013",
-   "why": "The cache whose reads Skybridge protects, and the origin of its watermark-based consistency."
+   "why": "The cache Skybridge protects; the 2013 paper's leader and follower tiers and accepted cross-region staleness are the starting point this paper bounds."
   },
   {
    "id": "memcache-at-facebook-2013",
-   "why": "Earlier Facebook cache design, with leases and remote markers aimed at a similar staleness problem."
-  },
-  {
-   "id": "conflict-free-replicated-data-types-2011",
-   "why": "Gives the order-insensitive merge that lets the stream be reordered and deduplicated."
-  },
-  {
-   "id": "metastable-failures-2022",
-   "why": "Names the feedback loop between incomplete data and query load that Skybridge hit."
-  },
-  {
-   "id": "spanner-2012",
-   "why": "Offers bounded staleness reads at the database level."
+   "why": "Earlier Facebook caching work that also shipped invalidation keys rather than values and fought thundering herds on refill."
   },
   {
    "id": "pnuts-2008",
-   "why": "Yahoo's geo-replicated store with per-record timeline consistency, cited as a similar serving stack."
+   "why": "Exposed staleness to applications through versioned reads; Skybridge's HLC-conditional fills are the same contract, automated and on by default."
+  },
+  {
+   "id": "spanner-2012",
+   "why": "Offers bounded-staleness reads on database replicas and handles clock uncertainty explicitly with commit wait, the approach Skybridge's 50 ms allowance approximates."
+  },
+  {
+   "id": "metastable-failures-2022",
+   "why": "Names the failure pattern Skybridge hit twice, where a degraded mode generates the load that sustains it."
+  },
+  {
+   "id": "keeping-calm-2020",
+   "why": "Explains why the CRDT data stream needs no coordination but proving \"no recent writes\" does, which is the role of Skylease."
+  },
+  {
+   "id": "craq-2009",
+   "why": "Another way to make replica reads fresh, by checking versions with the chain tail; Skybridge's related work contrasts such replication-protocol fixes with a side channel."
   }
  ]
 }

@@ -1,346 +1,401 @@
 {
  "id": "maglev-2016",
- "tldr": "Maglev is Google's network load balancer, built as a scale-out software system on ordinary Linux servers instead of paired hardware boxes. Routers spread packets over all Maglev machines with ECMP, each machine bypasses the kernel to forward small packets at 10Gbps line rate, and a connection table plus a new consistent hashing scheme keeps connections pinned to the same backend.",
- "why": "Hardware load balancers capped capacity at one unit, gave only 1+1 redundancy, could not be changed quickly and were slow to upgrade. Google's traffic was growing too fast for that. Maglev showed that a fleet of commodity machines, with careful packet handling and hashing, could do the job at lower cost, and it has carried almost all of Google's incoming traffic since 2008. It became the reference design for software L4 load balancers.",
+ "version": 2,
+ "tldr": "Maglev is Google's layer-4 network load balancer: a fleet of ordinary Linux servers that all announce the same virtual IPs, receive packets spread across them by router ECMP, pick a backend per connection, and forward packets in GRE tunnels while backends reply directly to clients. Two mechanisms make the fleet behave like one device: a per-machine connection table keeps existing connections on their backend, and a new consistent hash (Maglev hashing) lets every machine choose the same backend independently, with near-perfect balance and modest disruption when backends change. Kernel bypass lets one machine forward about 10 to 15 million small packets a second. Verdict: the template for software L4 load balancing, with a hashing evaluation that is offline and a known failure case, simultaneous changes to the load balancer and backend sets, that the paper names but never measures.",
+ "why": "Designing a load balancer is a staple interview question, and Maglev is the reference answer for the layer-4 tier: ECMP in front, stateless-enough forwarding with local state, consistent hashing for agreement, and direct server return. Maglev hashing itself is now a standard algorithm in Envoy, Linux IPVS and Facebook's Katran, and the paper is the clearest statement of the trade-off between balance and disruption in consistent hashing.",
+ "context": "In the 2000s, traffic to a web service's virtual IP address (VIP) went through **hardware load balancers** from vendors such as F5 and Citrix: appliances deployed in active-passive pairs that tracked every connection and rewrote packets toward a backend server. For Google they had four problems the paper lists. Capacity was capped by the largest box, so a VIP could not outgrow one device. Redundancy was 1+1, so a pair failure was an outage and half the hardware sat idle. Features could not be changed without the vendor. And growing capacity meant buying and racking new boxes rather than reassigning servers.\n\nGoogle's alternative was to make the load balancer a distributed program on commodity servers, the same move it had made for storage and computation. Maglev ran in production from 2008, first in active-passive pairs using the Linux network stack, and only later in the form described here. The paper was published in 2016, eight years after deployment, so its design reflects many iterations.\n\nThree ideas had to be combined. **ECMP** routing, already used across Google's Clos fabrics, lets a router spread packets for one destination over many next hops by hashing headers, so many machines can share a VIP. **Consistent hashing** (Karger et al., 1997) and **rendezvous hashing** (Thaler and Ravishankar, 1996) map keys to servers so that a change in the server set moves few keys; both were designed for web caches, where moving keys costs cache misses but imbalance is tolerable. **Kernel bypass** techniques such as netmap (2012) and DPDK let user-space programs drive NICs directly, avoiding interrupts, system calls and copies, which matters because a load balancer's work per packet is tiny and the kernel's overhead dominates.\n\nThe closest prior system was Microsoft's **Ananta** (SIGCOMM 2013), which also scaled out with ECMP, kept per-flow state in each multiplexer and offloaded NAT and much internal traffic to agents on every host. **Duet** (SIGCOMM 2014) used spare tables in commodity switches as hardware multiplexers with software as a backstop. Maglev's bet was simpler: make one server fast enough (line rate on small packets) that a pure software tier is economical, make every machine compute the same answer without sharing state, and push everything beyond layer-4 forwarding, including TLS termination and HTTP routing, to the reverse proxies behind it.",
  "contributions": [
-  "A scale-out L4 load balancer: ECMP spreads packets across all Maglev machines, so capacity grows by adding servers and every machine is active (N+1 redundancy).",
-  "A userspace forwarder that bypasses the Linux kernel, with shared packet pools, batching and pinned per-core threads, reaching line rate with small packets.",
-  "Maglev hashing, a consistent hashing variant that trades a little disruption resistance for almost perfectly even load, backed by per-thread connection tracking.",
-  "Operational lessons: moving from active-passive pairs to ECMP, kernel bypass, VIP prefix/suffix matching, fragment handling and a packet tracer."
+  "A scale-out layer-4 load balancer in which any number of commodity machines share VIPs through router ECMP, replacing active-passive hardware with N+1 redundancy and capacity that grows by adding servers.",
+  "A kernel-bypass forwarder with a shared packet pool, zero-copy rings, batching and share-nothing packet threads pinned to cores, saturating a 10 Gbps NIC with minimum-size packets and reaching about 15 Mpps on a 40 Gbps NIC.",
+  "Maglev hashing: a lookup-table consistent hash in which backends take turns claiming slots in their own permutation, giving every backend either floor or ceiling of M/N entries and limited disruption when backends change.",
+  "A two-layer approach to connection persistence: a local connection table protects existing connections from backend changes, and consistent hashing protects them from changes in which Maglev receives them.",
+  "Operational mechanisms for production: GRE encapsulation with direct server return, fragment redirection by 3-tuple hash, prefix and suffix VIP matching for cross-cluster spillover, deduplicated health checks and a packet tracer."
  ],
  "sections": [
   {
    "title": "1 Introduction",
    "page": 2,
-   "summary": "The paper explains why hardware load balancers stopped scaling for Google and proposes a distributed software load balancer on commodity servers. It names the two hard problems: per-machine throughput and keeping a connection on one backend while things change.",
+   "summary": "The authors explain why hardware load balancers did not fit Google: single-unit capacity limits, 1+1 redundancy, inflexibility and costly upgrades. A software system on commodity servers fixes these by scaling out behind ECMP, but raises two problems: each machine must be fast, because system capacity is the number of machines times per-machine throughput, and the system as a whole must keep every packet of a connection on the same backend despite constant change. The paper presents itself as an operational system built from existing techniques rather than new theory.",
    "notes": [
     {
-     "page": 2,
-     "quote": "they only provide 1+1 redundancy",
-     "kind": "context",
-     "note": "A pair of hardware boxes means half the purchased capacity sits idle and a double failure takes the service down. The four listed limits (scale, availability, programmability, upgrade cost) are the argument for the whole paper.",
+     "page": 3,
+     "quote": "the system provides N+1 redundancy",
+     "kind": "critique",
+     "note": "N+1 is better than 1+1 against independent machine failures, but it shifts the dominant risk. Every Maglev runs the same binary and receives the same configuration, so a bad release or configuration push can fail all of them at once, which no number of machines protects against. Hardware pairs from a vendor had the same exposure in principle but changed far less often. The paper's answer appears in passing: sharding Maglevs into separately configured groups and testing features on one shard. Progressive rollout across shards and clusters, not N+1, is what actually bounds the blast radius of a software load balancer."
+    },
+    {
+     "page": 3,
+     "quote": "belonging to the same connection should always be",
+     "kind": "hindsight",
+     "note": "Connection persistence here means 5-tuple persistence, and that definition aged. QUIC, which Google was deploying in the same period, runs over UDP and lets a connection survive a change of client address or port, for example when a phone moves from Wi-Fi to mobile data or a NAT rebinds. A 5-tuple hash then sends the migrated connection to a different backend. The fix is to route on a connection identifier that the server chooses and encodes routing information into, which the IETF QUIC-LB work standardised. A load balancer designed today must parse at least that much of the transport.",
      "refs": [
-      "jupiter-rising-2015"
+      "the-quic-transport-protocol-2017"
      ]
-    },
-    {
-     "page": 3,
-     "quote": "the capacity of the load balancer can be improved by increasing the number of machines in the system",
-     "kind": "key",
-     "note": "Scale-out only works if every machine gets an even share of traffic. ECMP in the router provides that, which is why the rest of the design assumes the router will sometimes reshuffle flows.",
-     "refs": []
-    },
-    {
-     "page": 3,
-     "quote": "The system as a whole must also provide connection persistence",
-     "kind": "definition",
-     "note": "Connection persistence means every packet of a TCP connection reaches the same backend. Without it a rolling restart or a backend failure would reset live user connections.",
-     "refs": []
     }
    ]
   },
   {
    "title": "2 System Overview",
    "page": 3,
-   "summary": "Describes the packet path from DNS through the router and Maglev to the backend, and how each Maglev machine is configured. Responses skip Maglev entirely.",
+   "summary": "DNS sends each user to a nearby frontend location by returning one of its VIPs. Routers at that location spread VIP packets over Maglev machines by ECMP, since all announce the VIP at equal cost over BGP. A Maglev picks a backend, wraps the packet in GRE and sends it on; the backend replies to the user directly. Each machine runs a controller, which withdraws the VIPs if its forwarder is unhealthy, and a forwarder configured with backend pools and health checks. Large clusters add hardware encapsulators between routers and Maglevs, a setup the paper does not describe further.",
    "notes": [
     {
      "page": 3,
-     "quote": "it selects an endpoint from the set of service endpoints associated with the VIP",
-     "kind": "method",
-     "note": "A VIP is not tied to any NIC. Maglev picks a backend and wraps the packet in GRE, so the backend can sit anywhere in the cluster network without Maglev rewriting the original packet.",
-     "refs": []
+     "quote": "assigns the user to a nearby frontend location taking into",
+     "kind": "context",
+     "note": "Maglev is the second of several layers of load balancing, and its job is narrower than its reputation. DNS has already chosen a location by geography and load, so Maglev only spreads traffic within one cluster's backends; global balancing and failover between locations happen above it. Behind Maglev, in Google's own descriptions of its frontend, the backends are mostly reverse proxies that terminate TCP and TLS and route HTTP requests to services. So Maglev never sees requests, only packets, which is why it can be simple and why its notion of balance is connections rather than work."
     },
     {
      "page": 4,
      "quote": "We use Direct Server Return (DSR) to",
      "kind": "key",
-     "note": "Replies, which are usually much larger than requests, go straight from the backend to the router. Maglev only sees the small inbound half, which is a large part of why it can be this cheap.",
-     "refs": []
+     "note": "Direct server return is what makes the economics work: requests are small and responses large, so if only the inbound direction passes through Maglev, the fleet is sized by request bandwidth, often a small fraction of total traffic. The cost is that Maglev sees only half of each connection, so it cannot terminate TCP, use SYN cookies, observe response latency or retransmissions, or do anything at layer 7. Backends must decapsulate GRE and accept packets addressed to the VIP. GRE also adds 24 bytes per packet, so full-size client packets need a larger MTU inside the network or MSS clamping, a practical issue the paper does not mention."
     },
     {
      "page": 4,
-     "quote": "the controller decides whether to announce or",
-     "kind": "method",
-     "note": "The controller checks the forwarder and announces or withdraws all VIPs over BGP. That is how the router stops sending traffic to an unhealthy Maglev, with no special failover protocol.",
-     "refs": []
+     "quote": "so hardware encapsulators are deployed behind",
+     "kind": "critique",
+     "note": "This sentence quietly limits the paper's scope. The design and evaluation cover the small-cluster setup, where Maglevs share a layer-2 domain with the router; the large clusters, which carry most traffic, put hardware encapsulators in front of Maglev to tunnel packets to it. That means the full path in large deployments is not pure software, and the encapsulators' own hashing, failure behaviour and capacity are part of the system's correctness but are not described. A reader should treat the paper as describing Maglev the forwarder rather than Google's full frontend data path."
     },
     {
      "page": 4,
-     "quote": "consistent hashing will make connection flaps between",
-     "kind": "context",
-     "note": "Config pushes reach machines at slightly different times. Because all machines compute the same hash from similar backend lists, they mostly agree even while out of sync.",
-     "refs": []
+     "quote": "the same cluster may become temporarily out of sync",
+     "kind": "key",
+     "note": "This is a second reason for consistent hashing that is easy to miss. Even with no ECMP changes, Maglevs learn about health check results and configuration pushes at slightly different times, so for a moment different machines hold different backend sets and therefore different lookup tables. Any connection whose packets are spread over several Maglevs during that window will be split across backends wherever the tables disagree. Because Maglev hashing changes few entries for a small backend change, the disagreement is confined to a small fraction of connections. With an ordinary modulo hash, every update would reshuffle nearly everything."
     }
    ]
   },
   {
-   "title": "3.1 and 3.2 Forwarder structure and fast packet processing",
+   "title": "3 Forwarder Design and Implementation",
    "page": 4,
-   "summary": "The forwarder is a userspace program that reads packets straight from the NIC, hashes them to per-core threads and sends them out re-encapsulated. It needs to handle about 9 million small packets per second to fill 10Gbps.",
+   "summary": "The forwarder takes packets from the NIC without the kernel. A steering module hashes each packet's 5-tuple to choose a packet thread; each thread matches the VIP, looks up or creates a connection table entry, picks a backend by consistent hashing if needed, encapsulates the packet and queues it; a muxing module hands packets back to the NIC. Packets live in a pre-allocated pool shared with the NIC and move between rings by pointer, never copied. Threads share nothing and are pinned to cores. Normal processing takes about 350 ns per packet, with batching adding up to 50 microseconds at low load.",
    "notes": [
     {
      "page": 5,
-     "quote": "The connection table stores backend selection results",
-     "kind": "method",
-     "note": "Each packet thread keeps its own connection table, so there is no locking. The steering module hashes the 5-tuple so one connection always lands on the same thread, which also avoids reordering.",
-     "refs": []
+     "quote": "the steering module falls back to round-robin scheduling",
+     "kind": "key",
+     "note": "A small detail with a real consequence. Connection tables are per thread, so if a hot 5-tuple overflows its thread's queue and packets spill to other threads, those threads have no entry for the connection and must choose the backend again by consistent hashing. They choose the same backend only if the lookup table has not changed since the connection began. The fallback therefore trades a little correctness under backend churn for resistance to floods of one 5-tuple, which is the right trade for a front door facing the Internet, but it shows how much of the design leans on the hash rather than on the tables."
     },
     {
      "page": 5,
-     "quote": "the forwarder must be able to process packets at 9.06Mpps",
+     "quote": "packet size is 100 bytes on average, the forwarder must",
      "kind": "key",
-     "note": "The target is set by small request packets, not by 1500-byte ones (813Kpps). Designing for the worst case is what forces kernel bypass.",
-     "refs": [
-      "ix-2014",
-      "arrakis-2014"
-     ]
+     "note": "The right unit for a load balancer is packets per second, not bits. Inbound traffic is dominated by small packets (SYNs, ACKs, short requests), so a 10 Gbps link at 100-byte packets is 9 Mpps, about 110 ns per packet on one core or a few hundred nanoseconds spread over several. The Linux stack of the time spent more than that on interrupts, system calls and copies alone. Since system capacity is machines times per-machine throughput, a fivefold speed-up is a fivefold reduction in the fleet, which is why the paper treats kernel bypass as an economic requirement rather than an optimisation."
     },
     {
      "page": 5,
      "quote": "Note that the packets are not copied anywhere",
-     "kind": "method",
-     "note": "A packet pool shared with the NIC is walked by chasing pointers in two rings. No copies, no system calls and no interrupts per packet.",
-     "refs": []
+     "kind": "hindsight",
+     "note": "Maglev built its own kernel-bypass layer because DPDK and OpenOnload were tied to particular NICs and netmap and PF_RING needed kernel changes. Within two years the field moved on: DPDK became a multi-vendor standard, and Linux gained XDP and AF_XDP, which run packet programs at the driver before the kernel allocates socket buffers. Facebook's Katran (open-sourced in 2018) and Cloudflare's Unimog (2020) are XDP load balancers on the Maglev model, reaching similar packet rates inside the kernel while keeping the host usable for other work. A design today would start from XDP or a SmartNIC rather than a private I/O layer."
     },
     {
-     "page": 5,
-     "quote": "the packet threads do not share any",
-     "kind": "method",
-     "note": "Batching, no shared data and one pinned core per thread are the three standard tricks here. The cost is a 50 microsecond batch timer that adds latency when load is very low.",
-     "refs": []
+     "page": 6,
+     "quote": "In practice we set the timer to be 50",
+     "kind": "critique",
+     "note": "Batching amortises per-batch costs but adds delay when traffic is light: a lone packet can wait up to 50 microseconds for the timer, and an overloaded Maglev can add about 300 microseconds of queueing before dropping. For Internet-facing traffic with round trips in tens of milliseconds this is negligible, which is why the paper can dismiss it. The same design used for east-west traffic inside a data centre, where RPCs complete in tens of microseconds, would roughly double small-request latency at low load. The paper reports no latency distribution through Maglev, only these bounds."
     }
    ]
   },
   {
-   "title": "3.3 Backend selection",
+   "title": "3.3 Backend Selection and 3.4 Consistent Hashing",
    "page": 6,
-   "summary": "A connection table gives persistence in the normal case. The paper then lists two situations where it fails, which motivates the second layer, consistent hashing.",
+   "summary": "Backend selection combines a connection table, which remembers the backend for each recent 5-tuple, with consistent hashing, which every Maglev computes identically. The table alone fails when ECMP moves a connection to a Maglev without its entry, as happens during rolling restarts lasting over an hour, and when the table fills under load or SYN floods. Sharing connection state across Maglevs would cost too much performance, so each machine must compute the same answer locally. Maglev hashing builds a prime-sized lookup table by letting backends take turns claiming the next free slot in their own permutation, choosing balance over minimal disruption because the table covers most disruption.",
    "notes": [
     {
      "page": 6,
-     "quote": "First, we select a backend using a new form of consistent hashing",
-     "kind": "key",
-     "note": "The two layers cover different failures. The table handles backend changes cheaply. The hash is the fallback when the table is missing or full.",
-     "refs": []
-    },
-    {
-     "page": 6,
-     "quote": "All of these operations make standard ECMP implementations shuffle traffic on a large scale",
-     "kind": "limitation",
-     "note": "When the set of Maglevs changes, the router may send an existing connection to a machine that has never seen it. That machine has no table entry, so it must pick the same backend purely by hashing.",
-     "refs": []
-    },
-    {
-     "page": 6,
-     "quote": "once the table becomes full, we will need to",
-     "kind": "limitation",
-     "note": "SYN floods can fill the fixed-size table. Entries are only evicted on expiry, so the system falls back to hashing rather than growing state.",
-     "refs": []
-    }
-   ]
-  },
-  {
-   "title": "3.4 Consistent hashing (Maglev hashing)",
-   "page": 6,
-   "summary": "Maglev hashing builds a lookup table where backends take turns claiming their preferred slots. This gives each backend an almost equal share, and a small table is enough.",
-   "notes": [
-    {
-     "page": 6,
-     "quote": "A better-performing solution is to use local consistent",
-     "kind": "context",
-     "note": "Sharing connection state between machines in a DHT was rejected because even threads on one machine do not share it. A deterministic hash needs no communication.",
-     "refs": []
-    },
-    {
-     "page": 7,
-     "quote": "Maglev takes the opposite approach for two reasons",
-     "kind": "key",
-     "note": "Classic consistent hashing minimises disruption. Maglev puts balance first because uneven load forces overprovisioning of every backend. A few extra moved entries only matter when ECMP also reshuffles, which is rare.",
-     "refs": []
-    },
-    {
-     "page": 7,
-     "quote": "all the backends take turns filling their",
-     "kind": "method",
-     "note": "Each backend has a pseudo-random preference list (from offset and skip) over table slots. Round-robin turns mean no backend can end up with more than one extra slot.",
-     "refs": []
-    },
-    {
-     "page": 7,
-     "quote": "we choose M to be larger than 100",
-     "kind": "method",
-     "note": "A prime table size at least 100 times the number of backends keeps the imbalance under 1%. Heavier backends get more turns, which gives weighting.",
-     "refs": []
-    }
-   ]
-  },
-  {
-   "title": "4 Operational experience",
-   "page": 8,
-   "summary": "Covers how Maglev changed in production, its VIP matching scheme for cross-cluster redirection, fragment handling, and its monitoring tools.",
-   "notes": [
-    {
-     "page": 8,
-     "quote": "It used resources inefficiently, since half of the machines",
-     "kind": "context",
-     "note": "The first deployment copied the hardware active-passive model. Moving to all-active ECMP freed idle machines and let one VIP exceed a single machine's capacity.",
-     "refs": []
-    },
-    {
-     "page": 8,
-     "quote": "the throughput of each Maglev ma",
-     "kind": "result",
-     "note": "Kernel bypass raised per-machine throughput by more than five times. Maglev needs no TCP stack, so nothing was lost.",
+     "quote": "entries, so if backend changes occur at the same time,",
+     "kind": "critique",
+     "note": "This is the design's known hole and the paper treats it as rare without evidence. Read the surrounding text: rolling upgrades of Maglevs last over an hour with the Maglev set changing throughout, and Google's backends are scheduled by Borg, which restarts and moves tasks constantly. Overlap between a Maglev change and a backend change is therefore routine during maintenance, and every connection that moves Maglev and lands on a changed table entry breaks. The paper gives no count of resets. GitHub's GLB Director, Beamer (NSDI 2018) and Cloudflare's Unimog later closed the gap by forwarding unknown connections to the previous owner instead of resetting them.",
      "refs": [
-      "ix-2014"
+      "borg-2015"
      ]
     },
     {
-     "page": 8,
-     "quote": "we implemented a special numbering rule and",
+     "page": 6,
+     "quote": "to sharply limit the connection table size",
+     "kind": "critique",
+     "note": "The connection table is the weak point under attack. Every SYN creates an entry and takes the slow path through backend selection (Figure 9 shows SYNs need six threads to saturate the NIC, against five for other packets), and because Maglev does not terminate TCP it cannot use SYN cookies to avoid storing state for unverified clients. A large SYN flood fills the table, after which Maglev falls back to hashing every packet, which is safe only while the backend set is stable. DDoS protection must therefore happen upstream or in the backends, a dependency the paper does not discuss."
+    },
+    {
+     "page": 7,
+     "quote": "prioritize minimal disruption over",
+     "kind": "key",
+     "note": "The central design choice of the paper. Karger's ring and rendezvous hashing guarantee that removing a backend moves only that backend's keys, but give uneven shares unless tables are very large. Maglev inverts the priority: even shares matter more because every backend must be provisioned for its peak share, and extra disruption is tolerable because the connection table absorbs it for existing connections. The trick that gives balance is the round-robin fill, not the permutations: backends claim slots in turn, so counts differ by at most one. Google's own jump consistent hash (2014) achieves both properties but only when buckets are removed from the end, which does not fit arbitrary backend failures."
+    },
+    {
+     "page": 7,
+     "quote": "M must be a prime number so that all values of skip",
      "kind": "method",
-     "note": "VIPs share a suffix across clusters of one class, so a Maglev can classify traffic for a cluster it has never been configured for. That makes emergency redirection of traffic between clusters possible without global config sync.",
-     "refs": []
+     "note": "Each backend's preference list is offset plus j times skip, modulo M; with M prime, every skip from 1 to M minus 1 visits all M slots, so the list is a full permutation computed from two hashes and no stored state. A subtler requirement sits in the population loop: backends take turns in index order, so the resulting table depends on the order of the backend list. Every Maglev must sort backends identically, for example by name, or the tables differ even with identical sets. Weighted backends, mentioned but not described, are done by giving heavier backends more turns, which Envoy's implementation later documented."
+    }
+   ]
+  },
+  {
+   "title": "4 Operational Experience",
+   "page": 8,
+   "summary": "Maglev began as active-passive pairs like the hardware it replaced, wasting half the machines and capping each VIP at one machine's capacity, then moved to the ECMP model. It began on the Linux stack and moved to kernel bypass for a fivefold throughput gain. VIP matching by prefix and suffix lets a Maglev serve traffic redirected from clusters it has never been configured for. Fragments are redirected by 3-tuple hash to one Maglev that keeps a fragment table. Monitoring combines black-box probes worldwide with exported metrics, and a packet tracer reports the exact path of marked packets.",
+   "notes": [
+    {
+     "page": 8,
+     "quote": "by the maximum ECMP set size of the routers",
+     "kind": "key",
+     "note": "A hidden scaling limit. ECMP groups in routers of that era held a limited number of next hops, commonly 16 to 64 and in some hardware 128 or more, so the Maglevs serving one VIP cannot exceed that number behind one router, whatever the software can do. Changes to group membership also rehash flows across all members on many routers, which is exactly the churn Maglev hashing has to survive; switch vendors later added resilient hashing that moves only the flows of the removed member. Very large VIPs therefore need more routers, anycast across locations, or the hardware encapsulator tier mentioned in Section 2."
     },
     {
      "page": 9,
-     "quote": "all fragments of the same",
+     "quote": "serve traffic originally destined for a cluster that it has",
      "kind": "method",
-     "note": "Non-first fragments lack the 5-tuple, so Maglevs forward fragments to a deterministic peer by 3-tuple hash. The price is an extra hop, possible reordering and buffering memory, accepted because few VIPs get fragments.",
-     "refs": []
+     "note": "A neat example of designing configuration to avoid global coordination. Giving each service the same address suffix in every cluster of a class, and pre-loading every Maglev with the whole prefix range for that class, means a Maglev can classify a packet redirected from a cluster created after its own configuration was written. Emergency spillover between clusters then needs no synchronised global configuration push, which is exactly the kind of tightly coupled change that causes outages. The cost is a rigid addressing plan, and the paper concedes the mechanism is specific to Google."
+    },
+    {
+     "page": 9,
+     "quote": "computes its 3-tuple hash using the L3 header",
+     "kind": "method",
+     "note": "Fragments break per-packet 5-tuple hashing because only the first carries ports. Maglev forwards every fragment by source, destination and protocol to one designated Maglev, which uses the first fragment's ports to pick the backend and caches the decision for the rest. The extra hop adds latency and possible reordering, and the fragment table is state that can be exhausted, so only a few VIPs accept fragments at all. In practice most TCP traffic avoids fragmentation through path MTU discovery; the problem returns with large UDP payloads such as DNS responses and with encapsulation overhead pushing packets over the MTU."
     }
    ]
   },
   {
    "title": "5 Evaluation",
    "page": 10,
-   "summary": "Production load balance on 458 endpoints, then testbed throughput with and without kernel bypass, by traffic type and NIC speed, and a comparison of hashing methods.",
+   "summary": "Three kinds of evidence: production load balance across 458 endpoints in one European cluster over one day; single-machine throughput on a small testbed with and without kernel bypass, for different TCP packet types and NIC speeds; and an offline comparison of Maglev hashing with Karger and rendezvous hashing for balance, plus Maglev's own disruption under concurrent backend failures. Maglev shows a coefficient of variation of 6 to 7% in connection rate, line rate at 10 Gbps with five threads, about 15 Mpps on 40 Gbps limited by steering, and near-perfect table balance.",
    "notes": [
     {
      "page": 10,
      "quote": "the coefficient of variation is between",
-     "kind": "result",
-     "note": "Load per endpoint varied by only 6 to 7% of the mean, and the busiest endpoint was within 1.2 times the mean over 60% of the time. That overprovision factor is the number that sets how many backends Google needs.",
-     "refs": []
+     "kind": "critique",
+     "note": "Figure 7 measures connections per second at five-minute granularity, not CPU, requests or latency. Equal connection rates are equal load only if connections cost the same, and they do not: one may carry a single search query and another a long-lived stream of many requests. The overprovision factor, peak endpoint over mean, is below 1.2 only 60% of the time and higher off-peak. One cluster, one day and one metric make this a demonstration rather than an evaluation. The later shift to balancing on requests in flight and latency, as in Prequal, is the response to exactly this gap.",
+     "refs": [
+      "prequal-2024"
+     ]
     },
     {
      "page": 11,
-     "quote": "the maximum throughput achieved is",
+     "quote": "less than 30% that of kernel bypass",
      "kind": "result",
-     "note": "With the standard Linux stack Maglev reached under 30% of the kernel bypass throughput. With bypass, five packet threads saturate a 10Gbps NIC.",
-     "refs": []
-    },
-    {
-     "page": 11,
-     "quote": "However, for SYN",
-     "kind": "result",
-     "note": "SYN packets need six threads because each one runs backend selection and writes a table entry. That is the cost model for a SYN flood.",
-     "refs": []
+     "note": "Figure 8 shows the gap that justified the private I/O layer: the Linux stack path tops out below 30% of kernel bypass, while bypass saturates the 10 Gbps NIC with five packet threads. Note the testbed details: 52-byte UDP packets, one socket of an eight-core CPU, and the kernel path measured with Maglev's own user-space logic on top of sockets, so the comparison is of I/O paths, not of a tuned in-kernel forwarder. XDP-based balancers later showed that most of the gap can be closed without leaving the kernel."
     },
     {
      "page": 12,
-     "quote": "Karger and Rendezvous require back",
+     "quote": "current hardware, which is slightly higher than 15Mpps",
      "kind": "result",
-     "note": "With 1000 backends and a 65537-entry table, the older schemes need 29.7% and 49.5% overprovisioning, against nearly zero for Maglev hashing. Larger tables help them but cost memory per VIP.",
-     "refs": []
+     "note": "This is the ceiling, and it is set by the single steering core, not by the packet threads. Line rate at 40 Gbps with minimum-size packets is about 59.5 Mpps, so in 2016 Maglev could not forward small packets at 40G line rate; it relied on realistic packet mixes being larger. Modern NICs do this steering in hardware with receive-side scaling and flow steering rules, removing the software bottleneck, and per-machine expectations moved to 100 Gbps and beyond. The result also shows why per-machine throughput, not algorithm cleverness, sets the cost of a software load balancer."
     },
     {
      "page": 12,
-     "quote": "we use 65537 as the default table size because we expect concurrent backend failures",
-     "kind": "limitation",
-     "note": "Maglev hashing disrupts more entries than the older schemes when several backends fail together. Google accepts that because connection tracking is the first line of defence and table build time rises from 1.8ms to 22.9ms at ten times the size.",
-     "refs": []
+     "quote": "to be overprovisioned by 29.7% and 49.5%",
+     "kind": "critique",
+     "note": "The comparison is fair in one sense and slanted in another. With 1,000 backends and 65,537 slots, each backend averages only 65 entries, and any scheme that places entries independently at random will have spreads of this size purely from sampling. Maglev's advantage is that its fill is deliberately round-robin. But Karger was run with 1,000 virtual nodes and both baselines in table form; ring hashing with more virtual nodes, or consistent hashing with bounded loads (Mirrokni, Thorup and Zadimoghaddam, 2018), achieves near-even shares while keeping better disruption. The real conclusion is that Maglev hashing is a cheap way to get balance in a small table."
+    },
+    {
+     "page": 12,
+     "quote": "Therefore we only evaluate this metric for Maglev",
+     "kind": "critique",
+     "note": "Figure 12 is the weakest evidence in the paper. It reports the fraction of table entries that change when k backends are removed, without the ideal baseline (the k/N entries that must change) beside it, so the reader cannot see the excess disruption Maglev pays for its balance. It measures table entries, not broken connections, which depend on ECMP churn, connection table hits and timing. Independent analyses later found the excess grows noticeably with the number of failures. A production count of connection resets during upgrades would have settled the question the paper raises in Section 3.3."
+    },
+    {
+     "page": 12,
+     "quote": "time increases from 1.8ms to 22.9ms as the table size",
+     "kind": "result",
+     "note": "Table generation cost matters because there is one table per VIP and it is rebuilt on every backend change. With thousands of VIPs and health checks flipping backends throughout the day, a 65,537-entry table at 1.8 ms each is affordable, and a tenfold larger table at 23 ms is not, along with the memory. This is why Maglev accepts imperfect resilience instead of using huge tables. It also hints at a scaling issue for very large backend pools: the rule of choosing M at least 100 times N means 1,000 backends already need the default table, and larger pools need bigger, slower tables."
     }
    ]
   },
   {
-   "title": "6 Related work",
+   "title": "6 Related Work",
    "page": 12,
-   "summary": "Compares Maglev with hardware balancers, Ananta, Duet, open source software balancers and the kernel bypass toolkits.",
+   "summary": "Maglev is contrasted with hardware load balancers (active-passive, costly to grow), Ananta (similar ECMP scale-out but no concrete answer to load balancer pool changes and less per-machine optimisation), Duet (hybrid hardware and software, unnecessary if software is fast enough) and general-purpose proxies such as NGINX, HAProxy and Linux Virtual Server, which favour minimal disruption. The section also lists the packet-processing lineage Maglev draws on: interrupt avoidance, polling, user-space networking and recent kernel-bypass frameworks.",
    "notes": [
     {
-     "page": 12,
-     "quote": "Ananta [34] is a distributed software load balancer.",
-     "kind": "context",
-     "note": "Ananta is Microsoft's similar design, also using ECMP and flow tables. Maglev adds careful single-machine optimisation and a way to survive changes to the balancer pool.",
-     "refs": [
-      "andromeda-2018"
-     ]
-    },
-    {
      "page": 13,
-     "quote": "allows us to conveniently switch among",
-     "kind": "context",
-     "note": "DPDK and similar tools tie you to vendors or a modified kernel. Maglev wrote its own I/O layer so NICs can be swapped.",
+     "quote": "However, it does not provide a concrete mechanism to",
+     "kind": "hindsight",
+     "note": "The comparison with Ananta skips Ananta's most forward-looking idea. Ananta pushed NAT and most internal traffic to agents on each host, so the central tier carried only external traffic; Maglev dismisses this as unnecessary because it has enough capacity. The industry went Ananta's way for internal traffic: Google's Andromeda programs load balancing into each host's virtual switch, gRPC and Meta's ServiceRouter balance in the client library, and the central layer-4 tier is now mainly for Internet-facing VIPs. Maglev's design remains the answer for that front door, not for every hop.",
      "refs": [
-      "snap-2019"
+      "andromeda-2018",
+      "servicerouter-2023"
      ]
     }
    ]
   }
+ ],
+ "evaluation": "The evaluation has three parts, each answering a narrow question.\n\n**Production balance (Figure 7).** Connections per second across 458 endpoints in one European cluster over one day, at five-minute granularity, normalised by the daily mean. The coefficient of variation stays at 6 to 7%, and the overprovision factor (busiest endpoint over mean) is below 1.2 for 60% of the day, rising off-peak. This shows Maglev spreads connections evenly. It does not show that load is even, since connections differ in cost, and one cluster on one day cannot reveal behaviour during failures, upgrades or attacks.\n\n**Single-machine throughput (Figures 8 to 10).** A five-machine testbed with two senders, two receivers and one Maglev using one eight-core CPU. Kernel bypass beats the Linux stack by more than three times and saturates a 10 Gbps NIC with five threads; SYN packets need six; constant 5-tuple floods are handled best because the steering fallback spreads them. On a 40 Gbps NIC the steering core caps throughput at about 15 Mpps. These are clean microbenchmarks with synthetic minimum-size packets; there is no latency distribution, no mixed traffic, and no measurement of what happens when the connection table is full.\n\n**Consistent hashing (Figures 11 and 12).** Offline experiments with 1,000 backends: Maglev hashing gives near-perfect shares, while table-based Karger and rendezvous hashing need 30 to 50% overprovisioning at the default table size. Disruption is shown only for Maglev, as table entries changed when backends are removed, without the ideal baseline and without translating entries into broken connections.\n\n**What is missing.**\n- The rate of connection resets in production, especially during rolling upgrades, the case Section 3.3 identifies as dangerous.\n- Any data on the large-cluster setup with hardware encapsulators.\n- Behaviour under SYN floods and other attacks, when the connection table fills.\n- Cost comparison with the hardware load balancers replaced, the paper's opening motivation.\n- End-to-end latency added by Maglev, beyond the 350 ns, 50 microsecond and 300 microsecond bounds stated in Section 3.\n\nThe claims that per-machine throughput makes software load balancing economical and that Maglev hashing balances well are supported. The claim of reliable delivery despite frequent changes is argued from design, not measured.",
+ "strengths": [
+  {
+   "point": "Each mechanism covers the other's failure case",
+   "detail": "Connection tracking handles backend changes but not Maglev changes; consistent hashing handles Maglev changes but disrupts some connections when backends change. Together they keep connections in place unless both change at once, without any state shared between machines. This complementary pairing is the reusable core of the design."
+  },
+  {
+   "point": "A clear position on balance versus disruption",
+   "detail": "The paper argues explicitly that a load balancer should prefer even shares over minimal movement, because uneven shares force every backend to be provisioned for the worst share. Maglev hashing delivers shares that differ by at most one entry with a simple, deterministic fill, and it became a standard algorithm in Envoy, Linux IPVS and Katran."
+  },
+  {
+   "point": "Per-machine throughput treated as economics",
+   "detail": "Framing capacity as machines times per-machine throughput makes the case for kernel bypass, batching, zero copies and share-nothing threads in cost terms. Packets per second with small packets is the right metric, and the paper measures it honestly, including the steering bottleneck at 40 Gbps."
+  },
+  {
+   "point": "Simple, stateless-enough scale-out",
+   "detail": "Every Maglev is identical, holds only local state and computes the same answer, so capacity grows by adding machines and a failed machine just withdraws its BGP routes. Direct server return keeps the fleet sized by inbound traffic. The architecture is easy to reason about and easy to copy, which is why it was copied."
+  },
+  {
+   "point": "Production detail that other papers omit",
+   "detail": "Fragment handling, prefix and suffix VIP matching, deduplicated health checks, the evolution from active-passive pairs and the packet tracer are the kind of detail that decides whether a design works in practice. The paper also states its own limitations, such as simultaneous changes and table exhaustion, plainly."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Simultaneous changes break connections, unmeasured",
+   "detail": "If the Maglev set and the backend set change together, connections that move to a new Maglev and hit a changed table entry are reset. Rolling upgrades last over an hour and backends change constantly, so this overlap is not rare, yet no reset rate is reported. GLB Director, Beamer and Unimog later fixed it by daisy-chaining to the previous backend."
+  },
+  {
+   "point": "Balance of connections, not load",
+   "detail": "Maglev gives each backend an equal share of new connections, but connections vary widely in cost, so equal shares can leave some backends overloaded. Weighted backends are mentioned but not described, and there is no feedback from backend load. Load-aware RPC balancing (ServiceRouter, Prequal) later showed how much this matters for tail latency."
+  },
+  {
+   "point": "Offline hashing evaluation",
+   "detail": "Resilience is measured as table entries changed under random removals, without the ideal baseline and without production connection resets. The balance comparison uses table-based versions of Karger and rendezvous hashing at sizes where sampling noise alone explains much of their imbalance, and omits bounded-load variants."
+  },
+  {
+   "point": "Vulnerable connection table",
+   "detail": "Without TCP termination there are no SYN cookies, so floods fill the connection table and push every packet onto the slow, hash-only path. The paper acknowledges the limit but neither measures behaviour under attack nor describes the upstream protection Maglev presumably relies on."
+  },
+  {
+   "point": "Large-cluster path left out",
+   "detail": "The design and evaluation describe small clusters; large clusters place hardware encapsulators between routers and Maglevs, which are not described. The full system serving most traffic is therefore partly hardware and partly undocumented, and the paper's software-only framing is narrower than it first appears."
+  },
+  {
+   "point": "5-tuple assumptions",
+   "detail": "Everything keys on the 5-tuple, which breaks for fragments (handled with an extra hop) and for transports whose connections change addresses, such as QUIC with connection migration. Routing on transport-level connection identifiers, as later standardised for QUIC, needs the load balancer to understand more of the protocol."
+  }
+ ],
+ "hindsight": "**The architecture became the template.** ECMP in front of identical software forwarders, local connection tracking, consistent hashing for agreement, encapsulation and direct server return describe Facebook's Katran (open-sourced in 2018, built on XDP and using a Maglev-style hash), GitHub's GLB Director (2018), Cloudflare's Unimog (2020) and the layer-4 tiers of the major clouds. Google Cloud's external passthrough network load balancer is Maglev. Maglev hashing itself was adopted widely: Envoy offers it as a load-balancing policy with 65,537 as its default table size, and Linux IPVS added a Maglev scheduler in 2018.\n\n**The simultaneous-change gap was closed by others.** The fix that stuck is daisy-chaining: when a backend receives a packet for a connection it does not know, it forwards the packet to the backend that owned that hash bucket before the change. Beamer (NSDI 2018) made this the basis of a stateless load balancer, GLB Director keeps a primary and secondary backend per bucket for the same purpose, and Unimog does the same in XDP. Cheetah (NSDI 2020) took another route, encoding the backend in a cookie carried by the connection. SilkRoad (SIGCOMM 2017) moved the connection table into switch ASICs, showing that the whole tier could run in programmable hardware with millions of connections.\n\n**Where the code runs changed.** XDP and AF_XDP brought kernel-bypass performance inside Linux, and SmartNICs and programmable switches took over more of the fast path. Per-machine expectations rose from 10 Gbps to 100 Gbps and more, with hardware receive-side scaling replacing Maglev's software steering core.\n\n**What it got too narrow.** Balancing connections evenly turned out to be the easy part. For internal traffic the industry moved load balancing into clients and host virtual switches (Andromeda, gRPC, Meta's ServiceRouter in 2023), avoiding a central hop altogether, which Ananta had foreshadowed and Maglev dismissed. For deciding which backend should get work, load-aware signals beat even shares: Google's own Prequal (NSDI 2024) balances RPCs by requests in flight and latency. And QUIC's connection migration showed that 5-tuple persistence is a property of TCP, not of connections in general; the IETF's QUIC-LB work routes on server-chosen connection identifiers instead.\n\n**What held up.** The core claim, that a well-engineered software tier on commodity servers beats hardware appliances for scale, availability and agility, is now uncontroversial, and the balance-first consistent hash remains a good default when connection tracking can absorb disruption.",
+ "future": "**Keep** the scale-out shape (ECMP or anycast in front, identical forwarders, no shared state), direct server return, the pairing of local state with deterministic hashing, and per-machine packet rate as the design metric.\n\n**Close the known gaps.**\n- Add daisy-chaining or a previous-owner fallback so that simultaneous changes to the forwarder and backend sets never reset connections.\n- Protect the connection table with SYN proxying or SYN cookies at the edge, and cap per-source table use, so floods cannot exhaust it.\n- Route on transport connection identifiers (QUIC-LB style) as well as 5-tuples, so migrating clients keep their backend.\n\n**Change where it runs.** Implement the fast path in XDP on hosts, or offload lookup and encapsulation to SmartNICs or programmable switches, keeping a software tier for new connections, exceptions and attack traffic. Use hardware flow steering instead of a software steering core.\n\n**Make it load-aware.** Feed backend weights from measured load or latency, using weighted Maglev tables or bounded-load consistent hashing, so that equal shares of connections do not mean unequal work.\n\n**Measure what matters.** Report connection resets per million connections during upgrades and backend churn, latency added at the 99th and 99.9th percentiles, and behaviour under attack, not only table balance.\n\n**Open problems:** keeping connection persistence for very long-lived connections across many backend changes without unbounded state, load balancing for encrypted transports that expose little to the network, and coordinating layer-4 and layer-7 tiers so that their separate balancing decisions do not fight.",
+ "refs": [
+  "the-quic-transport-protocol-2017",
+  "borg-2015",
+  "prequal-2024",
+  "andromeda-2018",
+  "servicerouter-2023",
+  "jupiter-rising-2015",
+  "chord-2001",
+  "dynamo-2007"
  ],
  "terms": [
   {
    "term": "VIP",
-   "meaning": "A virtual IP address for a service. It is served by many backends behind Maglev, not by one NIC."
+   "meaning": "Virtual IP address of a service: announced by every Maglev over BGP and not bound to any single machine's interface."
   },
   {
    "term": "ECMP",
-   "meaning": "Equal Cost Multipath: a router spreads packets across several next hops of equal cost, here the Maglev machines."
+   "meaning": "Equal-cost multipath: the router hashes packet headers to choose among Maglevs announcing the same VIP, so the hash changes when the set of Maglevs changes."
   },
   {
-   "term": "Direct Server Return",
-   "meaning": "Backends send responses straight to the router and client, so replies never pass back through the load balancer."
+   "term": "Backend pool",
+   "meaning": "The set of service endpoints for a VIP, possibly nested, each with health checks; Maglev forwards only to healthy members."
   },
   {
-   "term": "Connection tracking",
-   "meaning": "A per-thread table of 5-tuple hash to chosen backend, used so that later packets of a connection follow the first."
+   "term": "Connection tracking table",
+   "meaning": "A fixed-size, per-thread table mapping 5-tuple hashes to the backend chosen for that connection, used until the entry expires or the backend becomes unhealthy."
   },
   {
    "term": "Maglev hashing",
-   "meaning": "A consistent hashing method that fills a lookup table by letting backends take turns claiming preferred slots, giving near-equal shares."
+   "meaning": "A consistent hash in which each backend has a permutation of a prime-sized lookup table and backends take turns claiming their next free slot, so shares differ by at most one entry."
+  },
+  {
+   "term": "Minimal disruption",
+   "meaning": "The property that changing the backend set moves as few keys as possible; Maglev hashing trades some of it for balance."
+  },
+  {
+   "term": "Direct server return",
+   "meaning": "Backends send responses straight to the client with the VIP as source, so the load balancer carries only inbound packets."
+  },
+  {
+   "term": "GRE encapsulation",
+   "meaning": "Wrapping the client's packet in an outer IP header addressed to the backend, so the backend receives the original source and VIP intact."
   },
   {
    "term": "Kernel bypass",
-   "meaning": "Moving packets between NIC and application without the kernel network stack, removing interrupts, system calls and copies."
+   "meaning": "Moving packets between NIC and application through shared memory rings without kernel interrupts, system calls or copies."
+  },
+  {
+   "term": "Steering module",
+   "meaning": "The forwarder component that hashes each packet's 5-tuple to choose a packet thread, falling back to round-robin when a thread's queue is full."
+  },
+  {
+   "term": "Overprovision factor",
+   "meaning": "The busiest endpoint's load divided by mean endpoint load at a moment; it sets how much spare capacity every backend needs."
+  },
+  {
+   "term": "Fragment redirection",
+   "meaning": "Forwarding all fragments of a datagram, by 3-tuple hash, to one designated Maglev that can associate later fragments with the first fragment's ports."
   }
  ],
  "questions": [
-  "Why does Maglev need both a connection table and consistent hashing? Give a case where each one alone breaks connections.",
-  "Why does Maglev hashing prefer even load over minimal disruption, and in what situation does that choice cost a connection?",
-  "Why must the forwarder be designed for 9Mpps instead of 813Kpps, and which techniques make that possible?",
-  "What goes wrong with IP fragments in a 5-tuple design, and what does Maglev do about it?",
-  "What did Google gain by replacing active-passive Maglev pairs with ECMP over all machines?"
+  {
+   "q": "Why does Maglev need both connection tracking and consistent hashing? Would either alone suffice?",
+   "a": "Connection tracking alone fails when ECMP moves a connection to a different Maglev, which happens whenever Maglevs are added, drained or restarted, because the new machine has no entry. Consistent hashing alone fails when the backend set changes, because some table entries move and the connections hashed to them switch backends mid-stream. Together, a connection survives a backend change (its entry pins it) or a Maglev change (every Maglev computes the same backend), and breaks only if both happen at once. Sharing connection state across Maglevs would close that gap but costs forwarding performance, which the design refuses to pay."
+  },
+  {
+   "q": "Walk through how a Maglev lookup table is built and why M must be prime.",
+   "a": "For each backend, hash its name twice to get an offset and a skip; its preference list is offset plus j times skip, modulo M. Backends take turns in a fixed order: each claims the first slot in its list that is still empty, until all M slots are filled. Because M is prime, every skip is coprime with M and the list visits every slot, so it is a full permutation. Turn-taking guarantees each backend gets floor or ceiling of M/N slots. Lookup is one hash of the 5-tuple modulo M, an O(1) array read."
+  },
+  {
+   "q": "Maglev chooses balance over minimal disruption. When is that the wrong choice?",
+   "a": "It is right when a local connection table absorbs most disruption and backends must be provisioned for their peak share. It is wrong when there is no state to absorb disruption and moving a key is expensive: distributed caches, sharded storage or sticky sessions, where each moved key costs a cache miss or a data migration. There, ring hashing with many virtual nodes, rendezvous hashing or bounded-load consistent hashing keep movement close to ideal while getting acceptable balance. Jump consistent hash gives both properties when buckets can be numbered and only removed from the end."
+  },
+  {
+   "q": "When do connections still break in Maglev, and how would you fix it?",
+   "a": "When the Maglev set and backend set change together, as during rolling upgrades that last over an hour while backends churn, and when the connection table is full, as under SYN floods, so new connections are not tracked. To fix the first, keep the previous owner of each hash bucket and have backends forward packets for unknown connections to it (Beamer, GLB Director, Unimog), or encode the backend in the connection itself (Cheetah). To fix the second, proxy or cookie SYNs at the edge so unverified clients create no state, and cap table use per source."
+  },
+  {
+   "q": "Why did Google move from active-passive Maglev pairs to ECMP, and what new limits does ECMP impose?",
+   "a": "Active-passive pairs wasted half the machines, capped every VIP at one machine's capacity, and needed complex health and priority coordination between partners. ECMP makes every machine active and multiplies a VIP's capacity by the router's ECMP group size. The new limits are that group size itself, which caps machines per VIP behind one router, and that many routers rehash all flows when group membership changes, which is the churn that forces consistent hashing. Resilient ECMP hashing in later switches reduces that churn."
+  },
+  {
+   "q": "Why is packets per second the right metric for Maglev, and what limited it at 40 Gbps?",
+   "a": "Inbound traffic to a front end is dominated by small packets, and per-packet overhead, not bytes, dominates cost, so a 10 Gbps link of 100-byte packets is about 9 Mpps. Maglev's capacity is machines times per-machine throughput, so packet rate directly sets fleet size. At 40 Gbps, throughput stopped near 15 Mpps because a single core did all steering, well short of the roughly 60 Mpps of 40G line rate at minimum size. Hardware receive-side scaling or flow steering in the NIC removes that bottleneck."
+  },
+  {
+   "q": "What does direct server return buy, and what does it cost?",
+   "a": "It keeps response traffic, usually far larger than requests, off the load balancer, so the fleet is sized by inbound traffic and adds no latency to responses. The costs: the load balancer sees half of each connection, so it cannot terminate TCP, use SYN cookies, observe response latency, retry failed requests or do layer-7 routing. Backends must accept packets for the VIP and decapsulate GRE, and encapsulation overhead creates MTU issues that need jumbo frames inside the network or MSS clamping. Those trade-offs push TLS and HTTP work to reverse proxies behind Maglev."
+  },
+  {
+   "q": "Maglev spreads connections evenly. Is that the same as balancing load?",
+   "a": "No. Figure 7 measures connections per second, and connections differ in cost: one might carry a single small request and another many large ones. Even connection shares can leave some backends hot, which is why the overprovision factor exceeds 1.2 much of the time. Layer 4 has no visibility into requests, so the usual design puts load-aware balancing at layer 7 or in clients, using signals such as requests in flight and latency, as ServiceRouter and Prequal do, and uses Maglev only to spread connections over the proxies."
+  },
+  {
+   "q": "How would you design Maglev today?",
+   "a": "Keep ECMP or anycast in front, identical forwarders and Maglev-style hashing with local connection tracking. Implement the fast path in XDP or on SmartNICs with hardware flow steering, add previous-owner forwarding so simultaneous changes never reset connections, protect the table with SYN proxying at the edge, and route QUIC on connection identifiers. Feed weights from backend load. Measure resets during upgrades and tail latency added, and move internal traffic balancing into clients or host virtual switches so the central tier serves only the Internet edge."
+  }
  ],
  "related": [
   {
    "id": "jupiter-rising-2015",
-   "why": "The datacentre fabric whose ECMP routing spreads traffic to the Maglev machines."
+   "why": "The Clos fabrics and ECMP routing that Maglev's scale-out model relies on to spread packets across machines."
   },
   {
    "id": "andromeda-2018",
-   "why": "Google's network virtualisation stack, another software-on-commodity-servers network function."
-  },
-  {
-   "id": "snap-2019",
-   "why": "Google's later userspace networking system, extending the kernel-bypass approach to a general host design."
-  },
-  {
-   "id": "ix-2014",
-   "why": "Another dataplane OS that removes the kernel from the packet path for high packet rates."
-  },
-  {
-   "id": "arrakis-2014",
-   "why": "Gives applications direct NIC access, the same idea Maglev applies for forwarding."
-  },
-  {
-   "id": "servicerouter-2023",
-   "why": "Meta's request routing at the application layer, sitting above L4 balancing like Maglev."
+   "why": "Google's host virtual network, which handles internal load balancing in each host's virtual switch rather than through a central tier like Maglev."
   },
   {
    "id": "prequal-2024",
-   "why": "A later Google load balancing approach choosing backends by probed load rather than hashing."
+   "why": "Google's later RPC load balancer, which argues that even shares are not enough and balances on requests in flight and latency."
+  },
+  {
+   "id": "servicerouter-2023",
+   "why": "Meta's service mesh, which moves load balancing into a client library and makes routing decisions per RPC rather than per connection."
+  },
+  {
+   "id": "chord-2001",
+   "why": "A distributed hash table built on consistent hashing, the kind of shared-state approach Maglev rejects for latency and complexity."
+  },
+  {
+   "id": "dynamo-2007",
+   "why": "Uses consistent hashing with virtual nodes for data placement, where minimal disruption matters more than the even shares Maglev prefers."
+  },
+  {
+   "id": "the-quic-transport-protocol-2017",
+   "why": "A transport whose connection migration breaks 5-tuple-based persistence and led to load balancers routing on connection identifiers."
   }
  ]
 }

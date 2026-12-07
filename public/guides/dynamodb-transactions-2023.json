@@ -1,269 +1,439 @@
 {
  "id": "dynamodb-transactions-2023",
- "tldr": "DynamoDB added serialisable multi-item transactions by using timestamp ordering with optimistic checks and a two-phase protocol run by a stateless coordinator fleet. The trick is to exploit key-value semantics: single-item reads and writes skip the coordinator and are slotted around prepared transactions, so ordinary operations keep their latency.",
- "why": "NoSQL stores gave up transactions for scale and predictable latency, and customers kept asking for ACID across items and tables. Classic answers (locks, long begin and commit sessions, multi-version storage) would have hurt a multi-tenant service where every operation must stay fast. The paper shows how to get serialisable transactions while leaving the single-item fast path nearly untouched.",
+ "version": 2,
+ "tldr": "DynamoDB added serialisable multi-item, multi-table transactions by sending each transaction as one request to a fleet of stateless coordinators that order it with a timestamp from their own clocks, run a prepare and commit round against the items' leader storage nodes, and log progress in a ledger table for recovery. There are no locks that block, no multiple versions and no read timestamps; read transactions validate by reading twice and comparing log sequence numbers. The paper's distinctive idea is fitting plain gets and puts, which never touch a coordinator, into the timestamp order cheaply. Verdict: a clean, deliberately narrow design that keeps the single-item path fast, argued well but evaluated only under uniform keys and mild contention, with several optimisations described without saying which ones run in production.",
+ "why": "Adding transactions to a key-value store without slowing its plain operations is a standard design-interview prompt, and this paper is the best public worked answer. It also shows timestamp ordering, optimistic validation and the Thomas write rule applied in a real cloud service, and makes a sharp contrast with Percolator, Spanner, Calvin and FoundationDB on locks, versions and clocks.",
+ "context": "By the mid-2010s the NoSQL compromise of the late 2000s, giving up transactions for scale, was being reversed. Megastore (2011) and Spanner (2012) offered transactions at Google scale, Percolator (2010) built snapshot-isolated transactions over Bigtable with locks stored in the data and a central timestamp oracle, and CockroachDB, FoundationDB and MongoDB added multi-document transactions. DynamoDB customers were writing their own: AWS Labs published a client-side transaction library in 2013 that locked items and kept before-images in side tables, costing several extra writes per item and leaving cleanup to clients. Conditional writes on one item were the only server-side atomicity.\n\nThe constraint was the property described in the 2022 DynamoDB paper: predictable single-digit-millisecond latency for every tenant on a shared fleet, at a scale the paper puts at 105.2 million requests per second on Prime Day 2022. Transactions could not slow the plain gets and puts that are nearly all traffic, could not let one tenant hold resources that block another, and could not require rebuilding storage nodes, which keep one version of each item in a B-tree per replica of a Multi-Paxos group.\n\nThe standard toolkit fitted poorly. Two-phase locking blocks, deadlocks and needs lock cleanup when a client dies. Multi-version concurrency control gives read-only transactions a snapshot but needs version storage, garbage collection and retention policy, all on storage nodes built for one version. Interactive transactions with BEGIN and COMMIT let a slow client hold state indefinitely in a multi-tenant system. A central timestamp oracle, as in Percolator, would be a new single point of contention.\n\nThe bet was narrow and deliberate: transactions are **one-shot requests** whose items and conditions are known up front, concurrency control is **optimistic timestamp ordering** with coordinators using their own synchronised clocks, conflicting transactions are rejected rather than queued, and storage nodes keep a little per-item metadata rather than versions. The authors claim customers did not need long-running transactions and that their workloads have low contention, so cancellations will be rare. The transactions shipped in November 2018; the paper, written five years later, includes Doug Terry, whose work on session guarantees and Bayou shaped how the field talks about consistency.",
  "contributions": [
-  "A single-request transaction API: TransactGetItems and TransactWriteItems with condition checks and idempotent tokens.",
-  "Timestamp ordering with no locks, assigned by a fleet of coordinators with synchronised clocks.",
-  "A two-phase write protocol and a writeless two-phase read protocol that avoids turning reads into writes.",
-  "Recovery through a durable ledger and recovery managers, tolerating coordinator failure and duplicate execution.",
-  "Key-value specific optimisations that let non-transactional operations be reordered around prepared transactions."
+  "A single-request transaction API, TransactWriteItems with puts, updates, deletes and condition checks across tables, and TransactGetItems for consistent multi-item reads, made idempotent by a client token.",
+  "A write protocol in which stateless coordinators assign timestamps from synchronised clocks, prepare each item at its leader storage node against conditions, the item's last-write timestamp and any pending transaction, then commit or cancel, with a partition-level maximum delete timestamp replacing tombstones.",
+  "A writeless read-transaction protocol that reads every item twice and succeeds only if no item was being written and no log sequence number changed between rounds.",
+  "Recovery through a ledger of transaction state kept in a DynamoDB table, scanned by recovery managers and triggered by storage nodes that find stale pending transactions.",
+  "Rules for serialising non-transactional gets, puts, updates and deletes against prepared transactions without coordinators, plus further optimisations (buffering, Thomas-write-rule acceptance, multiple prepared overwrites, one-round reads and single-partition writes).",
+  "Measurements on the production service of latency against throughput and transaction size, cost relative to single-item operations, and cancellation rates under a fixed contention level."
  ],
  "sections": [
   {
-   "title": "1-2 Introduction and API",
+   "title": "Abstract and 1 Introduction",
    "page": 2,
-   "summary": "Four design decisions are listed up front: transactions are one request, only transactions use a coordinator, items are updated in place without MVCC, and order comes from timestamps rather than locks. The API has two calls plus condition checks.",
+   "summary": "The introduction argues that transactions simplify applications by removing worries about partial failure and interference, notes that NoSQL systems dropped them for scale and latency, and sets the challenge as adding them to DynamoDB without losing scalability, availability or predictable performance. It then names four choices that together define the design: transactions arrive as a single request, non-transactional operations bypass the coordinator, items are updated in place without versions, and no locks are taken; transactions are ordered by timestamps. The claimed novelty is extending timestamp ordering to exploit key-value semantics.",
    "notes": [
     {
      "page": 2,
-     "quote": "transactions comprise a set of operations that",
+     "quote": "are undesirable as they tie up system resources on servers",
      "kind": "key",
-     "note": "A transaction is one request that succeeds or fails without blocking, with no begin and commit. In a multi-tenant service, long transactions would hold resources for many customers, and the authors say customer scenarios did not need them."
+     "note": "One-shot transactions are the decision everything else follows from. Because the coordinator knows every item, condition and write before it starts, it can prepare all items in parallel, never waits on a client, and bounds how long any item stays pending. What is lost is any transaction whose writes depend on values it reads. Customers rebuild that with client-side optimistic concurrency: read items, compute, then submit a TransactWriteItems whose condition checks assert the values or version attributes they read. That pattern is interactive optimistic concurrency with the client as coordinator and the condition checks as validation, and it pushes retry logic onto the application."
     },
     {
      "page": 3,
-     "quote": "Requiring individual Gets and Puts to use the",
+     "quote": "Thus, all non-transaction operations in",
      "kind": "key",
-     "note": "Singleton operations go straight to the storage node, but are still serialised relative to transactions. Protecting the common path is the core performance decision."
+     "note": "This is the design's most valuable choice. Systems such as Spanner and CockroachDB make every write a transaction, so single-key operations pay at least the cost of the transactional path. Here a GetItem or PutItem goes straight to the item's leader as it did before 2018, and the storage node alone decides where it falls relative to pending transactions. The price is that every rule about transactions must also say how single-item operations interleave with them, which is what section 4 does, and that multi-item non-transactional reads get weaker guarantees than the paper's summary suggests."
     },
     {
      "page": 3,
-     "quote": "DynamoDB does not support multiple versions of the same item",
-     "kind": "limitation",
-     "note": "Without MVCC, read-only transactions can conflict with writers. The cost is more cancelled reads under contention, accepted to avoid storage-engine changes and extra storage cost."
+     "quote": "adding multi-version concurrency control would have entailed",
+     "kind": "critique",
+     "note": "The reasons given, storage-node changes, retention policy and cost, are real, but the consequences are larger than the one sentence admits. Without versions a read-only transaction cannot read a stable past state, so it conflicts with any concurrent write and is the most-cancelled operation in section 5. Long consistent reads, such as scanning a table at a point in time, are impossible online and go through backups and exports instead. A short in-memory version window would bound the cost, as FoundationDB does with about five seconds of versions, and would have removed most read-transaction cancellations.",
+     "refs": [
+      "foundationdb-2021"
+     ]
     },
     {
      "page": 3,
      "quote": "an optimistic concurrency control scheme that avoids",
-     "kind": "method",
-     "note": "Optimistic timestamp ordering avoids deadlocks and lock recovery after client failure. It suits the low-contention workloads the authors saw."
-    },
+     "kind": "critique",
+     "note": "Avoids blocking is accurate; avoids locking is not quite. A prepared transaction marks each item it will write, and while the mark is there every other transaction writing the item is rejected, as are single-item writes that would break its checked conditions. That is an exclusive lock acquired in no-wait mode, held for the prepare-to-commit interval. When a coordinator dies, the mark stays until the recovery manager of section 3.5 finishes the transaction, which is precisely the lock-cleanup mechanism this paragraph lists as a drawback of locking. The real gain is no waiting and no deadlock, not no locks."
+    }
+   ]
+  },
+  {
+   "title": "2 DynamoDB application programming interface",
+   "page": 3,
+   "summary": "DynamoDB's single-item operations are GetItem, PutItem, UpdateItem and DeleteItem, the last three optionally conditional. Transactions add TransactGetItems, which returns a consistent snapshot of several items or is rejected if any is being modified, and TransactWriteItems, which applies puts, updates, deletes and condition checks atomically across items and tables and is made idempotent by a client request token. An online-store example checks that a customer exists, marks a book sold only if it is in stock and inserts an order only if the order id is new, all in one request.",
+   "notes": [
     {
      "page": 4,
      "quote": "TransactWriteItems uses a client request token to",
      "kind": "method",
-     "note": "The client token makes the write transaction idempotent, so a retry after a timeout cannot apply it twice."
+     "note": "Idempotency is not a convenience here. When a TransactWriteItems call times out, the client cannot tell whether it committed, and a blind retry of a non-idempotent transaction (decrement stock, insert order) would apply it twice. The token lets the service recognise a retry within a window, ten minutes in the public documentation, and return the original outcome. It complements the ledger: the ledger makes the server finish a transaction after a coordinator failure, and the token makes client retries safe after a network failure. Any system offering one-shot transactions needs both."
     }
    ]
   },
   {
-   "title": "3.1-3.3 Execution and the write protocol",
+   "title": "3.1 Transaction routing and 3.2 Timestamp ordering",
    "page": 4,
-   "summary": "Request routers forward transactions to any coordinator. The coordinator picks a timestamp from its clock and runs prepare then commit on the storage nodes that hold the items. Each node accepts or rejects based on item timestamps and any pending transaction.",
+   "summary": "Every request reaches a request router, which authenticates it; transactions go on to any member of a fleet of transaction coordinators, which splits them into item operations and runs the protocol with the storage nodes. Each coordinator assigns a timestamp from its own clock, and the transaction must appear to execute at that time. Storage nodes order operations on their items using stored timestamps and reject what cannot be ordered. Clocks come from the AWS time-sync service and are within microseconds, but correctness does not depend on them: better clocks only mean fewer rejections and an order closer to real time.",
    "notes": [
     {
      "page": 5,
-     "quote": "Although serializability holds even if the transaction",
-     "kind": "key",
-     "note": "Correctness does not depend on synchronised clocks, only the success rate and agreement with real time do. The time-sync service keeps clocks within microseconds, which reduces rejections."
+     "quote": "in the fleet can take responsibility for any transaction",
+     "kind": "method",
+     "note": "Coordinators hold no durable state of their own: the ledger and the storage nodes hold everything needed to finish a transaction. That lets the fleet scale horizontally and makes any coordinator replaceable, unlike Percolator's single timestamp oracle or Spanner's design in which one participant's Paxos leader coordinates two-phase commit. The cost is an extra hop from router to coordinator and a ledger write on the critical path, which section 5 shows is a large part of why a single-item write transaction costs about four times a PutItem.",
+     "refs": [
+      "percolator-2010",
+      "spanner-2012"
+     ]
     },
     {
      "page": 5,
-     "quote": "Storage nodes also persist per-transaction metadata",
+     "quote": "Although serializability holds even if the transaction",
+     "kind": "hindsight",
+     "note": "The guarantee is serialisability, not strict serialisability: a transaction that starts after another has committed can get a smaller timestamp from a lagging coordinator and be ordered before it, visible through reads of unrelated items. The same year, the NCC paper (OSDI 2023) named this timestamp inversion and showed how to avoid it without commit waits, and Tiga (2025) pushes synchronised clocks further for geo-distributed transactions. AWS announced PTP-based, microsecond-accurate time sync in late 2023, which is what this sentence describes; earlier deployments ran on looser clocks. Clock error also hurts liveness: a slow coordinator is rejected by items with newer timestamps, a fast one causes others to be rejected.",
+     "refs": [
+      "ncc-2023",
+      "tiga-2025"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "3.3 Write transaction protocol",
+   "page": 5,
+   "summary": "Every write, transactional or not, records a timestamp on the item. In the prepare phase the coordinator asks each item's leader storage node to accept; it does so if conditions hold, system limits such as item size are respected, the transaction's timestamp exceeds the item's last-write timestamp, and no other accepted transaction is pending on the item. The pending transaction's id and timestamp are stored with the item and move with it through partition splits. If all accept, the coordinator commits: writes are applied and timestamps set, including on items that were only condition-checked; otherwise it cancels. Deleted items have no timestamp, so each partition keeps a maximum delete timestamp that new-item prepares are checked against.",
+   "notes": [
+    {
+     "page": 5,
+     "quote": "items that are part of the transaction and remain with the",
      "kind": "method",
-     "note": "In-flight transaction state lives with the items and moves with them on partition splits, so splits can proceed in parallel with transactions."
+     "note": "Attaching pending-transaction state to the item, inside the replicated partition, is what lets transactions and partition management ignore each other. DynamoDB splits and moves partitions continuously, including the split for consumption described in the 2022 paper. If pending state lived in a separate lock table or in coordinator memory, every split would need to coordinate with in-flight transactions. Here a split simply copies items with their metadata, the new leader carries on, and the coordinator's next message is routed to wherever the item now lives.",
+     "refs": [
+      "dynamodb-2022"
+     ]
     },
     {
      "page": 6,
-     "quote": "The transaction’s timestamp is greater than the",
-     "kind": "method",
-     "note": "A node accepts a prepare only if the transaction's timestamp is later than the item's last write and no other accepted transaction holds the item. The paper says these last two rules are safe but over-restrictive, and later relaxes them."
+     "quote": "which a precondition was checked but that are not being",
+     "kind": "key",
+     "note": "Bumping the timestamp of an item that was only checked looks odd but is necessary. Without it, a transaction with an older timestamp could later commit a write to that item and be ordered before the checker, invalidating the condition the checker relied on after the fact, a write-skew-style anomaly. With the bump, any later writer must carry a larger timestamp and is ordered after. The cost is that a ConditionCheck is a replicated write, consuming write capacity and conflicting with other transactions on the item: the read set of a write transaction is protected by writes, which is the cost section 3.4 refuses to pay for read transactions."
     },
     {
      "page": 6,
      "quote": "Instead of maintaining tombstones for deleted",
-     "kind": "method",
-     "note": "A partition-level maximum delete timestamp replaces per-item tombstones. It is correct and cheap but can cancel a transaction that tombstones would have allowed, which the authors say is rare."
+     "kind": "limitation",
+     "note": "One timestamp per partition replaces per-item tombstones: a transaction creating an item that does not exist is rejected unless its timestamp exceeds the latest delete anywhere in the partition. That is cheap and correct but coarse. In a partition with frequent deletes, creates from coordinators whose clocks lag the latest deleter by even a little are rejected, so clock skew turns into false cancellations, and a workload that deletes and recreates keys heavily, such as queues or session tables, is the worst case. The paper says the rate is insignificant in practice without giving a number."
     }
    ]
   },
   {
-   "title": "3.4-3.5 Read protocol, recovery and fault tolerance",
+   "title": "3.4 Read transaction protocol",
    "page": 7,
-   "summary": "Read transactions read twice and compare log sequence numbers instead of recording read timestamps. Failures of storage nodes are absorbed by replication, and failures of coordinators are repaired with a ledger.",
+   "summary": "Classic timestamp ordering keeps a read timestamp on each item, which here would make every read a replicated write. Instead the coordinator reads all items, rejecting the transaction if any is being written by a transaction, and records each item's committed log sequence number. It then reads them all again; if no LSN changed, the first-round values are returned as a consistent snapshot, otherwise the transaction is rejected. LSNs are returned either way, so the coordinator can try another round without restarting.",
    "notes": [
     {
      "page": 7,
-     "quote": "Updating this timestamp for operations in a read",
-     "kind": "key",
-     "note": "Standard timestamp ordering stamps each item on read, which would make every read a replicated write. The writeless protocol reads all items, then reads again and compares LSNs, rejecting if anything changed."
+     "quote": "storage node simply rejects the read.",
+     "kind": "method",
+     "note": "The LSN comparison alone would not give a snapshot; the rejection of items in the prepared state, in both rounds, is what makes it work. Suppose a write transaction prepares items X and Y, commits X, then commits Y. A read transaction that reads Y before the prepare and X after X commits would see half of it; if it reads Y again before Y commits, Y's LSN is unchanged. Only the prepared mark on Y at the second read exposes the conflict. Because a writer prepares every item before committing any, a read that finds no prepared marks in either round and no LSN changes has seen all items at one instant between the rounds."
     },
     {
      "page": 7,
-     "quote": "The metadata about transactions that had been accepted",
-     "kind": "method",
-     "note": "Prepared-transaction metadata is replicated in the group, so a new leader after a failure already knows about it and coordinators do not notice the change."
-    },
+     "quote": "In both failure and success cases, the storage node re",
+     "kind": "critique",
+     "note": "Rejection-based reads have no progress guarantee. Retrying the rounds with returned LSNs avoids repeating the whole request, but under steady writes to any item in the read set every round can fail, so read transactions on hot items can starve. Section 5 confirms read transactions are the most-cancelled operation. The design rule for users is plain: read hot items with GetItem or eventually consistent reads, and keep TransactGetItems for small sets of rarely written items. MVCC would have made these reads never fail, which is the clearest place the no-versions choice costs something."
+    }
+   ]
+  },
+  {
+   "title": "3.5 Recovery and fault tolerance",
+   "page": 7,
+   "summary": "Storage-node failures are hidden by Paxos: pending-transaction metadata is replicated within the group, so a new leader continues and coordinators do not notice. Coordinator failures are handled with a ledger, a DynamoDB table keyed by transaction id that records each transaction and its outcome. Recovery managers scan it from random starting keys for transactions that are incomplete after a reasonable time and assign them to new coordinators. Storage nodes that receive a request for an item with an old pending transaction report it so recovery can resume it. Two coordinators finishing the same transaction is harmless because storage nodes ignore duplicate writes.",
+   "notes": [
     {
      "page": 7,
      "quote": "coordinators maintain a persistent record of each transaction",
-     "kind": "method",
-     "note": "A coordinator records each transaction in a ledger, which is itself a DynamoDB table. Recovery managers scan it for stalled transactions and give them to a new coordinator."
+     "kind": "critique",
+     "note": "The paper asserts that concurrent coordinators are safe but omits the two properties that make them so. As printed, Listing 3 rejects a prepare for an item that already carries a pending transaction, even the same one, so a second coordinator re-preparing could see a failure and cancel while the first commits. Correctness requires prepares to be idempotent per transaction id and the commit-or-cancel decision to be recorded in the ledger by a conditional write before phase two, so every coordinator follows one decision. Both surely exist, and the 2022 paper says transactions were checked with formal methods, but a reader implementing this from the text would get it wrong."
     },
     {
      "page": 8,
-     "quote": "it is okay for multiple coordi-",
-     "kind": "key",
-     "note": "Two coordinators can finish the same transaction at once because storage nodes ignore duplicate attempts. That makes false failure detection harmless and the protocol idempotent."
+     "quote": "transaction has a timestamp that is older than some thresh",
+     "kind": "limitation",
+     "note": "Recovery is timeout-driven, so a coordinator crash leaves its items pending until a recovery manager's scan or a storage node's staleness check fires, and during that time every other transaction on those items is rejected. For a cold item that is invisible; for a hot inventory or counter item it is a short outage for all transactional writers. The thresholds and typical recovery times are not given. This is the classic blocking weakness of two-phase commit, made bounded and automatic, not removed."
     }
    ]
   },
   {
    "title": "4 Adapting timestamp ordering for key-value operations",
    "page": 8,
-   "summary": "Because singleton operations replace a whole item or read a single item, they can be given timestamps that place them before or after a prepared transaction without coordination. Several further optimisations are described, some implemented and some planned.",
+   "summary": "This section is the paper's claimed innovation: rules for placing single-item operations and transactions in the timestamp order with less rejection. A plain get returns the latest committed value even when a transaction is prepared, serialised between the last write and the pending one. A plain put, update or delete can usually be serialised before a prepared transaction, except when it could violate a condition the transaction checked; such writes can be buffered until the transaction finishes, and unconditional puts and deletes can be ordered after it and its write ignored. Transactions with old timestamps can be accepted if a later full overwrite makes their write irrelevant, several full-overwrite transactions can be prepared on one item, reads could use one round with read timestamps, and single-partition writes need only one round.",
    "notes": [
     {
      "page": 8,
-     "quote": "Reads to individual items can always be performed",
-     "kind": "key",
-     "note": "A plain get returns the latest committed value even if a transaction is prepared on the item. It is serialised after the last completed write and before the pending transaction, so it never blocks."
+     "quote": "these techniques in DynamoDB and others we plan to",
+     "kind": "critique",
+     "note": "The section never says which techniques are deployed. The experiments in section 5 therefore cannot be attributed to particular rules: a reader cannot tell whether conflicting single-item writes are rejected or buffered in production, whether more than one transaction can be prepared on an item, or whether single-partition transactions skip a round. For a paper whose contribution is these optimisations, that is a significant gap. Treat the section as a design space with arguments for correctness, not a description of the measured system."
     },
     {
      "page": 9,
-     "quote": "Writes to individual items can be performed immedi-",
+     "quote": "Implicitly, this get operation is assigned a read",
+     "kind": "critique",
+     "note": "Each single-item operation is serialisable with respect to transactions, but nothing ties together several of them. A client issuing GetItem on X and then on Y can see a transaction committed on X and not yet on Y, because commits reach items at different moments and gets never wait; serialisability lets the two gets be ordered on either side of the transaction. AWS's documentation classifies BatchGetItem, Query and Scan as only read-committed relative to transactions for the same reason: a multi-item read without TransactGetItems can return part of a transaction. The paper's serialisability claim is per operation, not per session."
+    },
+    {
+     "page": 9,
+     "quote": "in the prepared state. Note that a prepared transaction",
      "kind": "method",
-     "note": "A put that fully overwrites an item can jump ahead of a prepared transaction, because that transaction has not written yet. It cannot if a condition was already checked that the new write might violate."
+     "note": "A put can jump ahead because the prepared transaction has not written anything yet and, when it commits, will overwrite or update the item anyway, so ordering the put first is equivalent. The storage node must choose a timestamp strictly between the item's last write and the earliest pending transaction, which assumes timestamps fine-grained enough that such a gap exists. The exception is conditions: a transaction that checked a balance of at least 100 cannot let a withdrawal slip ahead and invalidate the check. Update expressions such as adding to a counter are evaluated at commit against the current value, so they compose correctly with a put ordered earlier."
     },
     {
      "page": 9,
-     "quote": "Write transactions can be accepted even with an old",
-     "kind": "method",
-     "note": "A transaction with an older timestamp than a later full overwrite can still prepare, since its write would be overwritten anyway. It fails for partial updates, where order changes the result."
-    },
-    {
-     "page": 9,
-     "quote": "Read transactions can be executed in a single round",
-     "kind": "limitation",
-     "note": "A one-round read needs a read timestamp on each item to stay serialisable, which costs writes. This is why the authors chose the two-round design and list single-round as an option for the future."
+     "quote": "immediately. If and when a prepared transaction with an",
+     "kind": "context",
+     "note": "Ignoring an obsolete write because a later full overwrite already happened is the Thomas write rule, from Robert Thomas's 1979 majority-consensus work, standard in timestamp-ordering textbooks. It is safe only when the later write replaces the whole item, which is why the paper excludes partial updates. One consequence surprises developers: a transaction can report success although one of its writes never became visible, because a later-timestamped put had already replaced the item. That is correct under serialisability and still worth knowing when debugging."
     },
     {
      "page": 10,
-     "quote": "Transactions that write multiple items in a single par-",
-     "kind": "method",
-     "note": "If every item is in one partition, the single primary can check and commit in one step with no two-phase protocol."
+     "quote": "This is a well-known issue with",
+     "kind": "hindsight",
+     "note": "This paragraph shows the corner the design is in. A one-round read at a timestamp is safe only if later writes cannot slip in below it, which needs a read timestamp per item, which turns reads into replicated writes, the cost section 3.4 avoided. Spanner and FoundationDB escape with versions plus a safe-time or read-version mechanism. AWS took that route for its next transactional service: Aurora DSQL (announced 2024) keeps multiple versions and serves reads at a timestamp from synchronised clocks, validating only writes at commit. DynamoDB itself has not shipped the one-round read described here, as far as public documentation shows.",
+     "refs": [
+      "spanner-2012",
+      "foundationdb-2021"
+     ]
     }
    ]
   },
   {
    "title": "5 Experiments",
    "page": 10,
-   "summary": "Production experiments vary request rate, transaction size, compare against singleton operations and measure cancellations under contention.",
+   "summary": "All experiments ran against production DynamoDB with 900-byte items and uniform keys. Scaling from 100,000 to 1 million operations per second (three per transaction) leaves p50 flat for read and write transactions, while p99 rises slightly, attributed to Java garbage collection on coordinators. Growing transactions from 3 to 100 items at a constant item rate raises latency, because the slowest item decides and larger requests take longer to log and transmit. A one-item read transaction costs a little under twice a strongly consistent GetItem, and a one-item write transaction about four times a PutItem. Under a contention index of 0.001, cancellation rates rise with load, are highest for write-only workloads, roughly halve with 50% reads, and are lowest with plain operations mixed in; GetItem is never cancelled and TransactGetItems most often.",
    "notes": [
     {
      "page": 10,
      "quote": "to increased java garbage collection on the transaction",
      "kind": "result",
-     "note": "From 100 thousand to 1 million operations per second, P50 latency barely moves and P99 rises slightly, which the authors attribute to garbage collection on the Java coordinators."
+     "note": "The one tail-latency explanation in the paper points at the coordinator tier, a component plain operations never touch. It confirms that transactions buy their isolation from the rest of DynamoDB by adding a hop with its own runtime behaviour, and that the tail of a transaction is the tail of its slowest item plus the coordinator's. Only p50 and p99 are reported, absolute values appear only in figures, and nothing is said about p99.9 or how latency behaves when cancellations force retries."
     },
     {
      "page": 11,
-     "quote": "Latency for read transactions is slightly",
+     "quote": "less than 2x the latency for non-transactional reads, on",
      "kind": "result",
-     "note": "A single-item read transaction costs just under twice a plain read because of its two reads, while a write transaction costs about four times a plain write because of the two phases and the ledger."
-    },
-    {
-     "page": 11,
-     "quote": "Although reads and writes to items within a transaction",
-     "kind": "result",
-     "note": "Larger transactions are slower because latency follows the slowest of many parallel operations, plus a larger ledger write and bigger messages."
+     "note": "Read these ratios as the price list. A one-item read transaction is two strongly consistent reads; a one-item write transaction is a ledger write, a prepare and a commit, about four PutItems of latency. Capacity is charged the same way: transactional reads and writes consume twice the capacity units of plain ones, according to AWS pricing. Two practical rules follow. Never wrap a single-item operation in a transaction, because conditional PutItem gives the same atomicity at a quarter of the latency, and design data so that most multi-item updates touch one partition, where the planned single-round path applies."
     },
     {
      "page": 12,
-     "quote": "The cancellation rates are lower for",
-     "kind": "result",
-     "note": "With a contention index of 0.001, write-only workloads cancel most. Mixing in reads halves cancellations because read transactions cannot conflict with each other."
-    },
-    {
-     "page": 13,
-     "quote": "GetItem (non-transaction reads) had no",
-     "kind": "result",
-     "note": "Plain reads never cancel, and read transactions cancel most since they are optimistic and conflict with any concurrent write. This is the price of the single-version, writeless design."
-    }
-   ]
-  },
-  {
-   "title": "6-7 Related work and conclusion",
-   "page": 13,
-   "summary": "Other NoSQL stores add transactions with two-phase commit, locks or timestamps. DynamoDB chose single-shot optimistic transactions because customer workloads were short and rarely contended.",
-   "notes": [
-    {
-     "page": 13,
-     "quote": "Some systems use locks [2,16] for concurrency control,",
-     "kind": "context",
-     "note": "Spanner uses precise clocks and locks, others use hybrid logical clocks. DynamoDB uses local clocks synchronised by a time service but does not rely on them for correctness.",
+     "quote": "to the fraction of hot items that are accessed by a given",
+     "kind": "critique",
+     "note": "The contention setting is mild and fixed. The contention index comes from the Calvin paper; 0.001 here means each ten-item transaction touches one item from a pool of 1,000 hot items. At the top rate of 100,000 transactions per second each hot item sees about 100 transactions per second, and the other nine items almost never collide. The case customers worry about, a single very hot item such as a counter or popular inventory row, is not tested. Since an item accepts one pending transaction at a time, its transactional write rate is bounded by one prepare-commit cycle per write, probably a few hundred per second.",
      "refs": [
-      "spanner-2012",
       "calvin-2012"
      ]
     },
     {
      "page": 13,
-     "quote": "Working backwards from customer scenarios informed us that long running",
-     "kind": "key",
-     "note": "The conclusion states the method: look at real workloads first. Because transactions were short and uncontended, optimistic single-shot transactions were enough."
+     "quote": "transactions) had the highest cancellation rate of any",
+     "kind": "result",
+     "note": "This figure is the clearest picture of the design's priorities. Plain GetItem never fails because it is serialised around pending transactions instead of against them. Plain writes and write transactions fail at similar rates because both lose only to a pending write transaction. Read transactions lose to everything that writes, so they pay for the decision to have neither versions nor read timestamps. Cancellations are reported as percentages in figures only, and no goodput, retry latency or comparison with a locking or multi-version baseline is given."
+    }
+   ]
+  },
+  {
+   "title": "6 Related work and 7 Conclusion",
+   "page": 13,
+   "summary": "Related work is a few paragraphs: many NoSQL systems added transactions with different isolation levels and treatment of non-transactional writes, most use two-phase commit, G-Store and L-Store avoid it by moving all keys of a transaction to one node, some systems lock and others use timestamps from precise clocks, local clocks or hybrid logical clocks, and Granola mixes locking and timestamp modes. The conclusion repeats that customers asked for full ACID across partitions and tables, that working backwards from their scenarios showed long transactions were unnecessary and contention low, and that single-shot optimistic transactions with timestamp ordering are serialisable and scale.",
+   "notes": [
+    {
+     "page": 13,
+     "quote": "Some systems use locks [2,16] for concurrency control,",
+     "kind": "context",
+     "note": "The closest ancestor is reference [2], Sinfonia (SOSP 2007), though the paper only lists it as a locking system. Sinfonia's minitransactions are one-shot sets of compare, read and write items executed inside two-phase commit, where a participant that cannot take a lock immediately votes to abort instead of waiting. TransactWriteItems with condition checks is essentially a minitransaction with timestamps added. Calvin, also cited as locking, is a deterministic system that orders transactions before execution so that they never abort for contention. A related-work section that placed DynamoDB against Sinfonia, Percolator, FoundationDB and Spanner on versions, locks and clocks would have been more useful.",
+     "refs": [
+      "calvin-2012",
+      "percolator-2010",
+      "foundationdb-2021"
+     ]
+    },
+    {
+     "page": 13,
+     "quote": "from customer scenarios informed us that long running",
+     "kind": "critique",
+     "note": "The evidence for 'workloads were not highly contentious' is customer conversation, not measurement, and it is partly self-selected: applications that need interactive or highly contended transactions avoided DynamoDB before 2018 and are absent from the sample. The claim is plausible for the typical DynamoDB application, which already partitions data to avoid hot keys, but it is the assumption on which the whole optimistic design rests. A fleet-wide distribution of cancellation rates, or of items per transaction, would have turned it into evidence."
     }
    ]
   }
  ],
+ "evaluation": "Four experiments, all against the production service in one configuration: 900-byte items, uniformly distributed keys, latency at p50 and p99 shown in figures with no absolute values in the text.\n\n**Throughput scaling** (100,000 to 1 million operations per second, three per transaction, so up to about 333,000 transactions per second) shows flat medians and a slight p99 rise blamed on coordinator garbage collection. This supports the claim that the coordinator tier scales horizontally, at a load well below the service's peak and with no skew.\n\n**Transaction size** (3 to 100 items at 1 million items per second) shows latency growing with size, explained by the slowest-item effect and by larger ledger writes and messages. It is the expected shape, and the experiment does not separate the contributions.\n\n**Transactional against plain operations** gives the most useful numbers: a one-item read transaction is a little under twice a strongly consistent GetItem and a one-item write transaction about four times a PutItem. Those ratios follow directly from the protocol (two reads; ledger, prepare and commit) and are a fair cost model.\n\n**Contention** uses a contention index of 0.001, one hot item in each ten-item transaction from a pool of 1,000, at 10,000 to 100,000 transactions per second. Cancellation rates rise with load, are highest for write-only workloads, about half with 50% reads and lowest with plain operations mixed in, and the per-operation breakdown matches the protocol: GetItem never fails, read transactions fail most.\n\nWhat is missing:\n\n- **No baseline.** Not the 2013 client-side library, not a locking or multi-version variant inside DynamoDB, not another service. The claim that this design is better than alternatives is argued, not shown.\n- **No hard contention.** A single hot item, the real failure case for one-pending-transaction-per-item, is untested, as is skew in the other nine keys.\n- **No retry cost.** Cancellations are reported as rates, not as goodput or end-to-end latency including client retries.\n- **No failure experiments.** Coordinator crashes, recovery delay and the effect of stale pending transactions on other writers are not measured.\n- **No clock experiments**, although rejection rates depend on clock quality.\n- **No mapping to section 4**: we do not know which optimisations were active.\n\nThe experiments support the paper's narrow claim that transactions scale and leave plain operations untouched. They do not support claims about contended workloads, and the paper does not make them explicitly, but the conclusion's general phrasing reads broader than the evidence.",
+ "strengths": [
+  {
+   "point": "Plain operations stay on their old path",
+   "detail": "Gets and puts never touch coordinators, yet are serialised with respect to transactions by local rules at the storage node. The measurements show GetItem is never cancelled and plain writes fail only against pending transactional writes, which is the property customers care about most."
+  },
+  {
+   "point": "Fits the existing storage system",
+   "detail": "Pending-transaction state lives with items in the replicated partition, survives leader failover and moves with splits, and coordinators are stateless with a ledger in DynamoDB itself. Transactions were added without new storage formats, versions or a separate lock service."
+  },
+  {
+   "point": "Clear, honest reasoning about trade-offs",
+   "detail": "Each rejected technique, locking, MVCC, interactive transactions, read timestamps, gets a stated reason, and the paper admits the costs: read and write transactions conflict, deleted-item handling is coarse, and one-round reads need read timestamps. That makes it an excellent teaching text."
+  },
+  {
+   "point": "A transferable cost model",
+   "detail": "The 2x read and 4x write latency ratios follow from the protocol and let designers decide when a transaction is worth it. Combined with the 2x capacity charge, they give clear guidance: avoid single-item transactions and co-locate items that change together."
+  },
+  {
+   "point": "Recovery without blocking forever",
+   "detail": "The ledger, recovery-manager scans and storage-node-triggered recovery bound how long a crashed coordinator can leave items pending. Two-phase commit's classic indefinite blocking becomes a timeout-bounded delay."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Read transactions can starve",
+   "detail": "Without versions or read timestamps, a read transaction fails whenever any item in its set is being written, and retries make no progress under sustained writes. MVCC with even a short retention window would fix this; the paper leaves it as a stated cost."
+  },
+  {
+   "point": "Single hot items are untested and bounded",
+   "detail": "One pending transaction per item caps transactional writes to a hot item at one prepare-commit cycle each, and a coordinator crash stalls the item until recovery. The evaluation's contention setting never approaches this case."
+  },
+  {
+   "point": "Deployed and proposed techniques are mixed",
+   "detail": "Section 4 presents several optimisations without saying which run in production, so the experiments cannot be tied to them. This weakens the paper's main claimed contribution."
+  },
+  {
+   "point": "Guarantees are per operation, not per session",
+   "detail": "Serialisability holds for each single-item operation, but BatchGetItem, Query and Scan are only read-committed with respect to transactions, and real-time order is not guaranteed. The paper's headline does not make these limits visible."
+  },
+  {
+   "point": "Recovery and idempotency details omitted",
+   "detail": "The pseudo-code does not show when the ledger records the decision or how duplicate prepares from a second coordinator are handled, the two points on which atomicity under coordinator failure depends. The guarantee is asserted rather than explained."
+  },
+  {
+   "point": "No baselines and thin related work",
+   "detail": "There is no comparison with the client-side library it replaced, a locking or multi-version variant, or another service, and related work omits close relatives such as FoundationDB and treats Sinfonia only as a locking system. The design's advantages are argued, not measured."
+  }
+ ],
+ "hindsight": "The paper is recent, but the design has been in production since November 2018, so some hindsight exists.\n\n**The API held up and its limits grew.** Transactions launched with a small item limit, raised to 100 items in 2022, with a 4 MB request cap. PartiQL support (2020) added ExecuteTransaction over the same machinery. Transactional operations are charged at twice the capacity of plain ones, a pricing signal that matches the latency ratios in section 5. In global tables, transactions are atomic only in the region where they run, and replicas in other regions receive their writes through asynchronous last-writer-wins replication; the multi-region strongly consistent tables announced in late 2024 arrived with restrictions of their own.\n\n**The single-request model became common.** Amazon's later systems treat transactions as short and bounded: Aurora DSQL (announced 2024) uses optimistic concurrency with time-synchronised commit ordering, though with SQL and interactive sessions, and MemoryDB uses a durable log rather than locks. Cassandra's Accord protocol, designed in 2021 to 2023, also targets one-round, leaderless, timestamp-ordered transactions, an independent arrival at similar choices.\n\n**Clock quality became part of the story.** AWS's PTP-based time sync with microsecond accuracy, announced in late 2023, is what the paper's 'within a few microseconds' describes. The NCC paper (OSDI 2023) and Tiga (2025) show the field's continuing interest in what synchronised clocks can and cannot give: tighter clocks reduce rejections and approximate real time, but strict serialisability needs either commit waits, as in Spanner, or protocol-level handling of timestamp inversion.\n\n**The contrasts remain instructive.** Percolator stores locks with data and cleans them lazily with a central oracle; Spanner uses two-phase locking, multi-versioning and TrueTime commit waits; Calvin orders transactions before execution so they never abort; FoundationDB validates optimistically at resolvers against a five-second version window. DynamoDB uses neither blocking locks nor versions and pays with read-transaction aborts. Its most copyable idea is keeping single-item operations off the transactional path and fitting them into the order cheaply, which few other systems do. What it does not show, and what users report, is behaviour on hot items, where conditional single-item writes or redesigned keys remain the practical answer.",
+ "future": "Keep the one-shot API with idempotency tokens, the stateless coordinator fleet with a ledger, pending state stored with items, and above all the rule that single-item operations bypass coordinators and are ordered locally.\n\nAdd a small amount of versioning. Retaining the previous version of recently written items for a few seconds, in memory, would let read transactions read at a timestamp in one round and almost never fail, removing the protocol's worst case without the storage cost the authors feared. With bounded clock error from PTP-based time sync, a read could pick a timestamp slightly in the past and be served without validation.\n\nHandle hot items explicitly. Allow several prepared transactions on one item where the operations commute (counter increments, set additions), apply them in timestamp order at commit, and expose per-item contention metrics so customers can see when key design, not retry logic, is the fix. Section 4's buffering of conflicting single-item writes should be the default rather than rejection.\n\nOffer strict serialisability as an option, using clock bounds and a short commit wait or an NCC-style check, for customers who need real-time order across unrelated items.\n\nFinally, publish what runs: absolute latencies, a single-hot-item experiment, coordinator-failure recovery times and fleet-wide cancellation distributions. Open problems remain in giving multi-region transactions low latency without a single home region, and in offering interactive transactions without letting one tenant hold resources that others need.",
+ "refs": [
+  "dynamodb-2022",
+  "dynamo-2007",
+  "percolator-2010",
+  "spanner-2012",
+  "calvin-2012",
+  "foundationdb-2021",
+  "ncc-2023",
+  "tiga-2025",
+  "megastore-2011",
+  "cockroachdb-2020",
+  "time-clocks-and-the-ordering-of-events-1978",
+  "memorydb-2024"
+ ],
  "terms": [
   {
-   "term": "Timestamp ordering",
-   "meaning": "A concurrency control scheme where each transaction gets a timestamp that fixes its place in the serial order, and conflicts are resolved by comparing timestamps."
+   "term": "One-shot transaction",
+   "meaning": "A transaction submitted as a single request with all items, conditions and writes known up front, so it never waits on the client."
+  },
+  {
+   "term": "TransactWriteItems",
+   "meaning": "The write-transaction API: up to 100 puts, updates, deletes and condition checks across tables, applied atomically and made idempotent by a client token."
+  },
+  {
+   "term": "TransactGetItems",
+   "meaning": "The read-transaction API, returning several items from one consistent instant or rejecting the request if any is being written."
   },
   {
    "term": "Transaction coordinator",
-   "meaning": "A stateless service that assigns a timestamp, runs the prepare and commit phases and records the transaction in the ledger."
+   "meaning": "A stateless server that assigns a timestamp, runs the prepare and commit rounds against storage nodes and records progress in the ledger."
+  },
+  {
+   "term": "Timestamp ordering",
+   "meaning": "Concurrency control in which each transaction's timestamp fixes its place in the serial order and operations that would violate it are rejected."
+  },
+  {
+   "term": "Prepared (pending) transaction",
+   "meaning": "A transaction accepted by an item's storage node but not yet committed; its id and timestamp are stored with the item and block other transactional writes to it."
   },
   {
    "term": "Ledger",
-   "meaning": "A DynamoDB table of transaction records used to find and resume stalled transactions."
+   "meaning": "A DynamoDB table keyed by transaction id that records each transaction's state and outcome so another coordinator can finish it after a failure."
   },
   {
-   "term": "Prepared state",
-   "meaning": "A storage node has accepted a transaction for an item but not yet applied the write."
+   "term": "Max delete timestamp",
+   "meaning": "A per-partition record of the latest delete timestamp, used instead of tombstones to decide whether a transaction may create an item."
   },
   {
-   "term": "Writeless read protocol",
-   "meaning": "A two-round read transaction that compares log sequence numbers instead of updating read timestamps."
+   "term": "Committed LSN",
+   "meaning": "The log sequence number of the last write a storage node applied to an item; read transactions compare it across two rounds to detect changes."
   },
   {
-   "term": "Cancellation rate",
-   "meaning": "The fraction of requests rejected because of a conflict with another transaction."
+   "term": "Contention index",
+   "meaning": "From the Calvin paper: the fraction of a hot-item pool that one transaction touches; 0.001 means one item from a pool of 1,000."
+  },
+  {
+   "term": "Thomas write rule",
+   "meaning": "Ignoring a write whose timestamp is older than an existing full overwrite, since in timestamp order it would have been overwritten anyway."
+  },
+  {
+   "term": "Strict serialisability",
+   "meaning": "Serialisability plus agreement with real-time order; DynamoDB guarantees only the former, approximating the latter through synchronised clocks."
   }
  ],
  "questions": [
-  "Why did the designers refuse to send single Gets and Puts through the coordinator, and how is serialisability kept?",
-  "Why does a read transaction read twice rather than record read timestamps on items?",
-  "What makes it safe for two coordinators to complete the same transaction at once?",
-  "Which conditions let a non-transactional write jump ahead of a prepared transaction, and when can it not?",
-  "What do the cancellation results say about the workloads this design is and is not suited to?"
+  {
+   "q": "How do you add transactions to a key-value store without slowing plain gets and puts?",
+   "a": "Keep single-item operations off the transactional path and give storage nodes local rules to order them against pending transactions. In DynamoDB a get returns the last committed value even if a transaction is prepared, ordering itself before it, and a put is ordered before a prepared transaction unless it could break a condition that transaction checked. Transactions pay for coordinators, a ledger and two rounds; plain operations pay only for a metadata check on the item. The measured result is that GetItem is never cancelled."
+  },
+  {
+   "q": "DynamoDB says it uses no locks. Is that true?",
+   "a": "It uses no blocking locks. A prepared transaction marks each item, and while marked, other transactional writes are rejected, which is an exclusive lock in no-wait mode. If the coordinator dies, the mark persists until recovery finishes the transaction, the same cleanup problem locks have, solved with a ledger and timeouts. The real benefits are no waiting and no deadlock, and the cost is that conflicts become rejections the client must retry."
+  },
+  {
+   "q": "How does a read transaction get a consistent snapshot without versions or read timestamps?",
+   "a": "It reads every item, rejecting if any carries a pending transaction, records each item's committed LSN, then reads all items again and succeeds only if no LSN changed and still no item is pending. Since writers prepare every item before committing any, passing both checks means all values held at one instant between the rounds. The cost is that any concurrent write to the read set causes a rejection, so read transactions starve on hot items."
+  },
+  {
+   "q": "Why does a ConditionCheck update the item's timestamp even though the item is not written?",
+   "a": "To stop a later-arriving transaction with an older timestamp from writing that item and being ordered before the checker, which would invalidate the condition retroactively. Bumping the timestamp forces any future writer to be ordered after. It makes condition checks replicated writes, consuming capacity and conflicting with other writers, so a write transaction's read set is protected by writes, the cost avoided for read transactions."
+  },
+  {
+   "q": "Is DynamoDB strictly serialisable? Give a concrete anomaly.",
+   "a": "No. Coordinators use their own clocks, so a transaction that starts after another commits can receive a smaller timestamp and be ordered before it if their items differ; a client reading both sets of items can see the later transaction's effects without the earlier one's. Separately, two plain GetItems can see a transaction committed on one item and not on the other, since gets never wait for commits, and BatchGetItem, Query and Scan are only read-committed with respect to transactions. Synchronised clocks make the first rare but do not rule it out."
+  },
+  {
+   "q": "A coordinator crashes after preparing half the items. What happens?",
+   "a": "The transaction is in the ledger, so a recovery manager scanning for stalled entries, or a storage node that finds an old pending transaction on an item, hands it to another coordinator, which reads the recorded state and finishes it. Correctness needs prepares to be idempotent per transaction id and the commit-or-cancel decision recorded in the ledger by a conditional write before phase two. Until recovery fires, the prepared items reject other transactional writes, a short outage for hot items."
+  },
+  {
+   "q": "Why might you avoid TransactWriteItems for a single item, and what would you use instead?",
+   "a": "A one-item write transaction has about four times the latency of a PutItem and costs twice the capacity, and offers nothing a conditional write does not, since single-item writes are already atomic and conditional. Use PutItem or UpdateItem with a condition expression, for example a version attribute or attribute_not_exists. Reserve transactions for invariants across items, and design keys so related items share a partition."
+  },
+  {
+   "q": "Compare DynamoDB's transaction design with Spanner's and Percolator's.",
+   "a": "Spanner uses two-phase locking for writes, multi-versioning for lock-free snapshot reads and TrueTime commit waits for strict serialisability, with a participant leader as coordinator. Percolator stores locks and versions in Bigtable, takes timestamps from a central oracle and gives snapshot isolation, cleaning up locks lazily. DynamoDB keeps one version, uses no-wait prepared marks with coordinator clocks and a ledger, and gives serialisability. DynamoDB is cheapest for plain operations; Spanner gives the strongest guarantee and the best read-only transactions."
+  },
+  {
+   "q": "What would you add to this design to make read-only transactions cheap and reliable?",
+   "a": "A short version history: keep the previous value and timestamp of items written in the last few seconds. A read transaction picks a timestamp slightly in the past, bounded by clock error, and reads each item as of then in one round, never failing for concurrent writes. Writes below a recent read timestamp must then be rejected, which needs a per-partition low-water mark rather than a per-item read timestamp. This removes the protocol's worst case for modest memory."
+  }
  ],
  "related": [
   {
    "id": "dynamodb-2022",
-   "why": "The system the transactions are added to, including partitions, leaders and request routers."
-  },
-  {
-   "id": "spanner-2012",
-   "why": "Serialisable distributed transactions with locks and precise clocks, the heavier alternative."
-  },
-  {
-   "id": "calvin-2012",
-   "why": "Another approach to distributed transactions, using deterministic ordering."
+   "why": "Describes the partitions, Multi-Paxos groups and request routers this protocol runs on, and the predictability goals it must not break."
   },
   {
    "id": "percolator-2010",
-   "why": "Transactions layered on a key-value store with two-phase commit and a coordinator-less design."
+   "why": "Transactions over a key-value store with locks in the data and a central timestamp oracle, the main contrast on locking and clocks."
   },
   {
-   "id": "silo-2013",
-   "why": "Optimistic concurrency control with validation instead of locks, in a single node."
+   "id": "spanner-2012",
+   "why": "Two-phase locking plus multi-versioning and TrueTime, giving strict serialisability and lock-free snapshot reads that DynamoDB gave up."
   },
   {
-   "id": "coordination-avoidance-in-database-systems-2015",
-   "why": "Argues for avoiding coordination where invariants allow, the spirit of the singleton fast path."
+   "id": "calvin-2012",
+   "why": "Deterministic ordering before execution so transactions never abort for contention; also the source of the contention index used in section 5."
+  },
+  {
+   "id": "foundationdb-2021",
+   "why": "Optimistic validation against a short in-memory version window, the closest alternative design that keeps read-only transactions cheap."
+  },
+  {
+   "id": "ncc-2023",
+   "why": "Analyses timestamp inversion, the reason timestamp-ordered systems like this one are serialisable but not strictly serialisable."
+  },
+  {
+   "id": "cockroachdb-2020",
+   "why": "Serialisable transactions with hybrid logical clocks and multi-versioning, where every write goes through the transactional path."
   }
  ]
 }

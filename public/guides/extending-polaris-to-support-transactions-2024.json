@@ -1,53 +1,45 @@
 {
  "id": "extending-polaris-to-support-transactions-2024",
- "tldr": "Microsoft Fabric's warehouse engine adds full multi-statement, multi-table Snapshot Isolation transactions on top of the Polaris distributed query processor. The trick is to treat writes as queries that produce private, immutable Parquet files plus a per-transaction manifest, and to let a small SQL Server catalog decide, at commit time, whose manifest becomes visible.",
- "why": "Lakehouse table formats such as Delta, Iceberg and Hudi give ACID on object storage but mostly for single tables, and teams still copy data into a classic warehouse for Tier 1 reporting. Polaris could only read. This paper shows how to get warehouse-grade transactions without giving up open Parquet files, elastic stateless compute, or time travel, and it shows what the cost is: optimistic conflicts, compaction work and a ceiling on update-heavy workloads.",
+ "version": 2,
+ "tldr": "Microsoft turns Polaris, the stateless distributed query engine behind Synapse, into the transactional engine of the Fabric warehouse: data and per-transaction manifests stay as immutable Parquet and Delta-style files in OneLake, while the list of committed manifests, their order and the write-write conflict check live in two ordinary tables in a SQL Server catalog. Because every write produces private files and only a catalog commit makes them visible, a distributed write is just a query whose output is a manifest, and failed tasks can be rerun without undo. Verdict: the right place for the commit point, and the direction open table formats later took, but the paper evaluates load and query speed rather than the transactions it is about, and its default conflict detection is a whole table.",
+ "why": "Where the commit point of a lakehouse transaction lives is now a standard design-review question, and this is the clearest description of the answer that won: keep files open and immutable, put ordering and validation in a real transactional database. It also shows how a warehouse vendor gets multi-statement, multi-table snapshot isolation over Parquet almost for free by borrowing an existing engine's concurrency control, and it is honest enough about its gaps (table-level conflicts, no unique keys, compaction aborts) to make good interview material.",
+ "context": "By 2020 Microsoft had two analytics products that shared little. Synapse SQL (the successor of Parallel Data Warehouse and Azure SQL DW) was a classic massively parallel warehouse with its own storage, and Polaris (VLDB 2020) had replaced its query layer with a cloud-native distributed engine: data split into many **cells**, work packaged as stateless **tasks** over cells, a DAG scheduler that restarts individual tasks, and no state pinned to compute nodes. Polaris could query files in the lake, but it could not change them. Meanwhile customers built lakehouses on Spark and Delta Lake for ingestion and preparation, then copied results into the warehouse for governed reporting. Fabric, announced in 2023, was Microsoft's bet that one copy of the data in OneLake, in Delta-flavoured Parquet, could serve both.\n\nThat bet needed full warehouse semantics over lake files: T-SQL inserts, updates, deletes and bulk loads, multi-statement transactions, and transactions spanning tables. The open formats did not offer that. **Delta Lake** (VLDB 2020) committed by writing the next numbered JSON file into a table's log with put-if-absent, which gives serializable commits per table but nothing across tables, and on S3 needed an external lock service until conditional writes arrived in 2024. **Iceberg** swapped a metadata pointer in a catalog with compare-and-swap, again per table. **Hudi** used a timeline per table. Each format's commit protocol lived in object-store files, so commit latency was object-store latency and multi-table atomicity was out of reach. On the warehouse side, **Snowflake** (2016) had shown the alternative years earlier: keep data in immutable files on object storage and all metadata, versions and transaction state in a transactional key-value store (FoundationDB), which is how it got time travel and zero-copy clones. Its documented isolation for tables, though, is read committed, and its files were proprietary.\n\nThe Polaris team made two bets. First, a distributed write can be treated exactly like a distributed read whose result is a list of private files, so the existing scheduler, retries and workload management carry over unchanged, provided nothing a task writes is visible until a single commit. Second, that single commit should be a transaction in SQL Server's catalog, the most mature piece of infrastructure Microsoft owned: snapshot isolation on a table of committed manifests gives readers a consistent snapshot, and first-committer-wins on a table of write sets gives write-write conflict detection. The object store only has to hold immutable files and assemble one manifest per transaction, for which Azure's block blob API is a natural fit. What the design gives up is equally deliberate: it targets read-heavy and insert-heavy analytics, accepts that update-heavy OLTP belongs in a row store, and skips uniqueness constraints because checking them would slow every load.",
  "contributions": [
-  "A two-layer metadata design: logical metadata (Manifests and WriteSets tables) in a SQL database catalog, physical metadata (manifest files, checkpoints) next to the Parquet data in OneLake",
-  "Optimistic MVCC with Snapshot Isolation where the validation phase is a short SQL DB transaction, giving multi-table and multi-statement transactions",
-  "Distributed writes through the existing Polaris task DAG, using ADLS block blobs so that failed tasks can be restarted without leaving visible state",
-  "Autonomous background maintenance (compaction, checkpointing, garbage collection) run as ordinary transactions by a System Task Orchestrator",
-  "Metadata-only time travel, zero-copy clone, backup and restore, and asynchronous publishing of Delta metadata for other engines"
+  "A framing of a distributed query engine as a read-only transaction engine, extended to writes by making every task's output private files and every statement's result a list of manifest blocks.",
+  "A split of table metadata into physical metadata (data files, deletion vectors, per-transaction manifests and checkpoints in OneLake) and logical metadata (the committed manifest list and write sets in SQL Server catalog tables).",
+  "Snapshot isolation for multi-statement, multi-table transactions by running the commit as a SQL Server snapshot-isolation transaction that upserts a WriteSets row per modified table, takes a commit lock and inserts Manifests rows.",
+  "Use of Azure block blobs to let many backend tasks write one transaction manifest in parallel, so retried or failed tasks leave nothing visible and need no undo.",
+  "Autonomous background maintenance (compaction, manifest checkpoints, garbage collection, asynchronous Delta publishing) run as ordinary transactions by a System Task Orchestrator.",
+  "Time travel, zero-copy clones and backup and restore implemented as reads or copies of catalog rows over a single copy of the data."
  ],
  "sections": [
   {
-   "title": "1. Introduction",
+   "title": "1. Introduction and design objectives",
    "page": 1,
-   "summary": "States the goal of removing the lakehouse versus warehouse split and lists five design objectives: cloud-first and disaggregated, immutable columnar open format, lineage features, Snapshot Isolation, and no state shared across components. It also admits the design is for read and insert heavy analytics, not TPC-C style updates.",
+   "summary": "The paper recasts Polaris as a distributed computation platform that already runs read-only transactions, and sets five objectives for extending it to writes: elasticity with all state disaggregated from compute, an open immutable columnar format, lineage features such as time travel and cloning, snapshot isolation, and no state shared across components. The argument for immutability is that analytical transactions are long and read-heavy, so a write-ahead-logged, update-in-place store would add lock contention for little benefit. The authors concede up front that the design is tuned for reads and inserts and that update-heavy workloads belong in a row store. They close with a claim that Polaris is the only system offering full snapshot isolation with multi-statement and multi-table transactions over log-structured tables.",
    "notes": [
     {
      "page": 1,
-     "quote": "Polaris is really a robust distributed computation platform (DCP)",
+     "quote": "be thought of as a read-only transaction engine",
      "kind": "key",
-     "note": "The central observation. Polaris already packages work as restartable tasks over data cells in a stateless DAG, so it is a general execution framework and not only a query engine. The paper reuses that framework for writes instead of building a separate transaction engine.",
-     "refs": [
-      "snowflake-2016"
-     ]
-    },
-    {
-     "page": 1,
-     "quote": "immutability of data files is important to avoid lock contention on data access",
-     "kind": "key",
-     "note": "Why a write-ahead log and in-place updates are rejected. Analytic transactions are long and read heavy, so immutable files let readers never block writers. The price is that updates become delete-plus-insert and files fragment over time.",
-     "refs": [
-      "delta-lake-2020"
-     ]
-    },
-    {
-     "page": 2,
-     "quote": "allows us to deal with failures by simply discarding (data and metadata) files",
-     "kind": "key",
-     "note": "Aborting a transaction needs no undo log. Uncommitted work is just files nobody references, so recovery is garbage collection. This is what lets a failed compute node be retried at the task level.",
+     "note": "This reframing is the whole paper in one line. A Polaris query already reads an immutable snapshot of cells, runs stateless tasks that can be restarted anywhere, and discards temporary output on failure. If writes also produce only new, private files, then a write differs from a read only in what it returns, and the one thing that needs real transactional machinery is the step that makes the new files visible. Everything else in the design follows from keeping that step small, central and outside the compute nodes.",
      "refs": []
     },
     {
      "page": 2,
-     "quote": "Polaris is the only system that implements full Snapshot Isolation semantics",
-     "kind": "context",
-     "note": "A positioning claim against Delta, Iceberg, Hudi, Snowflake and BigQuery. Read it as: multi-statement, multi-table SI over open files. Most table formats give per-table atomic commits and weaker cross-table guarantees.",
+     "quote": "transactions only conflict if they modify the same data",
+     "kind": "critique",
+     "note": "Read this promise against what the main design actually checks. Sections 3 and 4 detect conflicts per table: two transactions that delete disjoint rows of the same fact table conflict, and the later committer is rolled back. Section 4.4.1 sketches file-level detection but omits the implementation. So the introduction states the ideal of snapshot isolation while the described mechanism is much coarser, and for warehouses where several pipelines update one large table this difference decides whether the system is usable without careful scheduling.",
+     "refs": []
+    },
+    {
+     "page": 2,
+     "quote": "our knowledge, Polaris is the only system that implements full",
+     "kind": "critique",
+     "note": "The claim needs qualifiers the paper does not supply. BigQuery had offered multi-statement transactions spanning several tables with snapshot isolation since about 2022, over its own managed storage. Snowflake supports multi-statement transactions but documents read committed. Delta, Iceberg and Hudi were single-table at the time. A defensible version is narrower: snapshot isolation across tables and statements over open Parquet files that other engines can read. No comparison or test backs even that version.",
      "refs": [
-      "lakehouse-2021",
-      "snowflake-2016"
+      "snowflake-2016",
+      "dremel-2020"
      ]
     }
    ]
@@ -55,143 +47,190 @@
   {
    "title": "2. Log-structured data storage",
    "page": 2,
-   "summary": "Describes how a table is a set of Parquet files plus manifests, and how metadata is split between a SQL catalog and files in OneLake. Data is hashed into distributions and sorted into partitions to form cells, the unit of scheduling.",
+   "summary": "This section describes the storage model shared with Delta, Iceberg and Hudi: tables as collections of immutable Parquet files plus metadata recording which files and deletion bitmaps were added or removed by each commit. It contrasts copy-on-write updates, which rewrite whole files, with merge-on-read, which writes new rows to new files and marks old rows deleted in a bitmap. Figure 1 places Polaris's three layers (SQL catalog for logical metadata, manifests and checkpoints for physical metadata, Parquet for data) beside the Delta and Iceberg equivalents, where both kinds of metadata sit in the object store. Section 2.3 restates the Polaris cell model: rows are hashed to distributions that map to compute and ordered within each distribution for range retrieval.",
    "notes": [
     {
      "page": 2,
-     "quote": "adds the new versions of updated rows into the new file",
-     "kind": "definition",
-     "note": "Copy on write rewrites a whole file to change a few rows. Merge on read writes only the new rows and marks the old ones deleted with a delete vector. Polaris uses delete vectors, which makes small updates cheap to write but adds filtering work to every later read.",
-     "refs": []
-    },
-    {
-     "page": 3,
-     "quote": "called the Manifests table. The Manifests table only shows files from committed transactions",
-     "kind": "method",
-     "note": "The logical metadata layer is a SQL table, one row per committed transaction manifest per table, ordered by sequence id. Visibility of a transaction is simply whether its row exists, so commit is one SQL insert.",
-     "refs": []
-    },
-    {
-     "page": 3,
-     "quote": "other table formats such as Delta and Iceberg store both logical and physical metadata in the object store",
-     "kind": "context",
-     "note": "The design choice that sets Polaris apart. A database catalog gives fast lookups, real transactions and no contention on a single log object. The cost is that the catalog is another stateful service to keep available.",
+     "quote": "deleted rows as deleted (using delete bitmaps) in the existing",
+     "kind": "hindsight",
+     "note": "Merge-on-read with deletion vectors is the variant that matters here, because it turns a delete into writing a small bitmap file rather than rewriting a large Parquet file. The open formats converged on the same mechanism: Delta added deletion vectors in 2023, and Iceberg's v3 specification (2025) replaced positional delete files with per-file deletion vectors. The cost moves to readers, which must apply the bitmaps, and to compaction, which must eventually fold them in. That is why Section 5 treats compaction as part of the design rather than as housekeeping.",
      "refs": [
       "delta-lake-2020"
      ]
     },
     {
      "page": 3,
-     "quote": "we can re-assign cells of the lost node to the remainder of the topology",
-     "kind": "method",
-     "note": "Cells are decoupled from nodes because the cell-to-node assignment is kept in durable metadata outside the compute node. That is what makes both elasticity and node-failure recovery cheap.",
-     "refs": []
-    }
-   ]
-  },
-  {
-   "title": "3. Polaris for transactions",
-   "page": 3,
-   "summary": "Explains how a user transaction runs: a SQL root transaction in the front end plus sub-plans on back-end nodes, which write Parquet files and blocks of a transaction manifest. Nothing is visible until the front end commits the aggregated block list.",
-   "notes": [
+     "quote": "metadata layer. We implement this in SQL DB using a new system",
+     "kind": "key",
+     "note": "This is the decision that separates Polaris from Delta and Iceberg. Those formats record which manifests are committed by writing files into the object store, so commit order depends on put-if-absent or a catalog pointer swap, and atomicity stops at one table. Here the committed list is rows in a relational table, so a commit across five tables is one database transaction with millisecond latency and well-understood isolation. Section 1 calls the remaining object-store files the physical metadata; they never decide visibility on their own.",
+     "refs": [
+      "delta-lake-2020"
+     ]
+    },
     {
      "page": 3,
-     "quote": "our design handles a distributed transaction just like a distributed query",
-     "kind": "key",
-     "note": "Only the SQL front end knows about transactions. To the DCP a write is another DAG of tasks, so scheduling, workload management and failure handling come for free.",
+     "quote": "metadata is not versioned, but we plan to address this soon.",
+     "kind": "limitation",
+     "note": "A footnote with real consequences. Manifests version the data, but schemas, views and other logical metadata exist only in their current form. A Query As Of or a clone at a time before a column was added or dropped has to reconcile old files with today's schema, and Section 6 never says what happens then. Snowflake and Delta both version schema with the data because time travel is otherwise incomplete. Treat the lineage features as data-only until a later version closes this.",
      "refs": []
     },
     {
-     "page": 4,
-     "quote": "Uploading the block does not yet make any visible changes to the file",
-     "kind": "method",
-     "note": "Each back-end node uploads its part of the manifest as an uncommitted ADLS block. The front end later issues one Commit Block with the full list. Blocks from failed or retried tasks are simply left out and discarded by storage, so task retry is safe.",
-     "refs": []
-    },
-    {
-     "page": 5,
-     "quote": "overlays these changes on the committed manifests",
-     "kind": "method",
-     "note": "In a multi-statement transaction, later statements read the committed snapshot plus the transaction's own manifest. Updates after updates need a distributed rewrite of the manifest to drop actions made obsolete by the later statement.",
-     "refs": []
-    },
-    {
-     "page": 5,
-     "quote": "separating state is necessary but not sufficient",
-     "kind": "key",
-     "note": "A design rule worth remembering for interviews: externalising state is not enough, state must also not be shared across components. That is why compilation moved wholly into the front end, so back-end nodes need no copy of logical metadata.",
+     "page": 3,
+     "quote": "support range-based retrieval over a (composite) key.",
+     "kind": "critique",
+     "note": "The preceding sentence sets the bar at being as good or better than row stores on all query workloads, and Z-ordering is offered as the means. Z-ordering clusters rows so that min and max statistics let a reader skip files; it does not give indexed access to a single row, and its benefit falls as the number of clustering columns grows. Nothing in the evaluation tests selective lookups. The honest reading is that Polaris gets file pruning comparable to Delta's Z-order or Iceberg's sort orders, not secondary indexes.",
      "refs": []
     }
    ]
   },
   {
-   "title": "4. Snapshot Isolation in Polaris",
-   "page": 6,
-   "summary": "Optimistic concurrency control in two phases. The read phase works on a snapshot taken from the Manifests table and writes privately. The validation phase is a short SQL transaction that upserts WriteSets, takes a commit lock and inserts manifest rows, so SQL's own SI detects write-write conflicts.",
+   "title": "3.1 Extending the SQL DB catalog",
+   "page": 3,
+   "summary": "Two catalog tables per database carry all transactional state. Manifests has one row per (table, committing transaction) with the manifest file name, a sequence number fixing the logical commit order, and the SQL transaction id used later by garbage collection. WriteSets has one row per table with a counter that is bumped whenever a transaction updates or deletes from that table. The section stresses that only committed transactions need tracking: aborted work leaves unreferenced files that background tasks remove. Figure 3 walks the life of a transaction from compiling in the frontend through backend writes to the final commit.",
    "notes": [
     {
-     "page": 6,
-     "quote": "Read operations are never blocked and run with minimal overhead",
+     "page": 4,
+     "quote": "transactions that successfully commit need to be actively tracked",
      "kind": "key",
-     "note": "Readers see the latest committed immutable snapshot, and inserts only add files, so neither conflicts. Only concurrent updates and deletes can force a retry.",
+     "note": "There is no undo log and no rollback work. An aborted transaction's files are simply never referenced by a committed Manifests row, so they are invisible by construction and garbage later. This is shadow paging, the System R technique that ARIES-style write-ahead logging displaced in the 1980s because it scattered pages and made in-place updates expensive. Those objections do not apply to bulk-written immutable columnar files, which is why every lakehouse format has rediscovered it. The price is paid elsewhere: storage garbage, compaction and the GC safety argument in Section 5.3.",
+     "refs": [
+      "aries-1992"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "3.2 Physical metadata and transactions",
+   "page": 4,
+   "summary": "Backends rebuild a table's snapshot by replaying the visible manifests (from a checkpoint) into a set of Parquet files and deletion vectors, cached in memory so that different snapshots can share work. A write produces new Parquet files and records them in a single per-transaction manifest that many backends write concurrently using Azure's block blob API: each uploads its actions as an uncommitted block and reports the block id, and the frontend commits the list. Explicit multi-statement transactions overlay their own manifest on the committed snapshot; inserts just append blocks, while updates and deletes trigger a distributed rewrite of the transaction manifest so that changes superseded within the same transaction disappear.",
+   "notes": [
+    {
+     "page": 4,
+     "quote": "a block to the manifest file. Uploading the block does not yet make",
+     "kind": "method",
+     "note": "Azure block blobs let a writer stage blocks against a blob and make them part of it only with a final Put Block List naming the blocks in order. Uncommitted blocks are invisible and are discarded by the service, after about a week. That gives an atomic, parallel, many-writer assembly of one file without any coordination among the writers, which is exactly what a distributed DML needs. It also ties the design to Azure semantics. S3 multipart upload is the nearest equivalent, but part numbers are chosen by the client and capped at 10,000, so a port would need its own assignment scheme.",
+     "refs": []
+    },
+    {
+     "page": 5,
+     "quote": "The IDs of any blocks written by previous attempts are",
+     "kind": "key",
+     "note": "This is what makes task-level retry safe for writes, which most engines struggle with. Visibility is decided by the list the frontend commits, so a task that ran twice, or a straggler from a first attempt that is still uploading, contributes nothing unless the scheduler accepted its block ids. The data files that a discarded attempt wrote still exist, and only garbage collection removes them. Compare Spark's output committers, where speculative tasks writing to the same paths caused years of duplicate-file bugs on object stores.",
+     "refs": [
+      "spark-rdds-2012"
+     ]
+    },
+    {
+     "page": 5,
+     "quote": "perform a distributed rewrite of the transaction manifest to",
+     "kind": "critique",
+     "note": "Multi-statement transactions that update the same rows twice need their own manifest reconciled, and this sentence is the only account of how. The rewrite is a distributed job proportional to the transaction's accumulated changes, run after every update or delete statement, so a long script of small updates does work that grows with the script. None of Section 7 exercises multi-statement transactions, so the cost of the feature the paper presents as distinctive is unknown.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "3.3 Polaris architecture discussion",
+   "page": 5,
+   "summary": "Each compute server runs an execution service and a SQL Server instance with local SSD and memory caches. All persistent state, including manifests and checkpoints, sits in OneLake, so losing a node loses only cache. The frontend SQL Server compiles every statement into a distributed plan, owns authentication and runs the user transaction; backends execute tasks without any knowledge of transactions or catalog state. The authors report the main lesson of the project: externalising state was not enough, state must also not cross component boundaries. Removing the second, per-node optimisation phase inherited from SQL DW is how backends stopped needing catalog state.",
+   "notes": [
+    {
+     "page": 5,
+     "quote": "we realized that separating state is necessary but not",
+     "kind": "context",
+     "note": "This is the most transferable lesson in the paper. Many disaggregated systems move state to a shared service but still let components cache and exchange pieces of it, which reintroduces invalidation, version skew and failure coupling. Polaris draws a strict line: only the frontend touches logical metadata and transactions, backends get everything they need inside the task, and caches are disposable. The cost is that the frontend becomes the place where all coordination and much compilation work concentrate.",
      "refs": []
     },
     {
      "page": 6,
-     "quote": "In effect, the Validation phase is centralized and builds on SQL Server",
-     "kind": "method",
-     "note": "Distributed execution, centralised commit. The heavy parallel work happens in the read phase and the commit only touches a few catalog rows, so a single SQL DB instance is not the bottleneck for bulk analytic writes.",
+     "quote": "this process, only the SQL FE is aware of transactions, while reads",
+     "kind": "critique",
+     "note": "Concentrating transactions in one frontend keeps backends simple, but the paper never discusses the frontend's own failure or capacity. If the frontend fails between the backends finishing and the catalog commit, the transaction is lost and must be rerun; if it fails during commit, SQL Server recovery decides. More important is scale: every commit, compile, block-list aggregation and manifest compaction for a database funnels through it. A per-database frontend is probably fine for warehouse commit rates, but the paper gives no numbers for its throughput or failover time.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "4.1 Optimistic MVCC over LSTs",
+   "page": 6,
+   "summary": "Transactions run optimistically: a read phase in which the snapshot is the set of Manifests rows visible under SQL Server snapshot isolation, and all writes go to private files and the transaction manifest; then a validation phase inside the frontend's commit. At commit the transaction upserts a WriteSets row for each table it updated or deleted from, takes a commit lock, inserts its Manifests rows and commits the catalog transaction. If a concurrent transaction committed a change to the same WriteSets row after this transaction's snapshot began, SQL Server's snapshot isolation raises an update conflict and the whole catalog transaction rolls back. Inserts skip WriteSets and never conflict. The worked example in Figure 6 shows X3, which started before X2 committed, failing to commit its delete.",
+   "notes": [
+    {
+     "page": 6,
+     "quote": "centralized and builds on SQL Server's transaction management",
+     "kind": "key",
+     "note": "Validation is delegated rather than built. SQL Server already implements snapshot isolation with first-updater-wins: an update to a row changed by a transaction that committed after the updater's snapshot fails with an update conflict. By mapping each table to one row, the authors get distributed write-write validation from a single-node database without writing a validator, a timestamp oracle or a lock manager. Percolator had to build all three over Bigtable to get snapshot isolation; here they come with the catalog.",
      "refs": [
-      "spanner-2012"
+      "percolator-2010",
+      "hekaton-2013"
+     ]
+    },
+    {
+     "page": 6,
+     "quote": "an upsert operation is issued against",
+     "kind": "method",
+     "note": "The WriteSets counter exists only to be written. Updating it materialises a conflict that would otherwise be invisible to the catalog, because the real writes happen in Parquet files the database never sees. This is the same trick Fekete and colleagues proposed in 2005 for making snapshot isolation serializable in specific programs: add a dummy write so that the engine's write-write check catches a dependency. Its granularity is whatever key the dummy row has, which is why moving from tables to files in Section 4.4 is a schema change to this table.",
+     "refs": [
+      "serializable-isolation-for-snapshot-databases-2008"
      ]
     },
     {
      "page": 7,
-     "quote": "It guarantees that Step 4 will fail if two concurrent transactions attempt to",
-     "kind": "method",
-     "note": "Both transactions upsert the same WriteSets row. Under SI the second committer sees a write-write conflict and rolls back, undoing its Manifests row too. Conflict detection is thus delegated to an existing, well-tested mechanism.",
+     "quote": "A commit lock is acquired to ensure a serializable order",
+     "kind": "critique",
+     "note": "The lock is needed for a subtle reason. Sequence ids must be assigned in commit order; otherwise a reader could see sequence 5 committed while sequence 4 is still in flight, then later find 4 appear behind a snapshot it already used. Holding a lock from sequence assignment to commit closes that gap. The paper does not say whether the lock is per table or per database, and either way it serialises every committing writer through one critical section that includes a durable log flush, which bounds commit throughput to the low thousands per second at best. For warehouses that is usually fine; for trickle ingestion with many small transactions it is not.",
      "refs": []
     },
     {
      "page": 7,
-     "quote": "the SQL commit detects an SI conflict in the WriteSets table, resulting in a",
-     "kind": "result",
-     "note": "In the worked example, X2 and X3 both modify T1 after the same snapshot. X2 commits first, X3 is rolled back. A new transaction X4 would see the effects of X1 and X2 only. Walk through this figure to understand the whole protocol.",
+     "quote": "the SQL commit detects an SI conflict in the WriteSets table",
+     "kind": "critique",
+     "note": "In the example X3 loses at commit after doing all its work, which is the defining cost of optimistic control. For a ten-second delete that is trivial; for a two-hour MERGE that collides with a five-minute fix to the same table, the long transaction loses and must redo everything. The paper does not describe retry policy, backoff, starvation protection for long writers, or what an explicit multi-statement transaction does on conflict, which the client must retry itself because its later statements may depend on earlier reads.",
      "refs": []
     }
    ]
   },
   {
-   "title": "4.3 and 4.4 Distributed writes and generalisations",
+   "title": "4.3 Distributed execution of writes",
    "page": 8,
-   "summary": "Covers write isolation through disjoint cell ids, workload separation of reads and writes onto different nodes, and how the design could move to file-level conflicts, serializable or RCSI modes. Unique constraints are not enforced.",
+   "summary": "Write plans are compiled like read plans, except that the root operator returns block ids rather than rows. The scheduler assigns tasks disjoint sets of cells, so no two tasks produce entries for the same file and the manifest blocks never need merging. Failed tasks are rescheduled without failing the transaction. Workload management runs writes and reads on separate compute nodes so that loads do not disturb reporting queries.",
    "notes": [
     {
      "page": 8,
-     "quote": "Writes are isolated from reads by allocating separate sets of compute nodes",
+     "quote": "targeting disjoint sets of Cell IDs for write",
      "kind": "method",
-     "note": "Workload management keeps ETL from slowing reports. It is a scheduling decision, not a storage one, which is only possible because compute is stateless.",
+     "note": "Disjointness is what keeps the manifest a simple concatenation. A deletion vector belongs to one data file, and if two tasks both deleted rows from the same file they would each write a vector and the frontend would have to merge them. Routing all work on a file to one task avoids that, at the cost of tying write parallelism to the number of cells touched: an update hitting one huge file has one writer. It also explains why compaction and small-file control matter so much to write performance, not just reads.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "4.4 Generalizations: finer granularity, RCSI, serializability, unique constraints",
+   "page": 8,
+   "summary": "The authors acknowledge the limits of the main design. File-level conflict detection would add a data file name column to WriteSets so that only writers touching the same deletion vector collide; the production optimisation is mentioned but omitted. They argue snapshot isolation is the right model for analytics, give the classic write-skew interleaving it permits, and claim serializable or read-committed snapshot isolation can be had by running the catalog transaction in the corresponding SQL Server mode. Unique and primary key constraints are not enforced because checking for duplicates would slow every insert.",
+   "notes": [
+    {
+     "page": 8,
+     "quote": "optimize this considerably in the physical metadata layer",
+     "kind": "critique",
+     "note": "This is the part a reader most wants and the paper withholds. File-level detection is not just an extra column: a transaction can delete from thousands of files, so the write set grows to thousands of rows per commit, the commit lock is held longer, and compaction rewrites files that concurrent writers reference, so it conflicts with nearly everything. Delta's row-level concurrency (2023 to 2024) had to solve the same problem by reconciling deletion vectors at commit. Without the details, it is unclear how much of the table-level limitation production actually removed.",
      "refs": []
     },
     {
      "page": 8,
-     "quote": "two concurrent updates/deletes conflict if and only if they modify the same data",
-     "kind": "limitation",
-     "note": "The paper describes table-level conflicts for simplicity, which is coarse: two updates to different partitions still conflict. File-level checks fix this, and compaction conflicts with user writes in the same way, a weakness the authors flag for later work.",
-     "refs": []
-    },
-    {
-     "page": 8,
-     "quote": "SI allows for some non-serializable interleavings of transactions",
-     "kind": "limitation",
-     "note": "Write skew is still possible under SI. The fix offered is to run the SQL DB transaction in serializable mode, trading throughput for safety.",
-     "refs": []
+     "quote": "running the corresponding SQL DB transaction in serializable",
+     "kind": "critique",
+     "note": "The claim works only at coarse grain. The catalog transaction sees which Manifests rows a user transaction read, that is, which tables, not which rows or files the backends scanned. In SQL Server's lock-based serializable mode, reading a table's manifest list would take range locks that block any concurrent commit to that table until the reader ends, so a two-hour report would freeze writers for two hours. RCSI is also less simple than switching modes: under it, two deletes computed against the same old deletion vector could both commit and the later one would drop the earlier one's deletes. Serializable snapshot isolation (Cahill, 2008) at file granularity would be the sound route.",
+     "refs": [
+      "serializable-isolation-for-snapshot-databases-2008",
+      "a-critique-of-ansi-sql-isolation-levels-1995"
+     ]
     },
     {
      "page": 8,
      "quote": "We do not currently enforce Unique and Primary Key constraints.",
-     "kind": "limitation",
-     "note": "Checking uniqueness means a lookup on every insert, which would wreck the append-only fast path. A real gap for anyone expecting OLTP semantics.",
+     "kind": "context",
+     "note": "This is the industry norm for cloud warehouses rather than a Polaris quirk: Snowflake, BigQuery and Redshift all accept key declarations as hints for the optimiser and do not enforce them. The reason is the one given, a duplicate check turns every bulk load into a join against the existing table. The practical consequence is that idempotent loading is the pipeline's job, and a retried load or a MERGE whose source has duplicate keys silently creates duplicate rows that later joins multiply.",
      "refs": []
     }
    ]
@@ -199,59 +238,45 @@
   {
    "title": "5. Autonomous storage optimizations",
    "page": 8,
-   "summary": "Log-structured tables degrade: fragmented files, tiny files, long manifest lists and orphaned files. A System Task Orchestrator watches statistics and triggers compaction, checkpointing and garbage collection, and publishes Delta metadata for other engines.",
+   "summary": "Log-structured tables decay: deletion vectors accumulate, trickle inserts make tiny files, manifest lists grow and aborted or superseded files pile up. A System Task Orchestrator collects statistics gathered during queries and commits and triggers four kinds of work. Compaction rewrites poor files as its own snapshot-isolation transaction and can therefore conflict with user writes. Checkpoints fold a run of manifests into one file and never conflict because they change no data. Garbage collection classifies files as active or inactive, handles files shared by clones, and deletes unreferenced files only when their creating transaction's timestamp precedes every running transaction. A final task publishes each commit asynchronously as a Delta log so Spark and other engines can read the tables.",
    "notes": [
     {
      "page": 9,
-     "quote": "Data compaction runs in its own transaction, executing through the SQL FE.",
-     "kind": "method",
-     "note": "Maintenance reuses the same SI machinery as user work. Compaction can therefore conflict with user updates, which is why checkpointing, which touches no data files, is the easier operation to run.",
+     "quote": "The downside is that the compaction transaction can lead to",
+     "kind": "critique",
+     "note": "A maintenance job that aborts customer transactions is a serious operational property, and it follows directly from table-level conflicts: compaction removes and re-adds files, so it updates the table's WriteSets row. Whichever commits second loses, so either compaction keeps failing on a busy table and the table keeps decaying, or a long user update is thrown away because the system tidied up. Delta hit the same clash between OPTIMIZE and concurrent deletes and added row-level concurrency to resolve it; the sound fix is to let compaction commit by remapping deletion vectors rather than by conflicting.",
      "refs": []
-    },
-    {
-     "page": 9,
-     "quote": "the SQL BE can read the most recent checkpoint visible to the user transaction",
-     "kind": "method",
-     "note": "A checkpoint is a compacted snapshot of the manifests. Readers load it and replay only newer manifests, bounding reconstruction cost. The same idea as Delta Lake checkpoints.",
-     "refs": [
-      "delta-lake-2020"
-     ]
     },
     {
      "page": 9,
      "quote": "If the timestamp is below the minimum timestamp of every currently",
      "kind": "method",
-     "note": "How garbage collection tells an in-flight transaction's files from an aborted one's. Each file is stamped with its transaction timestamp. Anything older than the oldest running transaction and unreferenced must be garbage. A clean example of a low-water mark.",
-     "refs": []
+     "note": "This is the safety argument for deleting orphans, and it is better than what most lakes do. Delta's VACUUM relies on a retention period and warns users not to shorten it, because it cannot tell an orphan from a file an in-flight writer has not committed yet. Polaris knows the set of running transactions from the frontend, so any unreferenced file stamped earlier than the oldest of them cannot become visible. The rule does assume every file is stamped with its transaction's start time, and a single very long transaction pins all orphan cleanup behind it.",
+     "refs": [
+      "delta-lake-2020"
+     ]
     },
     {
      "page": 10,
-     "quote": "Publishing a manifest file through STO as a Delta table does not require any transformation",
-     "kind": "context",
-     "note": "Internal manifests were deliberately made close to the Delta format, so other engines such as Spark read the same Parquet through shortcuts with no copy. Interoperability is a metadata copy, not a data copy.",
+     "quote": "Publishing the metadata in these formats is done asynchronously",
+     "kind": "critique",
+     "note": "Openness here is read-only and slightly stale. External engines see a Delta log produced after each commit, so a Spark job joining a warehouse table with a lakehouse table can read them at different points in time, and nothing in this paper lets Spark write to a warehouse table, because the commit point is the private SQL catalog. That is the main cost of putting the commit in a database without exposing it through an open catalog API, and it is what Delta's catalog-managed commits and Iceberg's REST catalog later standardised.",
      "refs": [
-      "delta-lake-2020"
+      "lakehouse-2021"
      ]
     }
    ]
   },
   {
-   "title": "6. Data lineage features",
+   "title": "6. Data lineage specific features",
    "page": 10,
-   "summary": "Because files are immutable and every commit is a manifest row, time travel, cloning and backup become operations on the Manifests table alone.",
+   "summary": "Because every version is a set of manifest rows over immutable files, time travel reads the Manifests table as of a time, a clone copies the source table's Manifests rows under a new table id, and backup and restore become metadata operations over the one copy of the data. Clones evolve independently after creation because new manifests attach only to the table that wrote them. Restore triggers garbage collection of files no longer referenced.",
    "notes": [
     {
      "page": 10,
-     "quote": "Polaris leverages the logical metadata layer in the SQL FE to time",
-     "kind": "method",
-     "note": "Query As Of picks the manifest rows up to a sequence number and builds a virtual snapshot from them, with no second copy of the data.",
-     "refs": []
-    },
-    {
-     "page": 10,
-     "quote": "re-insert the row using the Table ID of the cloned table",
-     "kind": "method",
-     "note": "A clone is just the source table's manifest rows copied under a new table id. The two tables then share data files and diverge by adding their own manifests. This is why garbage collection must treat tables with a shared lineage together.",
+     "quote": "and Restore, traditionally requiring multiple hours, can now be",
+     "kind": "critique",
+     "note": "A zero-copy backup protects against logical mistakes, such as a bad delete or an errant pipeline, but not against loss of the storage itself. The backup and the live table share the same files in the same OneLake account, so an accidental purge, a storage-level bug or a ransomware-style deletion takes both. Real recovery plans still need a copy in a separate failure domain. The seconds-not-hours comparison is fair for restore points within retention and misleading as a statement about backup in general.",
      "refs": []
     }
    ]
@@ -259,100 +284,224 @@
   {
    "title": "7. Performance",
    "page": 10,
-   "summary": "Experiments on production Fabric DW: sub-linear load scaling, TPC-H 1TB with and without concurrent load, compaction and checkpoint behaviour under LST-Bench, and read/write concurrency. Time units were omitted from the figures in this version.",
+   "summary": "All experiments run on the production Fabric topology. Loading TPC-H lineitem from 1 GB to 10 TB shows time growing sub-linearly as resources scale with data; elastic capacity beats a fixed cap for 1 TB and 10 TB loads at similar price-performance. TPC-H 1 TB query times are unchanged while an uncommitted load runs into the same tables. LST-Bench runs on TPC-DS 1 TB show compaction and checkpoints triggering automatically after maintenance phases, and queries run concurrently with committed maintenance taking significantly longer than in isolation. The version in this text still carries a reviewer note that time units are omitted.",
    "notes": [
     {
      "page": 10,
-     "quote": "Note that the time increases sub-linearly with respect to the amount of data loaded.",
-     "kind": "result",
-     "note": "Loading TPC-H lineitem goes from about 1 unit at 1GB to 2896 at 10TB, while resources scale up elastically. The authors note the bottleneck is the number of source files, since a single file is not split across nodes.",
+     "quote": "Please note that the time units in the",
+     "kind": "critique",
+     "note": "This text is a pre-camera-ready version, and the note matters for reading Figures 10 to 12, which have no absolute units and are labelled scaled durations. More important than units is the choice of experiments: none measures commit latency, transactions per second, abort rate as concurrency rises, the commit lock's ceiling, recovery time after a frontend or task failure, or the cost of multi-statement transactions. The evaluation shows that adding transactions did not hurt the query engine, not how well the transaction manager works.",
      "refs": []
     },
     {
      "page": 11,
      "quote": "Please note that the price performance is similar",
-     "kind": "result",
-     "note": "Elastic compute is billed on resources multiplied by time, so using ten times the nodes for a tenth of the time costs about the same. The 10TB load finishing faster than under a fixed cap is a latency win at no cost.",
-     "refs": []
-    },
-    {
-     "page": 11,
-     "quote": "caches stay warm since data files are immutable once committed",
-     "kind": "result",
-     "note": "TPC-H query times barely move when a load runs into the same tables, thanks to workload isolation, a consistent snapshot, and caches that are never invalidated by in-place writes.",
+     "kind": "critique",
+     "note": "Similar price-performance follows from billing by resource-time only if the job scales linearly with resources. Figure 7's labels show resource factors rising from 1 to 2,896 across a 10,000-fold range of data, so a good part of the sub-linear time comes from buying parallelism. Where scaling is sub-linear, as with the 40 source files that cap the 100 GB load, more nodes cost more money for the same work. A cost-per-terabyte figure for each point would settle it; the paper gives none.",
      "refs": []
     },
     {
      "page": 12,
-     "quote": "As expected, with concurrent data maintenance the SU phase takes significantly longer",
-     "kind": "limitation",
-     "note": "In LST-Bench WP3, readers run slower while data is changing: new snapshots mean statistics updates, cache misses and compacted files that must be read again. SI protects correctness, not speed.",
+     "quote": "phase takes significantly longer than when it runs in isolation",
+     "kind": "result",
+     "note": "Figure 12 is the only measurement of reads and committed writes interacting, and it is reported without a number. The explanation offered (statistics refreshes, cache misses, and compacted files that must be read again) is plausible, and it reveals a cost of immutable storage the paper elsewhere presents as a benefit: every commit that rewrites files invalidates node caches. LST-Bench was designed by a group including two of this paper's authors, and the runs skip its explicit optimise phase, so the setup is the authors' choice end to end.",
      "refs": []
     }
    ]
   }
  ],
+ "evaluation": "The evaluation runs four experiments on the production Fabric compute topology, with no hardware details beyond uniformly configured containers. Figure 7 loads TPC-H lineitem at 1 GB to 10 TB and shows time rising sub-linearly while the labelled resource factor rises from 1 to 2,896; the authors explain that small loads are limited by the number of source files (40 at 100 GB, 400 at 1 TB) because a single source file is not split. Figure 8 compares fixed and elastic capacity for 1 TB and 10 TB loads and asserts similar price-performance. Figure 9 runs the 22 TPC-H queries at 1 TB, three warm runs each, with and without a concurrent uncommitted load into the same tables, and finds no change. Figures 10 to 12 use LST-Bench on TPC-DS 1 TB: compaction and checkpoints trigger automatically during the WP1 longevity workload, and in WP3 queries run alongside committed maintenance take significantly longer than alone.\n\nWhat this supports: adding transactions did not damage Polaris as a query engine, loads scale with elastic resources, uncommitted writers on separate nodes do not disturb readers, and the background optimiser restores file health within minutes of maintenance.\n\nWhat is missing is most of what the paper is about.\n\n- **No transaction metrics.** There is no commit latency, commit throughput, abort rate under contention, or scaling of the commit lock and frontend.\n- **No contention experiment.** Table-level conflict detection is the default, yet no test runs concurrent updates to one table, or compaction against a long update.\n- **No failure injection.** Resilience to node failure is a central claim and is never exercised.\n- **No baselines.** There is no comparison with Delta on Spark, Snowflake, BigQuery or the previous Synapse engine, so the claims of uniqueness and of being an excellent query engine are unanchored.\n- **No multi-statement or multi-table workload**, though these are the distinguishing features.\n- **Units and numbers.** The version in this text omits time units pending camera-ready, and Figure 12 reports a slowdown without a figure.\n\nThreats to validity are also structural: LST-Bench comes from the same Microsoft group, and the WP3 adaptation drops its optimise phase. The fair reading is that this is a design paper with smoke tests, and its transactional claims rest on the soundness of the argument, which is good, rather than on measurement.",
+ "strengths": [
+  {
+   "point": "The commit point is in the right place",
+   "detail": "Putting the committed manifest list and conflict detection in a transactional database gives multi-table atomicity and millisecond commits without inventing a protocol over object-store primitives. Delta's catalog-managed commits, Iceberg's REST catalog with multi-table commit, and DuckLake all moved the same way within two years of publication."
+  },
+  {
+   "point": "Writes reuse the read path completely",
+   "detail": "Because each task writes only private files and block ids, a DML plan is scheduled, retried and isolated exactly like a query. Task-level retry for writes, which many engines handle badly, falls out of block blob semantics with no undo logic."
+  },
+  {
+   "point": "Validation borrowed, not built",
+   "detail": "Mapping each table to a WriteSets row turns SQL Server's first-updater-wins rule into distributed write-write validation. That is a small amount of new code standing on a decades-old, well-tested transaction manager, which is the cheapest way to be correct."
+  },
+  {
+   "point": "Principled garbage collection",
+   "detail": "Deleting orphans only when their creating transaction predates every running transaction is safer than the retention-period heuristic Delta's VACUUM relies on, and the paper handles files shared by clones explicitly."
+  },
+  {
+   "point": "Candid about scope",
+   "detail": "The paper states that update-heavy OLTP belongs in a row store, that unique constraints are not enforced, that conflicts are table-level, and that compaction can abort user work. Those admissions make it a better teaching paper than many vendor papers that claim everything."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Table-level conflicts by default",
+   "detail": "Two transactions that touch disjoint rows of one table conflict, and the file-level refinement is described with its implementation omitted. For warehouses where several pipelines and corrections update one large fact table, this forces serialised scheduling or retries."
+  },
+  {
+   "point": "Maintenance aborts user work",
+   "detail": "Compaction commits as an ordinary transaction and conflicts with user updates on the same table, so either the table decays or user transactions are discarded. Delta faced the same problem and solved it with row-level concurrency that reconciles deletion vectors at commit."
+  },
+  {
+   "point": "A single serialising frontend",
+   "detail": "One frontend per database compiles, aggregates manifests and commits under a lock that covers a durable log write. Throughput, failover and recovery of that component are not discussed or measured, and trickle ingestion with many small commits would hit it first."
+  },
+  {
+   "point": "Isolation generalisations are hand-waved",
+   "detail": "The claim that serializable and RCSI modes follow by switching the catalog transaction's mode ignores that the catalog sees only table-level reads and that lock-based serializability would block writers behind long reports. RCSI risks lost deletion-vector updates unless commits reconcile them."
+  },
+  {
+   "point": "Openness is read-only and asynchronous",
+   "detail": "Other engines read a Delta log published after each commit and cannot write, because the commit point is a private SQL catalog. Cross-engine queries can see inconsistent points in time, and the open-format story depends on that publishing task keeping up."
+  },
+  {
+   "point": "The evaluation does not test transactions",
+   "detail": "No commit latency, throughput, abort rates, contention, failure injection or baselines appear, units are omitted in the reviewed version, and the benchmark comes from the authors' own group. The transactional claims are argued rather than measured."
+  },
+  {
+   "point": "Schema history is not versioned",
+   "detail": "Logical metadata exists only in its current form, so time travel and clones before a schema change are underspecified. Systems that offer time travel usually version schema with data for this reason."
+  }
+ ],
+ "hindsight": "The central decision, a transactional database as the commit point over open immutable files, aged very well, and the open formats moved towards it within two years. Delta introduced coordinated commits in 2024 and reworked them as **catalog-managed commits** for Delta 4, so that a catalog, not the object-store log, decides commit order and can coordinate several tables. Iceberg's **REST catalog** specification added a multi-table transaction commit endpoint, and catalogs such as Unity Catalog, Polaris Catalog (Snowflake's 2024 Iceberg catalog, now Apache Polaris, unrelated to this paper despite the name) and AWS Glue's REST endpoint made the catalog the arbiter of commits. **DuckLake** (2025) went furthest, keeping all table metadata in a SQL database and only data in Parquet, an almost exact restatement of this paper's split. BigLake (2024) describes Google's managed Iceberg tables with metadata in BigQuery's own store, the same convergence from the warehouse side.\n\nThe paper's distinctive claim aged less well. BigQuery already supported multi-statement, multi-table transactions with snapshot isolation over managed storage, and the open formats' catalogs now offer multi-table commits, so full snapshot isolation over lake data is becoming common rather than unique. Microsoft's public Fabric documentation continued for some time after publication to describe conflict detection at table level, and to warn that concurrent updates to one table fail with a snapshot-isolation conflict, which suggests the omitted file-level optimisation was not a general fix.\n\nIndustry also learned things the paper did not anticipate. Openness turned out to mean writes as well as reads: customers wanted Spark and other engines to write the same tables, which a private SQL catalog forbids, and the industry answer was open catalog APIs rather than open logs. Object stores caught up on primitives, with S3 conditional writes in 2024 removing the need for external lock services in Delta. Deletion vectors became universal (Delta 2023, Iceberg v3 in 2025), confirming the merge-on-read choice, and concurrent maintenance proved the hard problem: Delta's row-level concurrency, shipped in 2023 and 2024, exists precisely so OPTIMIZE and user DML stop aborting each other. Finally, Fabric's own OneLake gained metadata virtualisation through Apache XTable (formerly OneTable) so that the same files can be read as Iceberg, the multi-format publishing this paper promised.",
+ "future": "Keep the core split: immutable Parquet with deletion vectors in object storage, a transactional database that owns commit order and conflict detection, and block-style manifest assembly so distributed writers stay retry-safe. Those choices are now standard and correct.\n\nChange four things. First, expose the commit point through an open catalog protocol, Iceberg REST or Delta catalog-managed commits, so other engines can write the warehouse's tables under the same isolation instead of reading an asynchronous copy. Second, make conflict detection file- or row-group-level by default and let compaction commit by remapping deletion vectors, so maintenance never aborts user work; this is the main practical gap. Third, if serializability is offered, implement serializable snapshot isolation in the style of Cahill 2008 over recorded read sets at file granularity, not lock-based serializable mode in the catalog. Fourth, version logical metadata with the data so time travel and clones survive schema changes.\n\nOperationally, partition the commit path: a commit lock per table or per table group rather than per database, and a frontend tier that can fail over without losing staged transactions. Use S3 conditional writes or Azure equivalents where they remove a round trip.\n\nOpen problems remain. Nobody has a good answer yet for high-rate small transactions over columnar lake files, where per-commit manifest, small-file and cache-invalidation costs dominate; streaming ingestion into lakehouses still batches for this reason. Cross-engine transactions, where a Spark job and a warehouse statement commit atomically together, need a shared transaction coordinator that open catalogs only partly provide. And a published measurement of abort rates and commit throughput under realistic contention for any lakehouse would still be a contribution.",
+ "refs": [
+  "delta-lake-2020",
+  "snowflake-2016",
+  "lakehouse-2021",
+  "biglake-bigquery-s-evolution-toward-a-multi-clou-2024",
+  "serializable-isolation-for-snapshot-databases-2008",
+  "percolator-2010",
+  "dremel-2020"
+ ],
  "terms": [
   {
-   "term": "Log-structured table (LST)",
-   "meaning": "A table stored as immutable data files plus an ordered log of manifests recording which files were added or removed, as in Delta, Iceberg and Hudi."
-  },
-  {
-   "term": "Manifest",
-   "meaning": "A per-transaction file listing the Parquet files and delete vectors the transaction added or removed."
-  },
-  {
-   "term": "Delete vector",
-   "meaning": "A side file marking rows of an immutable data file as deleted, so a delete or update needs no rewrite of the data file."
+   "term": "Polaris DCP",
+   "meaning": "The distributed computation platform from the 2020 Polaris paper: stateless tasks over data cells scheduled as a DAG with task-level restart. This paper reuses it unchanged for writes."
   },
   {
    "term": "Cell",
-   "meaning": "The unit of data and scheduling in Polaris, the intersection of a hash distribution and a sort partition."
+   "meaning": "The unit of data assigned to a task, defined by a hash distribution and an ordering partition; a Parquet file or part of one maps to a cell."
   },
   {
-   "term": "DCP",
-   "meaning": "The distributed computation platform: stateless scheduling of task DAGs with restart at the task level."
+   "term": "Log-structured table (LST)",
+   "meaning": "A table stored as immutable data files plus an append-only sequence of metadata files recording additions and removals, as in Delta, Iceberg and Hudi."
   },
   {
-   "term": "STO",
-   "meaning": "System Task Orchestrator, the service that triggers compaction, checkpoints, garbage collection and metadata publishing."
+   "term": "Transaction manifest",
+   "meaning": "One file per write transaction listing the Parquet files and deletion vectors it added or removed, assembled from blocks written by many backends."
   },
   {
-   "term": "Snapshot Isolation",
-   "meaning": "Each transaction reads a fixed snapshot and only write-write conflicts abort it. Write skew is still possible."
+   "term": "Manifests table",
+   "meaning": "A SQL catalog table with one row per committed (table, transaction) pair, holding the manifest file name and the sequence number that fixes commit order. Its visible rows define every snapshot."
+  },
+  {
+   "term": "WriteSets table",
+   "meaning": "A SQL catalog table with a counter row per table, upserted by any transaction that updates or deletes from it, so that SQL Server's snapshot-isolation update conflict detects write-write conflicts."
+  },
+  {
+   "term": "Deletion vector",
+   "meaning": "A bitmap file marking deleted rows of one immutable data file; deletes and the delete half of updates write these instead of rewriting the file."
+  },
+  {
+   "term": "Physical vs logical metadata",
+   "meaning": "Physical metadata is the manifests and checkpoints in OneLake that describe files; logical metadata is the catalog rows that decide which manifests are committed and the schema of objects."
+  },
+  {
+   "term": "Block blob commit",
+   "meaning": "Azure storage semantics in which uploaded blocks stay invisible until a final call commits an ordered list of block ids, discarding any blocks not listed."
+  },
+  {
+   "term": "First-committer-wins",
+   "meaning": "The snapshot isolation rule that when two concurrent transactions write the same item, the one that commits first succeeds and the other aborts; SQL Server implements it as an update conflict error."
+  },
+  {
+   "term": "Write skew",
+   "meaning": "The anomaly snapshot isolation permits: two transactions each read what the other writes, write disjoint items, both commit, and the result matches no serial order."
+  },
+  {
+   "term": "RCSI",
+   "meaning": "Read-committed snapshot isolation in SQL Server: each statement, rather than each transaction, reads the latest committed snapshot."
+  },
+  {
+   "term": "System Task Orchestrator (STO)",
+   "meaning": "The background service that triggers compaction, manifest checkpoints, garbage collection and Delta publishing based on statistics and commit notifications."
+  },
+  {
+   "term": "Zero-copy clone",
+   "meaning": "A new table created by copying the source's manifest rows under a new table id, so both share data files until either changes them."
   }
  ],
  "questions": [
-  "Why does Polaris keep logical metadata in a SQL database catalog rather than in the object store like Delta Lake, and what does it gain and risk?",
-  "Walk through two concurrent transactions that update the same table. Where exactly is the conflict detected and what happens to the loser's files?",
-  "Why can a failed back-end task be retried without aborting the whole transaction?",
-  "Why does the design say it is poor for TPC-C style workloads, and which mechanisms would hurt first?",
-  "How does garbage collection decide that an unreferenced file belongs to an aborted transaction and not a running one?"
+  {
+   "q": "Why keep the committed manifest list in SQL Server rather than in the object store as Delta and Iceberg do?",
+   "a": "Because commit order and conflict detection then become ordinary database transactions: millisecond commits, snapshot reads of the committed list, and atomicity across any number of tables in one catalog transaction. Object-store commit protocols depend on put-if-absent or a pointer swap per table, which cost object-store latency and stop at one table. The trade-off is that the database becomes a dependency every commit passes through and, unless exposed through an open catalog API, other engines cannot write. The industry later accepted that trade, with catalog-managed commits in Delta and REST catalogs in Iceberg."
+  },
+  {
+   "q": "Walk through how a distributed UPDATE commits, and what happens if a backend task fails halfway.",
+   "a": "The frontend compiles the update into a task DAG over disjoint cells. Each task writes new Parquet files for the updated rows and deletion vectors for the old ones, serialises its add and remove actions as a block of the transaction manifest, uploads it uncommitted and returns the block id. If a task fails, the scheduler reruns it; the failed attempt's block ids are never collected, so storage discards them, and its data files become orphans for garbage collection. When all tasks finish, the frontend commits the block list, and at transaction commit upserts WriteSets, takes the commit lock, inserts the Manifests row and commits. Nothing is visible until that last step."
+  },
+  {
+   "q": "Two transactions delete disjoint rows from the same table. What happens in Polaris, and how would you fix it?",
+   "a": "With the described table-level WriteSets, both upsert the same row, so SQL Server's first-committer-wins aborts the second even though there is no real conflict. Moving the key to the data file, more precisely its deletion vector, means they conflict only if they touch the same file. Finer still, the commit can merge the two transactions' deletion vectors for a shared file when their row sets are disjoint, which is what Delta's row-level concurrency does. Each step reduces false aborts at the cost of larger write sets and more work under the commit lock."
+  },
+  {
+   "q": "The paper says serializability is available by running the catalog transaction in serializable mode. Is that right?",
+   "a": "Only coarsely. The catalog sees which tables' manifest lists a transaction read, not which files or rows the backends scanned, so read-write dependencies are tracked per table. In SQL Server's lock-based serializable mode, those reads take range locks that block concurrent commits to the same tables until the reader finishes, which for multi-hour analytical transactions is unacceptable. A sound design records file-level read sets and validates them at commit, in the style of serializable snapshot isolation (Cahill, 2008), aborting only transactions in a dangerous structure."
+  },
+  {
+   "q": "Why is a commit lock needed if SQL Server already provides snapshot isolation?",
+   "a": "Snapshot isolation prevents conflicting writes but does not by itself guarantee that sequence numbers become visible in order. Without the lock, transaction A could take sequence 4 and transaction B sequence 5, B could commit first, and a reader could build a snapshot containing 5 but not 4, then later see 4 appear behind it. Holding a lock from sequence assignment through commit makes commit order equal sequence order, so every snapshot is a prefix. The cost is a serial section per lock scope that includes a durable log write, which caps commit throughput."
+  },
+  {
+   "q": "How does garbage collection know an unreferenced file is safe to delete?",
+   "a": "Files referenced as added by any visible manifest are active, removed files are retained until the time-travel retention expires, and files shared by clones stay active if any table needs them. For files that no manifest mentions, the creating transaction's timestamp is stamped on the file; if it is older than every currently running transaction, the file can only belong to an aborted or failed attempt and is deleted. This is stronger than a pure retention-period rule because the frontend knows the active set. A very long-running transaction delays cleanup for everything after it."
+  },
+  {
+   "q": "What would you measure to evaluate this design that the paper does not?",
+   "a": "Commit latency and throughput as the number of concurrent writers rises, to find the commit lock's and frontend's ceilings. Abort rates under realistic contention on one table, at table and file granularity, including compaction running alongside long updates. Recovery behaviour with injected failures of tasks, backends and the frontend mid-commit. Cost and latency of multi-statement transactions that update the same rows repeatedly. And a baseline against Delta on Spark and Snowflake for the same mixed workload."
+  },
+  {
+   "q": "Fabric advertises one copy of data shared by the warehouse and Spark. What are the limits of that in this design?",
+   "a": "The files are shared, but the commit point is the warehouse's private SQL catalog, so Spark reads a Delta log published asynchronously after each commit and cannot write warehouse tables. Reads from outside can lag, and a job joining warehouse and lakehouse tables can see them at different points in time. Shortcuts avoid copying data, but governance and transactions do not span engines. Exposing the catalog through an open commit API would remove most of these limits."
+  },
+  {
+   "q": "Is zero-copy backup and restore a real backup?",
+   "a": "It is a fast and cheap way to undo logical errors within the retention window, because restoring means pointing the catalog at an older set of manifests. It is not protection against loss of the storage itself, since the backup and the live tables share the same files in the same account. A storage-level deletion, a bug in garbage collection or a malicious purge affects both. Disaster recovery still needs a copy in a separate failure domain, which the paper does not discuss."
+  }
  ],
  "related": [
   {
    "id": "delta-lake-2020",
-   "why": "Polaris publishes Delta-format metadata, but Delta keeps its whole log in the object store and Polaris keeps logical metadata in SQL."
-  },
-  {
-   "id": "lakehouse-2021",
-   "why": "The architectural argument for open files plus transactional metadata that this paper implements for a warehouse."
+   "why": "The table format Polaris's manifests mirror; Delta keeps the commit in object-store log files per table, which Polaris moves into a SQL catalog."
   },
   {
    "id": "snowflake-2016",
-   "why": "Another elastic, disaggregated warehouse with immutable files and versioned metadata."
+   "why": "The earlier warehouse that kept immutable files on object storage with all metadata in a transactional store, and first offered time travel and zero-copy clones on that basis."
   },
   {
-   "id": "redshift-re-invented-2022",
-   "why": "A competing cloud warehouse design with its own take on managed storage and elasticity."
+   "id": "biglake-bigquery-s-evolution-toward-a-multi-clou-2024",
+   "why": "Google's contemporaneous account of a warehouse adopting open formats, with managed Iceberg tables whose metadata lives in the warehouse's own store."
   },
   {
-   "id": "spanner-2012",
-   "why": "A contrast: Spanner gets strong transactions from synchronised clocks and Paxos, Polaris from a central SI commit."
+   "id": "analyzing-and-comparing-lakehouse-storage-system-2023",
+   "why": "Benchmarks Delta, Hudi and Iceberg, the per-table commit protocols this paper's catalog-based design is positioned against."
   },
   {
-   "id": "dremel-2020",
-   "why": "BigQuery's engine, one of the closely related columnar cloud systems the paper compares with."
+   "id": "serializable-isolation-for-snapshot-databases-2008",
+   "why": "The technique that would make the paper's serializability claim sound at fine granularity without blocking long readers."
+  },
+  {
+   "id": "percolator-2010",
+   "why": "Snapshot isolation over a storage system that lacks transactions, built with a timestamp oracle and locks in Bigtable rather than borrowed from a database."
+  },
+  {
+   "id": "a-critique-of-ansi-sql-isolation-levels-1995",
+   "why": "Defines snapshot isolation and its write-skew anomaly, which the paper cites to justify its isolation choice."
+  },
+  {
+   "id": "lakehouse-2021",
+   "why": "The argument for one copy of open-format data serving both BI and data science, which Fabric's warehouse is a vendor implementation of."
   }
  ]
 }

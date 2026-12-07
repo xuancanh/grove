@@ -1,307 +1,470 @@
 {
  "id": "tao-2013",
- "tldr": "TAO replaces Facebook's memcache-plus-MySQL arrangement for the social graph with a purpose-built service that exposes only two things, typed objects and typed directed associations, and answers a small fixed set of queries from a two-level cache in front of sharded MySQL. Because the API is fixed, the cache can hold the control logic (thundering herds, invalidation, read-after-write) that a plain lookaside cache pushes onto clients.",
- "why": "Facebook stored its graph in MySQL and cached query results in memcache from PHP. That left edge lists poorly cached, control logic scattered over clients that never talk to each other, and read-after-write consistency across regions costly. The paper shows what you gain by trading a general key-value cache for a graph-shaped one, and it is the standard reference for how a large social network serves reads at a billion per second with eventual consistency.",
+ "version": 2,
+ "tldr": "TAO is Facebook's read-optimised, geographically distributed store for the social graph: a fixed API of typed objects and time-ordered association lists, served by a graph-aware cache in front of sharded MySQL. The idea that makes it work is a two-level cache in which one leader per shard mediates all database access, so the cache can serialise writes, suppress thundering herds and push version-checked invalidations and list refills to many follower tiers, while each region reads from its own full replica and forwards writes to the shard's master region. Verdict: a durable design for a 500-to-1 read workload, with consistency that is weaker and more failure-dependent than the paper's prose suggests, and a decade of follow-up papers adding back what it left out.",
+ "why": "\"Design the storage for a social graph\" is a standard system design question, and TAO is the reference answer: objects and associations, adjacency lists keyed by (id1, type) on the source's shard, cached prefixes of recent edges, leader and follower tiers, region-local reads and forwarded writes. It is also the root of a line of Meta papers (Wormhole, Existential Consistency, FlightTracker, RAMP-TAO, Skybridge) that show how a production system adds consistency guarantees after the fact, which is a better lesson about real trade-offs than most greenfield designs.",
+ "context": "By 2012 Facebook had over a billion users, and nearly every page was assembled at read time. The paper is explicit that this was a choice: content is personalised per viewer and every item passes a privacy check against the current viewer, so aggregation cannot be precomputed when content is created. The graph is pulled on every render, hundreds of objects and edges per page, which produces an extreme read load on whatever stores the graph.\n\nThe existing stack was sharded MySQL with **memcache** as a look-aside cache, the system described in \"Scaling Memcache at Facebook\" (NSDI 2013). Product code in PHP read objects and edges through an abstraction that filled and invalidated memcache keys itself. That arrangement suited rapid iteration but had structural problems the TAO paper lists. Edge lists cached as opaque values meant that adding one comment invalidated the whole list, and there was no safe way to update cached lists incrementally under concurrency. Cache control logic ran in many uncoordinated clients, which multiplied failure modes and made thundering herds hard to avoid; memcache's **leases** were a workaround. Read-after-write across regions needed **remote markers** to route reads of recently written keys to the master region. And the PHP abstraction leaked, so non-PHP services could not easily share it.\n\nThe outside options were poor fits. Graph databases of the time (Neo4j, Trinity, Twitter's FlockDB) did not approach the scale. Dynamo-style stores offered availability through multi-master writes, at the price of conflict resolution that Facebook's engineers did not want to expose to product teams. Megastore and, a year earlier, Spanner showed strong geo-replicated consistency at a write latency and throughput cost far beyond what a billion reads per second could carry.\n\nThe bet was to keep MySQL as the durable source of truth, because a large body of operational tooling (backups, bulk migrations, replica creation, consistency checking) depended on it, and to replace the generic look-aside cache with a **service that owns the data model**. A fixed API of objects and associations lets the cache understand what it holds, update lists in place, answer some queries from cached counts, and act as the single coordinator for each shard's database. Consistency would be eventual, with read-after-write inside a cache tier, because the workload is 99.8% reads and the product tolerates occasional staleness. Geography would be handled the way memcache already did: a full copy of the graph per region, one master region per shard, and invalidations carried in the MySQL replication stream.",
  "contributions": [
-  "A workload characterisation: read-mostly, mostly empty edge queries, long-tailed degrees and sizes.",
-  "The objects and associations data model with a small API built around time-ordered association lists.",
-  "A leader and follower cache hierarchy over sharded MySQL, with a master and slave region scheme for geographic scale.",
-  "A consistency design using version numbers, refills and invalidations sent in the database replication stream.",
-  "Production numbers: one billion reads per second, 96.4 per cent hit rate and 4.9e-6 failed queries over 90 days."
+  "A characterisation of Facebook's graph workload: 99.8% reads, mostly empty edge queries, heavy-tailed degree and access distributions, and strong creation-time locality.",
+  "The objects and associations data model and a small API built around time-ordered association lists with range, time-range, count and membership queries.",
+  "A two-level graph-aware cache in which one leader per shard mediates database access and followers scale reads, with refill messages that update cached list prefixes instead of discarding them.",
+  "A multi-region design with a full replica per region, per-shard master regions, leader-to-leader write forwarding and cache invalidations embedded in the database replication stream.",
+  "Production measurements of hit rate, latency, replication lag, failover frequency and availability at a billion reads per second."
  ],
  "sections": [
   {
-   "title": "1-2 Introduction and background",
+   "title": "1 Introduction and 2 Background",
    "page": 1,
-   "summary": "A page aggregates hundreds of graph items and runs privacy checks on every view, so the graph is pulled at read time and read load is extreme. The old design (MySQL plus memcache driven from PHP) had three structural problems, which TAO sets out to remove.",
+   "summary": "The paper sets out TAO as a single, geographically distributed instance serving a billion reads and millions of writes per second, favouring availability and per-machine efficiency over strong consistency. Section 2 explains why reads dominate (pages are assembled and privacy-checked per viewer at render time) and lists the problems with the memcache look-aside design: inefficient cached edge lists, cache control logic spread across uncoordinated clients, and expensive read-after-write across regions. TAO's goal is stated modestly: data should not usually be stale, but applications must tolerate it when it is.",
    "notes": [
     {
      "page": 1,
-     "quote": "we resolve data dependencies and",
+     "quote": "as possible we pull the social graph, rather than pushing",
      "kind": "context",
-     "note": "Because privacy and personalisation are applied when content is viewed, there is little pre-aggregation. Every view turns into many small graph reads, which is why read throughput is the whole game."
+     "note": "This sentence explains the whole workload. Because every item is filtered by the viewer's privacy settings at render time, precomputing feeds or pages at write time is impractical, so the store absorbs hundreds of reads per page view. Twitter made the opposite choice for timelines in the same era, fanning tweets out into per-follower caches on write, which works when visibility rules are simple. The read-time choice is what makes Facebook's ratio 500 reads per write and makes a read-optimised cache, rather than a better database, the right investment."
     },
     {
      "page": 2,
-     "quote": "A key-value cache is not a good",
-     "kind": "limitation",
-     "note": "In a key-value cache an edge list is one opaque blob. Adding one edge means reloading the whole list, and coordinating concurrent incremental updates is hard. TAO's graph-aware cache stores list prefixes and updates them in place.",
-     "refs": [
-      "memcache-at-facebook-2013"
-     ]
-    },
-    {
-     "page": 2,
-     "quote": "the control logic is run on clients that don’t com-",
+     "quote": "Inefficient edge lists: A key-value cache is not a good",
      "kind": "key",
-     "note": "Clients of a lookaside cache cannot coordinate, so avoiding thundering herds needs mechanisms like leases. With a fixed API, TAO moves the logic into the cache server where it can serialise work per shard."
+     "note": "The core argument for a data-model-aware cache. In memcache an edge list is a blob: reading one edge fetches the list, and adding one edge invalidates it, which for a popular post means repeated reloads of thousands of edges. Adding list operations to the cache would fix reads but not concurrent incremental updates, since two writers appending to a cached list race unless something serialises them. TAO's answer is to make one cache server per shard the serialisation point, which only works because the API is fixed and the cache knows the structure of what it stores."
     },
     {
      "page": 2,
-     "quote": "explicitly favors efficiency and availability over consistency",
-     "kind": "key",
-     "note": "The goal is stated early: the application should expect fresh data in the common case but be able to tolerate stale data."
+     "quote": "This provides (in the absence of multiple failures) read-",
+     "kind": "critique",
+     "note": "Note both qualifiers. Read-after-write holds only for clients that share the follower tier that forwarded the write, and only when at most one failure touches the request. Section 6 adds more exceptions: failover to another tier, a replacement leader, and a rare eviction race that lets values go back in time. The guarantee is real and cheap in the common case, but it is a property of routing and of the absence of failures, not of the data. Meta later built FlightTracker (OSDI 2020) to give read-your-writes that does not depend on which tier a client reaches."
     }
    ]
   },
   {
-   "title": "3 Data model and API",
+   "title": "3 TAO data model and API",
    "page": 2,
-   "summary": "The graph has typed objects (nodes with 64-bit ids) and typed associations (directed edges with a time field). The API is deliberately small and every association query starts from an object and a type.",
+   "summary": "Objects are typed nodes with a globally unique 64-bit id and a key-value payload; associations are typed directed edges (id1, atype, id2) with a 32-bit time field and a payload, at most one per type between two objects. Bidirectional relationships are two associations, kept in step by configuring an inverse type. The object API has no compare-and-set. Association queries start from (id1, atype) and operate on the association list, ordered newest first: membership with optional time bounds, count, positional range and time range, with a per-type cap on results (typically 6,000). The design exploits creation-time locality, since most queries want the newest few edges of a large list.",
    "notes": [
-    {
-     "page": 2,
-     "quote": "TAO objects are typed nodes, and TAO associations",
-     "kind": "definition",
-     "note": "An object is an id with a type and key-value data. An association is (id1, atype, id2) with a time and data, at most one per triple. Keeping the model this narrow is what lets the system be fast."
-    },
-    {
-     "page": 3,
-     "quote": "Associations naturally model actions",
-     "kind": "method",
-     "note": "A guide to modelling: things that can happen once or record a state change are edges, repeatable actions such as comments become objects with edges to them."
-    },
     {
      "page": 3,
      "quote": "A notable omission is a compare-",
-     "kind": "limitation",
-     "note": "Under eventual consistency a compare-and-set would only test against a possibly stale cache copy, so it is left out. TAO gives no transactions across objects."
+     "kind": "critique",
+     "note": "The justification, that eventual consistency makes compare-and-set less useful, does not hold for writes. Every TAO write goes synchronously to the shard's master MySQL, so a conditional write checked there would be well defined regardless of how stale caches are. Without it, read-modify-write on an object (counters, state machines such as an invitation going from pending to accepted, uniqueness) is racy, and applications must build their own locking or accept anomalies. Meta later added failure-atomic write transactions to TAO, and RAMP-TAO (VLDB 2021) describes them, which suggests the omission was a cost of simplicity rather than a principled choice."
     },
     {
      "page": 3,
      "quote": "A characteristic of the social graph is that most of the",
-     "kind": "context",
-     "note": "Creation-time locality, meaning most data is old but most queries want the newest edges, is why association lists are ordered by time and queried by range, and why only a prefix needs caching."
-    },
-    {
-     "page": 3,
-     "quote": "TAO enforces a per- atype upper bound (typically",
-     "kind": "method",
-     "note": "A cap of about 6,000 on query size stops one query pulling a huge list and forces clients to page by position or time."
+     "kind": "key",
+     "note": "Creation-time locality is what makes the association cache work. Because queries ask for the newest edges, TAO caches a contiguous prefix of each list rather than the whole list, keyed by (id1, atype) and ordered by time. A celebrity post with a million comments costs the cache only the recent few hundred, and a time-bounded query can often be answered from the prefix. The same structure is why the API caps limits and offers time-range queries: deep pagination into the old tail is deliberately pushed to the database, where it is rare."
     }
    ]
   },
   {
-   "title": "4 Architecture",
+   "title": "4.1-4.4 Storage, caching, client stack, leaders and followers",
    "page": 4,
-   "summary": "TAO has a MySQL storage layer split into many logical shards, and a caching layer split into leaders and followers. Clients only talk to followers, and all writes to a shard go through its single leader.",
+   "summary": "MySQL remains the store: data is split into many logical shards, more than servers, with objects in one table and associations in another per shard. Each object id embeds its shard for life, and associations live on id1's shard so any association query hits one server. A cache tier maps every shard to one server and can answer any request; it caches objects, list prefixes and counts and answers some queries by reasoning over cached data. Writes to an association with an inverse touch two shards and are not atomic, with a repair job for dangling edges. To limit tier size, caches split into one leader tier per region that talks to the database and several follower tiers that serve clients and forward misses and writes to leaders. Leaders send asynchronous, versioned invalidations for objects and refill messages for associations to followers, and serialise writes and limit concurrent database queries per shard.",
    "notes": [
     {
      "page": 4,
-     "quote": "An association is stored on the",
-     "kind": "method",
-     "note": "Storing an edge on the shard of its id1 means a whole association list can be served by one server. The cost is that an edge and its inverse usually live on different shards."
+     "quote": "for TAO, however, it is important to consider the data",
+     "kind": "hindsight",
+     "note": "The argument for MySQL is about everything that is not the API: backups, bulk imports and deletions, format migrations, replica creation, replication, consistency checkers and debugging. That reasoning held. Facebook did not replace MySQL with a new store; it replaced InnoDB underneath it with MyRocks, a RocksDB-based engine, for the user database behind TAO from 2016, roughly halving storage (described in VLDB 2020). Keeping the outer system and swapping the engine preserved all the tooling the paper lists. Later it replaced MySQL's asynchronous replication with a Raft-based protocol, again inside MySQL."
     },
     {
      "page": 4,
-     "quote": "TAO does not provide atomicity between the two updates.",
+     "quote": "Each object id contains an embedded shard id that",
      "kind": "limitation",
-     "note": "Inverse edge writes touch two shards without a distributed transaction. A failure can leave a hanging edge, which a background job repairs. Later systems that offer graph transactions address this gap."
+     "note": "Embedding the shard in the id makes routing free and keeps every association query on one server, but it fixes placement forever. A hot object cannot be moved alone, a shard cannot be split, and colocation must be decided at creation time. Load is balanced only by moving whole shards between database servers and by cloning shards in caches. Twelve years later the Skybridge paper (OSDI 2025) still lists dynamic resharding as future work for TAO, which shows how sticky this decision is once billions of ids encode it.",
+     "refs": [
+      "skybridge-2025"
+     ]
     },
     {
      "page": 4,
-     "quote": "Cache servers understand the semantics of their",
+     "quote": "does not provide atomicity between the two updates. If a",
+     "kind": "critique",
+     "note": "Bidirectional edges are the common case (friendships, authorship, tags), and they are written as two independent shard writes. Read carefully: the text orders the inverse write first and the forward write second, yet says a failure can leave the forward edge without its inverse; either order leaves a half-edge, and the paper does not say how the repair job finds them or how long repair takes. Readers can see one direction without the other in the meantime. RAMP-TAO (2021) exists largely because of this, adding atomic visibility so a reader sees both edges or neither."
+    },
+    {
+     "page": 4,
+     "quote": "have a quadratic growth in all-to-all connections",
      "kind": "key",
-     "note": "A cache that knows its data is a list can answer queries it has never seen, for example a cached count of zero answers any range query. A key-value cache cannot do this."
-    },
-    {
-     "page": 4,
-     "quote": "large tiers are prob-",
-     "kind": "method",
-     "note": "A single big tier has hot spots and a quadratic number of connections, so TAO adds more follower tiers. Having one leader per shard keeps a single coordinator per database."
+     "note": "The leader and follower split is first a scaling device, not a consistency one. A page render talks to many cache servers at once, so a tier's connection count grows with clients times servers, and a single huge tier also concentrates hot shards. Splitting into many modest follower tiers keeps each tier small while total read capacity grows with the number of tiers. The second benefit, a single coordinator per shard per region, falls out of keeping exactly one leader tier. The Akamai parent and edge cluster hierarchy cited in related work is the same structure."
     },
     {
      "page": 5,
      "quote": "Instead, the leader sends a refill message to notify follow-",
      "kind": "method",
-     "note": "Because only a prefix of an association list is cached, a plain invalidation could throw away many edges. A refill tells a follower holding the list to re-fetch it from the leader."
+     "note": "Followers cache only a prefix of each association list, so an invalidation would throw away hundreds of good edges to remove one stale one, and the next read would refetch them all. A refill tells the follower to re-query the leader for the list, which the leader can answer from its own cache. Objects still get invalidations, with a version number so a late message cannot overwrite the newer value the writing follower already received synchronously. Both message types are idempotent, which is what lets TAO deliver them twice, once on write and once after replication, without harm."
     },
     {
      "page": 5,
-     "quote": "Because a single leader mediates all of the",
+     "quote": "Leaders serialize concurrent writes that arrive from",
      "kind": "key",
-     "note": "The leader never issues overlapping queries for the same data and caps pending queries per shard. This protects the database from herds without needing leases."
+     "note": "This is the main payoff of the fixed API. In memcache, many uncoordinated web servers decide when to fill and invalidate, so herds and stale sets had to be handled with leases. In TAO the leader is the only party that queries the database for a shard in its region, so it can coalesce identical misses, cap outstanding queries per shard and order writes. It replaces a distributed protocol with a local one. The cost is that leaders are on the path of every miss and write, which makes their failure handling (Section 6.2) the weakest part of the consistency story.",
+     "refs": [
+      "memcache-at-facebook-2013"
+     ]
     }
    ]
   },
   {
-   "title": "4.5-5 Scaling geographically and implementation",
+   "title": "4.5 Scaling geographically",
    "page": 5,
-   "summary": "The graph cannot be partitioned by user, so every region holds a full database copy. Writes go to the shard's master region while reads are served locally. The implementation section covers memory layout, MySQL mapping, hot shards and high-degree nodes.",
+   "summary": "Leader and follower tiers assume cheap round trips, which fails once follower tiers are thousands of miles apart. Since follower read misses outnumber writes 25 to 1, TAO uses master/slave replication: each region holds a complete copy of the graph in MySQL, reads and misses are served locally, and writes are forwarded by the local leader to the leader in the shard's master region. Because the graph cannot be partitioned by geography, datacenters are clustered into a few regions with sub-millisecond internal latency, each holding one full copy. Master regions are chosen per shard and switched automatically on database failure; failed writes during a switch are not retried. Cache maintenance messages ride in the MySQL replication stream so a region's caches are updated only after its replica has the data.",
    "notes": [
     {
      "page": 5,
-     "quote": "Since read misses by followers are 25 times as frequent as writes",
-     "kind": "key",
-     "note": "A master and slave scheme keeps read misses local and sends only writes across regions. That is the reason read latency is independent of inter-region distance."
-    },
-    {
-     "page": 5,
      "quote": "The social graph is tightly interconnected; it is not pos-",
-     "kind": "context",
-     "note": "If users could be grouped so cross-partition requests were rare, regions could hold partial data. In a graph that is not possible, so each region needs the full multi-petabyte copy and regions are kept few and close."
-    },
-    {
-     "page": 6,
-     "quote": "Delivering such messages",
-     "kind": "method",
-     "note": "Invalidations travel inside the database replication stream and are applied only after a transaction reaches the slave. Sent earlier, they would let a cache refill from a database that has not caught up.",
+     "kind": "key",
+     "note": "This is why TAO looks so different from PNUTS. PNUTS could give each user record a home region because a user's profile is mostly written from one place. A social graph has no such locality: a page reads friends, posts and comments that belong to users everywhere, so any region serving pages needs the whole graph locally. The consequence is a full multi-petabyte replica per region, which in turn forces Facebook to have only a few large regions rather than many small ones. Read locality is bought with storage, and write locality is given up.",
      "refs": [
-      "memcache-at-facebook-2013"
+      "pnuts-2008"
      ]
     },
     {
-     "page": 6,
-     "quote": "TAO partitions the avail-",
-     "kind": "method",
-     "note": "RAM is split into arenas by object or association type so that a badly behaved type cannot evict a well behaved one."
-    },
-    {
-     "page": 6,
-     "quote": "TAO rebalances load among",
-     "kind": "method",
-     "note": "Shard cloning serves a hot shard from several followers. Very hot items also go into a small client-side cache, validated by version numbers so unchanged data is not resent."
-    },
-    {
-     "page": 6,
-     "quote": "Many objects have more than 6,000 associations with the",
+     "page": 5,
+     "quote": "are reported to the client as failed, and are not retried.",
      "kind": "limitation",
-     "note": "For a high-degree node, a lookup for a specific edge that is not in the cached prefix must go to the database. The fixes are in client code: query the lower-degree side or bound the search by creation time."
+     "note": "Master failover is described in one paragraph, and the important part is missing. With asynchronous MySQL replication, a write acknowledged by the old master but not yet replicated is lost when a replica is promoted, and caches that saw it through the changeset path may now hold a value the database no longer has. Section 8 says promotions happened 0.25% of the time, so this was not hypothetical. Meta later replaced asynchronous replication for these databases with MySQL Raft (described publicly in 2023), which makes promotion lossless by committing through a quorum."
+    },
+    {
+     "page": 5,
+     "quote": "We prefer to locate all of the master databases in a single re-",
+     "kind": "critique",
+     "note": "Putting every shard's master in one region simplifies inverse writes and failover planning, but it means every write from every other region pays a WAN round trip, 58 ms in Section 8's example and far more from other continents. It also concentrates write availability: losing the master region stops all writes until promotions complete. The per-shard master is presented as flexible, yet the preferred configuration gives up most of that flexibility. With 0.2% writes this is affordable, which is the honest justification, and it would not be for a write-heavy graph."
+    }
+   ]
+  },
+  {
+   "title": "4.5 continued: invalidation through the replication stream",
+   "page": 6,
+   "summary": "Invalidations and refills are embedded in the MySQL replication stream and delivered in each region right after the transaction reaches the local replica. A forwarded write also updates the local leader's cache immediately from the changeset, so followers can receive two maintenance messages for one write. All reads are served within a region, and a user who keeps querying the same follower tier usually sees a consistent view.",
+   "notes": [
+    {
+     "page": 6,
+     "quote": "earlier would create cache inconsistencies, as reading",
+     "kind": "key",
+     "note": "This ordering rule prevents the most damaging cache bug in replicated systems. If an invalidation reached a slave region before the replica had the new row, the next miss would refill the cache from the stale replica, and the stale value would then sit in cache with nothing left to invalidate it. Carrying invalidations in the replication stream guarantees the cache is never ahead of its local database. The same reasoning drove memcache's design and later Wormhole (NSDI 2015), which made the binlog-tailing pipeline a general pub/sub service.",
+     "refs": [
+      "memcache-at-facebook-2013"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "5 Implementation",
+   "page": 6,
+   "summary": "Caching servers reuse Facebook's customised memcached memory management: slab allocator, LRU per slab class and a slab rebalancer, with RAM split into arenas by type to protect important data. Small fixed-size items such as counts and negative entries live in pointer-free 8-way associative tables, adding about 20% capacity. In MySQL, object fields are serialised into one column, associations have an index on (id1, atype, time), and counts are stored separately. Shards map to cache servers by consistent hashing; hot shards are cloned across followers, and very hot items are cached in clients with version checks. High-degree objects cannot be fully cached, so negative membership checks on them go to the database unless clients query from the other end or bound the search by creation time.",
+   "notes": [
+    {
+     "page": 6,
+     "quote": "followers with shard cloning , in which reads to a shard",
+     "kind": "method",
+     "note": "Consistent hashing gives cheap routing but uneven load, and graph popularity is extremely skewed, so TAO adds two layers of replication for reads. Shard cloning lets several followers in a tier serve one shard, at the cost of sending each maintenance message to every clone. For the very hottest items, the follower tells the client the access rate, and the client caches the item and its version, sending the version on later requests so the follower can reply \"unchanged\" without the data, much like an HTTP conditional GET. The same access rate is used to throttle abusive callers."
+    },
+    {
+     "page": 7,
+     "quote": "fortunately, for high-degree objects these queries will al-",
+     "kind": "critique",
+     "note": "Here the abstraction leaks. Because only a prefix of a large list is cached, asking whether a specific edge exists from a high-degree object usually misses the cache, and the fix was to change client code: check the count first and query from the low-degree side, or bound the search by the target object's creation time. These are correct optimisations, but they require application authors to know how TAO caches lists, which is what the fixed API was supposed to hide. A cache-side index of edge membership, or a Bloom filter per large list, would have kept the knowledge inside the service."
     }
    ]
   },
   {
    "title": "6 Consistency and fault tolerance",
    "page": 7,
-   "summary": "Normal operation gives eventual consistency, plus read-after-write within a tier. Failures are handled by routing around them at the price of freshness.",
+   "summary": "Normally TAO is eventually consistent: every write eventually reaches all tiers, and replication lag is usually under a second. Within one tier it provides read-after-write by returning a changeset from the master leader along the write path, including both shards for inverse writes, with version numbers to avoid applying stale changesets. A rare race between eviction and replication in slave regions can make a value go back in time. Critical reads are proxied to the master region. Failure handling routes around trouble at the expense of consistency: followers go straight to the database when a leader fails, writes go to a random leader, lost invalidations are fixed by bulk shard invalidation, and clients fail over to a backup follower tier, which can break read-after-write.",
    "notes": [
     {
      "page": 7,
-     "quote": "TAO provides read-after-write consistency",
-     "kind": "key",
-     "note": "The master leader returns a changeset that is applied to the follower that originated the write. A user who stays on the same follower tier sees their own writes without cross-region calls, which memcache's remote markers needed."
+     "quote": "database, a client may observe a value go back in time",
+     "kind": "critique",
+     "note": "This is the clearest admission of a monotonic-reads violation within a single tier. The follower applies the write's changeset, evicts the item, then refills from a slave database that has not yet replicated the write, and the user sees the old value after having seen the new one. The paper calls it rare because eviction usually takes longer than replication, but gives no measurement, and lag of tens of seconds happens 0.2% of the time by Section 8's own numbers. Meta's Existential Consistency study (SOSP 2015) later measured anomalies of this kind directly and found them rare but real."
     },
     {
      "page": 7,
-     "quote": "We resolve this race condition in most cases with a",
-     "kind": "method",
-     "note": "A version number stored with each datum lets a follower decide whether a changeset can be applied or whether its copy is already stale and must be invalidated."
-    },
-    {
-     "page": 7,
-     "quote": "a client may observe a value go back in time",
-     "kind": "limitation",
-     "note": "A rare race between eviction and replication lag can show an older value after a newer one in a slave region. The authors accept this because it needs eviction to be faster than replication."
-    },
-    {
-     "page": 7,
-     "quote": "TAO reads may be marked",
-     "kind": "method",
-     "note": "A critical read is proxied to the master region for the few cases, such as authentication, that cannot tolerate stale data. Stronger consistency is available on demand but costs a cross-region trip."
+     "quote": "critical , in which case they will be proxied to the master",
+     "kind": "hindsight",
+     "note": "Critical reads are the escape hatch, like PNUTS's read-latest: go to the master region, pay a WAN round trip, read the truth. They are used sparingly because they bypass the cache and load the master databases. The later history shows how hard it is to make strong reads cheap: FlightTracker (2020) gave read-your-writes without going to the master, and Skybridge (2025) offers a replacement for master reads that sleeps out a two-second staleness bound and then reads from the local cache, trading latency for database load.",
+     "refs": [
+      "pnuts-2008",
+      "skybridge-2025"
+     ]
     },
     {
      "page": 8,
-     "quote": "Writes to a failed leader, in contrast,",
-     "kind": "method",
-     "note": "Followers send reads that miss straight to the database when a leader is down, and writes to a random leader of the tier, which also queues a repair invalidation for the original."
+     "quote": "are rerouted to a random member of the leader’s tier.",
+     "kind": "critique",
+     "note": "Sending writes for a failed leader's shards to a random server breaks the property that made leaders useful: a single serialisation point per shard. If the original leader is only partly down, as the paper allows, two servers can be writing the same shard and sending maintenance messages, with consistency restored later by asynchronous invalidations spooled in the replication stream. Followers may see stale values in the meantime. The design chooses write availability over ordering without a lease or fencing mechanism to stop the old leader, which a modern design would add."
+    },
+    {
+     "page": 8,
+     "quote": "Note that failing over between different tiers may cause read-after-",
+     "kind": "hindsight",
+     "note": "Read-after-write depends on the client reaching the tier that received the changeset, so it breaks exactly when failures move traffic: follower failure, tier maintenance, load shifts. FlightTracker (OSDI 2020) replaced this sticky-routing guarantee with explicit tracking of each user's recent writes, attached to reads as tickets, so any tier or even another store can satisfy read-your-writes. That design admits the 2013 mechanism was too tied to topology, a point the Skybridge paper repeats when it says relying on a fixed topology for consistency prevents evolving the architecture.",
+     "refs": [
+      "skybridge-2025"
+     ]
     }
    ]
   },
   {
-   "title": "7-8 Production workload and performance",
+   "title": "7 Production workload",
    "page": 8,
-   "summary": "A sample of 6.5 million requests over 40 days shows an overwhelmingly read-heavy, mostly empty-result workload. Performance numbers come from the live system.",
+   "summary": "TAO runs as one multi-tenant instance: several regions, each with a full set of databases, one leader tier and at least two follower tiers, processing a billion reads and millions of writes per second. A random sample of 6.5 million requests over 40 days shows 99.8% reads, mostly empty association queries, and heavy tails in query frequency, degree and data size. Every sampled object read succeeded. Association payloads average under 100 bytes where present, objects about 670 bytes.",
    "notes": [
     {
      "page": 8,
-     "quote": "Reads dominate, with only 0.2% of requests involving a write.",
+     "quote": "nate, with only 0.2% of requests involving a write. The",
      "kind": "result",
-     "note": "Almost all traffic is reads, and the most common read is assoc range at about 41 per cent. This justifies read-optimised design and asynchronous writes."
+     "note": "A 500 to 1 ratio justifies nearly every choice in the paper: asynchronous replication, region-local reads, writes forwarded to one master region, and a cache rather than a faster database. Two caveats. The ratio is per API call, but each write fans out into maintenance messages for every follower tier in every region, so the infrastructure cost of a write is far higher than one request. And over half the writes are assoc_add, often with an inverse, so most writes actually touch two shards. The ratio says caching is right; it says less about write-path cost."
     },
     {
      "page": 8,
      "quote": "Calls to assoc get found an association only",
      "kind": "result",
-     "note": "Only 19.6 per cent of assoc get calls found an edge. Many queries check whether something exists, so caching negative results and counts matters."
+     "note": "Most edge queries return nothing: 19.6% of membership checks find an edge, 31% of range queries and 1.9% of time-range queries return anything, and 45% of counts are zero. That is why TAO stores negative entries and counts compactly (a negative entry in 10 bytes) and answers range queries from a cached zero count. A cache that stored only positive results would miss on most graph queries. It is a general lesson for permission and relationship checks, where the common answer is \"no edge\", and it reappears in authorisation systems built on similar tuples."
+    }
+   ]
+  },
+  {
+   "title": "8 Performance",
+   "page": 9,
+   "summary": "Over 90 days the fraction of failed queries seen by web servers was 4.9 in a million. Follower throughput rises with hit rate on 2013-era dual-socket servers with 144 GB RAM. The overall read hit rate was 96.4%; client-observed hit latency is about 1 ms median and 25 to 33 ms at the 99th percentile, misses about 5 to 8 ms median and up to 187 ms at the 99th. Writes in the master region average 12.1 ms and from a region 58.1 ms away average 74.4 ms, one round trip more. Slave databases lag the master by under 1 second 85% of the time, under 3 seconds 99% and under 10 seconds 99.8%. Failover paths are rare: 0.15% of follower misses, 0.045% of writes, and promotions 0.25% of the time.",
+   "notes": [
+    {
+     "page": 9,
+     "quote": "of failed TAO queries as measured from the web server",
+     "kind": "critique",
+     "note": "A failure rate of 4.9 per million counts errors, not wrong answers. In a system that deliberately serves stale data during failures, availability is partly bought by returning outdated results, which this metric scores as success. The authors themselves note that one failed query can suppress dependent queries, which biases the number low. A fuller picture would pair it with a staleness rate measured from the client side, which is what Existential Consistency (2015) and later Skybridge's checker set out to provide."
     },
     {
      "page": 10,
      "quote": "TAO’s overall hit rate for reads was",
      "kind": "result",
-     "note": "A 96.4 per cent hit rate means the databases see few reads. Figure 8 shows hit latencies near 1 ms at the median but miss latencies far higher, so the tail is driven by misses."
+     "note": "A 96.4% hit rate at a billion reads per second still sends tens of millions of misses per second to leaders and, beyond them, a share to MySQL, which is why leader coalescing matters. Figure 8's latencies include the PHP client stack and network, which explains a 99th-percentile hit latency of 25 to 33 ms, poor for an in-memory cache and mostly outside TAO. Missing is any comparison with the memcache design TAO replaced, on hit rate, server count or consistency, so the efficiency claim in the introduction is asserted rather than shown."
     },
     {
      "page": 10,
-     "quote": "Average write latency",
+     "quote": "in the same region as the master was 12.1 msec; in the",
      "kind": "result",
-     "note": "A write costs 12.1 ms in the master region and 74.4 ms from a region 58 ms away. Writes pay the inter-region round trip while reads do not."
+     "note": "The decomposition is unusually clean: a remote write costs 58.1 ms of round trip plus 16.3 ms, versus 12.1 ms locally, so leader-to-leader forwarding adds almost exactly one WAN round trip and a few milliseconds of software. Twelve milliseconds for a local write is a synchronous MySQL commit plus cache work. The figure is from a region 58 ms away; regions on other continents would see 150 ms or more, and the single-master-region preference puts most of the world's writes in that category."
     },
     {
      "page": 10,
-     "quote": "We observed that TAO’s slave storage servers lag their master by less than 1 second",
-     "kind": "result",
-     "note": "Replication lag is under 1 second 85 per cent of the time and under 10 seconds 99.8 per cent of the time, which quantifies how stale reads in slave regions can be."
+     "quote": "by less than 3 seconds 99% of the time, and by less",
+     "kind": "hindsight",
+     "note": "These are fractions of time, not of writes, and the tail matters: 0.2% of the time replicas lag more than ten seconds, which at Facebook's write rate covers a large number of writes, and lag is bursty, so it hits during incidents. This is the tail Meta spent the next decade on. Skybridge (OSDI 2025) reports that the main pipeline met a two-second bound for 99.993% of sampled writes and added a metadata side channel to bring that to 99.9993% by default, citing lag from milliseconds to hours as the motivating problem.",
+     "refs": [
+      "skybridge-2025"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "9 Related work and 10 Conclusion",
+   "page": 10,
+   "summary": "TAO positions itself as the first system combining relaxed consistency, graph semantics and read optimisation at scale. It contrasts itself with Megastore and Spanner (strong consistency, far lower request rates), Dynamo and Voldemort (multi-master availability with conflict resolution TAO avoids by accepting lower write availability), COPS and Eiger (causal consistency that might apply if per-machine efficiency improved), Akamai's hierarchical caches (similar to leader and follower tiers) and graph databases such as Neo4j and FlockDB that do not reach Facebook's scale. The conclusion credits the separation of cache from store for letting each be designed, scaled and tuned for consistency independently.",
+   "notes": [
+    {
+     "page": 11,
+     "quote": "The techniques used in Eiger may be applicable TAO if",
+     "kind": "hindsight",
+     "note": "Causal consistency never arrived in TAO. Instead Meta added narrower guarantees one at a time, each as a layer on the existing pipeline: read-your-writes through FlightTracker (2020), atomic visibility for transactions through RAMP-TAO (2021), and bounded staleness through Skybridge (2025), whose authors call causal consistency a non-starter as a default at Meta's scale. The obstacle was less per-machine efficiency than the cost of carrying dependency metadata across MySQL, caches, pipelines and asynchronous jobs owned by different teams. Targeted guarantees proved easier to retrofit than a general model.",
+     "refs": [
+      "skybridge-2025"
+     ]
     }
    ]
   }
  ],
+ "evaluation": "Section 8 is a **production characterisation**, not an experimental evaluation, and should be read as such. Everything comes from the live system: a 6.5 million request sample over 40 days for the workload and latencies, 90 days of web-server error rates for availability, and tracing for replication lag and failover.\n\nThe workload numbers are the most valuable part, because few companies publish graph access distributions. Reads are 99.8% of calls. Most edge queries return nothing (19.6% of membership checks, 31% of range queries and 1.9% of time-range queries find edges; 45% of counts are zero), while 1% of counts exceed 512K. Payloads are small. These numbers explain the design: negative caching, prefix caching, compact count storage, and a cache rather than a faster store.\n\nThe performance numbers worth remembering: a **96.4%** read hit rate; client-observed hit latency of about 1 ms median and 25 to 33 ms at the 99th percentile; miss latency of 5 to 8 ms median and up to 187 ms at the 99th; local writes at 12.1 ms and remote writes at 74.4 ms, exactly one 58 ms round trip more; replica lag under 1 s for 85% of the time, under 3 s for 99% and under 10 s for 99.8%; a failed-query rate of 4.9 per million. Follower throughput is shown only against hit rate on one server type.\n\nWhat is missing:\n\n- **No baseline.** TAO replaced memcache plus MySQL, but there is no comparison of servers, hit rate, database load or consistency between the two.\n- **No client-side consistency measurement.** Replication lag is reported, but not how often users actually saw stale data, values going back in time, or half-written inverse edges. Facebook measured this two years later in Existential Consistency (SOSP 2015).\n- **No failure experiments.** Leader loss, region loss, promotion with lost writes and the dangling-edge repair job are described with frequencies only, without recovery times or the consistency cost.\n- **Availability that counts stale answers as success.** In a fail-towards-staleness design, a low error rate is partly the result of serving old data.\n- **Latencies dominated by the client stack**, which makes them hard to compare with other caches.\n\nThe claims that follow are that TAO sustains its scale with a high hit rate and modest latency on a read-dominated workload, and that cross-region writes cost one round trip. The claims about consistency, that it is usable and that anomalies are rare, rest on assertion here and on later papers for evidence.",
+ "strengths": [
+  {
+   "point": "A data model that makes caching tractable",
+   "detail": "Objects and time-ordered association lists with a small, fixed API let the cache understand its contents, cache list prefixes, answer from counts and negative entries, and update lists in place with refills. The 96.4% hit rate on a workload where most edge queries are empty depends on this."
+  },
+  {
+   "point": "One coordinator per shard per region",
+   "detail": "The leader tier serialises writes, coalesces misses and caps database concurrency, replacing memcache's client-side leases and distributed control logic with local decisions. It is a simple, durable answer to thundering herds."
+  },
+  {
+   "point": "Cache never ahead of its database",
+   "detail": "Embedding invalidations in the replication stream, delivered after the replica applies the transaction, rules out the stale-refill bug that plagues cross-region caches. Combined with idempotent, versioned messages, it makes duplicate delivery harmless."
+  },
+  {
+   "point": "Reads fully local, writes one round trip",
+   "detail": "A full replica per region and leader-to-leader forwarding keep read latency independent of geography, with remote writes costing almost exactly one WAN round trip. For a 500 to 1 read workload this puts the latency cost where it hurts least."
+  },
+  {
+   "point": "Pragmatic reuse of MySQL",
+   "detail": "Keeping MySQL preserved backups, migrations, replica tooling and operational knowledge, and the later swap to MyRocks and Raft replication happened underneath without changing TAO. The paper's argument about non-API access is one of its most transferable lessons."
+  },
+  {
+   "point": "Rare published workload data",
+   "detail": "The distributions of operation mix, empty results, degree and payload size are still cited because few production graph workloads have been published, and they make the design choices checkable."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "No atomicity for inverse edges",
+   "detail": "Bidirectional relationships, the common case, are two independent shard writes, with a repair job for dangling halves and a description of the write order that does not match its own failure case. Readers can see one direction without the other; RAMP-TAO (2021) was needed to fix it."
+  },
+  {
+   "point": "Consistency tied to routing and to the absence of failures",
+   "detail": "Read-after-write holds only within the tier that forwarded the write and only with at most one failure. Tier failover, replacement leaders and an eviction race all break it, and the paper does not measure how often. FlightTracker (2020) later made the guarantee independent of topology."
+  },
+  {
+   "point": "Leader failover gives up serialisation",
+   "detail": "Writes for a failed leader go to a random server with no fencing of the old one, so a partly failed leader and its replacement can both act on a shard until asynchronous invalidations catch up."
+  },
+  {
+   "point": "Lossy master promotion",
+   "detail": "Asynchronous MySQL replication means promotion can lose acknowledged writes, and caches may hold values the new master lacks. Promotions occurred 0.25% of the time. Meta later moved to Raft-based MySQL replication."
+  },
+  {
+   "point": "Static sharding and a single preferred master region",
+   "detail": "Shard ids are embedded in object ids for life, so hot objects and shards cannot be split, and preferring all masters in one region makes most of the world's writes pay a WAN round trip and concentrates write availability."
+  },
+  {
+   "point": "No compare-and-set",
+   "detail": "Despite synchronous writes to the master database, the API offers no conditional update, leaving counters, state transitions and uniqueness to application workarounds until transactions were added years later."
+  },
+  {
+   "point": "An evaluation without a baseline or consistency data",
+   "detail": "There is no comparison with the memcache design TAO replaced and no client-side staleness measurement, so the efficiency and usability claims are asserted. The workload characterisation is valuable, but it is not evidence for the design choices over alternatives."
+  }
+ ],
+ "hindsight": "TAO is still the centre of Meta's online data infrastructure more than a decade later, and the core architecture (fixed graph API, sharded MySQL, leader and follower caches, region-local reads, forwarded writes) survived. The vocabulary changed, with the 2025 Skybridge paper describing write tiers and read tiers rather than leaders and followers, and so did nearly everything around the core.\n\n**The storage underneath moved twice without TAO changing its contract.** Facebook replaced InnoDB with MyRocks for the user database from 2016, cutting storage substantially, and later replaced asynchronous MySQL replication with MySQL Raft so that promotions no longer lose acknowledged writes. Both changes vindicate the paper's argument that the real value of MySQL was its surrounding tooling, and both fix weaknesses the paper glossed over.\n\n**Invalidation became a platform.** The binlog-tailing pipeline that carried TAO and memcache invalidations was generalised as Wormhole (NSDI 2015), which also feeds indexes and other caches.\n\n**Consistency was added layer by layer.** The paper's model, eventual with read-after-write in a tier, turned out to be too weak for product teams, and Meta published a sequence of retrofits:\n\n- Existential Consistency (SOSP 2015) measured anomalies from the client side and found them rare but not negligible, giving the first evidence for the paper's claim.\n- FlightTracker (OSDI 2020) provided read-your-writes across tiers, regions and stores using per-user write tickets.\n- RAMP-TAO (VLDB 2021) added atomic visibility on top of failure-atomic write transactions, fixing fractured reads of multi-edge writes such as inverse pairs.\n- Meta's 2022 cache-consistency work attacked caches that never converge, and Skybridge (OSDI 2025) bounded how long anyone's write takes to become visible, to two seconds by default.\n\nEach layer was justified by product bugs, which says the paper's premise, that applications can tolerate staleness, was true for rendering feeds but not for permissions, group membership, asynchronous jobs or developers' mental models.\n\n**Outside Meta**, TAO became the textbook answer for social graph storage and influenced graph-serving systems at other companies, typically as an association-list layout over a key-value or relational store with a cache in front. The relationship-tuple model also resembles Google's Zanzibar (2019) for authorisation, where most checks likewise return \"no edge\".\n\nThe parts that aged worst are the ones the paper treated as details: non-atomic inverse writes, leader failover without fencing, and consistency that depends on which tier a client reaches. Each needed a later system to repair.",
+ "future": "Redesigning TAO today, I would keep the restricted API, the association-list layout on the source object's shard, prefix and negative caching, a single coordinator per shard for database access, and invalidations ordered behind the local replica. Those are the reasons it works.\n\nI would change these:\n\n- **Consensus-replicated storage per shard.** Raft or Paxos groups instead of asynchronous master/slave replication, so promotion is lossless and the cache's changeset path cannot get ahead of the durable state. Meta has since done this inside MySQL.\n- **Atomic multi-edge writes from the start.** Inverse pairs are the common case, so writes spanning two shards should be failure-atomic, with read-atomic visibility (RAMP-style) on by default for those types.\n- **Conditional writes.** Expose version checks at the master; they cost nothing in a design that already writes synchronously to one place.\n- **Session guarantees by token, not by routing.** Attach recent-write tickets or HLC tokens to requests so read-your-writes and monotonic reads survive tier failover, as FlightTracker later did.\n- **An explicit staleness bound.** Version caches with hybrid logical clocks and track per-shard watermarks so the system can state and enforce how stale a read may be, which Skybridge retrofitted.\n- **Movable placement.** Use a directory from object to shard, or allow shard splits, so hot objects and shards can be rebalanced.\n- **Fenced leadership** for cache leaders, with leases so a replacement cannot overlap a partly failed original.\n- **Flash-backed caches** for the long tail, where hardware economics now favour large NVMe caches over RAM-only tiers.\n\nOpen problems remain: cheap cross-shard consistency for read-mostly graphs with extreme degree skew, efficient membership checks on very high-degree nodes without leaking cache structure to clients, and placement that exploits what little geographic locality the social graph has.",
+ "refs": [
+  "memcache-at-facebook-2013",
+  "pnuts-2008",
+  "skybridge-2025",
+  "dynamo-2007",
+  "spanner-2012",
+  "megastore-2011",
+  "bigtable-2006",
+  "raft-2014"
+ ],
  "terms": [
   {
    "term": "Object",
-   "meaning": "A typed node in the graph, identified by a 64-bit id with an embedded shard id."
+   "meaning": "A typed node with a globally unique 64-bit id that embeds its shard, plus a key-value payload governed by a per-type schema."
   },
   {
    "term": "Association",
-   "meaning": "A typed directed edge (id1, atype, id2) with a time field and optional data."
+   "meaning": "A typed directed edge (id1, atype, id2) with a 32-bit application-assigned time field and a payload; at most one per type between two objects, stored on id1's shard."
+  },
+  {
+   "term": "Inverse type",
+   "meaning": "A configured pairing of association types so that writing an edge also writes the reverse edge on the other object's shard; symmetric types are their own inverse. The two writes are not atomic."
   },
   {
    "term": "Association list",
-   "meaning": "All edges for one (id1, atype), ordered newest first. TAO caches a prefix of it."
+   "meaning": "All associations with a given id1 and atype, ordered newest first by time; the unit TAO queries, counts and caches as a prefix."
+  },
+  {
+   "term": "Creation-time locality",
+   "meaning": "The tendency of queries to ask for the newest edges of a list, which lets TAO cache only list prefixes."
+  },
+  {
+   "term": "Tier",
+   "meaning": "A set of cache servers that together host every shard and can answer any request; the set of databases in a region is also called a tier."
   },
   {
    "term": "Leader and follower",
-   "meaning": "Follower caches serve clients and forward misses and writes to the single leader for a shard, which talks to the database."
+   "meaning": "Leaders are the one cache tier per region that reads and writes the database for each shard; followers serve clients and forward misses and writes to leaders."
   },
   {
-   "term": "Refill",
-   "meaning": "A message telling a follower to re-fetch an association list from the leader instead of dropping it."
+   "term": "Refill message",
+   "meaning": "A maintenance message telling followers that an association list changed, prompting them to re-query the leader rather than drop their cached prefix."
+  },
+  {
+   "term": "Changeset",
+   "meaning": "The result of a write returned by the master leader along the write path so that the originating follower and leaders can update their caches synchronously."
+  },
+  {
+   "term": "Master and slave region",
+   "meaning": "Per shard, the region holding the MySQL master that accepts writes, and the regions holding asynchronous replicas that serve local reads."
   },
   {
    "term": "Critical read",
-   "meaning": "A read proxied to the master region when stale data is not acceptable."
+   "meaning": "A read flagged to bypass local caches and replicas and be proxied to the master region, used for cases like authentication."
+  },
+  {
+   "term": "Shard cloning",
+   "meaning": "Serving one shard's reads from several followers in a tier to spread load from hot shards, with maintenance messages sent to every clone."
+  },
+  {
+   "term": "Negative entry",
+   "meaning": "A cached record that no edges exist for an (id1, atype), stored compactly because most edge queries return empty."
+  },
+  {
+   "term": "Remote marker",
+   "meaning": "Memcache-era mechanism that recorded keys recently written in another region so reads of them were routed to the master region; TAO's write-through design replaced it for graph data."
   }
  ],
  "questions": [
-  "Which three problems of a lookaside cache does TAO say it removes, and how does a fixed API make each possible?",
-  "Why is an association stored on the shard of its id1, and what does it cost when an inverse edge is written?",
-  "Why are invalidations delivered in the database replication stream rather than sent when the write completes?",
-  "How does TAO give read-after-write consistency without remote markers, and when does that guarantee fail?",
-  "What do the percentage of empty query results and the creation-time locality imply for the cache design?"
+  {
+   "q": "Why does TAO split caches into leader and follower tiers instead of one large tier per region?",
+   "a": "A single large tier has all-to-all connection growth and concentrated hot spots, so read capacity is added as more modest follower tiers. Keeping exactly one leader tier per region preserves a single coordinator per shard that alone talks to the database. That coordinator serialises writes, coalesces misses and caps concurrent queries, which protects MySQL from herds. The cost is an extra hop on misses and writes and a leader whose failure handling weakens consistency."
+  },
+  {
+   "q": "Where does TAO's read-after-write guarantee hold, and where does it fail?",
+   "a": "It holds for clients that read from the follower tier that forwarded the write, because the master leader returns a changeset that updates that tier synchronously. It fails for readers in other tiers until invalidations arrive, after a client fails over to a backup tier, when a replacement leader handles the write, and in a rare race where eviction plus a lagging replica makes a value go back in time. It is a property of routing, not of the data, which is why FlightTracker later replaced it with explicit write tickets."
+  },
+  {
+   "q": "Why are slave-region invalidations delivered through the MySQL replication stream instead of directly from the master region?",
+   "a": "An invalidation that arrives before the local replica has the new row causes the next miss to refill from stale data, and that stale value then sits in cache with nothing left to invalidate it. Delivering the invalidation right after the replica applies the transaction guarantees the cache is never ahead of its database. Messages are idempotent and versioned, so the second copy sent after the forwarded write's synchronous update does no harm."
+  },
+  {
+   "q": "How would you store and query \"has user A liked post P?\" when P has ten million likes?",
+   "a": "Store the like as an association on P's shard and its inverse on A's shard. Querying P's list for A will usually miss, since only a prefix of a large list is cached. Query from the low-degree side instead, A's liked-posts list, or bound the search by A's account creation time, as the paper suggests. A cache-side membership filter for large lists would hide this from clients, which TAO did not provide."
+  },
+  {
+   "q": "What can go wrong with inverse associations, and how would you fix it?",
+   "a": "The forward and inverse edges live on different shards and are written as two separate operations, so a failure between them leaves a one-directional edge until a background job repairs it, and readers can observe the half-edge meanwhile. A fix is to make the pair failure-atomic, by a transaction coordinator or an intent record that guarantees both writes complete, and to give readers atomic visibility so they see both or neither. RAMP-TAO (2021) did this on top of TAO's later write transactions."
+  },
+  {
+   "q": "TAO and PNUTS both send writes to a master. Why does TAO use a per-shard master region and a full replica in every region, while PNUTS uses per-record masters?",
+   "a": "PNUTS served user records with strong write locality, so each record could be mastered where its owner lives. A social graph has no such locality: rendering a page reads objects belonging to users everywhere, so every serving region needs the whole graph, and writes to a shard come from everywhere. TAO therefore keeps a full replica per region for local reads and accepts a WAN round trip for most writes, affordable at 0.2% writes. PNUTS's scheme would gain little because few graph objects have a home region."
+  },
+  {
+   "q": "What would you add to the evaluation to judge TAO's consistency claims?",
+   "a": "Client-side measurement of anomalies: how often reads return values older than the reader's own writes, values that go back in time, half-written inverse pairs, and staleness after a given delay, per region and during failures. Recovery times and lost writes during master promotion. And a comparison with the memcache design TAO replaced on hit rate, server count and database load. Existential Consistency (2015) and Skybridge's checker (2025) later did the consistency part."
+  },
+  {
+   "q": "Is TAO's 4.9 failures per million queries good availability?",
+   "a": "It is low, but it measures errors, not wrong answers, and TAO deliberately serves stale data when components fail, so some of that availability is bought with staleness. It also undercounts because a failed query can suppress dependent queries. A complete picture would pair it with the rate of stale or inconsistent reads seen by clients over the same period."
+  },
+  {
+   "q": "If TAO's workload became write-heavy, say 20% writes, what breaks first?",
+   "a": "Cross-region write latency, since most writes forward to one preferred master region and pay a WAN round trip. Then leaders and master databases, which serialise all writes for their shards with no way to split hot shards because placement is fixed in object ids. Invalidation fan-out to every follower tier in every region would grow with writes and erode hit rates through refills. You would want per-shard master placement near writers, splittable shards, and possibly multi-region writes with conflict-free types for counters and likes."
+  }
  ],
  "related": [
   {
    "id": "memcache-at-facebook-2013",
-   "why": "The lookaside cache that TAO replaces for graph data, with leases and remote markers that TAO builds on."
+   "why": "The look-aside cache architecture TAO replaced for graph data, sharing its client stack, memory allocator and replication-stream invalidation pipeline."
   },
   {
-   "id": "dynamo-2007",
-   "why": "A multi-master key-value store; TAO accepts lower write availability to avoid conflict resolution."
-  },
-  {
-   "id": "spanner-2012",
-   "why": "Cited as the strongly consistent alternative that handles far fewer requests."
-  },
-  {
-   "id": "megastore-2011",
-   "why": "Paxos-based geographically replicated store with strong guarantees, contrasted with TAO's eventual model."
-  },
-  {
-   "id": "bigtable-2006",
-   "why": "Structured storage with row-level consistency, a similar trade-off but without graph semantics."
+   "id": "skybridge-2025",
+   "why": "Adds a two-second staleness bound to TAO's caches twelve years later, targeting the replication-lag tail this paper reports."
   },
   {
    "id": "pnuts-2008",
-   "why": "Yahoo's geo-replicated store with per-record timeline consistency and a master per record, like TAO's per-shard master region."
+   "why": "A contemporary geo-replicated store that masters per record for write locality, the opposite choice from TAO's full per-region replicas and per-shard masters."
+  },
+  {
+   "id": "dynamo-2007",
+   "why": "The multi-master, always-writable alternative TAO explicitly rejects to avoid exposing conflict resolution to developers."
+  },
+  {
+   "id": "spanner-2012",
+   "why": "Strong geo-replicated consistency at much lower request rates, the end of the trade-off spectrum TAO chose not to occupy."
+  },
+  {
+   "id": "bigtable-2006",
+   "why": "Shares the idea of per-row consistency over a sharded store, but without TAO's graph semantics or read-optimised caching."
   }
  ]
 }

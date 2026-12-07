@@ -1,195 +1,419 @@
 {
  "id": "cacheblend-2025",
- "tldr": "CacheBlend lets a RAG prompt reuse precomputed KV caches for retrieved text chunks even when the chunks are not at the start of the prompt. It recomputes the KV of only a small fraction of tokens, the ones whose cache deviates most, and hides that work behind loading the next layer's cache from storage.",
- "why": "Prefix caching only helps the first chunk, so a RAG prompt with several retrieved chunks gets almost no benefit. Reusing every chunk's cache regardless of position is fast but ignores cross-attention between chunks, which hurts answer quality on questions that need several chunks together. CacheBlend aims for the speed of full reuse and the quality of full prefill.",
+ "version": 2,
+ "tldr": "CacheBlend reuses the precomputed KV cache of every retrieved chunk in a RAG prompt, not just the first, by concatenating the cached chunks and then recomputing, layer by layer, the 10 to 20 percent of tokens whose cached keys and values differ most from what a full prefill would produce. It finds those tokens without running the full prefill by assuming that a token which deviates on one layer also deviates on the next, and it overlaps the partial recompute with loading the next layer's cache from SSD. Verdict: a clever, practical approximation that opened position-independent KV reuse as a research line, backed by short-answer benchmarks on small quantised setups, and still not the kind of exactness production caches have been willing to give up.",
+ "why": "Retrieval-augmented generation, document chat and tool-heavy agents all build prompts out of reusable text that is not always at the front, so prefix caching leaves most of their prefill on the table. CacheBlend is the reference point for any design question about reusing non-prefix context, and it is the paper that makes the trade between exact caching and approximate caching explicit. Read it to understand why cached KV depends on its prefix, what it costs to repair that, and why the industry has mostly stayed exact.",
+ "context": "By early 2024 the cost of serving an LLM request had split into two parts with different shapes. Decode is memory-bound and benefits from batching, which **Orca** (2022) and **vLLM** (2023) had largely solved. Prefill is compute-bound and scales with prompt length, and prompts were getting long: RAG pipelines routinely stuffed several retrieved 128 to 512 token chunks ahead of a short question, giving inputs of several thousand tokens whose time-to-first-token (TTFT) was dominated by re-reading text the system had seen many times before.\n\nThe obvious fix is to cache the KV of popular text. The trouble is that a token's keys and values in every layer above the first depend on every token before it, so a cached KV block is valid only after the exact same prefix. **Prefix caching** respects this: vLLM's automatic prefix caching hashes each block together with everything before it, SGLang's RadixAttention keeps cached sequences in a radix tree, and RAGCache (2024) arranged retrieved documents in a knowledge tree so that common orderings would hit. All of them are exact, and all of them help only for the first chunk when the set and order of retrieved chunks varies per query, which is the normal case.\n\nThe other existing approach was **PromptCache** (Gim et al., MLSys 2024), which precomputes each prompt module separately and splices the caches together with their positions corrected. That is fast, but each chunk's KV was computed as if it were the start of a document, so tokens in chunk 2 never attended to chunk 1. PromptCache targeted templates and system prompts, where little cross-chunk reasoning is needed. For multi-hop questions that join facts across chunks, the missing interaction breaks answers.\n\nThe group behind CacheBlend, Junchen Jiang's lab at Chicago, had already published **CacheGen** (SIGCOMM 2024) on compressing and streaming KV caches from storage, so they thought of KV as a storable, loadable artefact rather than a transient buffer. Their bet here was empirical: that the damage from splicing is concentrated in a small set of tokens, that those tokens can be found cheaply, and that fixing them costs less than the time it already takes to load the cache from a slow but cheap tier. If all three hold, you get close to full-prefill quality at close to full-reuse speed, and you can keep far more cached text on SSD than prefix caching can keep in DRAM. The paper appeared on arXiv in May 2024 and won a best paper award at EuroSys 2025; its code became part of the LMCache project.",
  "contributions": [
-  "Selective KV recompute: update only high-deviation tokens per layer, typically under 15 percent, to approximate full prefill",
-  "A way to find those tokens cheaply by exploiting correlation of KV deviation between adjacent layers",
-  "Pipelining of per-layer recompute with per-layer KV loading, so slower storage such as SSD costs no extra delay",
-  "A loading controller that picks the recompute ratio and storage device, implemented over vLLM",
-  "2.2 to 3.3 times lower TTFT and 2.8 to 5 times higher throughput than full recompute with similar quality"
+  "A precise framing of why non-prefix KV reuse fails: cached chunks lack cross-attention to the text before them, which shows up as deviation in the attention of the final tokens and grows with the number of chunks.",
+  "Selective KV recompute: run a normal layer-by-layer prefill but update the keys and values of only a chosen subset of tokens per layer, so cost scales with the fraction recomputed.",
+  "A cheap way to choose those tokens, gradual filtering, based on the observation that tokens with high KV deviation on one layer tend to have it on the next.",
+  "A loading controller that sizes the recompute ratio so that it hides behind per-layer KV loading, and that can pick the cheapest storage device that adds no delay.",
+  "An implementation on vLLM (about 3K lines of Python) and an evaluation on three models and four datasets showing 2.2 to 3.3 times lower TTFT than full prefill with quality within about 0.02 F1 or Rouge-L."
  ],
  "sections": [
   {
    "title": "1 Introduction",
    "page": 1,
-   "summary": "Contexts retrieved for RAG make prefill slow. Prefix caching preserves quality but misses non-prefix chunks, and full KV reuse is fast but loses cross-attention. CacheBlend sits between them.",
+   "summary": "The introduction sets up three existing points on the speed and quality plane: full prefill (slow, correct), prefix caching (correct, but only the first chunk is reused) and full KV reuse (fast, but wrong when chunks need to see each other). CacheBlend is pitched as a fourth point that keeps the speed of full reuse and the quality of full prefill by recomputing a small fraction of tokens per layer. The extra work is claimed to be free because it overlaps with loading the next layer's cache, which in turn lets caches live on slower, cheaper storage. The headline numbers appear here, with a baseline that changes between the abstract and the body.",
    "notes": [
     {
-     "page": 2,
-     "quote": "the speed of prefix caching will be almost as slow as full KV recompute",
-     "kind": "context",
-     "note": "With many retrieved chunks only the first sits at the prefix, so prefix caching saves little. This is the gap CacheBlend targets."
+     "page": 1,
+     "quote": "the inference throughput by 2.8-5 × from full KV recompute",
+     "kind": "critique",
+     "note": "Read the baselines carefully. The abstract measures TTFT and throughput against full KV recompute, the end of the introduction attributes the same 2.2 to 3.3 times and 2.8 to 5 times to a comparison with prefix caching, and the abstract says four datasets while the introduction says three. In this workload the two baselines are close, because prefix caching saves little when six chunks arrive in random order, so the numbers are not wildly misleading. But a reader citing the result should say 'against full prefill on multi-chunk RAG', not 'against prefix caching' in general."
     },
     {
      "page": 2,
-     "quote": "this method ignores the important",
+     "quote": "the delay and computation of prefill grow super-linearly",
+     "kind": "critique",
+     "note": "True asymptotically, misleading at RAG lengths. For a 7B model the projection and MLP work is about 14 GFLOP per token, while attention adds roughly 4 x layers x hidden size x sequence length, around 2 GFLOP per token at 4K tokens. Prefill at these lengths is close to linear, so the saving from skipping 85 percent of tokens is roughly proportional, not super-proportional. The quadratic term only dominates well beyond 20K tokens for models of this shape, which is where long-context work like LoongServe and ring attention lives."
+    },
+    {
+     "page": 2,
+     "quote": "Comparing with full KV recompute, an update fraction of",
      "kind": "key",
-     "note": "A chunk's KV depends on the text before it, so a cache computed in isolation lacks attention to preceding chunks. Questions that join facts across chunks suffer, and the missing information cannot be precomputed because the preceding chunks are not known in advance."
+     "note": "This is the central empirical bet: under 15 percent of tokens need fixing. Everything else in the design follows from it. If the fraction were 50 percent, recompute would cost half a prefill, it could not hide behind loading, and the system would be a modest optimisation. Note what it also implies about the speed ceiling: with a 15 percent floor and the first layer recomputed in full, a 32-layer model can at best cut prefill compute about 5.5 times, before any loading cost."
     },
     {
      "page": 2,
-     "quote": "an update fraction of",
-     "kind": "result",
-     "note": "Under 15 percent of tokens being recomputed usually matches the answers of full recompute. The reason is attention sparsity, explained in section 4."
+     "quote": "We show that compared to prefix caching, CacheBlend",
+     "kind": "context",
+     "note": "Prefix caching's weakness here is partly a property of the workload rather than of the technique. A RAG system that sorts retrieved chunks by a stable key (document id) rather than by score turns many repeated chunk sets into exact prefix hits, which is roughly what RAGCache does with its knowledge tree. CacheBlend wins clearly when the chunk set varies per query, the common case for open-domain retrieval, and by less when a small hot corpus is retrieved in similar combinations."
     }
    ]
   },
   {
    "title": "2-3 Background and motivation",
    "page": 3,
-   "summary": "Prefill produces the KV cache layer by layer. The motivation shows why multi-chunk inputs are common and where prefix caching and naive reuse fail on quality.",
+   "summary": "Section 2 reviews prefill and notes that a 4K-token input takes seconds on an A40, making prefill a real TTFT and throughput problem. Section 3 argues that context reuse is common, then shows on two multi-hop QA datasets that answer quality rises as more chunks are included, so RAG inputs genuinely contain many chunks and prefix caching can only save the first. It then shows that splicing independently computed chunk caches, PromptCache's full KV reuse, fails when the answer depends on facts in different chunks, with a Messi and Ronaldo example and attention-matrix visualisations. The gap between full prefill and full reuse widens as the number of chunks grows.",
    "notes": [
     {
      "page": 3,
-     "quote": "running prefill can take three",
+     "quote": "(or six) seconds for Llama-34B (or Llama-70B) on one A40",
+     "kind": "critique",
+     "note": "Treat these motivating numbers with care. The A40 is an Ampere workstation part with a fraction of the dense tensor throughput of an A100, let alone an H100, so a 4K prefill that takes seconds here takes a few hundred milliseconds on current datacentre GPUs. A 70B model does not fit on one 48 GB A40 even at 8 bits, and the evaluation in fact uses two. The problem is real, prefill does dominate TTFT for long RAG prompts, but the absolute delays are inflated by the hardware choice."
+    },
+    {
+     "page": 3,
+     "quote": "Prepending all contexts in an LLM input is a popular way of augmenting",
      "kind": "context",
-     "note": "A 4,000-token RAG prompt takes about 3 seconds on Llama-34B and 6 on Llama-70B on one A40, all before the first token appears. This is the delay a cache should remove."
+     "note": "The footnote scopes the paper to 'stuff' mode, where all chunks are concatenated into one prompt. The alternatives, map-reduce and map-rerank, process each chunk alone, so each chunk is always a prefix and exact caching works perfectly, but map-reduce pays an extra LLM pass and map-rerank cannot combine facts across chunks. This is worth remembering in a design discussion: one way to make RAG cache-friendly is to change the prompting strategy, and CacheBlend is the answer only if you keep the single concatenated prompt."
     },
     {
      "page": 4,
-     "quote": "Generation quality improves as more text chunks",
+     "quote": "How many goals did Messi score more than Cristiano Ronaldo",
+     "kind": "hindsight",
+     "note": "The example is persuasive but it hides a second mechanism. A chunk prefilled on its own starts at what the model treats as the beginning of a document, so its first tokens become attention sinks that soak up large attention mass. Splice six such chunks and the query sees six sinks instead of one, distorting attention even where little cross-chunk reasoning is needed. EPIC (Hu et al., 2024, ICML 2025) argued that much of the damage sits in those chunk-initial tokens and that recomputing a fixed handful at the start of each chunk recovers most of the quality without CacheBlend's per-layer selection."
+    },
+    {
+     "page": 4,
+     "quote": "In fairness, it should be noted that full KV reuse does work",
+     "kind": "context",
+     "note": "A useful boundary. Full reuse is fine when the spliced pieces are largely independent: system prompts, tool schemas, few-shot examples, templates. It fails when the answer needs tokens in one chunk to have read another. That suggests a hybrid policy the paper does not explore: splice independent modules exactly as PromptCache does and spend recompute only on chunks retrieved for the current question, where cross-reference is likely."
+    },
+    {
+     "page": 4,
+     "quote": "as the number of relevant chunks increases, the disparity between",
      "kind": "result",
-     "note": "On multi-hop QA, quality rises with the number of retrieved chunks, so real RAG systems do use several chunks, and the problem is not an edge case."
+     "note": "Figure 2 is the paper's best evidence that the problem matters: on Musique and 2WikiMQA the F1 gap between full prefill and full reuse widens as more 128-token chunks are added, while full-prefill quality peaks somewhere between 15 and 25 chunks before lost-in-the-middle effects set in. It also carries an implication the paper glosses over. If cross-chunk interaction grows with chunk count, the fraction of tokens that need repair might grow too; Figure 15a later claims it stays flat, but only up to 12 chunks on one model."
     }
    ]
   },
   {
-   "title": "4 Selective KV recompute",
+   "title": "4 Fast KV cache fusing",
    "page": 5,
-   "summary": "The goal is to make the forward attention matrix close to full prefill. At each layer the system runs attention only for selected tokens, and picks the tokens with the largest KV deviation, estimated layer by layer.",
+   "summary": "The goal is stated as keeping the forward attention matrix (the attention from the last tokens to the context) close to the full-prefill one on every layer. Section 4.2 shows how to recompute only selected tokens: mask each layer's input down to the selected tokens, compute their Q, K and V, splice their new K and V into the reused cache so they attend to everything, and pass only their outputs to the next layer. Section 4.3 picks tokens with the highest KV deviation, argues from attention sparsity that these are few (10 to 15 percent), and finds them without the true values by recomputing all tokens on the first layer and then filtering a shrinking candidate set layer by layer, relying on high rank correlation of deviation between neighbouring layers.",
    "notes": [
     {
+     "page": 5,
+     "quote": "such that the forward attention matrix (and subsequently the",
+     "kind": "method",
+     "note": "The objective is a proxy. What matters is the generated text; what is controlled is the L2 distance between attention matrices per layer. The two are linked because the query and the final tokens are always computed fresh, so the only error enters through the context KV they attend to. Small per-layer attention errors can still compound through the residual stream, and the paper never reports how attention deviation maps to output divergence, only end-task F1. A reader should treat the 'minimum difference' goal as a heuristic, not a bound."
+    },
+    {
+     "page": 5,
+     "quote": "It first applies a mask on the input of each layer",
+     "kind": "key",
+     "note": "The subtle consequence of masking is that unselected tokens have no hidden state on later layers at all; they exist only as their cached K and V. So the candidates on layer i+1 can only be tokens recomputed on layer i, because nothing else has an input to recompute from. This is why the selection can only narrow as it goes down the stack: a token whose deviation only becomes large in deep layers, but was not chosen early, can never be repaired. The paper presents gradual filtering as a statistical choice, but it is also forced by the data flow."
+    },
+    {
      "page": 6,
-     "quote": "the top few tokens with the highest KV deviations",
-     "kind": "definition",
-     "note": "KV deviation is how far a token's reused KV is from the value it would have after full prefill, and attention deviation is the same for the attention matrix. Tokens with large KV deviation are the ones that most distort attention."
+     "quote": "that the compute overhead is proportional to the number",
+     "kind": "critique",
+     "note": "Roughly true, with three caveats. The first layer is recomputed for every token to seed the selection, adding a fixed 1/L of a full prefill. Each selected token's query still attends over the whole context, so attention cost per selected row does not shrink. And a 15 percent subset is a ragged gather and scatter over the sequence, which in the paper's PyTorch implementation runs through generic indexing rather than a fused kernel. On a large GPU, a few hundred selected tokens per request may also be too few to fill the tensor cores unless many requests are batched."
+    },
+    {
+     "page": 6,
+     "quote": "has negligible overhead since the multiplication is performed only once.",
+     "kind": "method",
+     "note": "This footnote is what makes position-independent caching cheap. With rotary embeddings, attention scores depend only on relative positions, so a chunk prefilled alone produces the same hidden states whatever offset it starts at; only the stored keys carry the absolute rotation. Shifting a chunk from position 0 to position p is therefore an exact rotation of its cached keys by p. PromptCache instead prefilled each module behind dummy padding at the position it would occupy. The rotation trick fixes position fully; what it cannot fix is content, the missing attention to earlier chunks."
     },
     {
      "page": 6,
      "quote": "This can be intuitively explained by attention sparsity",
+     "kind": "critique",
+     "note": "The argument borrows from the wrong literature. Attention sparsity, as in H2O or Scissorhands, says each query puts most of its weight on a few keys. The property CacheBlend needs is different: that only a few tokens' own representations change when earlier context is added. Those are related, since a token that mostly attends within its own chunk will barely change, but the paper does not show the link. Figure 7, the direct evidence, plots deviation for three early layers per model on one dataset, which is thin support for a claim that sets the whole speed ceiling."
+    },
+    {
+     "page": 7,
+     "quote": "Tokens with the highest KV deviations on one layer",
      "kind": "key",
-     "note": "In attention, only a few tokens attend strongly to earlier chunks. For the rest, missing cross-attention barely changes the result, so recomputing a small subset recovers most of the quality."
-    },
-    {
-     "page": 6,
-     "quote": "If we recompute 𝑟 % of",
-     "kind": "method",
-     "note": "Compute scales with the number of selected tokens, so recomputing r percent costs about r percent of full prefill. The rest of the model is unchanged because the selection is just a mask on the layer input."
-    },
-    {
-     "page": 7,
-     "quote": "Spearman’s rank correlation score between the KV deviation",
-     "kind": "method",
-     "note": "Finding the high-deviation tokens exactly would need full prefill. Because token embeddings change slowly between layers, a token with high deviation on one layer tends to have it on the next, so each layer reuses the previous layer's selection and refines it."
+     "note": "Insight 2 is what turns an oracle scheme into a usable one, and its justification is the residual stream: each layer adds a small update to a token's embedding, so a token whose context changed a lot on layer i is still carrying that change on layer i+1. Figure 8 shows high Spearman correlation between adjacent layer pairs, but the scheme chains this across 30 to 80 layers, and correlation between adjacent pairs does not bound drift across the stack. The r1, r2 schedule that controls how fast the candidate set shrinks is not specified in the paper, which makes the method harder to reproduce than it looks."
     }
    ]
   },
   {
-   "title": "5 System design",
+   "title": "5 CacheBlend system design",
    "page": 7,
-   "summary": "A loading controller decides the recompute ratio and storage device, a KV cache manager hashes chunks and evicts LRU, and a fusor performs the layer-wise partial prefill while the next layer's cache loads.",
+   "summary": "The system section turns selective recompute into a pipeline. Because the tokens to recompute on layer i depend only on layer i-1, recompute of one layer can overlap loading of the next layer's cache, so if loading is slower than recompute the recompute is hidden. A loading controller estimates both delays from offline profiles and picks a recompute ratio that matches them, never below an empirical 15 percent quality floor, or, given a fixed ratio, the cheapest storage device whose loading delay still covers it. A KV cache store splits inputs into chunks, hashes them and evicts by LRU on one storage tier, and a fusor performs the layer-wise partial prefill.",
    "notes": [
     {
-     "page": 7,
-     "quote": "the selective recompute of one layer can start immediately",
-     "kind": "method",
-     "note": "Per-layer pipelining hides recompute behind the next layer's load. As long as recompute is no slower than loading, it adds nothing to TTFT, so the cache can live on SSD or disk, which holds far more than GPU or CPU memory."
+     "page": 8,
+     "quote": "takes 3 ms per layer, while loading one layer’s KV cache takes",
+     "kind": "critique",
+     "note": "'Free' recompute means the cost has moved to I/O. At 16 ms per layer, loading a 4K-token cache for a 32-layer 7B model from NVMe takes about half a second, which is the TTFT floor no matter how little is recomputed. The recompute is hidden only because loading is slow. The useful reading is that CacheBlend lets you keep many more caches on cheap storage at a TTFT that is still better than a full prefill on an A40; it is not that repair costs nothing in absolute terms."
     },
     {
      "page": 8,
-     "quote": "the controller uses two delay estimators",
-     "kind": "method",
-     "note": "The controller chooses a ratio where recompute time matches loading time, with a floor around 15 percent for quality. A fast device gains nothing below that floor. It then picks the cheapest device that does not slow things down."
+     "quote": "computing 15% of tokens takes 7 ms, but it only takes 4 ms",
+     "kind": "hindsight",
+     "note": "This is the regime that became the norm. Llama-70B uses grouped-query attention with 8 KV heads, so its cache per token is several times smaller relative to its compute than Llama-7B's, and loading no longer hides recompute. Almost every model released since 2024 uses GQA or DeepSeek's multi-head latent attention, which shrinks KV further, and serving moved to H100s with far more compute per byte of storage bandwidth. Both trends shift the balance toward recompute being the visible cost, so the pipelining argument is weaker today than the 7B example suggests."
     },
     {
      "page": 8,
-     "quote": "we evict the least recently used KV cache",
+     "quote": "This means that even if the storage device is a fast device (ex.",
      "kind": "limitation",
-     "note": "Eviction is simple LRU within a single storage level. Multi-level hierarchies and smarter eviction are left for later work, and Mooncake's cache pool explores them at larger scale.",
-     "refs": [
-      "mooncake-2025"
-     ]
+     "note": "The 15 percent floor is the binding constraint whenever the cache sits in CPU memory or HBM. It is taken from Figure 16, measured on one model (Yi-34B, 8-bit) and four datasets, and it is applied to every model and workload. There is no per-request signal for when 15 percent is too little (a question that reasons across all six chunks) or wastefully much (a chunk that is nearly independent). An adaptive ratio driven by an online quality signal is the obvious missing piece."
+    },
+    {
+     "page": 8,
+     "quote": "LLM inputs is specific to the application, and we implement",
+     "kind": "critique",
+     "note": "Chunk identity is harder than hashing text. The cached KV is a function of token ids, and a BPE tokenizer can merge characters across the boundary between two chunks, so tokenising the whole prompt and tokenising each chunk separately can produce different token sequences. The system must tokenise chunks independently and assemble the prompt from those token lists, and any change to separators, whitespace or chat templates silently turns hits into misses. Production chunk caches need the retrieval pipeline and the serving engine to agree on exact chunk bytes and tokenisation."
     }
    ]
   },
   {
-   "title": "6 Evaluation",
-   "page": 10,
-   "summary": "CacheBlend is evaluated on Mistral, Yi and Llama models with Musique, 2WikiMQA, SAMSum and MultiNews, against full recompute, prefix caching, full reuse and MapReduce style baselines.",
+   "title": "6 Implementation",
+   "page": 9,
+   "summary": "CacheBlend is about 3K lines of Python on vLLM and PyTorch 2.0, exposed through three per-layer calls: fetch a chunk's KV for a layer, run partial prefill for a layer given a flag that says whether to reselect tokens, and synchronise before each layer so the cache has arrived. Two threads pipeline computation of layer i with loading of layer i+1. Missing chunks are computed by the engine, copied to CPU and written to disk in the background, and the chunk hash tables stay in CPU memory (about 16 MB per million chunks).",
    "notes": [
     {
-     "page": 12,
-     "quote": "reduces the TTFT by 2.2-3.3 × across all models and datasets",
-     "kind": "result",
-     "note": "Compared with full recompute TTFT drops 2.2 to 3.3 times and throughput rises 2.8 to 5 times with negligible quality loss."
+     "page": 9,
+     "quote": "Managing KV cache: CacheBlend manages the KV caches",
+     "kind": "critique",
+     "note": "The paper does not say how a new chunk's cache is produced. If a chunk first appears in position three of some request and the engine's in-context KV is what gets written back, the stored cache carries cross-attention to that request's other chunks and is no longer a clean standalone encoding; reusing it elsewhere injects stale context. Prefilling every new chunk alone avoids this but costs an extra pass. Either choice is defensible, but it affects both quality and cost, and an evaluation that starts from an empty cache and skips the first 1K queries cannot tell the two apart."
     },
     {
-     "page": 12,
-     "quote": "While CacheBlend is slower than full KV reuse due to its",
-     "kind": "result",
-     "note": "CacheBlend has almost the same TTFT as full reuse but higher quality: 0.1 to 0.2 higher F1 on QA and 0.03 to 0.25 higher Rouge-L on summarisation."
-    },
-    {
-     "page": 12,
-     "quote": "5%~18% recomputation ratio",
-     "kind": "result",
-     "note": "Quality loss is at most 0.002 F1 at a 5 to 18 percent ratio, which corresponds to 4.1 to 6.6 times less compute than full prefill."
-    },
-    {
-     "page": 12,
-     "quote": "multiple versions of KV caches for the same chunk",
+     "page": 9,
+     "quote": "We implement these three interfaces inside vLLMs. For",
      "kind": "context",
-     "note": "Prefix caching must store a separate copy of the same chunk for each different prefix it appears behind, while CacheBlend stores each chunk once. For a fixed storage budget that means more distinct chunks fit."
+     "note": "The implementation is a per-request, layer-by-layer loop with torch.load from disk and explicit synchronisation, sitting inside vLLM's 2024 engine. That is fine for a prototype and awkward in a continuously batched engine, where one forward pass covers many requests with different chunk sets, some cached and some not, plus chunked prefill splitting long prompts across iterations. Folding selective recompute into that loop, with ragged per-request token subsets and asynchronous loads, is the real engineering work, and it is where LMCache's later integration through vLLM's KV connector interface had to go."
+    }
+   ]
+  },
+  {
+   "title": "7 Evaluation",
+   "page": 10,
+   "summary": "The evaluation runs Mistral-7B, Yi-34B and Llama-70B (the latter two in 8 bits) on one or two A40s with a 4.8 GB/s NVMe SSD, on two multi-hop QA datasets scored by F1 and two summarisation datasets scored by Rouge-L, with six 512-token retrieved chunks per request. Against full prefill, TTFT drops 2.2 to 3.3 times with quality within about 0.02; against full reuse, quality is much higher at slightly higher TTFT. A throughput experiment on synthetic extended datasets shows lower TTFT at 2.8 to 5 times the request rate. Sensitivity studies vary chunk count, chunk length, batch size, recompute ratio and storage device.",
+   "notes": [
+    {
+     "page": 10,
+     "quote": "model quantization to Llama-70B and Yi-34B. We run our",
+     "kind": "critique",
+     "note": "Two choices limit how far the results travel. Running the two large models in 8 bits changes both their speed and their numerical behaviour, and the quality claims about tiny KV deviations were measured on quantised activations. And A40s have low compute relative to storage bandwidth compared with H100s, which is exactly the ratio that decides whether recompute hides behind loading. A replication on H100 with bf16 models and GQA throughout would likely show smaller TTFT gains relative to an in-memory prefix cache."
+    },
+    {
+     "page": 10,
+     "quote": "Since the standard answers for 2WikiMQA and Musique are always less",
+     "kind": "critique",
+     "note": "The QA prompts are suffixed with an instruction to answer in five words, and quality is token-overlap F1. That is a reasonable way to score multi-hop QA, but it measures whether a short entity comes out right, not whether a long answer stays faithful. An approximate cache could produce subtly different reasoning, citations or hedges that F1 and Rouge-L would not notice. The paper's claim is therefore 'no measurable drop on short-answer QA and summarisation', which is narrower than 'same generation quality'."
+    },
+    {
+     "page": 11,
+     "quote": "In the 6000 queries (1500 original + 4500 simulated), we",
+     "kind": "critique",
+     "note": "The throughput workload is constructed to have reuse. Each original question gets three GPT-4 paraphrases, which retrieve largely the same chunks, and the retrieved top six are placed in random order. The random order is what makes prefix caching weak: the same chunk set appears as different prefixes. A production pipeline that orders chunks by score or by document id would give prefix caching more hits. Neither the reuse rate nor the hit rates of each scheme are reported, so the throughput gap cannot be decomposed into hit-rate and per-hit effects."
+    },
+    {
+     "page": 11,
+     "quote": "We also make an idealized assumption in favor of",
+     "kind": "result",
+     "note": "Prefix caching is credited with zero load delay from RAM or SSD, so on that axis the comparison is conservative and the authors say so. The asymmetry runs the other way on storage: prefix caching must store one copy of a chunk per distinct prefix, while CacheBlend stores one copy per chunk, so with a fixed budget its hit rate is higher. That storage efficiency, stated on page 12, is the mechanism behind most of the throughput gain over prefix caching, more than the speed of any single request."
+    },
+    {
+     "page": 12,
+     "quote": "loss in generation quality is at most 0.002 in F1 score or",
+     "kind": "result",
+     "note": "Figure 16 is where the 15 percent default comes from: on Yi-34B, recompute ratios from 5 to 18 percent cost at most 0.002 in F1 or Rouge-L, translating to 4.1 to 6.6 times lower TTFT than full prefill. Note the tension with Figure 12, which reports drops up to 0.02, ten times larger, at the default setting across models. The safest reading is that quality loss is small and model dependent, and that the operating point should be tuned per model rather than taken from this one curve."
+    }
+   ]
+  },
+  {
+   "title": "8-9 Related work, limitations and future work",
+   "page": 13,
+   "summary": "Related work places CacheBlend against prefix-only caches (vLLM, SGLang, RAGCache, CacheGen), PromptCache's position-independent but cross-attention-blind reuse, general serving systems it complements (Orca, vLLM, DistServe), and prompt and KV compression it could combine with. The limitations section is short: the insights are only shown for transformers, the method was not tested on more models or quantisation settings, newer engines such as DistServe were not integrated, and sharing caches across nodes was not studied.",
+   "notes": [
+    {
+     "page": 13,
+     "quote": "have we studied how to apply CacheBlend to workloads",
+     "kind": "hindsight",
+     "note": "Cross-node sharing is where the field went. Mooncake (FAST 2025) built a cluster-wide KV store in DRAM and SSD over RDMA, LMCache grew into a shared KV layer that plugs into vLLM through its KV connector API, and NVIDIA Dynamo and llm-d (both 2025) made KV offload and cache-aware routing part of the standard stack. In those systems the dominant traffic is exact prefix reuse for chat and agent histories; blending sits on top as an optional path rather than the default, which says something about how operators weigh exactness."
+    },
+    {
+     "page": 13,
+     "quote": "transformer such as Mamba [26] and Griffin [17] for future",
+     "kind": "hindsight",
+     "note": "This limitation is deeper than it looks. In a state-space or linear-recurrence layer, a chunk's contribution is folded into a fixed-size state that depends on everything before it, so there is no per-token cache to splice or partially repair. Hybrid models that interleave attention with Mamba-style layers, such as Jamba (2024), Nemotron-H and Qwen3-Next (2025), therefore cannot use CacheBlend as designed for their recurrent layers, and even exact prefix caching for them needs state snapshots at chunk boundaries."
     }
    ]
   }
+ ],
+ "evaluation": "The evaluation answers one question well: on multi-hop QA and summarisation with six retrieved chunks, can you splice cached chunk KV, repair about 15 percent of tokens and keep benchmark quality? Yes. Figure 12 shows TTFT 2.2 to 3.3 times lower than full prefill across Mistral-7B, Yi-34B and Llama-70B, with F1 or Rouge-L within about 0.02, and quality well above full KV reuse, often double on QA. Figure 16 traces the quality and TTFT curve as the recompute ratio varies, which is the most useful figure in the paper because it shows how flat quality is between 5 and 18 percent on Yi-34B.\n\nWhat the evaluation does not establish is just as important.\n\n- **Hardware and models.** A40s, two of them for 70B, 8-bit weights for the large models, and a single 4.8 GB/s NVMe tier. The ratio of compute to storage bandwidth on A40s favours hiding recompute behind loading; on H100s with GQA models the balance shifts.\n- **Workload construction.** Throughput is measured on 'extended' datasets made by asking GPT-4 for three paraphrases of each question, with retrieved chunks shuffled into random order. That guarantees reuse and penalises prefix caching, and the paper reports neither hit rates nor reuse distance.\n- **Quality metric.** Short-answer F1 (with a five-word instruction) and Rouge-L on summaries. No long-form, citation or faithfulness evaluation, no human judgement, and no per-example analysis of where blending changes the answer.\n- **Baselines.** Prefix caching gets free loading, which is generous. Full KV reuse is PromptCache's buffer method, not a tuned variant. There is no comparison with reordering chunks to increase prefix hits, with recomputing only chunk-initial tokens, or with simply running full prefill on a faster GPU.\n- **Missing measurements.** No tail latency, no mixed traffic with non-RAG requests, no interaction with continuous batching or chunked prefill beyond a batch-size plot, no measurement of the cost of writing new chunks back, and no cold-cache behaviour, since the first 1K queries are discarded.\n\nThe central claims follow for the measured setting. The extrapolation to 'same generation quality' in general, and to current hardware, does not follow from this evidence and needs to be re-measured.",
+ "strengths": [
+  {
+   "point": "Names the right problem precisely",
+   "detail": "The paper separates two failure modes of reuse, position (fixable exactly with a RoPE rotation) and content (missing cross-chunk attention), and shows with Figure 2 that the second grows with chunk count. That framing is now the standard way to discuss position-independent caching, and every follow-up starts from it."
+  },
+  {
+   "point": "Cheap, model-agnostic repair",
+   "detail": "Selective recompute needs no training, no model change and no extra parameters: it masks layer inputs and splices keys and values. That makes it applicable to any RoPE transformer checkpoint on day one, unlike later approaches such as Block-Attention or TurboRAG that fine-tune the model to tolerate independent chunk encoding."
+  },
+  {
+   "point": "Treats storage as part of the design",
+   "detail": "Pipelining per-layer loads with per-layer recompute, and choosing the cheapest device whose bandwidth still covers the recompute, ties the algorithm to cloud storage economics. This is the right instinct: KV caches are large, and the value of a reuse scheme depends on how much cached text you can afford to keep, which favours SSD and remote tiers."
+  },
+  {
+   "point": "Storage efficiency over prefix caching",
+   "detail": "Because a chunk is cached once regardless of what precedes it, the same storage holds many more reusable units than a prefix cache, which must keep a copy for each distinct prefix. In workloads where retrieved sets vary, this is the main source of the throughput gains in Figure 14."
+  },
+  {
+   "point": "Honest about where the baseline is favoured",
+   "detail": "The authors state that prefix caching is given zero load delay and that full KV reuse works for low cross-attention cases such as templates. The paper's scope is explicit: one challenge, stuff-mode RAG, single node, single tier."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Approximate, with only empirical support",
+   "detail": "The output with CacheBlend is not the output of the model on that prompt, and the size of the difference depends on model, chunk count and question type. The 15 percent floor comes from one quantised model. Industry prompt-caching APIs from Anthropic, OpenAI, Google and DeepSeek in 2024 all chose exact prefix caching, which is a fair verdict on how much operators value exactness."
+  },
+  {
+   "point": "Selection can only narrow",
+   "detail": "Because unselected tokens have no hidden state on later layers, the candidate set is fixed after layer 1 and can only shrink. Tokens whose deviation appears only in deep layers are never repaired, and the shrink schedule is unspecified. EPIC (2024) later found a simpler static rule, recompute the first few tokens of each chunk, competitive with this dynamic selection."
+  },
+  {
+   "point": "The free-recompute argument depends on old ratios",
+   "detail": "Recompute is hidden only when loading is slower, which holds for MHA models on A40s reading from NVMe. GQA and MLA models have far smaller caches per unit of compute, and H100 and B200 GPUs have far more compute per byte of storage bandwidth, so recompute becomes the visible cost, as the paper's own Llama-70B example already shows."
+  },
+  {
+   "point": "Workload built to favour the design",
+   "detail": "Paraphrased queries guarantee reuse and random chunk order defeats prefix caching. Reordering retrieved chunks canonically, a one-line change in a RAG pipeline, would narrow the gap, and it is not tested."
+  },
+  {
+   "point": "Thin quality evaluation",
+   "detail": "Short-answer F1 and Rouge-L on four datasets cannot detect subtle changes in long-form reasoning, citations or refusals. There is no analysis of failure cases, which is what a team would need before turning on an approximate cache for users."
+  },
+  {
+   "point": "Determinism and debuggability",
+   "detail": "The same request can produce different outputs depending on whether its chunks were cached, which chunks were evicted and what recompute ratio the controller chose. That complicates evaluation, regression testing and incident analysis, and the paper does not discuss it."
+  },
+  {
+   "point": "Prototype-level integration",
+   "detail": "A per-request Python loop with torch.load and synchronisation, outside vLLM's batched scheduler and without fused kernels for ragged token subsets. The gap between this and a continuously batched production engine is significant engineering that the evaluation does not price."
+  }
+ ],
+ "hindsight": "**Recognition and code.** CacheBlend won a best paper award at EuroSys 2025, and its code went into **LMCache**, the Chicago group's KV caching layer. LMCache became one of the main open-source KV offload systems during 2025: it plugs into vLLM through the KV connector interface, is used in the vLLM production stack, and has been integrated with llm-d and NVIDIA Dynamo for CPU, disk and remote KV tiers. Most of that use is exact prefix offload. Blending has remained a more specialised, opt-in path whose support has lagged the main engine versions, which matches the paper's own positioning as a RAG optimisation rather than a default.\n\n**Industry stayed exact.** Every hosted prompt-caching product launched in 2024 (Gemini context caching, Anthropic prompt caching, DeepSeek's disk cache, OpenAI's automatic caching) is prefix-only and exact. Agent and chat workloads turned out to be mostly append-only, so prefix hit rates are high, and the 2025 advice from agent builders was to keep prompts stable and append-only precisely to protect the prefix cache. DeepSeek's choice to keep caches on disk does vindicate CacheBlend's storage argument: cheap tiers make large reuse caches economical.\n\n**Successors on the algorithm.** Work on position-independent caching split into two camps.\n\n- **Training-free repair.** EPIC (Hu et al., 2024, ICML 2025) argued that the damage concentrates at chunk boundaries, where every independently prefilled chunk creates its own attention sink, and that recomputing a fixed few tokens per chunk works as well as dynamic selection with less overhead. APE (ICLR 2025) adjusted attention scaling to make parallel-encoded chunks behave. These suggest CacheBlend's selection is often finding boundary tokens by a roundabout route.\n- **Train the model to tolerate it.** Block-Attention (2024) and TurboRAG (2024) fine-tune models so chunks are encoded independently and attended jointly, removing most of the need for repair; KVLink (2025) adds learned link tokens. These trade CacheBlend's zero-training convenience for exactness by construction.\n\n**What the paper did not anticipate.** First, model architecture moved against it: GQA everywhere, MLA in DeepSeek-V2 and V3, and hybrids with recurrent layers all reduce KV size or remove per-token caches, which shrinks the loading time that hides recompute and, for hybrids, removes the cache to blend. Second, long-context models with million-token windows and strong prefix caching made 'put the whole corpus in a cached prefix' viable for small corpora, competing with per-chunk caching. Third, shared KV caches turned out to leak: timing side channels on prefix caches were demonstrated in 2024 and 2025, and a cross-tenant chunk cache raises the same isolation questions.\n\nThe framing (position is cheap to fix, cross-attention is not, and only some tokens need it) aged well. The specific claims that 15 percent suffices broadly and that recompute is free behind loading are narrower than the paper suggests.",
+ "future": "A redesign today would keep the core move, splice cached chunks and repair a few tokens, and change almost everything around it.\n\n- **Make chunk KV a product of indexing.** Prefill each chunk alone when it is ingested into the vector store, tokenised exactly as it will be inserted, and store the KV next to the embedding in object storage or a cluster KV store such as Mooncake's or LMCache's. That removes the question of contaminated write-backs and moves compute off the serving path.\n- **Use a static repair set first.** Recompute chunk-initial tokens and the query unconditionally (the EPIC observation), and add dynamic selection only if a cheap signal, such as entropy of early-layer attention from the query into each chunk, says a chunk needs more.\n- **Make the ratio adaptive and observable.** Choose recompute per request from chunk count, model and a quality budget, log it, and shadow-compare a sample of requests against full prefill to detect drift.\n- **Expose exactness as a contract.** Let callers opt in, keep a full-prefill fallback for regulated or high-stakes requests, and include cache state in request logs so outputs can be reproduced.\n- **Write a real kernel.** Ragged per-request token subsets inside a batched prefill are a natural fit for a block-sparse attention engine such as FlashInfer, and chunked prefill should treat repaired tokens as ordinary prefill work under its token budget.\n- **Consider training.** For a model you control, a short fine-tune for block-independent encoding (Block-Attention style) may give exact-enough splicing with no repair at all.\n\nOpen problems: any bound on output divergence from attention deviation, behaviour on hybrid and state-space models, tenant isolation for shared chunk caches, and evaluation methods that catch subtle long-form changes rather than short-answer F1.",
+ "refs": [
+  "vllm-pagedattention-2023",
+  "sglang-2024",
+  "orca-2022",
+  "mooncake-2025",
+  "flashinfer-2025",
+  "distserve-2024",
+  "sarathi-serve-2024"
  ],
  "terms": [
   {
+   "term": "Prefill",
+   "meaning": "The forward pass over the whole prompt that produces the KV cache before the first output token; its duration sets TTFT."
+  },
+  {
    "term": "Prefix caching",
-   "meaning": "Reusing the KV cache only when the cached text is the start of the new prompt, which keeps outputs identical to full prefill."
+   "meaning": "Reusing stored KV only when the cached text is an exact prefix of the new prompt. Exact, because a prefix's KV does not depend on what follows."
   },
   {
    "term": "Full KV reuse",
-   "meaning": "Reusing each chunk's cache in any position after fixing positional embeddings, ignoring cross-attention between chunks."
+   "meaning": "PromptCache's approach of splicing independently precomputed chunk caches with corrected positions and no recomputation. Fast, but each chunk never attended to the ones before it."
   },
   {
-   "term": "Cross-attention (between chunks)",
-   "meaning": "Attention from tokens in one chunk to tokens in earlier chunks, which cannot be precomputed because the earlier chunks vary."
+   "term": "Cross-attention",
+   "meaning": "In this paper, attention from tokens of one chunk to tokens of preceding chunks in the same prompt, not encoder-decoder attention. It cannot be precomputed because the neighbours are unknown in advance."
+  },
+  {
+   "term": "Forward attention matrix",
+   "meaning": "The attention from the last tokens of the input (the query) to all context tokens on a layer. It directly drives the first generated tokens, so the paper uses its deviation as the quality proxy."
+  },
+  {
+   "term": "KV deviation",
+   "meaning": "For one token on one layer, the distance between its reused keys and values and those a full prefill would compute. Used to rank tokens for repair."
+  },
+  {
+   "term": "Attention deviation",
+   "meaning": "The L2 distance between a layer's forward attention matrix and the full-prefill one. The quantity CacheBlend tries to minimise."
   },
   {
    "term": "HKVD tokens",
-   "meaning": "Tokens with the highest KV deviation, which CacheBlend chooses to recompute at each layer."
+   "meaning": "High-KV-deviation tokens: the subset of tokens on a layer whose cached KV deviates most, which are the ones recomputed."
   },
   {
    "term": "Selective KV recompute",
-   "meaning": "Running prefill layer by layer but updating the KV of only chosen tokens while reusing the rest."
+   "meaning": "Running a normal layer-by-layer prefill but computing Q, K and V only for selected tokens and reusing cached KV for the rest."
+  },
+  {
+   "term": "Gradual filtering",
+   "meaning": "Selecting HKVD tokens by recomputing all tokens on layer 1, then repeatedly keeping a slightly smaller subset of the previous layer's candidates with the highest measured deviation."
+  },
+  {
+   "term": "Recompute ratio",
+   "meaning": "The fraction of tokens recomputed per layer; 15 percent is the default floor for quality."
+  },
+  {
+   "term": "Loading controller",
+   "meaning": "The component that matches the recompute ratio to the per-layer loading delay of the chosen storage device, or picks the cheapest device for a fixed ratio."
+  },
+  {
+   "term": "RoPE re-rotation",
+   "meaning": "Moving a cached chunk to a new position by rotating its stored keys by the offset. Exact for rotary embeddings because attention inside the chunk depends only on relative positions."
+  },
+  {
+   "term": "Attention sink",
+   "meaning": "The tendency of the first tokens of a sequence to receive large attention mass regardless of content. Independently prefilled chunks each create one, which later work identified as a major source of splicing error."
   }
  ],
  "questions": [
-  "Why is a chunk's KV cache not reusable as it is when the chunk is not at the start of the prompt?",
-  "What property of attention makes recomputing under 15 percent of tokens enough?",
-  "Why can CacheBlend choose tokens layer by layer without running a full prefill first?",
-  "How does pipelining recompute with loading let the cache live on SSD without extra delay?",
-  "Why does prefix caching need more storage than CacheBlend for the same set of chunks?"
+  {
+   "q": "Why can't you reuse each retrieved chunk's KV cache after fixing its positions?",
+   "a": "Position is the easy part: with RoPE, rotating the cached keys by the new offset is exact, because a chunk prefilled alone has hidden states that depend only on relative positions. The hard part is content. Every layer above the first mixes in earlier tokens, so a chunk prefilled alone never attended to the chunks before it, and its keys and values lack that information. Questions that join facts across chunks then fail, as the paper's Messi and Ronaldo example and Figure 2 show. Splicing also leaves each chunk with its own attention sink, which distorts attention even for independent chunks."
+  },
+  {
+   "q": "How does CacheBlend decide which tokens to recompute without running the full prefill?",
+   "a": "It recomputes every token on the first layer, measures each token's deviation from its cached KV and keeps a set slightly larger than the target fraction. On each later layer it recomputes only that set, measures again and keeps a slightly smaller subset. This relies on high rank correlation of deviation between adjacent layers, which follows from the residual stream changing slowly. The weakness is that the set can only shrink, because unselected tokens have no hidden state on later layers, so a token that only becomes important deep in the network is never repaired."
+  },
+  {
+   "q": "The paper says recompute adds no delay. When is that true, and when is it not?",
+   "a": "It is true when loading one layer's cache from storage takes longer than recomputing the selected tokens for that layer, so the recompute hides in the pipeline. For Llama-7B with full multi-head attention on an A40 reading from NVMe, loading takes 16 ms per layer and recompute 3 ms. For GQA models such as Llama-70B the cache is much smaller relative to compute, so loading took 4 ms and recompute 7 ms, and the recompute shows. Fast tiers (DRAM, HBM), GQA or MLA models and high-compute GPUs all push toward the visible-cost regime, and even in the hidden regime the TTFT floor is the load time."
+  },
+  {
+   "q": "Would you deploy an approximate KV cache in a production RAG product?",
+   "a": "Only behind guard rails. I would measure quality on my own tasks and answer lengths, not on short-answer F1, and shadow-compare a sample of production requests against full prefill to watch drift. I would make it opt-in per route, with a full-prefill fallback for high-stakes or regulated traffic, and log cache state and recompute ratio so outputs can be reproduced. I would also check tenant isolation, since a shared chunk cache is a timing side channel. If the corpus is small and retrieval sets repeat, I would first try exact prefix caching with canonical chunk ordering."
+  },
+  {
+   "q": "How would you make prefix caching work better for RAG before reaching for CacheBlend?",
+   "a": "Order retrieved chunks by a stable key such as document id rather than by score, so repeated chunk sets produce identical prefixes; RAGCache's knowledge tree is a more elaborate version of this. Put stable material (system prompt, tool schemas, a hot shared corpus) first so it is always a prefix hit. Consider map-style prompting for questions that do not need cross-chunk reasoning, where each chunk is a prefix of its own call. These keep exactness, and they shrink the share of prefill that only blending can save."
+  },
+  {
+   "q": "What is wrong with the paper's evidence that only 10 to 15 percent of tokens need repair?",
+   "a": "Figure 7 shows the deviation distribution on three early layers per model, on one dataset, and the justification borrows from attention sparsity, which is about which keys a query attends to, not about which tokens change when context is added. Figure 16 derives the 15 percent floor from one 8-bit model. The fraction plausibly depends on how much the question requires cross-chunk reasoning, and the evaluation uses short-answer metrics that may not register partial damage. The claim is plausible and later work broadly supports it, but the paper's own evidence is narrow."
+  },
+  {
+   "q": "Why does CacheBlend beat prefix caching on throughput even though prefix caching is exact and given free loading?",
+   "a": "Storage efficiency and hit rate. A prefix cache must keep a separate copy of a chunk for each distinct prefix it appeared behind, while CacheBlend keeps one position-independent copy per chunk. With the same storage budget and chunk sets that vary per query, especially in random order as in the paper's workload, CacheBlend hits far more often. Per hit it is slower than an exact prefix hit, but there are many more hits."
+  },
+  {
+   "q": "How would this design change for hybrid models with Mamba-style layers?",
+   "a": "Recurrent layers fold the whole history into a fixed-size state, so there is no per-token KV to splice or partially repair; the state after chunk 2 depends on chunk 1 in a way that cannot be patched token by token. You could blend only the attention layers and recompute the recurrent layers in full, which is cheap per token but still linear in prompt length. Exact prefix caching for hybrids also needs state snapshots at chunk boundaries. In practice the attention-only share of the model bounds what CacheBlend can save."
+  },
+  {
+   "q": "Design the KV path for a RAG service at cluster scale today.",
+   "a": "Prefill each chunk alone at ingestion, with tokenisation fixed, and store its KV in a cluster KV store over DRAM and SSD, Mooncake or LMCache style, keyed by chunk hash and model version. Route requests to replicas likely to hold their chunks in local memory. At request time, load chunk caches per layer, re-rotate keys, recompute chunk-initial tokens and a small adaptive set of selected tokens, and run the query in full; keep an exact prefix path for stable prefixes. Monitor quality by shadow full prefill on a sample, and invalidate caches on any model or template change."
+  }
  ],
  "related": [
   {
    "id": "sglang-2024",
-   "why": "RadixAttention does exact prefix reuse, the baseline CacheBlend extends beyond the prefix."
+   "why": "RadixAttention is the exact prefix-caching baseline CacheBlend is measured against and the approach it generalises to non-prefix chunks."
   },
   {
    "id": "vllm-pagedattention-2023",
-   "why": "The engine CacheBlend is built on, and the source of its chunk hashing scheme."
+   "why": "CacheBlend is implemented inside vLLM and reuses its block hashing idea for chunk lookup; paging and prefix caching are the substrate it extends."
   },
   {
    "id": "mooncake-2025",
-   "why": "Treats the KV cache as a distributed store across memory tiers, the storage side of the same idea."
+   "why": "A cluster-wide KV store in DRAM and SSD, the kind of cross-node cache CacheBlend lists as future work and that a modern deployment would load chunks from."
   },
   {
-   "id": "flashattention-2022",
-   "why": "The attention kernel background for why prefill cost grows with input length."
+   "id": "distserve-2024",
+   "why": "Prefill-decode disaggregation, named in the limitations as an engine CacheBlend was not integrated with; cutting prefill work also changes how prefill pools are sized."
+  },
+  {
+   "id": "sarathi-serve-2024",
+   "why": "Chunked prefill splits long prompts across iterations, which a production version of selective recompute must cooperate with."
+  },
+  {
+   "id": "flashinfer-2025",
+   "why": "A block-sparse, composable attention kernel library that could run ragged per-request recompute subsets efficiently instead of generic PyTorch indexing."
   }
  ]
 }

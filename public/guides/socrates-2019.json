@@ -1,290 +1,483 @@
 {
  "id": "socrates-2019",
- "tldr": "Socrates is the architecture behind Azure SQL Database Hyperscale. It splits SQL Server into stateless compute nodes, a separate log service (XLOG), sharded Page Servers and cheap durable storage (XStore). The key idea is to separate durability, which the log and XStore provide, from availability, which compute and Page Servers provide, so each can be sized and priced independently.",
- "why": "The earlier Azure SQL design, HADR, kept a full copy of the database on four nodes. That capped databases at about 4 TB, made seeding, backup and scaling cost time proportional to data size, and used four times the storage. Aurora had already decoupled compute and storage, but Microsoft wanted bounded-time operations at 100 TB, fewer copies, and a log tuned to its own access pattern, while reusing the SQL Server engine unchanged.",
+ "version": 2,
+ "tldr": "Socrates re-architects Azure SQL Database (shipped as SQL DB Hyperscale) from four full replicas per database into four tiers: a single-writer compute primary with read-only secondaries, a separate log service (XLOG) that makes commits durable in a small, fast landing zone, partitioned page servers that replay the log and serve pages, and cheap blob storage (XStore) holding the durable truth. The idea is to separate durability, which needs few copies and no fast storage, from availability, which needs warm caches and spare compute, so each can be bought independently. A GetPage@LSN protocol keeps remote page reads consistent with the log. Verdict: a sound and influential architecture with a thin evaluation; most of its headline goals are argued from the design rather than measured.",
+ "why": "Socrates is the clearest published statement of the log-as-a-separate-service variant of disaggregated OLTP, the design behind Azure SQL Hyperscale, Neon and Huawei's Taurus. It is the natural partner to Aurora in any interview discussion of cloud-native databases: both keep one writer and push durability into storage, but they disagree about whether the log and the pages should live in the same tier. Understanding GetPage@LSN and the durability/availability split is the fastest route to explaining how serverless Postgres and MySQL services work today.",
+ "context": "By 2018 Azure SQL Database hosted millions of databases on **HADR**, an architecture in the classic mould of a log-replicated state machine: one primary ships its log to three secondaries, each holding a complete local copy of the database on directly attached SSD, with log backups to blob storage every five minutes. HADR was fast and mature, but it coupled everything to database size. A database could be no bigger than one machine's local storage (4 TB). Seeding a replica, restoring a backup or moving to a bigger or smaller machine copied the whole database, so mean time to recovery, and therefore availability, got worse as data grew. Four full copies on premium local storage were paid for even when a database was large and idle, so CPU sat unused on machines chosen for their disks. On premises, SANs hid this behind shared storage; in the cloud there is only fast but ephemeral local SSD and slow but durable remote blob storage.\n\nThe obvious alternative was the shared-disk, compute-storage separation that **Aurora** (SIGMOD 2017) had already shipped: the MySQL primary sends only redo records to six storage nodes across three availability zones, commits on four acknowledgements, and storage nodes materialise pages from the log. Research had proposed related decompositions for a decade: Lomet and colleagues' unbundled transaction services (CIDR 2009, later Deuteronomy), Brantner, Kossmann and colleagues' database on S3 (SIGMOD 2008), Hyder's shared log on flash (CIDR 2011), and Kossmann's own group's shared-data designs (SIGMOD 2015). **Spanner** took the other route, sharding a shared-nothing system automatically, which requires distributed transactions and a new engine.\n\nMicrosoft could not write a new engine: T-SQL compatibility with millions of existing databases was a hard constraint. The bet was therefore to keep the SQL Server engine almost unchanged, intercept it below the file-control-block I/O layer, and rebuild what sits underneath. The distinctive choice relative to Aurora was to make the log its own service. Commits would harden in a small landing zone on a premium replicated block store; the log would then be fanned out to page servers and secondaries and archived to cheap storage. That makes durability depend only on the log and blob storage, so compute nodes and page servers become caches that can be lost, added or resized without copying the database. Several SQL Server features built for other reasons (a persistent version store, Accelerated Database Recovery with constant-time undo, a recoverable SSD buffer pool extension, snapshot backups on Azure Storage) made the bet feasible.",
  "contributions": [
-  "Separation of the log from both compute and storage, with a dedicated XLOG service and a fast landing zone for commit",
-  "Separation of durability (log plus XStore) from availability (compute and Page Servers)",
-  "GetPage@LSN, a simple protocol that lets a node with a partial cache read the right version of any page from a Page Server",
-  "Resilient SSD-backed buffer pool (RBPEX) used on both compute and storage tiers, and constant-time backup and restore on blob snapshots",
-  "A design that reuses the SQL Server engine and shows how to benefit from improvements in underlying cloud services"
+  "An architecture that separates durability (a replicated log landing zone plus blob storage) from availability (compute replicas and page servers), so each is provisioned independently.",
+  "XLOG, a log service that hardens commits synchronously in a small premium landing zone and disseminates only hardened blocks asynchronously through a tiered memory, SSD and blob hierarchy that consumers pull from.",
+  "GetPage@LSN, a page-read protocol in which a compute node asks a page server for a page at least as new as a given log position, keeping remote reads consistent without the primary shipping pages.",
+  "Page servers that own fixed-size partitions, replay filtered log, keep a covering SSD cache, checkpoint to blob storage and turn backup and restore into constant-time snapshot operations.",
+  "A retrofit strategy that keeps the SQL Server engine almost unchanged by virtualising storage beneath the file-control-block layer, shipped in production as Azure SQL Hyperscale."
  ],
  "sections": [
   {
-   "title": "1 Introduction and 2 State of the art",
+   "title": "1 Introduction",
    "page": 1,
-   "summary": "Customers expect a cloud database to be highly available, huge and elastic. The old HADR design stores a full copy per node, so size-of-data operations dominate. The paper contrasts it with Spanner's sharded Paxos groups, Aurora's six-way quorum storage and Oracle's shared cache architecture.",
+   "summary": "Customers expect a cloud database to offer five nines of availability, 100 TB databases, high performance and elastic cost, and the authors argue a monolithic architecture cannot deliver all four. Elasticity fails because moving a large database between machines is expensive. Size and availability conflict because availability depends on a short mean time to recovery, which a full-copy replica can only achieve when the database is small. On premises SANs and planned downtime papered over this; in the cloud neither is available. The response is to decompose the database into compute and storage services, as Aurora did first.",
    "notes": [
     {
      "page": 1,
-     "quote": "High availability requires a small mean-time-to-recovery which traditionally could only be achieved with a small database",
+     "quote": "availability requires a small mean-time-to-recovery which",
      "kind": "key",
-     "note": "If recovering a node means copying the whole database, a larger database means longer recovery and lower availability. On premise, SANs hid this. In the cloud there is no SAN, so the architecture itself must avoid size-dependent operations."
+     "note": "This is the argument the whole paper hangs on, and it is easy to skim past. Availability is roughly MTTF divided by MTTF plus MTTR, so for a fixed replica count the lever is how fast a lost replica is replaced. If replacing one means copying 4 TB over the network, MTTR grows with data and a second failure during the copy becomes likely. Socrates attacks MTTR rather than adding replicas: compute nodes and page servers start from a remote copy and warm their caches later, so replacement time no longer depends on database size."
+    }
+   ]
+  },
+  {
+   "title": "1 Introduction (continued) and 2 State of the art",
+   "page": 2,
+   "summary": "Table 1 lists the goals: 100 TB instead of 4 TB, five nines instead of four, constant-time resizing, two copies instead of four, under 0.5 ms commit latency and over 100 MB/s of log. The core claim follows: separating log from storage separates durability from availability, because durability needs neither fast storage nor a fixed replica count, and availability needs neither a fixed number of durable copies. Section 2 then describes HADR (one primary, three secondaries, all with full local copies, log backed up every five minutes), Spanner's sharded Paxos design, Aurora's six-way storage quorum, and Oracle's Exadata and RAC.",
+   "notes": [
+    {
+     "page": 2,
+     "quote": "see, separating the log and storage tiers separates durability",
+     "kind": "key",
+     "note": "In a replicated state machine each replica is both a durable copy and a warm standby, so asking for more availability buys more durable copies and vice versa. Socrates breaks that link. Durability comes from the landing zone (three replicas in premium storage) until the log reaches blob storage; availability comes from however many compute secondaries and page-server replicas the customer pays for, none of which hold data that would be lost if they died. This is the paper's most reusable idea, and it applies well beyond databases, for example to stream processors that keep state in object storage."
     },
     {
      "page": 2,
-     "quote": "separating the log and storage tiers separates durability (implemented by the log) and availability (implemented by the storage tier)",
-     "kind": "key",
-     "note": "The central claim. Durability needs only that records are not lost, not that they sit on fast copies. Availability needs enough warm replicas to serve, not a fixed number of durable ones. Pulling them apart lets each use the cheapest suitable mechanism."
-    },
-    {
-     "page": 2,
-     "quote": "With HADR, SQL DB needs four nodes (one Primary and three Secondaries) to guarantee high availability and durability",
+     "quote": "SQL DB needs four nodes (one Primary and three",
      "kind": "context",
-     "note": "A log-replicated state machine where every node holds the full database and log. If all four fail, up to five minutes of log not yet backed up is lost. Table 1 sets the goals Socrates aims to beat: 100 TB, five nines, 2x storage and commit under 0.5 ms.",
+     "note": "HADR's four full copies are what Socrates is trying to stop paying for. Note the detail at the end of the paragraph: because the log was backed up only every five minutes, losing all four nodes could lose up to five minutes of committed data, so even four copies did not give unconditional durability. Socrates removes that window by making the landing zone the commit point. The comparison is also why Table 1 can claim fewer copies: HADR keeps four copies of the data plus backups, Socrates keeps a log in three-way premium storage, blob storage and cache copies."
+    },
+    {
+     "page": 2,
+     "quote": "with the help of a TrueTime facility, a datacenter-based time",
+     "kind": "critique",
+     "note": "The description of Spanner here is loose in ways a careful reader should catch. Paxos keeps replicas of a split consistent; TrueTime does not, it bounds clock uncertainty so that transaction timestamps respect real time across splits. And it is replicas, not partitions, that are leaders or read-only. The slip does not affect Socrates' design, but it shows how lightly the paper engages with the shared-nothing alternative, which is exactly the design that solves the size problem without a single writer.",
      "refs": [
-      "aurora-2018",
       "spanner-2012"
      ]
     }
    ]
   },
   {
-   "title": "3 Important SQL Server features",
+   "title": "2 Aurora and 3 Important SQL Server features",
    "page": 3,
-   "summary": "Socrates builds on existing SQL Server features: a persistent version store, accelerated database recovery, a recoverable SSD cache extension, a remote block I/O protocol, snapshot backup and an I/O virtualisation layer that hides the distributed tiers from the engine.",
+   "summary": "Aurora's primary ships each log record to six storage servers across three availability zones and commits on four, with data and log partitioned together in the storage tier. Section 3 lists the existing SQL Server features Socrates depends on: a version store that must now be shared rather than local, Accelerated Database Recovery that uses the persistent version store to make undo constant-time, a resilient SSD buffer pool extension (RBPEX) built as a Hekaton table so caches survive restarts, a new remote block I/O protocol, snapshot backups on log-structured Azure Storage, and the file-control-block layer that virtualises I/O beneath the engine.",
    "notes": [
     {
      "page": 3,
-     "quote": "the system has access to the committed versions of a row even after a failure which allows to eliminate the undo phase in many cases",
-     "kind": "method",
-     "note": "Accelerated Database Recovery makes the database available after analysis and redo, bounded by the checkpoint interval, instead of waiting for an undo that can be unboundedly long. The shared version store also lets several compute nodes read consistent snapshots."
+     "quote": "a transaction commits safely if its log is persisted successfully",
+     "kind": "context",
+     "note": "The key contrast with Aurora is where the log lives. Aurora's storage nodes are both the log and the pages: a 4-of-6 quorum write makes a commit durable, and the same nodes replay redo into pages and serve reads. Socrates puts the log in a separate tier, so commit latency depends on the landing zone and nothing else, while page servers can lag or be rebuilt without affecting commits. The price is an extra hop and an extra service to operate; the gain is that log and page storage can be sized and placed independently. Huawei's Taurus (SIGMOD 2020) made the same split with separate Log Stores and Page Stores.",
+     "refs": [
+      "aurora-2018"
+     ]
     },
     {
      "page": 3,
-     "quote": "it is much cheaper to read and apply the log records of the (few) updated pages than to refetch all (cached) pages",
+     "quote": "In this scheme, the undo phase can become unboundedly",
      "kind": "method",
-     "note": "RBPEX makes the SSD cache recoverable after a restart. After a short outage a node need only catch up on changed pages, which shortens recovery and so improves availability."
-    },
-    {
-     "page": 4,
-     "quote": "In a log-structured file system, a backup is a constant-time operation",
-     "kind": "method",
-     "note": "XStore is log-structured, so a snapshot is just a pointer. Backup and restore then cost nothing on the compute tier and do not depend on database size."
-    },
-    {
-     "page": 4,
-     "quote": "Most components “believe” they are components of a monolithic, standalone database system",
-     "kind": "method",
-     "note": "New File Control Block implementations hide remote log and page access beneath the engine, which is how the optimiser, runtime and transaction manager stay unchanged."
+     "note": "ARIES recovery redoes from the last checkpoint and then undoes every transaction that was active at the crash, so one long-running transaction can make recovery take hours. Accelerated Database Recovery, described fully in the same team's VLDB 2019 paper on constant-time recovery, keeps row versions in a persistent version store so aborted work can be ignored logically instead of physically undone. For Socrates this is not optional: a new primary after failover must be available in bounded time regardless of what was running, or the whole MTTR argument collapses.",
+     "refs": [
+      "aries-1992"
+     ]
     }
    ]
   },
   {
-   "title": "4.1 to 4.2 Design principles and overview",
+   "title": "3.5 to 4.1 Snapshot backup, I/O virtualisation and design goals",
    "page": 4,
-   "summary": "Lessons from running HADR lead to principles: tiered storage, bounded-time operations, shared-disk instead of shared-nothing, a separate log, pushdown of storage functions and reuse of components. The result is four tiers: compute, XLOG, Page Servers and XStore.",
+   "summary": "Because Azure Storage is log-structured, a backup is a pointer to the head of its log and a restore is a metadata copy, so backups cost no compute and restoring hundreds of terabytes takes minutes plus log replay. The file-control-block layer lets Socrates swap in new storage implementations without most of the engine knowing. The design principles then follow from HADR's operational lessons: manage fast local SSD and slow durable remote storage explicitly, eliminate every operation whose cost grows with database size, move from shared-nothing to shared-disk, separate the log, push storage functions down, and reuse the existing engine.",
    "notes": [
     {
      "page": 4,
-     "quote": "The requirement to avoid any “size-of-data operations” has led us to develop new mechanisms",
+     "quote": "Socrates without changing most core components of SQL",
      "kind": "key",
-     "note": "Snapshots for backup, staged log management, tiered caching with asynchronous seeding and a scale-out storage service: each exists to make some operation cost O(1) rather than O(size of data)."
+     "note": "This is the strategic decision that made Socrates shippable, and Aurora made the same one with MySQL and PostgreSQL. By intercepting below the file-control-block layer, the query optimiser, executor, lock manager and recovery code still believe they run on local files, so T-SQL compatibility comes free. The cost is that the engine cannot exploit what lies below: it still thinks in pages and local I/O, and features like pushdown to page servers must be added from outside. Shared-nothing rewrites such as Spanner or CockroachDB make the opposite trade."
+    }
+   ]
+  },
+  {
+   "title": "4.1.3 to 4.1.6 Shared disk, separate log, pushdown and reuse",
+   "page": 5,
+   "summary": "Full local copies waste CPU when a large database has light load and cannot hold hundreds of terabytes, so Socrates moves to shared disk, which requires the version store to be shared and recovery to be fast. The log gets its own service: commits harden by a quorum the authors say is faster than HADR's replicated-state-machine quorum, recent log is kept in memory and fanned out while old log is destaged, and the landing zone can be any external storage service. Storage functions such as backup and checkpoint move to the storage tier, relieving the two bottlenecks, the primary and the log. The engine is kept, including its scale-up model.",
+   "notes": [
+    {
+     "page": 5,
+     "quote": "quorum to harden log records is faster than achieving",
+     "kind": "critique",
+     "note": "The claim is stated, not shown. Table 1 sets a commit-latency goal of under 0.5 ms against HADR's 3 ms, but the only commit-latency numbers in the paper are in Appendix A: a median of 3.3 ms with the production landing zone (Azure Premium Storage) and 0.8 ms with the then-preview DirectDrive service. So in the configuration customers actually got, commit latency was no better than HADR's, and neither configuration met the goal. The architecture allows faster commits by swapping the landing zone, but the evidence is about potential, not delivery."
     },
     {
      "page": 5,
-     "quote": "Socrates exploits the asymmetry of log access",
-     "kind": "key",
-     "note": "New log records are read by many consumers, old ones almost never. So recent records live in memory and are fanned out widely, older ones are destaged to cheap storage and fetched on demand."
-    },
-    {
-     "page": 5,
-     "quote": "relieves the Primary Compute node and the log, the two bottlenecks of the system",
-     "kind": "context",
-     "note": "In a single-writer design the Primary and the log are the scarce resources. Anything that can move to Page Servers, such as checkpoints, backup and bulk operations, frees them."
-    },
+     "quote": "a scale-up architecture for high throughput as this is the",
+     "kind": "hindsight",
+     "note": "Keeping one writer is defended in one sentence as sufficient for most OLTP. It is true for most databases but it caps the very large ones Socrates is built for: a 100 TB database is likely to have write rates one machine cannot sustain, and log bandwidth (100 MB/s as a goal) is a hard ceiling. The conclusion lists multi-master variants as future work, and Hyperscale remained single-writer. Alibaba's PolarDB-MP (SIGMOD 2024) is the clearest attempt to add writers to this family, coordinating several primaries over shared storage with an RDMA shared-memory tier.",
+     "refs": [
+      "polardb-mp-2024"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "4.2 Architecture overview",
+   "page": 6,
+   "summary": "Four tiers: compute (one primary for all writes, any number of read-only secondaries that double as failover targets), XLOG, page servers (each holding one partition, serving pages and checkpointing), and XStore. Only the primary writes the log, which keeps log writes simple and fast. Compute nodes and page servers are described as stateless because the truth lives in XLOG and XStore.",
+   "notes": [
     {
      "page": 6,
-     "quote": "Compute nodes and Page Servers are stateless",
-     "kind": "definition",
-     "note": "They can fail without data loss because the truth is held in XLOG and XStore. This is the practical meaning of separating availability from durability."
+     "quote": "Compute nodes and Page Servers are stateless. They can",
+     "kind": "critique",
+     "note": "Stateless here means holding no data that would be lost, not holding no state that matters. A page server's covering SSD cache is a full copy of its partition and the only fast path to those pages, and a compute node's warm cache is what makes it perform. Losing either costs no data but can cost a lot of performance and, for a page server, availability of its partition's uncached pages until a replacement catches up. The distinction is the whole point of the design, but the word stateless invites readers to underestimate the operational cost of losing a tier."
     }
    ]
   },
   {
    "title": "4.3 XLOG service",
-   "page": 6,
-   "summary": "The Primary writes log blocks synchronously to a fast landing zone for durability and, in parallel and unreliably, to XLOG for dissemination. XLOG only releases blocks once they are hardened, then serves them from memory, a local SSD cache, the landing zone or the long-term archive.",
-   "notes": [
-    {
-     "page": 7,
-     "quote": "Socrates writes synchronously and reliably into the LZ for durability and asynchronously to the XLOG process for availability",
-     "kind": "key",
-     "note": "Two paths for two purposes. The synchronous write to the landing zone, backed by three-way replicated premium storage, sets commit latency. The fire-and-forget path feeds Secondaries and Page Servers without slowing commit."
-    },
-    {
-     "page": 7,
-     "quote": "We call such an unsynchronized approach speculative logging",
-     "kind": "limitation",
-     "note": "A Secondary could see a block before it is durable, and a Primary failure would then leave replicas ahead of the truth. XLOG avoids this by disseminating only hardened blocks, reordering and filling gaps from the lossy path."
-    },
-    {
-     "page": 7,
-     "quote": "Socrates cannot process any update transactions once the LZ is full",
-     "kind": "limitation",
-     "note": "The landing zone is a small circular buffer on expensive storage. If destaging to long-term XStore falls behind, writes stop, so the pipeline must be carefully tuned. Logs are kept 30 days in total for point-in-time recovery."
-    },
-    {
-     "page": 7,
-     "quote": "Consumers (Secondaries, Page Servers) pull log blocks from the XLOG service",
-     "kind": "method",
-     "note": "Pull rather than push keeps XLOG stateless about consumers, so hundreds of Page Servers can attach without the broker tracking them."
-    }
-   ]
-  },
-  {
-   "title": "4.4 to 4.6 Compute nodes, GetPage@LSN and Page Servers",
    "page": 7,
-   "summary": "The Primary caches only a hot subset of pages and fetches others from Page Servers with GetPage@LSN, using an LSN guaranteed to be at least as high as the page's last update. Secondaries apply the same log and may skip uncached pages. Page Servers hold a partition each, apply the filtered log, serve pages and take checkpoints.",
+   "summary": "The primary writes log blocks synchronously to the landing zone, a small circular buffer on Azure Premium Storage with three replicas, and in parallel sends them over a lossy, fire-and-forget channel to the XLOG process's pending area. Only blocks the primary reports as hardened move to the LogBroker for dissemination, which also fills gaps and reorders. A destaging pipeline copies log to a local SSD cache and to XStore for 30 days of retention; if destaging falls behind and the landing zone fills, the primary stops accepting updates. Consumers pull log, falling back from memory to SSD to landing zone to XStore.",
    "notes": [
     {
-     "page": 8,
-     "quote": "the Page Server does not return a stale version of Page X to the Primary",
-     "kind": "method",
-     "note": "getPage(pageId, LSN) makes the Page Server wait until it has applied the log up to that LSN, then return the page. Freshness is enforced by waiting, not by a lock or a quorum."
+     "page": 7,
+     "quote": "synchronously and reliably into the LZ for durability and",
+     "kind": "key",
+     "note": "One write path, two purposes: the landing-zone write is the commit point and must be reliable and fast; the XLOG write exists so consumers get the log quickly and can afford to be lossy, because anything missing can be refetched from the landing zone. Splitting them lets the commit path stay as short as one replicated block write while dissemination to hundreds of readers happens off it. It also means the landing zone's latency and tail latency are the database's commit latency, which is why the appendix is entirely about swapping it."
     },
     {
-     "page": 8,
-     "quote": "the Primary builds a hash map (on pageId) which stores in each bucket the highest LSN for every page evicted",
+     "page": 7,
+     "quote": "avoid these situations, XLOG only disseminates hardened",
      "kind": "method",
-     "note": "The Primary cannot remember an LSN per evicted page, so it keeps the maximum per hash bucket. That value may be larger than necessary, which only costs a little waiting, and is never too small."
+     "note": "Without this rule a secondary or page server could apply a log block that never became durable. If the primary then crashed, the new primary's log would not contain that block, and a page server would hold pages reflecting a transaction that, as far as the durable log is concerned, never happened. Holding blocks in a pending area until the primary reports them hardened costs a little dissemination latency and keeps every consumer's state a prefix of the durable log, the same invariant Raft enforces by applying only committed entries."
     },
     {
-     "page": 9,
-     "quote": "the Page Server may return a page from the future",
+     "page": 7,
+     "quote": "update transactions once the LZ is full with log records that",
      "kind": "limitation",
-     "note": "A Secondary reading B-tree node P at LSN 23 may receive child C at LSN 25, after a split at 24. It detects the mismatch, pauses to apply more log and restarts the traversal. This works because SQL Server's structures and version store give coherent logical traversals over physically mixed times."
-    },
-    {
-     "page": 9,
-     "quote": "Page Servers only ever care about log blocks that contain log records that involve pages of the database partition",
-     "kind": "method",
-     "note": "The Primary annotates each log block with the partitions it affects, so XLOG sends each Page Server only its share. This keeps the network cost per Page Server independent of database size."
-    },
-    {
-     "page": 9,
-     "quote": "Compute nodes cache the hottest pages for best performance; their caches are sparse",
-     "kind": "method",
-     "note": "Page Servers use a covering cache holding all pages of their partition in a stride-preserving layout, so a multi-page scan read becomes one I/O and avoids read amplification."
+     "note": "The landing zone is deliberately small and expensive, so the system's write availability depends on destaging to XStore keeping up. A slow or degraded blob store, or a burst of log larger than the landing zone, becomes a write outage at the primary. The paper calls this a tuning problem and gives no data on how close production gets to the limit, how large the landing zone is, or how back-pressure is applied before it fills. Any tiered log has this failure mode; it is worth asking about in a design review."
     }
    ]
   },
   {
-   "title": "4.7 XStore, 5 Socrates at work and 6 Deployments",
+   "title": "4.4 Primary compute node and GetPage@LSN",
+   "page": 8,
+   "summary": "The primary behaves like a standalone SQL Server that does not know its storage is remote, except that checkpoint and backup are delegated, its log goes to the landing zone, and it caches only the hot part of the database. On a cache miss it calls getPage(pageId, LSN), and the page server waits until it has applied log up to that LSN before returning the page. Because the primary cannot remember the last LSN of every evicted page, it keeps a hash map from page ID buckets to the highest LSN evicted, which gives a safe upper bound.",
+   "notes": [
+    {
+     "page": 8,
+     "quote": "Wait until it has applied all log records from XLOG up",
+     "kind": "key",
+     "note": "GetPage@LSN is the protocol that makes a remote, asynchronously updated page store safe to use as a cache backing store. The primary evicted a page after logging its changes, so the page server may not yet have applied them; asking for a version at least as new as a known LSN turns a staleness bug into a wait. Neon's serverless Postgres uses the same name and semantics between compute and its pageservers, which is the clearest sign of the paper's influence. The hidden cost is that a cache miss inherits the page server's apply lag."
+    },
+    {
+     "page": 8,
+     "quote": "the Primary builds a hash map (on pageId) which stores in",
+     "kind": "critique",
+     "note": "The bucketed map trades precision for memory. Many pages share a bucket, so the LSN requested for a page is often higher than its true last change, and the page server must wait until it has applied log up to that later LSN even though the page itself has not changed. Under heavy write load with a lagging page server, cold reads at the primary can therefore stall behind unrelated log apply. The paper does not measure GetPage@LSN latency, page-server lag, or how often reads wait, which are exactly the numbers that would reveal this effect."
+    },
+    {
+     "page": 8,
+     "quote": "is that log records that involve pages that are not cached",
+     "kind": "method",
+     "note": "Secondaries apply only log for pages they already cache and drop the rest, fetching fresh pages on demand. That keeps a secondary's apply work proportional to its cache, not to the database's write rate, which is what makes many cheap secondaries possible. The trade-offs are a subtle race with in-flight page fetches, solved by registering requests and queuing their log, and a secondary whose cache differs from the primary's, so performance after failover dips until the new primary warms up. Hyperscale's later high-availability replicas address exactly that failover case."
+    }
+   ]
+  },
+  {
+   "title": "4.5 Secondary compute node and 4.6 Page servers",
+   "page": 9,
+   "summary": "A secondary reading a B-tree may fetch a child page that a page server returns at a later LSN than the parent it already holds, for example after a page split; it detects the inconsistency, pauses to apply more log and restarts the traversal, relying on the version store for logically consistent reads. Page servers apply only the log blocks relevant to their partition, using annotations the primary attaches to each block. They keep a covering cache (every page of the partition on local SSD) in a layout that preserves multi-page reads, ride out XStore outages by remembering unflushed pages, and are seeded asynchronously while already serving.",
+   "notes": [
+    {
+     "page": 9,
+     "quote": "may return a page from the future",
+     "kind": "key",
+     "note": "GetPage@LSN guarantees at least, not exactly, so a secondary that has applied log to LSN 23 can receive a child page at LSN 25. If a split happened at 24, the parent's pointers and the child's contents disagree and a traversal can miss rows. The fix (detect, wait for local apply to catch up, retry) works because SQL Server's B-tree code already tolerates concurrent structure changes and the version store selects the right row versions by snapshot timestamp. It is a good example of the subtle consistency work hidden behind the claim of an unchanged engine."
+    },
+    {
+     "page": 9,
+     "quote": "all pages of the partition are stored",
+     "kind": "critique",
+     "note": "Page servers hold a full copy of their partition on local SSD. That is good engineering (no read amplification, insulation from blob-store outages) but it complicates the headline that durability no longer needs copies in fast storage. Taken together, the page-server tier is still a complete SSD copy of the database, plus whatever compute caches and page-server replicas exist. The real saving over HADR is that only one such copy is required and it is not on the durability path, not that fast copies disappear."
+    }
+   ]
+  },
+  {
+   "title": "4.7 XStore and 5 to 6 Socrates at work and deployments",
    "page": 10,
-   "summary": "XStore plays the role of disks and tape, the caches the role of memory. Backup and point-in-time restore are snapshot plus log replay, independent of size. Services are autonomous and communicate asynchronously. Deployments can range from one Primary and one Page Server to many Secondaries and replicated Page Servers.",
+   "summary": "XStore plays the role disks and tape play in a traditional database, and memory plus SSD caches play the role of RAM. Checkpointing ships modified pages to XStore, backup is a snapshot, and point-in-time restore copies snapshots to new blobs, attaches new page servers and replays log, so restore is fast to start but slow until caches warm. The distributed workflows follow one principle: autonomous services, asynchronous communication, synchronisation by reading at a known LSN or waiting. Section 6 describes the deployment menu: one compute node and one page server at minimum, more secondaries for availability and read scale, more page servers either by finer partitioning or by replication.",
    "notes": [
     {
      "page": 10,
-     "quote": "XStore plays in Socrates the same role as hard disks and tape in a traditional database system",
-     "kind": "context",
-     "note": "A useful mental model: the tiers form a classic memory hierarchy spread over machines. RBPEX caches are memory, Page Servers are fast disk, XStore is the archive."
+     "quote": "will degrade until the caches of the Page Servers are restored",
+     "kind": "critique",
+     "note": "Constant-time restore means constant-time until the database answers, not until it performs. A restored 100 TB database whose page servers start cold must pull every page it touches from hard-disk-backed blob storage, so the time to normal latency depends on working-set size and XStore throughput. The same applies to new page servers after failure. Size-of-data work has not been eliminated, it has been moved off the critical path to availability and onto the path to performance, which is a good trade but not the one the abstract-level claims suggest."
     },
     {
      "page": 10,
-     "quote": "Synchronization is done by time travel whenever possible and by waiting if a mini-service is behind",
-     "kind": "key",
-     "note": "The common pattern across protocols: ask for a version as of an LSN, and if the server has not reached it, wait. No distributed locks or consensus between mini-services."
-    },
+     "quote": "these principles. Other examples, omitted for brevity, are",
+     "kind": "critique",
+     "note": "Primary failover, distributed checkpointing across page servers, scaling up and down, creating secondaries and lease management are all omitted for brevity. These are the workflows where a disaggregated design is most likely to go wrong (fencing an old primary that can still write to the landing zone, choosing the LSN a new primary starts from, coordinating checkpoints across thousands of partitions). Aurora's 2018 follow-up paper spent most of its length on exactly these membership and recovery protocols, which shows what a reader would want here.",
+     "refs": [
+      "aurora-2018"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "6 Deployments and 7 Performance experiments",
+   "page": 11,
+   "summary": "Adding page servers by partitioning more finely improves recovery time and pushdown parallelism; the authors calculate 128 GB as a good partition size, so a database of hundreds of terabytes means thousands of page servers. Replicating a page server instead gives a hot standby. Geo-replicated secondaries and page servers are possible at the cost of shipping the log. The experiments use the preview Hyperscale service on 8 and 16 core VMs against HADR, with Microsoft's CDB benchmark at 1 TB, a size HADR handles comfortably; Socrates delivers about 5 percent less throughput, half from waiting on remote I/O and half from the CPU cost of remote logging.",
+   "notes": [
     {
      "page": 11,
      "quote": "a good partition size for a Page Server is 128GB",
-     "kind": "result",
-     "note": "Smaller partitions mean faster recovery of a failed Page Server and more parallel scans. A hundred-terabyte database therefore means thousands of Page Servers."
+     "kind": "critique",
+     "note": "Small partitions shorten each page server's recovery, but they multiply the number of independent failure units. With thousands of page servers per large database, the probability that some partition is recovering at any moment rises, and a query touching an uncached page in that partition waits. The paper reasons about per-partition MTTR but not about the aggregate availability of a database spread over thousands of servers, and gives no data on page-server failure rates or replica counts in production."
     },
     {
-     "page": 10,
-     "quote": "XLOG and XStore are the tiers that are responsible for durability",
-     "kind": "key",
-     "note": "Cost, performance and availability then become independent dials. The minimum deployment is one Primary and one Page Server, cheap but with downtime on failure. Adding Secondaries or Page Server replicas buys availability."
+     "page": 11,
+     "quote": "a 1TB CDB database which is a size that is comfortably",
+     "kind": "critique",
+     "note": "The main comparison is run at a size HADR handles easily, on small VMs, with a vendor benchmark. That makes it a fair test of overhead (about 5 percent: 1,335 against 1,402 transactions per second) but no test of the design's purpose, which is databases HADR cannot host. The promised scalability experiments amount to one cache-hit measurement on a 30 TB TPC-E database, with no throughput reported. There is no comparison with Aurora, the obvious competitor, and no experiment beyond 30 TB despite the 100 TB goal.",
+     "refs": [
+      "aurora-2018"
+     ]
     }
    ]
   },
   {
-   "title": "7 Performance experiments and Appendix A",
-   "page": 11,
-   "summary": "On a 1 TB benchmark Socrates is within 5 percent of tuned HADR on throughput, achieves 52 percent cache hits with a cache of 15 percent of the data, and sustains more log throughput. A faster landing zone (DirectDrive) cuts commit latency and CPU without code changes.",
+   "title": "7.3 to 7.4 Caching and log throughput, and 8 Conclusion",
+   "page": 12,
+   "summary": "With a cache of about 15 percent of a 1 TB CDB database the hit rate is 52 percent, and on a 30 TB TPC-E database a cache about 1 percent of its size still hits 32 percent. On an update-heavy mix where the log is the bottleneck, Socrates sustains 89.8 MB/s of log against HADR's 56.9 MB/s, because HADR throttles log generation to what its log backup to XStore can absorb while Socrates backs up through storage snapshots. The conclusion claims the separation of durability and availability is new and lists bulk operations in page servers, multi-master variants, HTAP and using the log for audit as future work.",
    "notes": [
     {
-     "page": 11,
-     "quote": "Socrates throughput is about 5% lower than the throughput of HADR",
+     "page": 12,
+     "quote": "Nevertheless, we achieve a 50% hit rate for",
      "kind": "result",
-     "note": "1335 against 1402 transactions per second. Half the gap is lower CPU use while waiting for remote I/O, the rest the CPU cost of writing log remotely. This is the price of not holding a full copy locally."
+     "note": "Read this number with care. If CDB really touched pages uniformly at random, a cache holding about 15 to 20 percent of the database (56 GB of memory plus 168 GB of SSD against 1 TB) would hit roughly that fraction, not 52 percent. The result therefore implies real skew in the benchmark, which contradicts its description as a bad case for caching, or counts index and metadata pages that are always hot. The TPC-E figure (32 percent from a 1 percent cache) is more informative but comes without the latency or throughput cost of the 68 percent of reads that went remote."
     },
     {
      "page": 12,
-     "quote": "even though the cache is only about 1% of the size of the database, Socrates had a 32% hit rate",
-     "kind": "result",
-     "note": "On a 30 TB TPC-E database. The CDB mix touches pages randomly, a bad case for caching, yet still gets 52 percent with a 15 percent cache. Caching offsets the remote-read penalty."
+     "quote": "parallel with the user workload. Log production is restricted",
+     "kind": "critique",
+     "note": "The 58 percent log-throughput gain is real but its cause is narrow. HADR is slower because its compute node must also push log and database backups to blob storage, and Azure throttles log production to what that backup egress can absorb. Socrates wins by not doing backup on the compute node, not because a separate log service is inherently faster at hardening log. A HADR variant with storage-side backups would close much of the gap. Also note Socrates used 73 percent CPU against HADR's 46 percent at this load, so efficiency per transaction is not compared."
     },
     {
      "page": 12,
-     "quote": "Socrates can leverage XStore’s snapshot feature for backup which results in a much higher log production rate",
+     "quote": "approach is novel and has not been studied in the literature",
+     "kind": "critique",
+     "note": "Separating the log from data storage has a long history: shared-log designs such as Hyder (CIDR 2011) and Corfu (NSDI 2012), Lomet's unbundled transaction services (CIDR 2009), and RocksDB-Cloud, which the paper itself cites when introducing XLOG. What Socrates adds is the explicit framing of durability against availability and a production system built around it. The claim of novelty is better read as novelty of framing and of deployment in a commercial SQL service than as a new mechanism."
+    },
+    {
+     "page": 12,
+     "quote": "include exploring multi-master variants for Socrates, better",
+     "kind": "hindsight",
+     "note": "Each listed direction was taken up, mostly elsewhere. Multi-writer designs over shared storage arrived in Alibaba's PolarDB-MP (SIGMOD 2024) rather than in Hyperscale. Disaggregating memory as well as storage appeared in PolarDB Serverless (SIGMOD 2021). The log-as-service idea spread to open source through Neon, whose Paxos-replicated safekeepers replace the premium block-store landing zone with a purpose-built quorum log, and to Google's AlloyDB. HTAP over this architecture remains largely unsolved inside the same system.",
+     "refs": [
+      "polardb-mp-2024"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "Appendix A: XIO versus DirectDrive",
+   "page": 14,
+   "summary": "In a test cluster the authors swap the landing zone from Azure Premium Storage (XIO) to DirectDrive, a then-preview RDMA-based block service. With a single client thread, median commit latency drops from 3.3 ms to 0.8 ms and minimum latency from 2.5 ms to 0.5 ms, while maximum latency stays near 37 to 40 ms for both. XIO needs eight times as many client threads and three times the primary CPU to reach the same 70 MB/s of log, partly because XIO is reached through REST calls. The authors conclude that the architecture lets Socrates absorb storage improvements without code changes.",
+   "notes": [
+    {
+     "page": 14,
+     "quote": "Table 6 shows that DD has significantly better min and",
      "kind": "result",
-     "note": "Table 5: 89.8 MB/s against 56.9 MB/s. HADR must throttle log production to what its backup traffic to storage can absorb. Pushing backup into the storage tier removes that limit."
+     "note": "This table is the only commit-latency measurement in the paper and it is revealing in three ways. The production landing zone's 3.3 ms median is no better than HADR's stated 3 ms. Even the faster service misses the 0.5 ms goal at the median. And the maximum, about 37 to 40 ms for both, is unchanged, so tail latency is set by something other than the storage medium, perhaps the network, the engine or the client. With one thread and no confidence intervals, these are indicative numbers, but they argue for a purpose-built log service rather than a general block store.",
+     "refs": [
+      "empowering-azure-storage-with-rdma-2023"
+     ]
     },
     {
      "page": 14,
-     "quote": "XIO needs 8x the load to achieve the same log throughput as DD",
+     "quote": "needs 8x the load to achieve the same log throughput as DD",
      "kind": "result",
-     "note": "Replacing the landing zone's storage with DirectDrive lowered median commit latency from about 3.3 ms to 0.8 ms, and used a third of the primary CPU, with no Socrates code change. This is the benefit of treating the log as a pluggable service."
+     "note": "The CPU result matters more than the latency one for a cloud provider. Reaching 70 MB/s of log with XIO needed 128 client threads and 30 percent primary CPU; DirectDrive needed 16 threads and 9 percent. Since the authors note CPU dominates the cost of running a database service, a cheaper commit path changes the price of every database. The comparison also shows the cost of reaching storage through REST: a database's log path is sensitive to per-call overhead in a way object-style APIs were never designed for."
     }
    ]
   }
+ ],
+ "evaluation": "The evaluation is four small experiments on a preview service, plus an appendix. It is honest in tone and modest in scope, and it does not test most of the goals in Table 1.\n\n**What was measured.** Experiment 1 runs Microsoft's CDB benchmark at 1 TB on 8-core VMs with 64 client threads and finds Socrates about 5 percent slower than HADR (1,335 against 1,402 transactions per second), attributing half the gap to lower CPU utilisation while waiting on remote I/O and half to the CPU cost of shipping log to a remote service. Experiment 2 reports cache hit rates: 52 percent for a 1 TB CDB database with a cache about 15 percent of its size, 32 percent for a 30 TB TPC-E database with a cache about 1 percent of its size. Experiment 3 saturates the log with an update-heavy mix on 16-core VMs and finds 89.8 MB/s for Socrates against 56.9 MB/s for HADR. The appendix swaps the landing zone and shows median commit latency of 3.3 ms on Premium Storage and 0.8 ms on DirectDrive, with identical tails near 40 ms.\n\n**How to read it.** The 5 percent gap is the cost of remote storage at a size where the comparison flatters HADR; it says nothing about databases HADR cannot host. The cache hit rates imply more skew than the benchmark description admits. The log-throughput win comes mainly from HADR's backup throttling rather than from XLOG being faster, and Socrates burns more CPU to achieve it.\n\n**What is missing.**\n- **Recovery and failover times**, although mean time to recovery is the paper's central motivation and five nines is a headline goal.\n- **Commit latency in production**, except for one single-thread appendix measurement that misses the 0.5 ms goal.\n- **Scale**: no throughput at 30 TB, nothing at 100 TB, no page-server count experiments.\n- **GetPage@LSN latency, page-server apply lag** and secondary lag.\n- **Cost**, despite cost being half the motivation.\n- **Any comparison with Aurora**, the obvious alternative design.\n\n**Threats to validity.** A preview build, a vendor benchmark, small VMs, few or no repetitions and no variance reported. The claims that follow from the evidence are narrow: the architecture runs the existing engine at modest overhead, a modest SSD cache captures a useful fraction of reads, and moving backup off the compute node raises log throughput. The availability, scale and cost claims are argued from the design.",
+ "strengths": [
+  {
+   "point": "A clean, reusable decomposition",
+   "detail": "Separating durability (log plus blob storage) from availability (caches and compute) gives an operator independent dials for cost, availability and performance. The idea transferred directly to Neon, Taurus and AlloyDB, and it is the cleanest way to explain why disaggregated databases are cheaper for large, lightly loaded data."
+  },
+  {
+   "point": "Size-of-data operations removed from the availability path",
+   "detail": "Backup and restore become storage snapshots, new replicas start without copying data, and Accelerated Database Recovery makes undo constant-time. This addresses the operational pain that limited HADR to 4 TB, and Hyperscale did ship 100 TB databases."
+  },
+  {
+   "point": "Engine reuse through I/O virtualisation",
+   "detail": "Keeping SQL Server above the file-control-block layer unchanged preserved full T-SQL compatibility for millions of databases, a constraint any commercial migration has. It shows how to retrofit disaggregation into a mature engine rather than rewriting it."
+  },
+  {
+   "point": "Precise, small consistency protocols",
+   "detail": "GetPage@LSN, dissemination of hardened blocks only, and the detect-and-retry B-tree traversal each fix a specific race with minimal coordination. They are well explained and became the vocabulary for later systems."
+  },
+  {
+   "point": "Storage-agnostic commit path",
+   "detail": "Because the landing zone is pluggable, Socrates absorbed a faster RDMA block service without code changes, cutting median commit latency four-fold and primary CPU three-fold in the appendix. Designing for a replaceable durability layer is a sound bet in a cloud where storage services improve yearly."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Single writer",
+   "detail": "All writes go through one primary and one log, so write throughput and log bandwidth cap the largest databases the design targets. The paper dismisses this in one sentence and lists multi-master as future work; PolarDB-MP (SIGMOD 2024) is the later attempt to remove the limit in this family."
+  },
+  {
+   "point": "Goals presented without measurements",
+   "detail": "Table 1 promises five nines, under 0.5 ms commits, 100 TB and halved storage, but the paper measures none of availability, recovery time, production commit latency, 100 TB behaviour or cost. The only commit-latency data (Appendix A) shows 3.3 ms in production, no better than HADR."
+  },
+  {
+   "point": "Remote misses inherit replication lag",
+   "detail": "A cache miss must wait until the page server has applied log up to the requested LSN, and the bucketed LSN map often asks for a later LSN than necessary. Under heavy writes or a lagging page server, cold reads stall; the paper never measures GetPage@LSN latency or apply lag."
+  },
+  {
+   "point": "Many moving parts and an unmeasured failure surface",
+   "detail": "Four tiers, a premium landing zone that blocks writes when full, and thousands of 128 GB page servers per large database create many failure units. Failover, fencing of an old primary and distributed checkpointing are omitted for brevity, so the hardest correctness questions are not addressed."
+  },
+  {
+   "point": "Evaluation designed around overhead, not purpose",
+   "detail": "Experiments run at 1 TB, where HADR is comfortable, on small VMs with a vendor benchmark and no Aurora comparison. They show the cost of disaggregation but not its benefit at the sizes it exists for."
+  },
+  {
+   "point": "Overstated novelty",
+   "detail": "Separating the log from storage was proposed in Hyder, Corfu, Deuteronomy-style unbundling and RocksDB-Cloud, some of which the paper cites. The durability-availability framing is the real contribution, together with a production deployment."
+  }
+ ],
+ "hindsight": "Socrates aged well as an architecture, and less well as a set of numbers.\n\n**In production**, Azure SQL Hyperscale became generally available in 2019 and has been Microsoft's main path for large Azure SQL databases since. It added named replicas and geo-replicas for read scale-out, a serverless compute tier, and later raised the maximum database size beyond the original 100 TB. Its documented log generation limit started near the paper's 100 MB/s and has since been raised, which suggests the log tier, not the engine, was the throughput constraint the team kept working on. The engine remains single-writer.\n\n**The design spread.** Huawei's Taurus (SIGMOD 2020) made the same split with Log Stores and Page Stores. Neon, open-source serverless PostgreSQL founded in 2021 and acquired by Databricks in 2025, is the closest descendant: compute nodes with no durable state, Paxos-replicated safekeepers holding the log, pageservers that replay WAL and serve pages by GetPage@LSN, and object storage as the durable truth. Google's AlloyDB (2022) separates a log-processing service from block storage in a similar way. Alibaba took the next steps: PolarDB Serverless (SIGMOD 2021) disaggregated memory as well, and PolarDB-MP (SIGMOD 2024) allowed several writers over shared storage with an RDMA shared-memory tier, the multi-master direction Socrates left open.\n\n**What industry learned that the paper underplays.** First, a general-purpose premium block store is a poor landing zone. The paper's own appendix showed four-fold latency gains from DirectDrive, and Neon and Aurora both use purpose-built quorum logs rather than a block service reached over REST. Second, disaggregation's benefit is mostly economic and operational (scale-to-zero, instant branching and restore, independent storage growth), and that became the selling point of serverless Postgres, more than raw performance. Third, cold-cache behaviour after failover, restore or scale-up is the dominant user-visible cost, which is why later systems invest in cache prewarming and in high-availability replicas that tail the full log.\n\n**What was too narrow.** The claim that scale-up is enough for most OLTP was true for most customers, but it is exactly where Spanner-style shared-nothing systems (Cloud Spanner, CockroachDB, and Microsoft's own Azure Cosmos DB for PostgreSQL with Citus) compete. The claimed novelty of separating durability from availability was overstated, though the framing itself has proved durable and is now standard in teaching cloud database design.",
+ "future": "Redesigning Socrates today, I would keep the durability-availability split, the single-writer engine for the common case, GetPage@LSN semantics, snapshot-based backup and restore, and engine reuse through an I/O virtualisation layer. These choices have held up across several independent implementations.\n\nI would change the log tier first: a purpose-built, quorum-replicated log on NVMe with RDMA or kernel-bypass networking, aiming at commit latency in the low hundreds of microseconds, as Neon's safekeepers and Aurora's storage show is practical. The landing zone should never be reached through REST, and back-pressure from destaging should be visible and gradual rather than a full stop when the buffer fills.\n\nPage servers should be elastic, splitting and merging partitions by load rather than fixed at 128 GB, and they should sit on object storage with large local NVMe caches so that the covering cache is an optimisation rather than a requirement. More work should be pushed down to them (filters, bulk loads, index builds), as the paper intended. Compute caches should be warmed proactively on failover and restore using access statistics, since cold caches are the main user-visible cost.\n\nOpen problems remain. Adding writers without giving up the simplicity of one log is unsolved in general; PolarDB-MP's shared-memory approach depends on RDMA and contended pages bounce between nodes. Serving analytics from the same log, for example by feeding a columnar replica as TiDB does with learners, would address the HTAP item. And measuring and bounding replica and page-server lag, so that GetPage@LSN waits are predictable, is still mostly engineering folklore.",
+ "refs": [
+  "aurora-2018",
+  "spanner-2012",
+  "aries-1992",
+  "polardb-mp-2024",
+  "empowering-azure-storage-with-rdma-2023",
+  "windows-azure-storage-2011",
+  "hekaton-2013",
+  "cockroachdb-2020",
+  "tidb-2020"
  ],
  "terms": [
   {
    "term": "HADR",
-   "meaning": "Microsoft's earlier replicated-state-machine design: a primary and three secondaries, each with a full copy of the database."
-  },
-  {
-   "term": "XLOG",
-   "meaning": "The log service that holds hardened log blocks and serves them to compute nodes and Page Servers."
+   "meaning": "The previous Azure SQL Database architecture: a primary and three secondaries, each with a full local copy, kept consistent by log shipping."
   },
   {
    "term": "Landing zone (LZ)",
-   "meaning": "A small, fast, durable circular buffer where the Primary synchronously writes log blocks to commit."
+   "meaning": "A small, fast, replicated circular log buffer (Azure Premium Storage in production) where the primary hardens log blocks synchronously; the commit point."
   },
   {
-   "term": "Page Server",
-   "meaning": "A server holding one partition of the database in SSD, applying the log to it and serving page requests."
+   "term": "XLOG",
+   "meaning": "The log service that receives log blocks from the primary, releases only hardened ones, disseminates them to secondaries and page servers, and destages them to SSD and XStore."
+  },
+  {
+   "term": "Hardened log block",
+   "meaning": "A log block that has been made durable in the landing zone; only hardened blocks may be applied by any consumer."
+  },
+  {
+   "term": "Page server",
+   "meaning": "A server owning one partition of the database (128 GB in the paper) that applies the relevant log, serves pages to compute nodes and checkpoints to XStore."
   },
   {
    "term": "GetPage@LSN",
-   "meaning": "An RPC asking for a page at least as new as a given LSN, which the Page Server answers after applying the log to that point."
+   "meaning": "A request for a page that reflects at least all log up to a given LSN; the page server waits until it has applied that far before replying."
+  },
+  {
+   "term": "XStore",
+   "meaning": "Azure Storage, the cheap, durable, log-structured blob store on hard disks that holds checkpoints, archived log and backups."
   },
   {
    "term": "RBPEX",
-   "meaning": "Resilient Buffer Pool Extension: an SSD page cache that survives restarts."
+   "meaning": "Resilient buffer pool extension: an SSD-backed, recoverable extension of the buffer pool, built as a Hekaton table, used by compute nodes and page servers."
+  },
+  {
+   "term": "Covering cache",
+   "meaning": "A page server's RBPEX configured to hold every page of its partition, so it never suffers read amplification from blob storage."
+  },
+  {
+   "term": "Accelerated Database Recovery (ADR)",
+   "meaning": "SQL Server recovery that uses a persistent version store to make undo of uncommitted work constant-time instead of proportional to transaction length."
+  },
+  {
+   "term": "Durability versus availability",
+   "meaning": "Socrates' split: durability means no committed data is lost (log and XStore), availability means the service keeps answering (compute and page servers)."
+  },
+  {
+   "term": "Size-of-data operation",
+   "meaning": "Any operational task whose cost grows with database size, such as seeding a replica or restoring a backup; Socrates aims to eliminate them from critical paths."
+  },
+  {
+   "term": "FCB layer",
+   "meaning": "SQL Server's file control block I/O abstraction; Socrates implements new FCBs so the engine above is unaware its storage is remote."
   }
  ],
  "questions": [
-  "What does it mean to separate durability from availability, and which Socrates tiers provide each?",
-  "Why does the Primary write log both to the landing zone and to XLOG, and why must XLOG release only hardened blocks?",
-  "How does GetPage@LSN guarantee that a Primary which has evicted a page sees its latest version, and why is a hash map of maximum LSNs sufficient?",
-  "How can a Secondary read a page from the future, and how does the system cope?",
-  "Which operations does Socrates make constant time, and what mechanism achieves each?"
+  {
+   "q": "What does separating durability from availability buy, concretely?",
+   "a": "In a replicated state machine every replica is both a durable copy and a hot standby, so you pay for four full fast copies to get either property. Socrates makes the log and blob storage responsible for durability, which needs only a small three-way premium landing zone plus cheap disk, and makes compute and page servers responsible only for availability and performance. You can then run a large, lightly loaded database with one compute node and one page server, or add secondaries for read scale and failover, without changing how many durable copies exist. The price is that losing a cache tier costs performance until it rewarms."
+  },
+  {
+   "q": "Why is GetPage@LSN needed, and what does it cost?",
+   "a": "The primary may evict a page whose latest changes are logged but not yet applied by the page server. Without an LSN, the page server could return an older version and the primary would silently lose updates in its cache. Asking for a version at least as new as a known LSN turns that into a wait until the page server catches up. The cost is that cold reads inherit page-server apply lag, and because the primary tracks LSNs per hash bucket rather than per page, it often requests a later LSN than necessary and waits longer than needed."
+  },
+  {
+   "q": "How does Socrates differ from Aurora?",
+   "a": "Both keep a single writer and send only log to storage. Aurora's storage nodes are both log and pages: a commit is durable on four of six storage replicas across three zones, and the same nodes materialise pages. Socrates puts the log in its own tier, with commits durable in a landing zone, and page servers consume the log asynchronously. That decouples commit latency from page-serving load and lets log and page storage scale and fail independently, at the cost of another service and another hop. Aurora's design gives one quorum mechanism for both, which is simpler to reason about for recovery."
+  },
+  {
+   "q": "Why was Socrates 5 percent slower than HADR, and is that the right comparison?",
+   "a": "The authors attribute half the gap to lower CPU utilisation while waiting on remote page fetches and half to the CPU cost of shipping log to a remote service. HADR keeps a full local copy, so it never misses. But the test used a 1 TB database, which HADR hosts comfortably, so it measures only the overhead of disaggregation. The relevant comparison is at sizes HADR cannot reach, or on cost and recovery time, none of which the paper measures."
+  },
+  {
+   "q": "Why does the log-throughput experiment favour Socrates, and how much should we believe it?",
+   "a": "Socrates reached 89.8 MB/s against HADR's 56.9 MB/s because HADR throttles log production to what its compute node can back up to blob storage alongside the workload, while Socrates backs up via storage snapshots and never ships backups from compute. The result is real but its cause is backup placement, not a faster log service, and a HADR variant with storage-side backup would close much of the gap. Socrates also used 73 percent CPU against 46 percent, so per-transaction efficiency is not shown to be better."
+  },
+  {
+   "q": "What is the most important missing experiment?",
+   "a": "Recovery and failover. The paper's motivation is that availability depends on mean time to recovery and that HADR's recovery grows with database size, and Table 1 promises five nines and constant-time recovery. Yet there is no measurement of primary failover time, page-server replacement time, time to restore a large database to usable performance, or how cold caches affect latency afterwards. A close second is commit latency in production, which the appendix suggests was no better than HADR's."
+  },
+  {
+   "q": "What happens if XStore is slow or unavailable?",
+   "a": "Page servers keep running from their covering SSD caches, remember pages not yet checkpointed and catch up when XStore returns, so reads and log apply continue. The log path is more fragile: the landing zone is small, and destaging to XStore must keep up, or the landing zone fills and the primary stops accepting updates. So an extended blob-store degradation becomes a write outage after the landing zone's buffer is exhausted. Restores and new page servers also depend on XStore, so recovery from other failures slows during an XStore incident."
+  },
+  {
+   "q": "Socrates keeps a single writer. When does that become the binding limit, and what would you do?",
+   "a": "It binds when one machine's CPU or the log's bandwidth cannot keep up, which for a design targeting 100 TB databases is plausible at the top end; the paper's own log goal is about 100 MB/s. Options are to shard at the application level across several Hyperscale databases, adopt a shared-nothing system such as Spanner or CockroachDB with distributed transactions, or add writers over shared storage as PolarDB-MP does with global page locks and an RDMA shared-memory buffer pool. Each moves cost into coordination: 2PC latency, or cache-coherence traffic on contended pages."
+  },
+  {
+   "q": "Why must XLOG disseminate only hardened log blocks?",
+   "a": "The primary writes to the landing zone and to XLOG in parallel. If XLOG forwarded a block before it was durable and the primary then crashed, a page server or secondary might have applied changes that the durable log does not contain. The new primary would recover from the durable log, and replicas would diverge from it. Keeping unhardened blocks in a pending area until the primary confirms durability guarantees every consumer's state is a prefix of the durable log, as Raft does by applying only committed entries."
+  }
  ],
  "related": [
   {
    "id": "aurora-2018",
-   "why": "The first commercial decoupling of compute and storage. Socrates differs by splitting out the log service and using fewer storage copies."
+   "why": "The first commercial disaggregated OLTP design; also single-writer, but stores log and pages in the same quorum-replicated storage tier rather than separating them."
+  },
+  {
+   "id": "polardb-mp-2024",
+   "why": "Extends this family to several writers over shared storage with an RDMA shared-memory tier, the multi-master direction Socrates lists as future work."
   },
   {
    "id": "spanner-2012",
-   "why": "Contrasted as a sharded, Paxos-replicated design with TrueTime, versus Socrates' single-writer log."
+   "why": "The shared-nothing alternative that solves database size by automatic sharding and distributed transactions instead of a single writer over shared storage."
   },
   {
-   "id": "cockroachdb-2020",
-   "why": "A shared-nothing distributed SQL database that scales writes, the opposite end of the design space."
+   "id": "windows-azure-storage-2011",
+   "why": "Describes XStore, the log-structured blob store that holds Socrates' durable truth and makes snapshot backups constant-time."
   },
   {
-   "id": "tidb-2020",
-   "why": "Another cloud-era SQL design built on a separate replicated storage layer."
+   "id": "aries-1992",
+   "why": "The recovery method whose unbounded undo phase Accelerated Database Recovery replaces, which Socrates needs for bounded failover."
   },
   {
-   "id": "foundationdb-2021",
-   "why": "An unbundled design where the log (transaction logs) is separated from storage servers."
+   "id": "hekaton-2013",
+   "why": "SQL Server's in-memory engine, reused to implement the recoverable SSD buffer pool extension (RBPEX)."
+  },
+  {
+   "id": "empowering-azure-storage-with-rdma-2023",
+   "why": "Describes Azure's move to RDMA for storage traffic, the technology trend behind the DirectDrive landing-zone results in the appendix."
   }
  ]
 }

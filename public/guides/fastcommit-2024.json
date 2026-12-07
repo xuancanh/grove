@@ -1,68 +1,90 @@
 {
  "id": "fastcommit-2024",
- "tldr": "FastCommit adds a small logical journal to ext4 between the periodic JBD2 physical commits. On fsync it writes a compact log of what changed (a few hundred bytes, usually one 4 KB block) with a single FUA write and no cache flush, and does it on the calling thread. The result is fsyncs about 2.8 times faster in a microbenchmark and journal traffic well below JBD2's, with no change to the on-disk format or application API.",
- "why": "JBD2 journals whole copies of changed metadata blocks, at least three blocks and two I/Os per commit, and it commits on every fsync. That is a poor fit for fsync-heavy workloads such as NFS, which turns every close into close plus fsync, and for cloud block storage where throughput and IOPS are billed separately. A fully logical journal like XFS's would be cheaper but would mean redesigning ext4, so Google engineers built a hybrid that could be merged upstream.",
+ "version": 2,
+ "tldr": "FastCommit adds a small logical journal to ext4 that records compact per-inode outcomes (extent ranges added or removed, names linked or unlinked, a copy of the inode) on each fsync, between the existing JBD2 physical commits that still run every five seconds. Most such commits fit in one 4 KB block, so they go out as a single write with FUA and no cache flush, and the fsync-ing thread writes them itself at raised priority instead of waking the journal thread. The result is fsyncs about 2.8x faster in a controlled test, up to 63% fewer journal bytes and 79% fewer flushes. Verdict: a model of a deployable change that kept the on-disk format, bought with a 99th-percentile fsync latency about three times worse than JBD2's and a long bug-fix tail.",
+ "why": "fsync cost is the hidden tax on every database, mail server, package manager and NFS server running on ext4, and this paper shows how to cut it inside a mature file system without breaking compatibility. It is the clearest recent case study of the physical versus logical journaling trade-off, of what cache flushes and FUA really cost, and of why cloud pricing turns I/O efficiency into money. It is also a cautionary tale about averages: the mean got much better while the tail got worse.",
+ "context": "ext4 inherited its journal from ext3. **JBD2** is a physical, block-level write-ahead log: a transaction collects every metadata block modified in a window, five seconds by default, and a commit writes full copies of those blocks into the journal, then a commit block; checkpointing later writes them home. The design suits rare, large commits. Copying a 4 KB inode-table block to record a 100-byte change is wasteful, but spread over thousands of operations per transaction the waste is small, and recovery is trivially correct: copy each committed block back. In the default ordered mode, file data must reach the disk before metadata that points to it.\n\n**fsync breaks the amortisation.** ext4's fsync forces the running transaction to commit, so every fsync pays for a descriptor block, at least one metadata block and a commit block, 12 KB at minimum and 24 KB on average, written in two I/Os separated by a full device cache flush, plus two scheduler hand-offs to the journal thread and back. Applications that fsync after each small update (mail servers, package managers, SQLite, anything behind NFS) see the journal dominate latency and bandwidth. NFS is the extreme: servers must make namespace operations stable before replying and clients flush on close, so a mail-server workload over NFS issued 26 times more fsyncs than locally and JBD2 took 76% of the disk's write bandwidth.\n\n**The cloud changed the price.** Network block storage (Persistent Disk, Hyperdisk, EBS, Azure Disk) is provisioned and billed separately for capacity, throughput and IOPS, and many organisations lift on-premises ext4 setups into the cloud unchanged. Journal bytes and I/Os become a line on the bill, and a flush becomes a round trip to a replicated storage service rather than a local cache operation.\n\n**The alternatives were known.** XFS journals changes to objects compactly and aggregates them in memory (delayed logging, 2010). ZFS's intent log (ZIL, from the mid-2000s) and Btrfs's log tree record per-file changes for fsync between full transaction commits, and F2FS (2015) persists only data and direct node blocks, recovered by roll-forward. Research prototypes attacked ext4 directly: iJournaling (ATC 2017) added per-file journals for fsync, BarrierFS (FAST 2018) replaced flushes with ordering barriers, CJFS improved journal concurrency. Each needed a new on-disk format, a new I/O-stack primitive, or a change to behaviour applications depend on.\n\nThe authors include ext4's long-time maintainer, Ted Ts'o, and they accepted a constraint research papers rarely do: no on-disk format break, no API change, old kernels can mount the volume whenever that is safe, and the code must be mergeable upstream. FastCommit is the design that fits inside that box: keep JBD2 for everything, and add a small logical log for common cases between its commits. The code went into Linux 5.10 in December 2020, more than three years before the paper.",
  "contributions": [
-  "A hybrid journal: logical logging between JBD2 commits, with fallback to JBD2 'slow commits' for rare or complex operations",
-  "Compact logging with eight tags (FCTags) that fit most commits in one block, which keeps byte overhead low",
-  "Selective flushing, where a one-block commit uses FUA and skips the cache flush unless data must be flushed",
-  "Inline journaling, where the fsync caller does the commit with temporarily raised priority and avoids two context switches",
-  "Idempotent replay through the VFS and backward-compatible feature flags, merged into mainline Linux ext4"
+  "A hybrid journal for ext4: compact logical commits on fsync between periodic JBD2 physical commits, with a fallback to a full commit for rare or complex operations.",
+  "A compact tag format (eight tag types, a checksummed tail) in which a 4 KB append costs 168 bytes and a rename 192 bytes, against 24 KB and 28 KB in JBD2.",
+  "Selective flushing: single-block commits written with FUA and no cache flush when no file data must be made durable first.",
+  "Inline journaling: the fsync-ing thread commits itself with temporarily raised CPU and I/O priority, removing two context switches.",
+  "Idempotent recovery that records outcomes rather than operations, and a pair of feature flags that keep old kernels compatible except while fast commits are pending.",
+  "An evaluation on Google Cloud VMs over local SSD, NFS on SSD and NFS on a virtual HDD, including journal interference and a provisioning-cost model."
  ],
  "sections": [
   {
-   "title": "1 Introduction and 2 Background",
+   "title": "1 Introduction",
    "page": 2,
-   "summary": "JBD2 writes a physical journal, so every fsync costs several blocks. In a mail-server workload JBD2 took 76 percent of write bandwidth on NFS. A logical journal logs the operation, a physical journal logs block copies; physical is simple to recover but bulky, logical is small but recovery is complex.",
+   "summary": "The introduction sets out the cost of JBD2 on fsync-heavy workloads: at least three blocks and two I/Os per commit, a 45% throughput loss on a mail-server workload, and 76% of write bandwidth going to the journal once NFS turns every close into a commit. It names two settings where this hurts, NFS servers and cloud block devices billed by throughput and IOPS, and rules out converting ext4 to a fully logical journal as too disruptive. The three techniques (compact logging, selective flushing, inline journaling) and the upstream status are introduced here, with the headline numbers repeated in the conclusion.",
    "notes": [
     {
      "page": 2,
-     "quote": "JBD2 stores a minimum of three blocks (12KB), and on average 6 blocks (24KB) per",
-     "kind": "key",
-     "note": "A descriptor block, at least one changed metadata block and a commit marker per commit. A 4 KB append becomes a 24 KB journal write, the amplification the paper sets out to remove."
+     "quote": "of three blocks (12KB), and on average 6 blocks (24KB) per",
+     "kind": "context",
+     "note": "Physical journaling is not a mistake; it is a design for a different workload. Copying whole metadata blocks makes the log format independent of file-system semantics and makes recovery a dumb block copy, which is why JBD2 has been trusted for two decades. The waste is fixed per commit, so it vanishes when one commit carries five seconds of work and dominates when each fsync forces a commit carrying one operation. The whole paper follows from that ratio, which is why its benefits scale with fsync frequency and shrink to nothing for workloads that rarely fsync."
     },
     {
      "page": 2,
-     "quote": "JBD2’s design implicitly relies on fsyncs being issued rarely by applications",
-     "kind": "context",
-     "note": "The physical journal is designed for few, large commits. NFS violates the assumption by turning every close into an fsync, and in sync mode every metadata update into one."
+     "quote": "we made JBD2 RAM-resident preventing it from",
+     "kind": "critique",
+     "note": "This footnote qualifies the introduction's 45% throughput loss and 280% fsync latency figures, and it is hard to interpret: if the journal was placed in RAM so that it could not be the bottleneck, it is unclear what baseline the comparison is against. Neither number is reproduced under the same setup in Section 6. Treat the introduction's motivating figures as illustrations and quote the evaluation's numbers instead, which come with a described configuration."
     },
     {
-     "page": 3,
-     "quote": "this option would require a comprehensive redesign of the current JBD2",
+     "page": 2,
+     "quote": "NFS by default converts every file",
      "kind": "context",
-     "note": "A purely logical journal like XFS needs around 40 tag types and a mature replay engine. The authors judged this impractical for a storage stack that takes about a decade to mature."
-    },
-    {
-     "page": 3,
-     "quote": "A cornerstone of F AST C OMMIT ’s design is to add logical",
-     "kind": "key",
-     "note": "JBD2 still commits every five seconds, and FastCommit logs logical updates between those commits. This decouples fsync from the bulky commit."
+     "note": "NFS's durability rules go deeper than close-to-open consistency. NFSv3 requires a server to make namespace operations (create, remove, rename) stable before it replies, and clients send COMMIT on close, which the server turns into fsync. So an NFS server on ext4 issues commits for nearly every metadata operation regardless of what the application does. That is why NFS is the paper's pathological case and why the server, not the client, is where fsync cost has to be fixed."
     }
    ]
   },
   {
-   "title": "3 Related work and 4 Motivation",
-   "page": 4,
-   "summary": "iJournaling and CJFS are the closest designs. A microbenchmark of create, append and fsync shows JBD2 and CJFS have the same byte overhead, CJFS needs 50 percent more I/Os, and XFS has the lowest bytes and I/Os but the most cache flushes. Cloud block storage prices bandwidth and IOPS separately, so overhead costs money.",
+   "title": "2 Background and 3 Related work",
+   "page": 3,
+   "summary": "The background contrasts physical journals (copies of changed blocks, simple recovery, bulky commits) with logical ones (operations, compact commits, complex replay), describes JBD2's transactions and checkpointing, NFS's sync and async modes, and cloud virtual block devices that charge for capacity, throughput and IOPS separately. Related work places FastCommit next to iJournaling, CJFS and fine-grained journaling: iJournaling is the inspiration but writes three blocks with two flushes and commits only the fsync-ed file; CJFS needs an order-preserving I/O stack Linux does not have; fine-grained journaling targets persistent memory. The argument throughout is about practicality, not novelty.",
    "notes": [
+    {
+     "page": 3,
+     "quote": "Ext4 (similar to XFS [3]), where just the operations are",
+     "kind": "critique",
+     "note": "Two problems in one citation. Reference [3] is Anderson et al.'s serverless network file system, xFS (SOSP 1995), not SGI's XFS, a slip that recurs in Section 3. And calling XFS's journal purely logical simplifies it: XFS logs objects such as inodes in a compact form but logs metadata buffers as dirty byte ranges, and since 2010 its delayed logging aggregates repeated changes to an object in memory so each is written once per checkpoint. That aggregation, not logical logging as such, is much of why XFS writes few bytes, and it is a technique ext4 could also borrow."
+    },
+    {
+     "page": 3,
+     "quote": "journal would require designing an intricate recovery",
+     "kind": "hindsight",
+     "note": "The argument against a fully logical journal is that recovery code takes years to mature. The hybrid did not escape that. The SysSpec paper (FAST 2026) counted 98 fast-commit patches between Linux 5.10 and 6.15, of which only 9 implemented features and 55 fixed bugs, most of them semantic errors such as updates applied in the wrong order. Eight tag types and a fallback to JBD2 shrank the problem; they did not remove it. Any logical replay path is new code that runs only after crashes, which is exactly where testing is thinnest.",
+     "refs": [
+      "sysspec-2026"
+     ]
+    },
     {
      "page": 4,
      "quote": "it breaks Hyrum’s Law [16], since in practice users",
+     "kind": "key",
+     "note": "This is the design constraint that shapes everything else. In ordered mode an fsync of one file commits the whole running transaction, so it also persists other files' pending metadata, and applications, often without knowing it, rely on that: a rename made durable by an fsync of an unrelated file. The ALICE study showed how much real software depends on such undocumented persistence properties. FastCommit keeps the global behaviour, committing every pending inode and directory update on any fsync. That is safe and gives free group commit, but it means one tenant's fsync carries everyone's changes, and it is part of why the periodic full commit is large.",
+     "refs": [
+      "all-file-systems-are-not-created-equal-2014"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "4 Motivation",
+   "page": 4,
+   "summary": "A create-append-close microbenchmark with an fsync every n operations (n from 1,024 down to 1) shows JBD2's journal bytes and I/Os climbing steeply with fsync frequency, CJFS writing the same bytes with 50% more I/Os, and XFS lowest in bytes and I/Os but highest in cache flushes, so no existing file system wins on all three. NFS converts large rare commits into commits per close, its pathological case. Cloud block devices priced per resource make journal overhead a direct cost, and device wear adds another. The section closes with a stance on practicality: storage systems take a decade to mature, so a change must work inside ext4 and JBD2 and keep users' setups unchanged.",
+   "notes": [
+    {
+     "page": 5,
+     "quote": "While XFS is best in byte and IO overheads,",
      "kind": "context",
-     "note": "iJournaling commits only the calling file's blocks on fsync. That is within the fsync contract, but applications rely on fsync flushing everything outstanding, so the change would silently break users."
+     "note": "Counting flushes is the right instinct, but the figures count them rather than cost them, and the cost of a flush varies by orders of magnitude. On a consumer SSD or a disk with a volatile write cache a flush can take milliseconds; on an enterprise SSD with power-loss protection the device reports no volatile cache and Linux skips flushes entirely; on a virtual disk a flush is whatever the hypervisor and the remote storage make of it. The paper's claim that flushes are expensive is true for the setups it targets, but the size of the saving is a property of the device, not the file system."
     },
     {
      "page": 5,
-     "quote": "there is no file system that is best at byte overhead, IO overhead and flush overhead.",
-     "kind": "result",
-     "note": "XFS wins on bytes and I/Os but loses on flushes. FastCommit aims to be best on all three, which the later graphs show it manages."
-    },
-    {
-     "page": 5,
-     "quote": "Thus, users wanting to minimize cost are incentivized to minimize journal",
+     "quote": "Pricing model in cloud does not favor JBD2. To ease",
      "kind": "context",
-     "note": "In cloud volumes you buy capacity, throughput and IOPS independently, so journal bytes and I/Os become a monthly bill.",
+     "note": "This is the paper's most distinctive framing. On local hardware, unused bandwidth is already paid for, so journal overhead matters only when the device saturates. On provisioned cloud volumes every journal byte and I/O consumes a resource bought separately, and network block storage replicates each write, so the journal's amplification is multiplied inside the provider too, a cost visible in descriptions of EBS's design. The argument is strongest for workloads that sit at their provisioned limit and weakest for small volumes that never exceed the free baseline most providers include.",
      "refs": [
       "ebs-2024"
      ]
@@ -70,145 +92,331 @@
    ]
   },
   {
-   "title": "5 Design and implementation",
+   "title": "5.1 Hybrid journaling and 5.2 Compact logging",
    "page": 6,
-   "summary": "A small area (1.5 percent of the journal) holds FCLogs, each a head tag, a few update tags and a tail tag with a checksum. Selective flushing writes one-block FCLogs with FUA and no cache flush. Inline journaling runs the commit in the fsync thread. Recovery replays slow commits first, then each FCLog through VFS calls.",
+   "summary": "JBD2 still commits every five seconds and for complex operations (slow commits); in between, FastCommit keeps in-memory lists of changed inodes and directory entries, and on fsync packs them into an FCLog written to a reserved 1.5% of the existing journal area (the FC area). An FCLog is a sequence of type-length-value tags opened by a HEAD that names the last slow commit and closed by a TAIL carrying a checksum. Eight tag types cover the common operations; the worked examples give 168 bytes for a 4 KB append and 192 bytes for a rename, against 24 KB and 28 KB in JBD2. Because the FC area is carved from the existing journal, old kernels see an unchanged journal layout.",
    "notes": [
     {
      "page": 6,
-     "quote": "FastCommit marks a small fraction of that space",
+     "quote": "marks a small fraction of that space (by default",
      "kind": "method",
-     "note": "Reusing part of the existing journal area keeps the disk layout unchanged, so an unformatted old file system can turn the feature on and an old kernel can still mount it when the area is empty."
+     "note": "The size of the FC area is not a detail; it is a tuning knob for the tail. When the area fills, FastCommit must fall back to a slow commit, and everything accumulated since the last one goes out at once. A larger area means fewer fallbacks and a bigger backlog in each; a smaller one means more frequent, smaller slow commits. The authors later propose shrinking it to cut p99 latency, which concedes that the mean and the tail pull this parameter in opposite directions. Carving it from the existing journal is what keeps the layout backward-compatible."
     },
     {
-     "page": 7,
-     "quote": "Thus the entire F AST C OMMIT commit in this case consumes",
-     "kind": "result",
-     "note": "A 4 KB append is logged in 168 bytes (head, add-range, inode, tail) against 24 KB in JBD2. Rename is 192 bytes against 28 KB."
-    },
-    {
-     "page": 7,
-     "quote": "JBD2 cannot avoid at least one flush per commit.",
-     "kind": "method",
-     "note": "JBD2 must flush so the data and journaled blocks are durable before the FUA commit marker. A single-block FCLog needs no ordering with other blocks, so FUA alone is enough."
-    },
-    {
-     "page": 8,
-     "quote": "the thread issuing fsync performs journal commits by itself without involving",
-     "kind": "method",
-     "note": "JBD2 wakes its thread, which sleeps on each I/O and then wakes the user thread, which has lower priority. Doing the work inline with a temporary priority lift removes two context switches."
-    },
-    {
-     "page": 8,
-     "quote": "FCTags achieve idempotency by storing results of file system operation rather than",
+     "page": 6,
+     "quote": "simply logs the logical offsets in the",
      "kind": "key",
-     "note": "A tag records the outcome (the entry is absent, the link count is 2) not the command. Replay can then be repeated after a crash during recovery without double-applying anything."
+     "note": "Note what the log does not record: block bitmaps, group descriptor free counts and extent-tree blocks. ADD_RANGE stores a logical-to-physical extent and INODE a copy of the inode, so after a crash recovery must reconstruct allocation state from extents, marking blocks used or free as it replays. It must also stop the allocator, which recovery itself calls, from handing out blocks that later tags will claim. That inference is where logical journaling earns its reputation for complex recovery, and it is where many of the later bug fixes landed."
     },
     {
-     "page": 9,
-     "quote": "the notion of atomic updates changes from",
-     "kind": "limitation",
-     "note": "Atomicity moves from blocks to inodes. This works because ext4 already hides JBD2 behind inode-level routines, but it ties the design to ext4's structure."
+     "page": 7,
+     "quote": "XFS has a list of around 40 tags, many of which are very",
+     "kind": "critique",
+     "note": "Eight tags cover the common operations because everything else falls back to a slow commit, and the paper never lists what falls back beyond naming resize. The kernel tracks a set of reasons an operation makes the next commit ineligible, including extended-attribute changes, directory renames, cross-directory renames, journalled-data inodes and some fallocate modes. A workload heavy in xattrs or directory renames would fall off the fast path far more often than the benchmarks here, so the 98.5% hit rate reported later is a property of these benchmarks, not of the design."
+    },
+    {
+     "page": 7,
+     "quote": "only 168 bytes. JBD2 requires 6 blocks making every append",
+     "kind": "result",
+     "note": "168 bytes against 24 KB is a 146x ratio, but nothing in the evaluation shows savings of that order, and the reason is instructive. Storage writes whole blocks, so a lone fast commit still occupies a 4 KB write; data must still be written; slow commits and checkpointing still happen every five seconds. The measured journal byte reduction is about 2x on most workloads and up to 63%. The win that matters is not bytes but I/O shape: one write instead of two, and no cache flush."
     }
    ]
   },
   {
-   "title": "6 Evaluation",
-   "page": 9,
-   "summary": "On Google Cloud VMs with a local SSD, NFS over SSD and NFS over a virtual block device, FastCommit is compared with JBD2, async commit, CJFS and XFS on Filebench, Postmark and FSMark. It has the lowest byte, I/O and flush overhead, faster fsyncs, better scaling and less interference with other tenants.",
+   "title": "5.3 Selective flushing and 5.4 Inline journaling",
+   "page": 7,
+   "summary": "A JBD2 commit in ordered mode writes data, then the descriptor and metadata blocks, then issues a cache flush so all of that is durable, then writes the commit block with FUA; the flush is unavoidable and also pushes out unrelated cached writes. A single-block FCLog can be written with FUA alone, skipping the flush whenever no file data needs to be made durable first. Separately, JBD2 commits run on a dedicated high-priority thread, so an fsync costs a wake-up, the commit, and a slower wake-up of the low-priority caller; FastCommit runs the commit in the calling thread, raising its CPU and I/O priority to the journal thread's for the duration.",
    "notes": [
     {
-     "page": 10,
-     "quote": "Thus, the overall fsync latency of F AST C OMMIT in this controlled experiment is 2.8 × lower",
-     "kind": "result",
-     "note": "Table 1: JBD2 spends 458 microseconds (182 on metadata, 99 on the flush plus FUA marker, 177 on context switches) and FastCommit 162 (144 plus 18)."
+     "page": 8,
+     "quote": "Note that FUA can only be issued for 1 block writes",
+     "kind": "critique",
+     "note": "This is not accurate as stated. FUA is a per-command flag in SCSI and NVMe and applies to writes of any length, and Linux accepts it on multi-block requests. The real constraint is atomicity and ordering: a multi-block commit can tear, so JBD2 must make the body durable before writing the commit block, which needs a flush or a checksum scheme. A checksummed commit that fits in one block cannot be half-written into something that validates. The flush is also skipped only when no data must reach disk first; in ordered mode an fsync after a data append still pays a flush, so the flush-free path mostly helps metadata-only commits, as NFS produces."
+    },
+    {
+     "page": 8,
+     "quote": "lifts the user thread’s scheduling and IO priority to",
+     "kind": "critique",
+     "note": "Priority lifting removes the hand-offs, but it means any process can obtain journal-thread I/O priority by calling fsync, and its commit also carries every other tenant's pending metadata. On a shared host that sidesteps the I/O scheduler's fairness controls for whoever fsyncs most. The paper presents the lift as invisible because it is reverted before fsync returns, which is true for semantics but not for scheduling. It is also a fix that does not need logical logging: a JBD2 commit path with smarter wake-ups could recover part of the same saving, which matters when attributing the 2.8x."
+    }
+   ]
+  },
+  {
+   "title": "5.5 Crash Recovery to 5.8 Testing for Upstream Readiness",
+   "page": 8,
+   "summary": "Recovery first replays the last slow commit through JBD2, then walks the FC area and replays each FCLog whose HEAD names that commit, calling ext4's inode-level routines rather than new recovery code. Tags record outcomes (this directory has no entry foo; inode 10's link count is 2), so replay is idempotent and a crash during recovery simply restarts it. Because ext4 already wraps JBD2's block APIs in inode-level helpers, FastCommit builds its tags from those helpers with no API change. Two feature flags manage compatibility: a compatible one marks the feature enabled, and an incompatible one, set while fast commits are pending and cleared after the next slow commit, stops older kernels mounting a journal they cannot replay. Correctness is supported by xfstests' auto and log groups and daily upstream testing.",
+   "notes": [
+    {
+     "page": 8,
+     "quote": "Instead of defining new recovery logic",
+     "kind": "critique",
+     "note": "Reusing file-system operations for replay saves writing a separate recovery engine, but it means recovery runs a large amount of ordinary code on a file system that is only partly consistent, at mount time, after a crash. JBD2's replay is a few hundred lines that copy blocks; FastCommit's replay exercises allocation, extent-tree manipulation and directory code under conditions those paths were not written for. That is a reasonable trade for a maintained file system with good testing, but it is the opposite of the minimal-recovery-surface principle, and the later bug count reflects it."
+    },
+    {
+     "page": 9,
+     "quote": "can restart from the beginning, and the file system correctness",
+     "kind": "key",
+     "note": "Idempotent redo is the classic requirement for any logical log, and recording post-states is one of two standard answers. ARIES makes physiological redo safe by stamping each page with the LSN of the last applied record and skipping records already reflected; FastCommit instead logs results (the directory lacks foo, the link count is 2), which are safe to apply twice. Results are larger than operations in general, but here they cost a few bytes, and they free recovery from any per-object version state. Replay order across tags still matters, since a later tag may set a count an earlier tag also set.",
+     "refs": [
+      "aries-1992"
+     ]
+    },
+    {
+     "page": 9,
+     "quote": "this flag is cleared as the FC area is now empty implying that",
+     "kind": "method",
+     "note": "The dynamic incompatible flag is a neat pattern for rolling out a format change. Old kernels can mount the volume whenever the journal holds nothing they cannot understand, and refuse exactly when it does, so a machine can be downgraded after a clean unmount without reformatting. The general lesson is to scope incompatibility to the state that is actually incompatible rather than to the feature's existence. The cost is a superblock update when the flag flips, after each slow commit, which the paper does not quantify."
+    },
+    {
+     "page": 9,
+     "quote": "passes all the tests in auto and log",
+     "kind": "critique",
+     "note": "xfstests' log group checks crash consistency with a fixed set of scripted scenarios using write-logging and fault-injecting device mappers. It does not systematically explore crash states. Tools that do, such as CrashMonkey and ACE (OSDI 2018), enumerate workloads and crash points and have found bugs in mature file systems that xfstests missed. A new logical replay path is the kind of code such tools were built for, and the paper reports none. The subsequent fix history suggests the gap was real."
+    }
+   ]
+  },
+  {
+   "title": "6 Evaluation setup and 6.1 fsync performance",
+   "page": 9,
+   "summary": "Experiments run on a 32-vCPU Google Compute Engine VM with Linux 5.19 in three settings: a local SSD, NFS on that SSD, and NFS on a Hyperdisk virtual HDD provisioned at 150 MB/s and 15,000 IOPS. Baselines are ext4 with JBD2, JBD2 with asynchronous commits, CJFS and XFS; workloads are a create-append-fsync microbenchmark plus varmail, fileserver, Postmark and FSMark. A one-file breakdown gives fsync latency of 162 microseconds against 458, with commit I/O 144 against 281 and context-switch and miscellaneous delay 18 against 177. Journal bytes, I/Os and flushes fall well below JBD2's and CJFS's, below XFS's in bytes, and flushes drop to a handful. The latency distribution over NFS has a much lower median but a 99th percentile about three times JBD2's.",
+   "notes": [
+    {
+     "page": 9,
+     "quote": "VBD is a virtualized HDD for which we provision 150MB/s",
+     "kind": "critique",
+     "note": "Every flush and FUA result depends on what the devices do with those commands, and the paper does not say. A local SSD on a cloud VM may or may not report a volatile write cache; a virtual HDD's flush is implemented by the hypervisor and remote storage, and a FUA write may be emulated as a write plus flush. Without that information the selective-flushing gains cannot be transferred to other devices. There is also no database benchmark (PostgreSQL, MySQL, SQLite), although databases are the most common fsync-heavy workload; filebench, Postmark and FSMark stand in for them."
     },
     {
      "page": 10,
-     "quote": "This is surprising since XFS is a purely logical journal",
+     "quote": "misc delays to 10% of JBD2. Thus, the overall fsync latency",
      "kind": "result",
-     "note": "FastCommit beats XFS on journal bytes because it packs updates tightly, delays checkpoint writes, and logs directory entries that XFS writes directly."
+     "note": "Read Table 1 by subtraction. JBD2 spends 458 microseconds: 182 writing, 99 on the flush and commit block, 177 in context switches and scheduling. FastCommit spends 162: 144 writing, 18 in delays. Of the 296 saved, 159 come from inline journaling, a scheduling change, and 137 from the commit format and selective flushing. So more than half of the headline 2.8x is not about logical journaling at all. That is useful to know when asking which parts of the design would carry over to another file system."
     },
     {
      "page": 11,
-     "quote": "FAST COMMIT fsync latencies can have a long tail because they occasionally need to fallback",
-     "kind": "limitation",
-     "note": "Median fsync is over 2.5x better but the 99th percentile is worse than JBD2 because the occasional slow commit is larger than an average JBD2 commit. A smaller FC area or more frequent slow commits trade it off."
+     "quote": "is 2.3 × higher than FC, whereas the 99th percentile latency",
+     "kind": "critique",
+     "note": "The sentence is easy to misread: JBD2's mean is 2.3x FastCommit's, while JBD2's 99th percentile is three times lower. The tail got worse because every five seconds some fsync lands on a slow commit carrying everything accumulated since the last one. The abstract and conclusion omit this, Figure 13 plots spreads without the long tail, and the proposed mitigations (a smaller FC area, more frequent slow commits) trade back part of the mean. For a database whose service objective is p99 commit latency, this is the number that decides whether to enable the feature."
+    }
+   ]
+  },
+  {
+   "title": "6.2 Resource efficiency to 6.4 Provisioning cost",
+   "page": 11,
+   "summary": "Across the macrobenchmarks FastCommit writes the fewest journal bytes in every setting, roughly half of JBD2's except on fileserver, and issues about one journal I/O per fsync, close to XFS. Locally 81% of commits fit in one block and 98.5% of fsyncs are served by fast commits; over NFS every FCLog is a single block. Throughput is 1.75 to 2x JBD2's on local SSD, modestly better over NFS on SSD where network round trips dominate, and larger on the slow virtual disk. Varmail scales to 2x the other file systems at 40 threads. When a metadata-heavy FSMark runs beside a journal-free FIO job on a 400 MB/s device, JBD2's journal takes about half the bandwidth and FastCommit's about 60 MB/s, finishing about 19% sooner. Applying public prices to p95 bandwidth and IOPS gives 22 to 57% lower monthly cost.",
+   "notes": [
+    {
+     "page": 12,
+     "quote": "commit marker to disk. Moreover, 98.5% fsync calls result in",
+     "kind": "key",
+     "note": "Put this number next to the tail result and the two explain each other. If 1.5% of fsyncs end up in slow commits, and each slow commit carries up to five seconds of accumulated metadata, then the 99th percentile is by construction a slow commit, and a heavier one than JBD2's typical commit. The design moves cost from every fsync onto roughly one fsync in seventy. That is a good trade for throughput and a bad one for tail latency, and it follows directly from keeping a periodic full commit. Bounding the slow commit by accumulated size rather than only time would attack it directly."
     },
     {
      "page": 12,
-     "quote": "Moreover, 98.5% fsync calls result in a F AST C OMMIT commit",
-     "kind": "result",
-     "note": "The hybrid design only pays off if the fast path covers nearly everything, and 98.5 percent of fsyncs and 81 percent of local commits fit in one block."
+     "quote": "We observe that Async performs very similar to JBD2.",
+     "kind": "critique",
+     "note": "The asynchronous-commit baseline is under-described. ext4's journal_async_commit option writes the commit block without waiting for the body and relies on checksums to detect a torn commit, and recent kernels refuse to combine it with the default ordered data mode because of past data-loss problems. The paper does not say which data mode Async ran in or why it still needs two I/Os. A baseline that behaves identically to JBD2 adds little, and the comparison that would sharpen the paper, XFS tuned for fsync-heavy work or Btrfs with its log tree, is missing."
     },
     {
      "page": 13,
-     "quote": "FIO does not cause any journal",
+     "quote": "almost 50% of the device bandwidth leaving only half for",
      "kind": "result",
-     "note": "A multi-tenant test with FIO plus metadata-heavy FSMark shows JBD2 taking about half the device bandwidth, XFS about 100 MB/s and FastCommit about 60 MB/s, and combined runtime falls by almost 20 percent."
+     "note": "The interference experiment is the most cloud-relevant result and the least developed. It shows the journal behaving as a noisy neighbour: a metadata-heavy job's journal traffic halves the bandwidth left for an unrelated job on the same device, and FastCommit cuts that to about 60 MB/s. Only one pairing is shown, the others summarised as consistent, and the device cap is a provisioned limit rather than physical saturation. It is still the right metric for multi-tenant storage: bytes the journal does not write are bytes another tenant can use."
     },
     {
      "page": 14,
-     "quote": "F AST C OMMIT incurs the lowest dollar amount",
-     "kind": "result",
-     "note": "Using public pricing for virtual block devices, provisioning for p95 bandwidth and IOPS costs 22 to 57 percent less per month than JBD2."
+     "quote": "higher p95 IOPS provisioning cost. By applying publicly",
+     "kind": "critique",
+     "note": "The 22 to 57% saving is a model, not a bill. It provisions each volume at the p95 of measured bandwidth and IOPS and applies list prices, which assumes users right-size volumes to their workload's p95 and that the binding resource is the one the journal consumes. Real offerings include a free baseline of IOPS and throughput, so small volumes see no saving, and many users over-provision for capacity anyway. The direction of the result is credible; the magnitude belongs to the model's assumptions."
     }
    ]
   }
+ ],
+ "evaluation": "**Setup.** One 32-vCPU GCE VM with Linux 5.19; a 100 GB partition on a 375 GiB local SSD; NFS clients against that SSD; and NFS against a Hyperdisk virtual HDD at 150 MB/s and 15,000 IOPS. Baselines are ext4 with JBD2, ext4 with asynchronous commits, CJFS and XFS. Workloads are a create-append-fsync microbenchmark at varying fsync frequency, varmail, fileserver, Postmark and FSMark, plus an FIO and FSMark interference pair.\n\n**The numbers that matter.** Table 1 is the cleanest result: 162 against 458 microseconds per fsync, of which more than half the saving comes from removing context switches and the rest from a single FUA write replacing write, flush and commit block. Figures 8 to 10 show journal bytes and I/Os decoupled from fsync frequency and flushes nearly eliminated. Figure 15 shows 1.75 to 2x throughput on local SSD, small gains over NFS on SSD because network round trips dominate, and larger gains on the slow virtual disk. The interference result (journal bandwidth from about 200 to about 60 MB/s) is the strongest argument for multi-tenant settings.\n\n**How to read Figure 12.** The text states that JBD2's p99 fsync latency is about three times lower than FastCommit's. With 98.5% of fsyncs fast and 1.5% landing on slow commits that carry five seconds of backlog, the tail is a structural consequence of the design, not noise. Figure 13 omits it.\n\n**What is missing.**\n- Device semantics: whether the SSD and virtual disk report volatile caches and support FUA natively, which determines what selective flushing saves anywhere else.\n- Databases: no PostgreSQL, MySQL or SQLite runs, although these are the main fsync-heavy workloads outside NFS.\n- Fallback rates under other workloads: which operations make commits ineligible, and how often real workloads hit them.\n- Recovery: replay time and correctness under systematic crash exploration; only xfstests results are cited.\n- Baselines: Btrfs's log tree and ZFS's intent log implement the same idea and are not compared or cited; the Async baseline's configuration is unclear.\n- Variance: single runs, no confidence intervals, and one VM type.\n\n**Do the claims follow?** Lower mean fsync latency, fewer journal bytes, I/Os and flushes, and less interference are well supported. The claim that latency is more predictable holds only if the tail is excluded. The cost reductions follow from a reasonable pricing model rather than measured bills.",
+ "strengths": [
+  {
+   "point": "Deployability as a first-class goal",
+   "detail": "No on-disk format change, no API change, old kernels mount safely whenever no fast commits are pending, and the code was upstream in Linux 5.10 before the paper. Few file-system papers ship to every Linux user; this one did, and it explains the engineering that made that possible."
+  },
+  {
+   "point": "A precise diagnosis of fsync cost",
+   "detail": "The paper decomposes fsync into bytes, I/Os, flushes and scheduling delays and shows which technique removes which part (Table 1). That decomposition is reusable for any journaling design and makes the results explainable rather than just faster."
+  },
+  {
+   "point": "Idempotent outcome records",
+   "detail": "Logging results rather than operations makes replay safe to repeat without per-object version stamps, so a crash during recovery is harmless. It is a small, clean answer to the standard problem of logical redo."
+  },
+  {
+   "point": "Resource efficiency as a metric",
+   "detail": "Measuring journal bandwidth as interference with other tenants and translating I/O into provisioned cost reflects how storage is bought in the cloud. The interference result (about 200 MB/s of journal traffic down to about 60) is a useful argument that average latency alone would miss."
+  },
+  {
+   "point": "Respect for de facto semantics",
+   "detail": "Rejecting iJournaling's per-file fsync because applications rely on ext4's global commit behaviour is the right call, and it is backed by what crash-consistency studies found about real applications. Changing fsync semantics silently is a worse bug than a slow fsync."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Worse tail latency, underplayed",
+   "detail": "p99 fsync latency is about three times JBD2's because periodic slow commits carry a five-second backlog. The abstract and conclusion do not mention it and the median plots exclude it; the suggested mitigations give back some of the mean gain. Bounding slow commits by size is the obvious missing fix."
+  },
+  {
+   "point": "Flush savings depend on unreported device behaviour",
+   "detail": "Selective flushing helps only when the device has a volatile cache and honours FUA cheaply, and only for commits with no data to flush first. The paper does not characterise its devices, and its statement that FUA works only for single-block writes is inaccurate."
+  },
+  {
+   "point": "Fallback coverage not characterised",
+   "detail": "Eight tags work because other operations fall back to slow commits, but the paper names only resize. Workloads with xattrs, directory renames or journalled data would fall off the fast path more often, and the 98.5% hit rate is specific to the benchmarks."
+  },
+  {
+   "point": "Thin correctness evidence for a new recovery path",
+   "detail": "Logical replay runs ordinary allocation and directory code on a partly recovered file system, and the only evidence is xfstests. The later record of 55 bug-fix patches against 9 feature patches shows how much the paper's testing missed."
+  },
+  {
+   "point": "Missing prior art and baselines",
+   "detail": "ZFS's intent log, Btrfs's log tree and F2FS's roll-forward fsync implement the same idea of a small per-file log between full commits, and none is discussed or measured. Placing FastCommit in that lineage would have made the contribution clearer: an ext4-compatible version of a known pattern."
+  },
+  {
+   "point": "No database workloads",
+   "detail": "The most common fsync-heavy applications are databases, and their fsyncs usually follow data writes, which still need a flush. Filebench and FSMark do not show whether the gains survive that pattern."
+  }
+ ],
+ "hindsight": "**Adoption.** FastCommit has been in mainline ext4 since Linux 5.10 (December 2020), and e2fsprogs gained the matching support in 2021. It is opt-in: a volume needs the fast_commit feature set at format time or with tune2fs, and mainstream mke2fs defaults have not turned it on, so the paper's statement that it rolls out to every Linux user describes availability rather than use. Its natural users are NFS servers and fsync-heavy services on ext4 where operators choose to enable it, which is what Google's own motivation suggests. The kernel exposes per-volume fast-commit statistics, including counts of ineligible commits by reason, which operators can use to see whether a workload actually stays on the fast path.\n\n**The bug tail.** The most informative later data point comes from an unexpected direction. The SysSpec paper (FAST 2026), arguing that file-system maintenance dominates feature work, counted 98 fast-commit patches between Linux 5.10 and 6.15: 9 implemented the feature and 55 fixed bugs, mostly semantic errors in ordering and state tracking. A deliberately small, expert-designed and upstream-reviewed change still took years to settle, which confirms the paper's own argument about maturity and also undercuts its suggestion that the hybrid sidestepped it.\n\n**Convergent designs.** The core idea is older than the paper admits. ZFS has had an intent log of logical records between transaction-group commits since the mid-2000s, Btrfs has used a log tree to make fsync cheap without a full transaction commit since 2008, and F2FS's roll-forward fsync (FAST 2015) writes only data and direct node blocks between checkpoints. FastCommit is the ext4-compatible member of this family. Its distinctive contributions are the compatibility engineering and the explicit cloud-cost framing, not the pattern itself.\n\n**What it does not change.** A faster fsync does not change what happens when fsync fails. The fsync-failures study (ATC 2020) showed that ext4 marks pages clean after a write error, so retrying fsync can report success for lost data; that remains true with fast commits. Likewise the persistence-property differences that ALICE catalogued still apply, which is exactly why the authors preserved global commit behaviour.\n\n**Hardware direction.** Linux added untorn (atomic) write support for block devices and then for ext4 and XFS during 2024 and 2025, building on NVMe atomic write units. That could let multi-block commits, fast or slow, avoid the flush that orders a commit record after its body, extending selective flushing beyond single-block logs.",
+ "future": "**Keep** the compatibility discipline (no format break, dynamic incompatibility flag), outcome-based idempotent records, and the decomposition of fsync cost into bytes, I/Os, flushes and scheduling.\n\n**Bound the tail.** Trigger slow commits by accumulated size and age, not only by a five-second timer, and consider writing the backlog incrementally in the background so that no single fsync inherits it. The p99 should be a design target reported alongside the mean.\n\n**Use device capabilities explicitly.** Query whether the device has a volatile cache, honours FUA natively and supports atomic writes, and choose the commit protocol accordingly: on power-loss-protected SSDs flushes are free and the flush-saving logic is moot; with atomic multi-block writes, multi-block commits can skip the ordering flush too. In clouds, the virtual-disk interface should advertise these properties honestly.\n\n**Widen the fast path deliberately.** Measure fallback reasons on real fleets (the kernel already counts them) and add tags for the common ones, xattrs set at creation and directory renames in particular, rather than leaving them to slow commits.\n\n**Verify replay.** Treat the replay path as the riskiest code in the file system: systematic crash-state exploration in the style of CrashMonkey, model checking of the tag semantics, and fuzzing of corrupted FC areas, run continuously.\n\n**Isolation.** Per-tenant or per-cgroup commit accounting would stop one heavy fsync caller from boosting its priority and carrying others' metadata at the I/O scheduler's expense.\n\nOpen problems: a journal that is both compact and simple to recover remains elusive, and whether the next ext4-scale file system should be built around logical logging from the start, as XFS was, or keep layering logical paths over a physical core, is still a judgement call.",
+ "refs": [
+  "f2fs-2015",
+  "the-zettabyte-file-system-2003",
+  "btrfs-the-linux-b-tree-filesystem-2013",
+  "all-file-systems-are-not-created-equal-2014",
+  "can-applications-recover-from-fsync-failures-2020",
+  "sysspec-2026",
+  "aries-1992",
+  "ebs-2024"
  ],
  "terms": [
   {
    "term": "JBD2",
-   "meaning": "The physical journaling layer used by ext4, which logs copies of changed metadata blocks in transactions."
+   "meaning": "The Linux journaling block device layer used by ext4: a physical write-ahead log that commits full copies of changed metadata blocks, then checkpoints them to their home locations."
   },
   {
-   "term": "FCLog and FCTag",
-   "meaning": "FastCommit's compact log record and the small typed updates inside it (create, link, unlink, add range, delete range, inode, head, tail)."
-  },
-  {
-   "term": "FUA",
-   "meaning": "Force Unit Access: a write flag that pushes one write through the device's volatile cache without a full cache flush."
+   "term": "Physical versus logical journaling",
+   "meaning": "A physical journal records the new contents of whole blocks; a logical journal records what changed at the level of files and directories. The first is bulky with simple recovery, the second compact with complex replay."
   },
   {
    "term": "Slow commit",
-   "meaning": "An ordinary JBD2 commit, used every five seconds or for operations the logical journal cannot express."
+   "meaning": "The paper's name for an ordinary JBD2 commit, still taken every five seconds and whenever a fast commit is impossible."
+  },
+  {
+   "term": "FC area",
+   "meaning": "A reserved part of the existing journal (1.5% by default) that holds fast commits made since the last slow commit."
+  },
+  {
+   "term": "FCLog and FCTag",
+   "meaning": "An FCLog is one fast commit, a sequence of type-length-value FCTags opened by a HEAD tag naming the last slow commit and closed by a TAIL tag with a checksum."
+  },
+  {
+   "term": "Ordered mode",
+   "meaning": "ext4's default data mode: file data is written before the metadata that refers to it is committed, so a crash never exposes stale blocks."
+  },
+  {
+   "term": "Cache flush",
+   "meaning": "A device command that forces everything in the device's volatile write cache to stable media, regardless of which writes it belongs to."
+  },
+  {
+   "term": "Forced Unit Access (FUA)",
+   "meaning": "A per-write flag asking the device to make that write durable before acknowledging it, without flushing the rest of the cache."
+  },
+  {
+   "term": "Selective flushing",
+   "meaning": "Writing a single-block fast commit with FUA and no cache flush when no file data must be made durable first."
   },
   {
    "term": "Inline journaling",
-   "meaning": "The fsync thread performs the journal commit itself with a temporary priority boost, in place of waking the JBD2 thread."
+   "meaning": "Performing the commit in the thread that called fsync, with its priority temporarily raised, instead of handing it to the journal thread."
   },
   {
-   "term": "Hyrum's law",
-   "meaning": "Given enough users, any observable behaviour of an API will be depended on by somebody."
+   "term": "Idempotent replay",
+   "meaning": "Recovery that can apply the same log record more than once with the same result, achieved here by logging outcomes rather than operations."
+  },
+  {
+   "term": "Ineligible operation",
+   "meaning": "An operation the fast-commit format cannot express, such as a resize, which forces the next commit to be a slow one."
+  },
+  {
+   "term": "Virtual block device (VBD)",
+   "meaning": "Network-attached cloud block storage such as Persistent Disk, Hyperdisk or EBS, provisioned and billed for capacity, throughput and IOPS."
   }
  ],
  "questions": [
-  "Why can a one-block FCLog skip the cache flush while a JBD2 commit cannot?",
-  "What makes replay of FCTags idempotent, and why does that matter for recovery?",
-  "Why did the authors reject a purely logical journal and iJournaling, even though both could be faster?",
-  "Where does FastCommit give worse results than JBD2, and how could you tune it?",
-  "Why does the cloud pricing model change what counts as a good journal design?"
+  {
+   "q": "Why is a physical journal expensive for frequent fsyncs but fine for periodic commits?",
+   "a": "Each commit has a fixed cost: a descriptor block, full copies of every changed metadata block and a commit block, written in two I/Os with a cache flush between them. With five-second commits that cost is shared by thousands of operations and recovery is a simple block copy. When each fsync forces a commit, one small change pays the whole fixed cost, so overhead grows linearly with fsync rate. JBD2 used 76% of write bandwidth in the paper's NFS mail-server test."
+  },
+  {
+   "q": "Why can a fast commit skip the cache flush that JBD2 needs?",
+   "a": "JBD2's commit spans several blocks written in separate I/Os, and the commit block must not become durable before the body, so a flush orders them. A fast commit that fits in one block with a checksummed tail cannot be partially written into something that validates, so it can be written once with FUA. The flush is still required if file data must be durable before the metadata, as ordered mode demands after a data append. The saving also depends on the device: with a power-loss-protected cache there is no flush to save."
+  },
+  {
+   "q": "FastCommit lowers mean fsync latency 2.3x but raises p99 about 3x. Explain why and how you would fix it.",
+   "a": "Every five seconds, or when the FC area fills, a slow JBD2 commit runs and carries all metadata accumulated since the last one; the fsync that triggers or waits on it pays for the whole backlog. With 1.5% of fsyncs ending in slow commits, the 99th percentile is almost by construction a slow commit. Fixes: trigger slow commits by accumulated size as well as time, write the backlog incrementally in the background, or shrink the FC area, each trading back some mean gain. For a database with a p99 commit target, I would measure the tail on its real workload before enabling the feature."
+  },
+  {
+   "q": "Why do FCTags record outcomes rather than operations?",
+   "a": "Logical redo must be safe to repeat, because recovery itself can crash. Replaying an operation such as delete foo twice may fail or double-decrement a link count, but asserting that the directory has no foo and the link count is 2 is harmless the second time. ARIES solves the same problem by stamping pages with LSNs and skipping records already applied; FastCommit avoids per-object versions by logging post-states, which here cost only a few bytes. Ordering between tags still has to be respected."
+  },
+  {
+   "q": "Why not change ext4's fsync to commit only the file being synced, as iJournaling does?",
+   "a": "ext4's fsync has always committed the whole running transaction, so it also persisted other files' metadata, and applications rely on that whether they know it or not; ALICE found many such hidden dependencies. Narrowing fsync would be correct by POSIX and still break real software silently. FastCommit keeps the global behaviour, which also gives free group commit, at the cost of one caller's fsync carrying everyone's pending changes. Changing de facto semantics is a compatibility decision, not just a performance one."
+  },
+  {
+   "q": "Which parts of the 2.8x fsync speed-up would carry over to another file system?",
+   "a": "Table 1 says 159 of the 296 microseconds saved come from removing context switches and scheduling delay, and 137 from replacing a write, flush and commit block with one FUA write. The scheduling part applies to any journal that commits on a separate thread, independent of log format. The I/O part needs a compact, single-block, checksummed commit format and a device where flushes are expensive and FUA is cheap. A design review should credit them separately."
+  },
+  {
+   "q": "How would you validate FastCommit's recovery path before trusting it in production?",
+   "a": "Recovery replays logical tags through ordinary allocation, extent and directory code on a partly recovered file system, so it needs more than scripted tests. I would run systematic crash-state exploration (in the style of CrashMonkey or ACE) over sequences of the eight operation types and fallbacks, fuzz corrupted FC areas, test crash during recovery repeatedly, and check old-kernel mounts with the incompatible flag set and cleared. The later bug history, 55 fixes after merge, shows this is where the risk sits."
+  },
+  {
+   "q": "Is the 22 to 57% cloud cost saving credible?",
+   "a": "The direction is credible: fewer journal bytes and I/Os lower the bandwidth and IOPS a volume must be provisioned for. The magnitude comes from a model that sizes volumes to the p95 of measured demand and applies list prices. Real offerings bundle a free baseline of IOPS and throughput, many volumes are sized for capacity, and the binding resource varies by workload, so actual savings range from nothing to roughly the modelled figure. I would want before-and-after billing data from a fleet."
+  },
+  {
+   "q": "How does FastCommit compare with ZFS's intent log and Btrfs's log tree?",
+   "a": "All three keep a heavyweight periodic commit (a transaction group, a Btrfs transaction, a JBD2 commit) and add a small per-file log so fsync need not wait for it. ZIL records logical write and namespace records and can sit on a separate fast device; Btrfs's log tree stores changed items in a B-tree replayed at mount. FastCommit's distinguishing constraint is backward compatibility with an existing on-disk journal, hence the FC area carved from JBD2's space and the dynamic incompatible flag. The paper would have been stronger placing itself in this family."
+  }
  ],
  "related": [
   {
-   "id": "can-applications-recover-from-fsync-failures-2020",
-   "why": "Also about the cost and semantics of fsync on ext4, with a focus on failure."
+   "id": "f2fs-2015",
+   "why": "F2FS's roll-forward fsync, which writes only data and direct node blocks between checkpoints, is the same idea in a log-structured file system, and F2FS's fsync advantage over ext4 is part of what FastCommit closes."
+  },
+  {
+   "id": "the-zettabyte-file-system-2003",
+   "why": "ZFS's intent log of logical records between transaction-group commits is an earlier instance of the hybrid FastCommit adds to ext4."
+  },
+  {
+   "id": "btrfs-the-linux-b-tree-filesystem-2013",
+   "why": "Btrfs's log tree makes fsync cheap without a full copy-on-write transaction commit, a competing design for the same problem."
   },
   {
    "id": "all-file-systems-are-not-created-equal-2014",
-   "why": "Shows what applications assume about fsync and ordering, which constrained FastCommit's design."
+   "why": "Explains why FastCommit preserves ext4's global commit behaviour: applications depend on file-system persistence properties they were never promised."
+  },
+  {
+   "id": "can-applications-recover-from-fsync-failures-2020",
+   "why": "The complement to this paper: making fsync fast does not change what happens when it fails, which that study shows is often silent data loss."
+  },
+  {
+   "id": "sysspec-2026",
+   "why": "Uses fast commit's post-merge history (98 patches, 55 bug fixes) as evidence of how costly file-system maintenance is."
+  },
+  {
+   "id": "aries-1992",
+   "why": "The canonical treatment of idempotent redo with LSNs, the problem FastCommit solves by logging outcomes."
   },
   {
    "id": "ebs-2024",
-   "why": "Describes cloud block storage whose independent throughput and IOPS billing motivates this work."
-  },
-  {
-   "id": "f2fs-2015",
-   "why": "Another file system that makes fsync cheaper, using roll-forward recovery rather than a hybrid journal."
-  },
-  {
-   "id": "the-design-and-implementation-of-a-log-structure-1992",
-   "why": "Background on logging as the way to make small synchronous writes cheap."
+   "why": "Describes the cloud block storage whose provisioning and replication make journal overhead a cost, the setting FastCommit's cost model targets."
   }
  ]
 }

@@ -1,268 +1,422 @@
 {
  "id": "prequal-2024",
- "tldr": "Prequal is a load balancer inside Google's Stubby RPC stack that picks a server replica using requests in flight (RIF) and estimated latency, gathered by probing a few replicas ahead of time. Its point is that the goal is to send load where capacity is, not to equalise CPU.",
- "why": "Google's default policy, weighted round robin, tried to equalise CPU utilisation across the replicas of a job. That looks ideal but fails when replicas share machines with unpredictable neighbours and when CPU is measured over a window too long to catch sub-second bursts. The result was persistent tail latency and errors at YouTube. Prequal replaced it and let services run at higher utilisation with fewer errors.",
+ "version": 2,
+ "tldr": "Prequal is Google's replica-selection policy for RPC load balancing, deployed in YouTube and over 20 other services, that replaces CPU-utilisation balancing (weighted round robin) with a power-of-d-choices scheme driven by two server-reported signals: requests in flight (RIF) and a latency estimate conditioned on RIF. Clients probe random replicas asynchronously, keep a small reusable pool of replies, and pick the lowest-latency replica among those whose RIF is not in the hot tail of the distribution. The key insight is that a balancer should send work where spare capacity actually is, which equal CPU utilisation hides when replicas share machines with noisy neighbours. Verdict: the argument and the signal choice are right and widely corroborated, but the evidence is one normalised production cut-over and an uncontrolled testbed, and several important mechanisms (sinkholing defence, probe cost) are left undocumented.",
+ "why": "Every large service runs replicas on shared machines, and the default balancing policies in widely used proxies and RPC stacks either equalise a lagging utilisation metric or count only the client's own outstanding requests. Prequal explains clearly why both fail in the tail and what to use instead, which makes it a standard reference for interview questions on designing load balancing for RPC services, tail latency, power of two choices and noisy neighbours. It also connects queueing theory (balanced allocations, Little's law) to production engineering in a way that is easy to reuse.",
+ "context": "Inside Google, a service such as the YouTube homepage is a job of hundreds of replicas spread over machines in one data centre, each replica guaranteed a CPU allocation and sharing its machine with other tenants' work, the **antagonists**. Isolation is promised only within the allocation: a replica that bursts above it borrows idle cycles when the machine has them and gets throttled when it does not. Requests flow down a tree of such jobs over Stubby, Google's internal RPC system (the ancestor of gRPC), and every edge in the tree needs a policy to pick which server replica handles each query.\n\nThe incumbent was **weighted round robin (WRR)**, described in Google's SRE book (2016): each replica's weight is its recent goodput divided by its CPU utilisation, so traffic is steered until all replicas run at the same fraction of their allocation. For a fleet where everyone stays within allocation this maximises throughput, and it worked well enough that Google ran it for years. Elsewhere, the industry defaults were similar or weaker. Envoy and NGINX offer least-request balancing, usually with power of two choices, but count only requests outstanding from the same proxy instance; Finagle and Linkerd use latency moving averages (Peak EWMA); C3 (NSDI 2015) combined server feedback with rate control for Cassandra. Theory had long favoured sampling: Azar, Broder, Karlin and Upfal (1994, 1999) and Mitzenmacher (1996) showed that choosing the less loaded of two random bins cuts maximum load exponentially, and Mitzenmacher (2000) showed that stale load information causes herding unless choices are randomised.\n\nThe problem Prequal's authors saw at YouTube was persistent SLO violations caused by imbalance that WRR's dashboards did not show. CPU utilisation must be averaged over seconds to minutes to be meaningful, so it is a trailing signal; at one-second resolution YouTube replicas burst to nearly twice their allocation even when one-minute averages looked compliant. Whether such a burst hurts depends on the machine: a replica next to idle antagonists absorbs it, while one next to busy antagonists is throttled and becomes the tail. Equal utilisation therefore puts equal load on replicas with very unequal headroom. The authors' bet was to measure load at the server with an instantaneous signal that captures queueing for any resource, requests in flight, to add a latency estimate for preference among lightly loaded replicas, and to make probing cheap enough to run on every query by taking it off the critical path. The paper is co-authored by a theorist (Kleinberg), which shows in the probe pool design.",
  "contributions": [
-  "A case, backed by YouTube data, that balancing CPU load backfires when machines are shared and capacity per replica differs and changes quickly.",
-  "The hot-cold lexicographic (HCL) rule: classify probed replicas as hot or cold by RIF, then pick the lowest RIF if all are hot, otherwise the lowest latency among the cold ones.",
-  "Asynchronous, reusable probing: a client keeps a small pool of probe responses taken earlier, so probing stays off the critical path while the signal stays fresh.",
-  "Production results at YouTube (about 2x lower tail latency, near-zero imbalance errors) and a testbed study of nine selection rules and the main parameters."
+  "An argument, with production data, that balancing CPU utilisation is the wrong objective on shared machines because replicas differ in their ability to absorb bursts, and that a balancer should route to available capacity instead.",
+  "A choice of load signals measured at the server: requests in flight, which is instantaneous, leading and bounds memory, and a latency estimate taken from recent queries that arrived at a similar RIF.",
+  "The hot-cold lexicographic (HCL) rule: exclude replicas whose RIF is above a quantile of the observed distribution, then pick the lowest estimated latency, which outperforms RIF-only and every linear combination tested.",
+  "Asynchronous, reusable probing: probes triggered by earlier queries fill a bounded pool, with reuse budgets, age limits and alternating removal of the oldest and worst probes to prevent staleness, depletion and selection bias.",
+  "Deployment evidence from YouTube and 20+ Google services (halved tail latency, near-zero imbalance errors, 10 to 20% less tail memory, higher utilisation targets), plus a testbed comparison of nine selection rules and sensitivity studies for probe rate and the hot quantile."
  ],
  "sections": [
   {
    "title": "1 Introduction",
    "page": 2,
-   "summary": "The paper frames Prequal as the power of d choices (sample d servers, send to the least loaded) with two new ideas: the HCL rule and asynchronous probing. It has run in 20+ Google services for years.",
+   "summary": "The paper reports deploying the power of d choices at Google scale, with two choices that define the system: the load signals are RIF and latency, and sampling is done by active probing. Its two claimed innovations are the HCL rule for combining the signals and asynchronous probing that keeps signals fresh without adding latency to the query. Prequal is a policy inside Stubby, usable in clients or in a balancing tier, deployed in more than 20 services with query times from tens of milliseconds to hours. The authors argue probe overhead is small, CPU use usually falls slightly, and because systems are provisioned for tail latency at peak, tail improvements become capacity savings.",
    "notes": [
     {
      "page": 2,
-     "quote": "Prequal does not balance CPU load, but instead selects servers according to estimated latency",
-     "kind": "key",
-     "note": "This is the claim in the title. CPU utilisation is a trailing signal averaged over a window, so it cannot warn a client that a replica is about to be slow. RIF is exact at probe time and latency is estimated from very recent queries."
-    },
-    {
-     "page": 2,
-     "quote": "we introduce a novel asynchronous probing mechanism that reduces probing overheads",
-     "kind": "method",
-     "note": "Classic power of two choices probes synchronously, adding a round trip to every query. Prequal answers each query from probes sent for earlier queries, so the critical path has no extra RPC."
-    },
-    {
-     "page": 2,
-     "quote": "On net, we find that CPU utilization usually dips slightly when deploying Prequal",
-     "kind": "result",
-     "note": "Probing costs CPU, but better balance reduces contention and retries, and the savings win. The larger gain is provisioning, since systems are sized for tail latency at peak."
+     "quote": "this is the first public report of PodC being used",
+     "kind": "critique",
+     "note": "The priority claim needs qualification. Power of two choices was in production well before 2024: Envoy and NGINX ship least-request with two random choices, Twitter's Finagle used power of two choices with Peak EWMA latency from around 2016, Netflix's Zuul uses it with piggybacked server load, and Sparrow (2013) used probing for task placement. What is new is the combination at Google scale of server-reported load, active asynchronous probing and the HCL rule, together with a careful production comparison. Read the sentence as 'first detailed public report of this design', not first use of the idea."
     }
    ]
   },
   {
    "title": "2 Environment and motivation",
    "page": 3,
-   "summary": "Services are trees of jobs calling each other over RPC, each job split into replicas that share machines with antagonist VMs. The section builds a thought experiment, and then data, showing why equalising CPU can hurt.",
+   "summary": "Services are trees of jobs, each with many replicas on machines shared with antagonists. A replica's CPU allocation is a guaranteed minimum; exceeding it is fine when the machine is idle and penalised when it is not. Given that model, WRR, which weights replicas by goodput divided by CPU utilisation, seems obviously right. A worked example shows why it is not: a 10% demand spike, balanced equally, pushes the two replicas on fully contended machines into throttling, so 0.18% of the load degrades 2% of queries. Figure 3 shows the condition is common: one-minute CPU samples look compliant while one-second samples exceed the allocation by up to two times. CPU is a trailing, averaged signal and misses contention for locks or memory bandwidth, so the authors want a fresh, predictive signal, with four goals: little probing overhead, nothing on the critical path, minimal tail latency, and bounded memory through bounded RIF.",
    "notes": [
     {
      "page": 3,
-     "quote": "If your usage stays within your allocation, you will be fine.",
+     "quote": "However, if a VM overflows its CPU allocation, it may suffer",
      "kind": "context",
-     "note": "A replica is guaranteed an allocation but may burst above it using idle cycles. On a contended machine, isolation then throttles it. This is why CPU load has a hard ceiling that differs per machine."
+     "note": "This sentence carries the whole mechanism of the failure, so it is worth knowing what 'suffer' means in practice. With kernel CPU bandwidth control (the CFS quota mechanism behind Borg-style limits and Kubernetes CPU limits), a task that exhausts its quota within a scheduling period is descheduled until the next period, which can stall every request on that replica for tens of milliseconds. Whether the quota bites depends on what else is running on the machine, so identical replicas with identical utilisation can have very different latency. A balancer that only sees utilisation cannot tell them apart."
     },
     {
+     "page": 3,
+     "quote": "statistics on each replica’s goodput, CPU utilization",
+     "kind": "hindsight",
+     "note": "WRR as described here (weight equals queries per second divided by utilisation, with an error penalty) is not a straw man; it is the policy the open-source gRPC project adopted as its weighted_round_robin balancer in 2023, fed by server-reported ORCA metrics. So the paper argues against a design that was spreading at the same time it was published. WRR's weakness is not the weighting but the signal: utilisation averaged over a window says how busy a replica has been, not how much headroom its machine has right now."
+    }
+   ]
+  },
+  {
+   "title": "2 The failure scenario and the case for RIF",
+   "page": 4,
+   "summary": "This page holds the paper's core argument: the 100-replica thought experiment, the one-second versus one-minute CPU heatmap, the critique of CPU as a trailing signal, and the four design goals with the observation that RIF bounds per-replica memory.",
+   "notes": [
+    {
      "page": 4,
-     "quote": "Suppose that our server job has 100 replicas running on identical machines",
+     "quote": "that our server job has 100 replicas running on identical",
      "kind": "key",
-     "note": "The worked example: two machines have no spare CPU because of antagonists, 98 do. A 10 percent demand spike pushes every replica above allocation under CPU equalisation. The 98 absorb it, but the two hobbled replicas ruin about 2 percent of queries, enough to spike p99."
+     "note": "Work through the amplification because it is the paper's best argument. The excess load is 10% of demand on 2 of 100 replicas, about 0.18% of all work, but those replicas serve 2% of all queries, and every one of those queries is slowed by throttling. At p99 that is enough to dominate the tail. The asymmetry comes from treating capacity as homogeneous when headroom is not: 98 machines can absorb the burst and 2 cannot. A capacity-aware balancer would shift that 0.18% to the 98 and nobody would notice, which is exactly what RIF-based selection does without ever measuring headroom directly."
     },
     {
      "page": 4,
-     "quote": "at sufficiently small timescales, there is nearly always some replica in over-",
+     "quote": "1s intervals reveals greater underlying variability in the signal",
      "kind": "result",
-     "note": "Figure 3 compares one-minute and one-second CPU samples for the YouTube homepage. At one minute everything looks within limits. At one second there are frequent bursts to nearly twice the limit. So overload is the normal case at short timescales, not an exception."
+     "note": "Figure 3 is an argument about measurement timescale. Utilisation averaged over a minute hides bursts that last a second, and CPU throttling acts on periods far shorter than a second, so the averaging window determines whether the balancer can see the problem at all. Shrinking the window does not fix it: utilisation over very short windows is dominated by noise and is still retrospective. The lesson generalises to autoscaling and capacity dashboards: a service can be under its limit on every chart operators look at and over it on the timescale that determines latency."
     },
     {
      "page": 4,
-     "quote": "Prequal removes the worst probes",
-     "kind": "method",
-     "note": "The four design goals are cheap probing, probes off the critical path, low tail latency and bounded RAM. Dropping the worst probes follows the theory of balanced allocations with memory. Avoiding high RIF protects RAM, since in-flight queries hold per-query state.",
-     "refs": [
-      "the-tail-at-scale-2013"
-     ]
+     "quote": "partly because it is a trailing signal",
+     "kind": "key",
+     "note": "Why RIF is the better signal follows from Little's law: requests in flight equal arrival rate times time in system, so at a given arrival rate RIF rises the moment service slows, whatever the cause (throttling, lock contention, memory bandwidth, a slow disk). It is available instantly from a counter and it predicts load, because queries in flight now are CPU and memory demand over the next few milliseconds. Its weakness is that it does not account for query cost or replica speed: ten cheap queries and ten expensive ones look the same, and a fast replica clears its RIF quicker. That is why Prequal adds latency as a second signal."
+    },
+    {
+     "page": 4,
+     "quote": "RIF has a material impact on RAM because",
+     "kind": "key",
+     "note": "This footnote explains the order of priorities in the HCL rule. For services that keep large per-query state, such as YouTube's homepage recommendations, a replica's memory must be sized for a fixed base plus a term proportional to its peak RIF. Bounding the tail of RIF is therefore a hard constraint, since exceeding it means memory pressure or OOM, while latency is something to minimise once the constraint holds. Treating the two as a lexicographic order, rather than blending them, follows directly from one being a constraint and the other an objective."
     }
    ]
   },
   {
    "title": "3 Evaluation of deployment in YouTube",
    "page": 5,
-   "summary": "Switching the YouTube homepage service from WRR to Prequal improved nearly every metric at once, even with a costly early configuration of five synchronous probes per query.",
+   "summary": "Before turning to design, the paper reports the YouTube homepage switch from WRR to Prequal on a slice of live traffic. Tail RIF fell from about 225 to about 50, tail memory by 10 to 20%, tail CPU at one-second resolution by about 2x, imbalance error spikes of 0.01 to 0.1% to nearly zero, and latency by 40 to 50% at the tail. Normalised by quantile, p99 and p99.9 now degrade less at peak than p50, the reverse of WRR. The deployment used synchronous probing with 5 probes per query and a 3 ms probe timeout, and the authors judge the overhead negligible against the savings. The gains allowed higher per-datacenter utilisation targets.",
    "notes": [
     {
      "page": 5,
-     "quote": "reductions of 2x in tail latency, 5-10x in tail RIF",
-     "kind": "result",
-     "note": "Tail RIF falls from about 225 to about 50, which cuts tail memory 10 to 20 percent. Errors from imbalance nearly vanish, and latency drops 40 to 50 percent at the tail."
-    },
-    {
-     "page": 5,
-     "quote": "WRR was very effective at maintaining a",
-     "kind": "limitation",
-     "note": "WRR still did its stated job: tight CPU at one-minute resolution. It was bad at one-second resolution, and that is what users feel. The lesson is to check that the metric you balance matches the one you care about."
-    },
-    {
-     "page": 5,
-     "quote": "we configured Prequal to send 5",
-     "kind": "context",
-     "note": "Five probes per query multiplies RPC count by six, and this early adopter still used synchronous probing. The gains outweighed this for requests that cost tens or hundreds of milliseconds, with a 3 ms probe timeout."
-    }
-   ]
-  },
-  {
-   "title": "4 System design",
-   "page": 5,
-   "summary": "Each client probes random replicas at a set rate, keeps a bounded pool of responses, and picks a replica with the HCL rule. Pool management handles staleness, depletion and degradation.",
-   "notes": [
-    {
-     "page": 6,
-     "quote": "Probe destinations are sampled uniformly at random without replacement",
-     "kind": "method",
-     "note": "Random targets also prevent a thundering herd. If every client chased the replica that currently looks best, it would be flooded. Each client sees only a small random subset, and each replica sits in few pools."
-    },
-    {
-     "page": 6,
-     "quote": "we record its latency, tagged by the value of the RIF counter when it arrived",
-     "kind": "method",
-     "note": "A server answers a probe cheaply: RIF is a counter and latency is the median of recent queries that arrived at about the same RIF. This keeps per-query cost small and makes latency reflect current load."
-    },
-    {
-     "page": 7,
-     "quote": "labels probes in the pool as either hot or cold based on their RIF value",
+     "quote": "also allowed us to significantly raise the utilization targets",
      "kind": "key",
-     "note": "A probe is hot if its RIF is above a quantile (Q_RIF, 0.6 to 0.9 works) of recently seen RIFs. All hot: take the lowest RIF. Otherwise the cold one with the lowest latency. RIF acts as a hard guard against overload and latency is the tie-breaker."
+     "note": "This is where the money is, and the paper says it in one clause. Services are provisioned so that tail latency at daily peak stays within SLO, and the utilisation target is whatever load that allows. A balancer that halves the tail at peak lets the same fleet carry more traffic before the SLO binds, so the saving appears as fewer replicas or more traffic per data centre, not as a lower CPU bill per query. That is also why the authors can say a small increase in mean CPU would still be worth it. The paper does not quantify the saving, which is a pity."
     },
     {
-     "page": 7,
-     "quote": "HCL outperforms RIF-only",
-     "kind": "result",
-     "note": "A linear mix of RIF and latency does worse than either extreme because it cannot say that a very high RIF is unacceptable whatever the latency. HCL encodes that priority directly."
+     "page": 5,
+     "quote": "down to nearly zero and reduced latency by",
+     "kind": "critique",
+     "note": "The production evidence is thinner than the prose suggests. It is a single cut-over on one service on one day, with all axes normalised, so absolute latencies and traffic are unknown, and the median improvement is given as 10 to 20% in the text but 5 to 10% in the Figure 5 caption. The comparison is also against one specific WRR configuration whose smoothing window, the root of its weakness, is not reported or varied. None of this suggests the result is wrong; the effect is large and consistent with the testbed. But a reader cannot reproduce or size it, and should quote the direction more confidently than the magnitude."
     },
     {
-     "page": 7,
-     "quote": "Prequal manages the probe pool",
-     "kind": "method",
-     "note": "Three failure modes: staleness (old data), depletion (empty pool) and degradation (keeping only the probes nobody wanted). Probes are reused a limited number of times, expire by age, and the worst or oldest is dropped each query. Removing the worst probe still keeps the power-of-d guarantees."
+     "page": 5,
+     "quote": "probes per query, meaning the total number of RPCs is",
+     "kind": "critique",
+     "note": "The deployment that produced the headline numbers is not the design the paper describes. YouTube used synchronous probing with five probes per query, so every query waited for probe replies (up to the 3 ms timeout) and the RPC count rose sixfold. The authors call the cost in the noise for queries taking tens or hundreds of milliseconds, which is plausible, but give no CPU or network figures. For services with millisecond or microsecond RPCs, sixfold RPC volume or a 1 ms probe wait would dominate, which is the regime where asynchronous probing and piggybacking matter, and where this deployment provides no evidence."
     }
    ]
   },
   {
-   "title": "4 (cont.) Sync mode and sinkholing",
-   "page": 8,
-   "summary": "Prequal also has a synchronous mode with no pool, needed when replica state such as cache contents changes query cost. A replica that fails fast can attract traffic, which Prequal guards against.",
+   "title": "4 System design: probing rate, load signals and the probe pool",
+   "page": 5,
+   "summary": "Each query triggers r_probe probes, which may be fractional and are supplemented by probes after idle periods, so probing scales with the rate of decisions. Targets are sampled uniformly at random without replacement, which follows balanced-allocation theory and avoids many clients herding onto the same apparently idle replica. Servers report RIF from a counter and a latency estimate: the median of recent latencies for queries that arrived at about the current RIF, using only the last few hundredths of a second at high load. Network latency is ignored because replicas share a data centre. Each client keeps a pool of at most 16 probe replies.",
    "notes": [
     {
-     "page": 8,
-     "quote": "Sync probing allows us to include relevant information from the query",
+     "page": 6,
+     "quote": "Probe destinations are sampled uniformly at random",
      "kind": "method",
-     "note": "A replica that has the data cached can report a lower load, for example 10 times lower, to attract the query. That needs the query in the probe, so it cannot be done from a pool filled earlier."
+     "note": "Random targets are the defence against herding, a classic failure of load-aware balancing that Mitzenmacher analysed in 2000: when many clients act on the same stale view, they all send work to the replica that looked emptiest and overload it together. Because each client's pool covers a small random subset of replicas, and each replica appears in only a few clients' pools, no single replica can look best to everyone at once. This is why the paper can use somewhat stale probes safely, and why deterministic least-loaded selection over a shared view, the tempting simplification, behaves much worse."
     },
     {
-     "page": 8,
-     "quote": "can attract more and more traffic, in a phenomenon known as sinkhol-",
-     "kind": "limitation",
-     "note": "A broken replica that returns errors instantly looks idle and gets more traffic. The paper only mentions heuristics and omits details, so this is an open practical concern for any load-based balancer."
+     "page": 6,
+     "quote": "When a query finishes, we record its latency, tagged by the",
+     "kind": "method",
+     "note": "This is the subtlest design detail and easy to skim past. A plain recent-latency average would report what the replica's past queries experienced, under whatever load they saw. Indexing latencies by the RIF at arrival and reporting the median for the current RIF answers a better question: what would a query arriving now, at this occupancy, experience? It is a cheap online estimate of the replica's latency-versus-load curve. It separates speed from congestion, so a fast replica with moderate RIF can still look attractive, which is what lets HCL favour faster hardware without overloading it."
     }
    ]
   },
   {
-   "title": "5 Testbed evaluation",
-   "page": 8,
-   "summary": "On a controlled testbed with 100 clients and 100 servers sharing real Google machines, the paper ramps load, compares nine selection rules, and varies probe rate and Q_RIF.",
+   "title": "4 Replica selection and probe reuse and removal",
+   "page": 7,
+   "summary": "The HCL rule estimates the distribution of RIF across replicas, marks probes above quantile Q_RIF as hot, picks the lowest-RIF probe if all are hot and otherwise the lowest-latency cold probe, falling back to a random replica when the pool holds fewer than two probes. Q_RIF between 0.6 and 0.9 works well. The pool is managed against staleness (age limits, eviction of the oldest, incrementing a probe's RIF when the client uses it), depletion (each probe may be reused a computed number of times), and degradation (repeatedly using the best probes leaves only bad ones, so one probe is removed per query, alternating between the oldest and the worst by the HCL ranking).",
    "notes": [
+    {
+     "page": 7,
+     "quote": "In replica selection, if all probes in the pool are hot, then",
+     "kind": "key",
+     "note": "HCL is a constraint followed by an objective: first stay out of the RIF tail, then minimise latency. Linear blends fail because no single exchange rate between queue length and milliseconds is right at all loads; when a replica's queue grows, its penalty must grow faster than linearly or a low historical latency can outweigh an exploding queue. C3 gets the same effect with a cubic queue penalty; HCL gets it with a threshold, which is easier to tune and explain. The quantile is relative to the observed distribution, so the threshold adapts as overall load rises instead of needing an absolute RIF limit per service."
+    },
+    {
+     "page": 7,
+     "quote": "Degradation is the subtlest of these phenomena. If the",
+     "kind": "key",
+     "note": "Reusing probes introduces a selection bias that ordinary power of d choices does not have. Every decision consumes a good probe, so over time the pool fills with replies from the busiest replicas, and the client ends up choosing the best of a bad set. Removing the worst probe on each query keeps the pool representative, and the theoretical result the authors cite shows that 'avoid the worst of d' preserves the guarantees of 'pick the best of d'. Alternating with removal of the oldest also bounds staleness. This is the place where the theory co-author's influence is most visible and most useful."
+    }
+   ]
+  },
+  {
+   "title": "4 Synchronous mode and error aversion",
+   "page": 8,
+   "summary": "A synchronous mode without a pool sends d probes (typically 3 to 5) per query and waits for d minus 1 replies. It is needed when replica state changes query cost, for example cached data: the probe carries the query, and a replica that holds the data can under-report its load, say by ten times, to attract it; YouTube uses this. A replica that fails fast looks lightly loaded and quick, so latency-seeking balancers pour traffic into it, a failure called sinkholing; Prequal has heuristics against it, but the paper omits them.",
+   "notes": [
+    {
+     "page": 8,
+     "quote": "then it can manipulate its reported load so as to attract the",
+     "kind": "critique",
+     "note": "Letting servers bias their reported load turns the balancer into a placement mechanism, which is powerful and risky. It gives cache affinity without a separate routing layer, but it also lets a replica holding popular data attract more traffic than it can serve, recreating the hotspot that load balancing exists to prevent, and it breaks the assumption that reported RIF means the same thing on every replica. A cleaner design separates the two decisions: choose the candidate set by data locality (for example consistent hashing with bounded loads), then apply load-based selection within it."
+    },
+    {
+     "page": 8,
+     "quote": "more and more traffic, in a phenomenon known as",
+     "kind": "critique",
+     "note": "Sinkholing is the classic failure of any balancer that rewards low latency or low queue length, and omitting the defence is the paper's biggest reproducibility gap. A misconfigured replica returning errors in microseconds looks like the best replica in the fleet; without error aversion it can swallow a large share of traffic within seconds. Production systems handle this with outlier ejection (Envoy), failure accrual (Finagle), or by counting errors as slow responses. Anyone implementing Prequal from this paper must design this part themselves, and it interacts with every other knob, because ejected replicas disappear from pools and change the RIF distribution."
+    }
+   ]
+  },
+  {
+   "title": "5 Testbed evaluation and 5.1 Robustness to variable antagonist load",
+   "page": 8,
+   "summary": "The testbed has 100 client and 100 server replicas in one Google data centre, each server allocated 10% of a machine, with whatever antagonists happen to be present. Queries iterate a hash function with cost drawn from a normal distribution whose standard deviation equals its mean. Load ramps from 0.75 to 1.74 times allocation, with WRR in the first half of each step and Prequal in the second. Below allocation the two are identical. Above it WRR's p99.9 hits the 5 s timeout at 1.03 times, its p99 at 1.27 times, and over a quarter of queries fail at the top step, while Prequal's p99.9 stays around 700 ms with zero errors, even though WRR keeps CPU utilisation much tighter.",
+   "notes": [
+    {
+     "page": 8,
+     "quote": "the antagonist traffic is just whatever we",
+     "kind": "critique",
+     "note": "Uncontrolled antagonists make the testbed realistic and unrepeatable at the same time. Since WRR always runs in the first half of a step and Prequal in the second, any change in neighbour load between halves biases the comparison, and different runs see different neighbours (the WRR crossover appears at different loads in Sections 5.1 and 5.2, which the authors attribute to this). The workload is also pure CPU burning, so it cannot test the paper's own claim that RIF captures contention for locks, memory bandwidth and caches. A replayed antagonist trace and a memory-bound workload would make the conclusions much firmer."
+    },
     {
      "page": 9,
-     "quote": "the real goal of a load balancer is not to balance load: it is",
-     "kind": "key",
-     "note": "In the load ramp, WRR has the tightest CPU distribution but its p99.9 hits the 5 s timeout as soon as load passes allocation, and by 174 percent more than a quarter of queries error. Prequal's CPU spread is looser, yet it returns zero errors and p99.9 stays near 700 ms."
+     "quote": "For WRR, the p99.9 latency maxes out at the 5s limit, while",
+     "kind": "result",
+     "note": "Figure 6 is the clearest picture of the paper's thesis. At 1.03 times allocation, a load increase of a few per cent, WRR's p99.9 jumps from about 325 ms to the 5 s timeout, a cliff rather than a slope, because a few throttled replicas keep receiving their equal share. Prequal's tail stays flat until about 1.4 times allocation and degrades gently after that, as it uses spare capacity on less contended machines. The bottom panel is the punchline: WRR's CPU distribution is tighter throughout. Perfect balance on the wrong metric produced the worst outcome."
+    },
+    {
+     "page": 9,
+     "quote": "could even enable overcommitment, because it enlarges the",
+     "kind": "critique",
+     "note": "The spare capacity Prequal finds is mostly other tenants' allocated but unused CPU, the same slack a cluster scheduler like Borg already reclaims for batch work. If every service routed into those cracks, the cracks would shrink, contention would rise, and the isolation guarantees that make allocations meaningful would weaken. Prequal makes one job more efficient by exploiting slack that belongs to a shared pool. Whether that is a free win or a reallocation depends on what the scheduler and the neighbours do next, and the paper's suggestion of overcommitment would need a fleet-level study, not a per-job one."
+    }
+   ]
+  },
+  {
+   "title": "5.2 Replica selection rule",
+   "page": 9,
+   "summary": "On heterogeneous hardware the latency-optimal policy fills fast machines until their latency matches slow ones. Nine rules are compared at 70% and 90% load: random, round robin, WRR, least loaded and its two-choice variant (client-local RIF, as in NGINX and Envoy), YARP's two-choice rule with polled server RIF, a linear RIF-latency mix, C3's scoring with Prequal's probing, and Prequal. Prequal and C3 are best, with Prequal ahead by 3 to 8%; both use server-local signals, penalise high RIF steeply and prefer low latency among lightly loaded replicas. Client-local least loaded has poor tails because a replica can be busy with other clients' work; YARP suffers from stale polling; the linear mix does not penalise high RIF enough; WRR is fine at 70% and collapses at 90%.",
+   "notes": [
+    {
+     "page": 10,
+     "quote": "It is noteworthy that the LL policy, which bases replica",
+     "kind": "hindsight",
+     "note": "This result is directly useful to anyone running a service mesh. Envoy's default least-request policy counts only the requests this proxy instance has outstanding to each host. With hundreds of clients, each sees a tiny slice of a replica's load, so a replica saturated by others looks idle. The fix is a server-local signal, reported by the server either in probes, as Prequal does, or piggybacked on responses, as Meta's ServiceRouter (2023) does. That two companies reached the same conclusion independently, at the scale of tens of billions of requests per second, is the strongest evidence for the signal choice.",
+     "refs": [
+      "servicerouter-2023"
+     ]
     },
     {
      "page": 10,
-     "quote": "The replica selection rules that performed best at all load levels and latency quantiles were C3 and Prequal",
-     "kind": "result",
-     "note": "Both use server-reported RIF and punish high RIF severely (C3 with a cubic term, Prequal with the hot and cold split). Prequal edges C3 by 3 to 8 percent with fewer signals."
-    },
+     "quote": "Comparing C3 and Prequal, one sees a small quantitative",
+     "kind": "critique",
+     "note": "A 3 to 8% edge on one testbed with uncontrolled antagonists is within what different neighbour conditions could produce, so the honest reading is that Prequal and C3's scoring are equivalent here. The comparison is also partial: C3 (NSDI 2015, designed for Cassandra) includes per-server rate limiting and backpressure, which this reimplementation drops by running only its scoring function on Prequal's probe pool. The paper's stronger case for HCL is qualitative: fewer signals, less client state, and a single interpretable knob. Those are good engineering reasons, but they are not what the bar chart shows."
+    }
+   ]
+  },
+  {
+   "title": "5.3 Tunable parameters",
+   "page": 11,
+   "summary": "With the system run hot at 1.5 times allocation, the probe rate is lowered from 4 to 0.5 probes per query, with reuse rising to compensate: results barely change until the rate falls below one probe per query, then tail RIF and latency jump. In a second experiment, half the replicas are made twice as slow and Q_RIF is swept from 0 (RIF only) to 1 (latency only) at 75% load. Latency improves steadily up to Q_RIF of 0.99 (p99 down 12%, p90 19%, p50 10%), while RIF quantiles stay as good as RIF-only up to about 0.6. Pure latency control is much worse, with p99 up 20% and p99.9 fluctuating at 1.6 to 2.4 times. RIF also keeps CPU distributions tighter.",
+   "notes": [
     {
      "page": 11,
-     "quote": "a linear function of RIF doesn't penalize high RIF severely",
+     "quote": "is fairly insensitive to the probing rate until we drop below",
      "kind": "result",
-     "note": "The 50-50 linear rule performs far worse than HCL. Least-loaded using client-local RIF also does badly, because a server can be busy with other clients' queries that this client cannot see."
-    },
-    {
-     "page": 11,
-     "quote": "Prequal is fairly insensitive to the probing rate until we drop below",
-     "kind": "result",
-     "note": "The knee is about one probe per query. Above it the pool stays fresh enough, below it tail RIF and latency jump. Because probe rate can be fractional, expensive applications can tune the overhead down."
+     "note": "The one-probe-per-query threshold has a simple reading: below it, the client makes more decisions than it receives fresh observations, so it must reuse probes, and each reuse acts on information that its own previous choices have already invalidated. Above it, the pool is refreshed at least as fast as it is consumed. The experiment was run at 1.5 times allocation to magnify effects, which is a reasonable stress test, but only two of the many parameters (pool size, removal rate, age limit, drift) are studied, and the interactions among them, which matter to anyone tuning a new service, are left unexplored."
     },
     {
      "page": 12,
-     "quote": "It appears that even a tiny bit of RIF control goes a long way.",
-     "kind": "result",
-     "note": "Moving Q_RIF toward latency-only control lowers latency until 0.99, but pure latency control makes p99 jump about 20 percent and p99.9 erratic. RIF is a leading indicator and cannot be dropped."
+     "quote": "It appears that even a tiny bit of RIF control goes a long",
+     "kind": "key",
+     "note": "Why does pure latency control fail so badly when latency is the objective? Because the latency estimate comes from completed queries, so it lags: a replica that was fast a moment ago keeps attracting traffic until its queue grows long enough for completions to report it, and by then many clients have piled on. The tail then oscillates as replicas alternate between attractive and overloaded. RIF reacts the instant work is assigned, so even a threshold that excludes only the very worst replicas breaks the feedback loop. This is the paper's most general lesson: control on a leading signal, optimise on a lagging one."
     }
    ]
   },
   {
    "title": "6 Related work",
    "page": 12,
-   "summary": "The paper places Prequal against theory on the power of two choices and against practical balancers and schedulers such as Sparrow, C3, NGINX, Envoy and YARP.",
+   "summary": "Power of two choices theory (Azar, Broder, Karlin, Upfal; Mitzenmacher), recognised by the 2020 Kanellakis award, has been generalised to heavily loaded settings and to processes with memory, the closest analogue to probe reuse. Sparrow and Eagle use probing with batch sampling and late binding for task scheduling, which Prequal's unbatched queries do not need; RackSched and R2P2 do rack-scale scheduling through a single switch, impossible at YouTube's scale. C3 shares the goal but keeps per-server state and rate limiters. NGINX, Envoy, Finagle, YARP and Zuul use client-local or piggybacked signals, and the authors suggest active probing would improve them.",
    "notes": [
     {
      "page": 13,
-     "quote": "Of particular relevance to the design of Prequal is the generalization to load-balancing",
-     "kind": "context",
-     "note": "Balanced allocations with memory is the theory behind keeping a pool of earlier probes, which is Prequal's asynchronous probing."
-    },
-    {
-     "page": 13,
-     "quote": "Sparrow [20], a scheduler for highly parallel jobs",
-     "kind": "context",
-     "note": "Sparrow uses power of d for task scheduling and optimises job completion time. Prequal optimises per-request latency in a multi-tenant serving stack, so the design choices differ."
+     "quote": "improved by supplementing the piggybacked data with active",
+     "kind": "critique",
+     "note": "This suggestion is offered without evidence, and the trade-off cuts both ways. Piggybacking load on responses is free and, for a client that talks to a replica often, as fresh as a probe; Zuul and ServiceRouter rely on it at very large scale. Probes add value mainly when a client rarely contacts most replicas, so its piggybacked view is stale, which is the large-fan-in case Prequal targets. A good design combines them: piggyback on every response and probe only replicas whose cached signal has aged out. The paper's own testbed could have measured this and did not."
     }
    ]
   }
  ],
- "terms": [
+ "evaluation": "The evaluation has two parts with complementary weaknesses.\n\n**Production (Section 3).** One cut-over of the YouTube homepage service from WRR to synchronous Prequal on a slice of live traffic, with other services' policies fixed. Reported effects: tail RIF from about 225 to 50, tail memory down 10 to 20%, tail CPU at one-second resolution down about 2x, error spikes of 0.01 to 0.1% removed, tail latency down 40 to 50%, median down 5 to 10% (caption) or 10 to 20% (text). This is the realistic evidence, and the direction is convincing because every metric moves together and the mechanism is explained. Its limits: a single service and day, all axes normalised, an inconsistency in the median figure, an unreported WRR configuration, and a deployment mode (synchronous, five probes, sixfold RPCs) different from the asynchronous design evaluated elsewhere. The resource savings that justify the work (higher utilisation targets) are asserted, not measured.\n\n**Testbed (Section 5).** 100 clients and 100 servers with 10% allocations on shared Google machines, a synthetic CPU-burning workload with highly variable cost, and uncontrolled antagonists. Key figures: the load ramp (Figure 6) showing WRR's tail falling off a cliff at 1.03 times allocation while Prequal holds to about 1.4 times with zero errors; the nine-rule comparison (Figure 7), where Prequal and C3 lead and client-local least-loaded fails in the tail; probe rate insensitivity above one probe per query (Figure 8); and the Q_RIF sweep (Figure 9) showing that a little RIF control beats pure latency control by a wide margin.\n\nThreats to validity: antagonists differ between the WRR and Prequal halves of each step and between experiments; the workload contends only for CPU, so the claim that RIF captures other contention is untested; baselines are reimplementations (C3 without its rate control, YARP with a polling interval chosen by the authors, WRR with unstated smoothing); and there is no experiment on sinkholing, failures, replica restarts or heterogeneous query types, all of which stress a latency-seeking balancer. Missing entirely: probe CPU and network cost in absolute terms, client memory for pools, behaviour with many more clients than servers or the reverse, and any fleet-level effect of many jobs routing into shared slack. The claims about mechanism and signal choice follow from the evidence; the size of the gains in other environments does not, and should be quoted as YouTube's result, not a general one.",
+ "strengths": [
   {
-   "term": "RIF",
-   "meaning": "Requests in flight: the number of queries a server replica has received and not yet answered, read from a counter at probe time."
+   "point": "A correct and well-explained diagnosis",
+   "detail": "The 100-replica thought experiment and the one-second CPU heatmap make a counterintuitive claim, that perfect utilisation balance causes bad tails, obvious once seen. Figure 6, with WRR's tight CPU distribution next to its collapsing tail, is a rare figure that proves a design argument directly."
   },
   {
+   "point": "The right signal, independently corroborated",
+   "detail": "Requests in flight is instantaneous, leading and tied to memory, and the latency estimate conditioned on RIF separates replica speed from congestion. Meta's ServiceRouter reached the same server-side outstanding-request signal independently, which is strong external validation."
+  },
+  {
+   "point": "Theory used where it helps",
+   "detail": "Random probe targets to prevent herding, removal of the worst probe to avoid selection bias, and the link to balanced allocations with memory are grounded in the power-of-d literature rather than tuned by trial and error, and each has a clear failure mode it prevents."
+  },
+  {
+   "point": "Large, sustained production deployment",
+   "detail": "Over two years in most of YouTube's serving stack and in 20+ services with query times from milliseconds to hours is a strong practical signal, stronger than any single benchmark, that the design holds up across diverse workloads."
+  },
+  {
+   "point": "Useful negative results about common defaults",
+   "detail": "The finding that client-local least-request, as shipped in Envoy and NGINX, has poor tails at scale, and that linear blends of queue length and latency underperform, is directly actionable for engineers configuring off-the-shelf proxies."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Thin, normalised production evidence",
+   "detail": "One cut-over on one service and day, with no absolute numbers and an inconsistent median figure, carries the production claims. The resource savings from higher utilisation targets are asserted rather than measured, so the economic case cannot be sized."
+  },
+  {
+   "point": "Uncontrolled testbed",
+   "detail": "Antagonists are whatever happens to be running and policies run in sequential halves, so neighbour changes can bias comparisons; results cannot be repeated. A recorded antagonist schedule replayed for every policy would have fixed this."
+  },
+  {
+   "point": "Synthetic, CPU-only workload",
+   "detail": "Queries burn CPU on a hash function, so the claim that RIF captures lock, memory bandwidth and cache contention is never tested. Memory-heavy or I/O-bound workloads, where RIF and latency may diverge, are absent."
+  },
+  {
+   "point": "Critical mechanisms left out",
+   "detail": "Error aversion against sinkholing is omitted even though any latency-seeking balancer needs it, and the cache-affinity trick of under-reporting load is described but not evaluated. Implementers must design the riskiest parts themselves."
+  },
+  {
+   "point": "Probe cost asserted, not measured",
+   "detail": "The YouTube deployment multiplied RPCs sixfold and put a probe wait on the critical path, yet probe CPU and network overhead are described only as 'in the noise'. For short RPCs this cost could dominate, and the paper gives no data for that regime."
+  },
+  {
+   "point": "Single data centre and many knobs",
+   "detail": "Network latency is ignored, so cross-region balancing needs another mechanism such as ServiceRouter's locality rings. Pool size, reuse, removal rate, age limit, drift and Q_RIF are many parameters, and only two are studied."
+  }
+ ],
+ "hindsight": "The paper is recent, so hindsight is short, but its central claims already look sound. The strongest corroboration is independent convergence: Meta's ServiceRouter (OSDI 2023) also balances most RPCs on server-reported outstanding requests, piggybacked on responses rather than probed, after concluding that CPU and client-local signals mislead at scale. Two companies running some of the largest RPC fleets reached the same signal by different routes, which is more persuasive than either paper's testbed.\n\nThe argument against utilisation-based weighting also lands against a design that was spreading at the time. gRPC's open-source weighted_round_robin policy (2023) computes weights from server-reported queries per second and CPU utilisation, essentially the WRR this paper criticises, while Envoy's default least-request remains client-local. Both are reasonable when replicas have dedicated capacity, and both are exposed to the failure Prequal describes when replicas share machines, which is the normal case in Kubernetes clusters with CPU limits. Engineers who have debugged CFS throttling in containers will recognise the mechanism.\n\nThe ideas sit in a longer line. Join-the-shortest-queue and Join-Idle-Queue (2011) studied load signals for dispatchers; Sparrow (2013) used probing with late binding for task placement; C3 (2015) put server feedback into replica selection; The Tail at Scale (2013) attacked tails with hedged and tied requests, which mask slow replicas rather than avoiding them and cost extra work. Prequal's contribution is to make avoidance cheap and dependable enough to run on every request in a huge fleet, and to show that it beats a well-tuned utilisation balancer.\n\nWhat the paper does not address, and what later practice will test, is the interaction with the rest of the system. Load balancers that route around contended machines change what cluster schedulers and autoscalers see: if traffic leaves throttled replicas, their utilisation falls and the scheduler may never move them off the bad machine. Overload control (admission control and graceful degradation, as in Meta's Defcon, 2023, or server-driven credits such as Breakwater, 2020) is a separate layer that Prequal assumes exists, since it can only choose whom to hurt once spare capacity runs out. And retries interact with load-aware routing in ways that can produce metastable behaviour, which the paper does not study.",
+ "future": "If I were building RPC load balancing today, I would keep Prequal's core: server-local requests in flight as the primary signal, a latency estimate conditioned on occupancy as a tie-breaker, a lexicographic rule that treats the RIF tail as a constraint, random sampling to prevent herding, and removal of the worst candidates to keep the choice set unbiased.\n\nI would change how signals are gathered. Piggyback RIF and the latency estimate on every response, as ServiceRouter does, and probe only replicas whose cached signal has aged out, which removes most probe traffic for high-rate client-replica pairs and keeps freshness for the long tail. I would make error aversion a first-class, documented part of the design, treating errors and fast failures as high-cost responses and ejecting outliers, because sinkholing is how latency-seeking balancers fail in production. I would separate cache-affinity placement (bounded-load consistent hashing to pick a small candidate set) from load-based choice within it, instead of letting replicas bias their reported load. And I would derive reuse and removal rates automatically from the observed query and probe rates to cut the number of knobs.\n\nI would also connect the balancer to the rest of the control loop. Replicas that are persistently hot despite low utilisation are on contended machines; that fact should go to the scheduler, which can move them, rather than being hidden by routing. Overload control should sit behind the balancer, so that when no spare capacity exists the system sheds or degrades deliberately. Open problems remain: balancing across regions where network latency differs, very short RPCs where any probe is expensive, workloads whose per-query cost varies by orders of magnitude so that RIF counts are not comparable, and the fleet-level question of what happens to shared slack when every job is capacity-seeking.",
+ "refs": [
+  "servicerouter-2023",
+  "the-tail-at-scale-2013",
+  "sparrow-2013",
+  "maglev-2016",
+  "borg-2015",
+  "defcon-2023",
+  "metastable-failures-2022"
+ ],
+ "terms": [
+  {
    "term": "Power of d choices (PodC)",
-   "meaning": "Sample d servers at random and send the request to the least loaded one, which sharply beats choosing one at random."
+   "meaning": "Sample d random servers and send work to the least loaded; with d of at least 2, maximum load falls exponentially compared with random assignment."
+  },
+  {
+   "term": "Requests in flight (RIF)",
+   "meaning": "The number of queries a server replica has received from all clients and not yet finished, read from a counter at probe time."
+  },
+  {
+   "term": "Server-local vs client-local",
+   "meaning": "Server-local signals are measured at the replica across all clients; client-local ones count only what this client or proxy has sent, which misses other clients' load."
   },
   {
    "term": "Antagonist",
-   "meaning": "Another VM or job sharing the machine with a replica whose CPU use changes over time and is not predictable by the replica's owner."
+   "meaning": "Another tenant's workload on the same machine whose CPU use determines whether a replica can exceed its allocation without being throttled."
   },
   {
-   "term": "HCL rule",
-   "meaning": "Hot-cold lexicographic selection: lowest RIF if every probe is hot, otherwise the lowest latency among the cold probes."
+   "term": "Allocation",
+   "meaning": "The CPU a replica is guaranteed on its machine; usage above it is allowed when the machine has idle cycles and penalised when it does not."
+  },
+  {
+   "term": "Weighted round robin (WRR)",
+   "meaning": "Google's incumbent policy: route in proportion to per-replica weights equal to recent goodput divided by CPU utilisation, which equalises utilisation across replicas."
+  },
+  {
+   "term": "Hot-cold lexicographic (HCL) rule",
+   "meaning": "Mark probes whose RIF exceeds quantile Q_RIF of the observed distribution as hot; choose the lowest-latency cold probe, or the lowest-RIF probe if all are hot."
+  },
+  {
+   "term": "Q_RIF",
+   "meaning": "The RIF quantile separating hot from cold probes; 0 gives RIF-only control, 1 gives latency-only control, and 0.6 to 0.9 works well."
+  },
+  {
+   "term": "Asynchronous probing",
+   "meaning": "Probes triggered by earlier queries fill a pool, so each query is placed immediately using existing replies rather than waiting for new ones."
   },
   {
    "term": "Probe pool",
-   "meaning": "A bounded set (size 16 by default) of recent probe responses a client reuses for replica selection."
+   "meaning": "A per-client set of at most 16 recent probe replies, managed by reuse budgets, age limits and alternating removal of the oldest and worst entries."
   },
   {
-   "term": "WRR",
-   "meaning": "Weighted round robin, Google's earlier policy, with weights set from each replica's recent QPS divided by CPU utilisation."
+   "term": "Degradation",
+   "meaning": "The selection bias by which a reused pool fills with replies from busy replicas, because the best probes are consumed first."
+  },
+  {
+   "term": "Sinkholing",
+   "meaning": "A failing replica that returns errors quickly looks fast and idle, so a latency-seeking balancer sends it ever more traffic."
+  },
+  {
+   "term": "Synchronous mode",
+   "meaning": "Probe d replicas per query and wait for most replies before choosing; required when the probe must carry the query, for example for cache affinity."
   }
  ],
  "questions": [
-  "In the 100 replica example, why does equalising CPU harm p99 even though only two machines are contended?",
-  "Why is CPU utilisation a poor signal for a load balancer, and what properties do RIF and latency have that it lacks?",
-  "Why does HCL beat a linear combination of RIF and latency, and why does pure latency control do badly?",
-  "How does asynchronous probing keep probes fresh while staying off the critical path, and what problems (staleness, depletion, degradation) does the pool have to manage?",
-  "When would you still need Prequal's synchronous mode?"
+  {
+   "q": "Why can equalising CPU utilisation across replicas make tail latency worse?",
+   "a": "Equal utilisation means equal load relative to allocation, but replicas differ in how much burst their machines can absorb, which depends on antagonists. In a spike, replicas next to idle neighbours borrow spare cycles while those next to busy neighbours are throttled, and the queries routed to them form the tail. In the paper's example, 0.18% excess load degrades 2% of queries. Utilisation is also averaged over long windows, so it cannot see one-second bursts. A balancer should send load where capacity exists, which RIF reveals."
+  },
+  {
+   "q": "Why requests in flight rather than CPU utilisation or latency alone?",
+   "a": "RIF is instantaneous, reflects queueing for any resource (by Little's law it rises as soon as service slows), predicts near-future load and bounds per-replica memory. CPU must be averaged and misses non-CPU contention. Latency is measured on completed queries, so it lags; routing purely on it makes clients pile onto a replica that looked fast a moment ago, which in the paper raises p99 by 20% and p99.9 by up to 2.4 times. RIF's weakness, ignoring query cost and replica speed, is why Prequal adds latency as a secondary signal."
+  },
+  {
+   "q": "Why does Envoy-style least-request balancing perform poorly at scale, and how would you fix it?",
+   "a": "It counts only requests this proxy has outstanding to each host. With hundreds of clients, each proxy sees a small slice of a replica's load, so a replica saturated by other clients looks idle and keeps receiving work; in the paper this ruins p99 even at 70% load. Fix it with a server-local signal: have servers report RIF in response headers (piggybacking, as ServiceRouter does) or answer probes (as Prequal does), and keep random sampling of candidates to avoid herding."
+  },
+  {
+   "q": "What does asynchronous probing buy, and what problems does probe reuse introduce?",
+   "a": "It removes the probe round trip from the query's critical path: queries are placed using replies to probes triggered by earlier queries. Reuse introduces staleness, since load changes after the probe and the client's own assignments change it; depletion, when the pool runs dry; and degradation, as using the best probes leaves only poor ones. Prequal counters these with age limits and RIF increments, a computed reuse budget, and removing one probe per query alternating between the oldest and the worst. Probing below one per query degrades sharply."
+  },
+  {
+   "q": "Why does HCL beat a weighted sum of RIF and latency?",
+   "a": "A linear blend assumes a fixed exchange rate between queue length and milliseconds, but the cost of a long queue grows faster than linearly, so a replica with good historical latency can still win while its queue explodes. HCL treats high RIF as a constraint (exclude the hot tail, which also protects memory) and latency as the objective among the rest. C3 gets a similar effect with a cubic penalty on queue size. HCL's single quantile knob is relative, so it adapts as overall load changes."
+  },
+  {
+   "q": "What is sinkholing and how would you defend against it?",
+   "a": "A replica that fails fast, say a misconfigured one returning errors in microseconds, looks fast and lightly loaded, so a latency- or RIF-seeking balancer pours traffic into it and the error rate climbs. Defences: count errors as very slow responses in the latency estimate, track per-replica error rates and eject outliers for a cooling-off period (Envoy outlier detection, Finagle failure accrual), cap any replica's share of a client's traffic, and alert on replicas with anomalously low latency and high error rates. The paper has such heuristics but does not describe them."
+  },
+  {
+   "q": "How would you make the evaluation more convincing?",
+   "a": "Record antagonist load and replay the same schedule for every policy, or interleave policies at fine time granularity, so neighbour changes cannot bias comparisons. Use memory-bound and lock-heavy workloads to test the claim that RIF captures non-CPU contention. Report absolute production latencies over several days and services, measured probe CPU and network cost, and the capacity saved. Add experiments with failing and fast-failing replicas, restarts, and many more clients than servers. And compare against C3 with its rate control and WRR with varied smoothing windows."
+  },
+  {
+   "q": "Design load balancing for a fleet of RPC services on shared Kubernetes nodes with CPU limits.",
+   "a": "Avoid utilisation-weighted round robin and client-local least-request. Have servers expose RIF and a latency estimate at current occupancy on every response, cache them in each client, and probe only stale entries. Select by sampling a few random candidates, excluding those in the RIF tail and choosing the lowest latency among the rest. Add outlier ejection for fast failures, retry budgets to avoid retry storms, admission control on servers for when capacity truly runs out, and feed persistently hot replicas to the scheduler so pods are moved off throttled nodes."
+  },
+  {
+   "q": "Prequal lets a job use spare CPU on other machines. Is that a free win for the fleet?",
+   "a": "Not necessarily. The spare capacity is mostly other tenants' allocated but idle CPU, the same slack a cluster scheduler may reclaim for batch work. One job routing into it gains a lot; if every job does, the slack shrinks and contention rises, and the isolation guarantees that make allocations meaningful weaken. It is a better use of resources than throttling, but its fleet-level value depends on scheduler policy and neighbours, and the paper's suggestion that it could enable overcommitment would need a fleet-wide study, not the per-job evidence presented."
+  }
  ],
  "related": [
   {
-   "id": "the-tail-at-scale-2013",
-   "why": "Frames why tail latency dominates large fan-out services, the problem Prequal attacks through placement of each request."
+   "id": "servicerouter-2023",
+   "why": "Meta's service mesh library independently settled on server-reported outstanding requests, piggybacked rather than probed, the strongest corroboration of Prequal's signal choice."
   },
   {
-   "id": "servicerouter-2023",
-   "why": "Meta's service mesh and routing system, a comparable production answer to picking replicas at hyperscale."
+   "id": "the-tail-at-scale-2013",
+   "why": "Attacks tail latency by hedging and tying requests after the fact; Prequal tries to avoid creating the tail by routing away from slow replicas."
+  },
+  {
+   "id": "sparrow-2013",
+   "why": "Applies probing and power of d choices to task scheduling with batch sampling and late binding, the closest prior systems use of probes."
   },
   {
    "id": "maglev-2016",
-   "why": "Google's network load balancer, which balances at the packet level while Prequal balances RPCs within services."
+   "why": "Google's layer 4 load balancer, which spreads connections by consistent hashing without load awareness; Prequal works at the RPC layer above it."
   },
   {
    "id": "borg-2015",
-   "why": "Describes the shared machines and resource allocations that create the antagonist load Prequal reacts to."
+   "why": "The cluster manager whose allocations, overcommitment and reclaimed slack create the antagonist effects Prequal routes around."
   },
   {
-   "id": "a-cloud-scale-characterization-of-remote-procedu-2023",
-   "why": "Measurements of RPC latency in Google's fleet, showing the tails and queueing that motivate better replica selection."
+   "id": "defcon-2023",
+   "why": "Graceful degradation under overload, the complementary layer needed when no spare capacity remains for a balancer to find."
   },
   {
-   "id": "shenango-2019",
-   "why": "Another approach to tail latency with fast reallocation of resources at fine timescales."
+   "id": "metastable-failures-2022",
+   "why": "Explains how retries and load-aware routing can lock a system into overload, a risk any adaptive balancer must account for."
   }
  ]
 }

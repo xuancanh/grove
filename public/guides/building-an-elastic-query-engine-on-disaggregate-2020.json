@@ -1,160 +1,201 @@
 {
  "id": "building-an-elastic-query-engine-on-disaggregate-2020",
- "tldr": "This NSDI paper describes how Snowflake separates compute from persistent storage in S3, adds a custom ephemeral storage layer for intermediate data and a write-through cache, and then uses data from about 70 million production queries to show where that design falls short. The main finding is that resources are poorly utilised, which argues for sharing compute and ephemeral storage across customers.",
- "why": "Shared-nothing warehouses tie compute to local data, so they are hard to resize and are over-provisioned for mixed workloads. Snowflake's 2016 paper described the product. This paper gives the operational evidence: the shape of real warehouse workloads, how caching and scheduling work without local data, and which assumptions changed (per-second billing, deeper storage tiers, unpredictable intermediate data). It also released the Snowset dataset.",
+ "version": 2,
+ "tldr": "Snowflake engineers and a Cornell group describe the parts of Snowflake that disaggregation forced them to build (an ephemeral storage layer for intermediate data that doubles as a cache for table files, locality-aware scheduling over consistent hashing, and lazy rehashing on resize) and then characterise 70 million production queries from February 2018. The one idea that makes the design work is treating intermediate data and persistent data as different kinds of state with different storage needs, while letting them share local memory and SSD. The lasting contribution is the measurement and the public Snowset trace, not the mechanisms. Verdict: an honest, valuable operational study whose prescriptions (shared ephemeral storage, intra-query elasticity) are argued but never evaluated.",
+ "why": "It is the clearest public data on how a disaggregated cloud warehouse behaves in production: how skewed intermediate data is, how well a tiny local cache serves object-store tables, how rarely customers resize, and how idle provisioned clusters are. Anyone designing a warehouse, a shuffle service or an autoscaler meets these questions, and interviewers use the paper to probe whether a candidate understands why separating compute from storage creates a new problem in the middle tier rather than solving everything.",
+ "context": "By 2018 Snowflake had several years of production behind the design published at SIGMOD 2016: tables as immutable columnar files in S3, per-customer **virtual warehouses** (VWs) of EC2 instances that can be started, resized and suspended, and a multi-tenant Cloud Services layer for planning, transactions and metadata. The 2016 paper argued for the architecture but contained almost no measurement. This NSDI paper is the measurement, written jointly with Rachit Agarwal's group at Cornell, which was working on resource disaggregation and wanted real data to ground it.\n\nThe incumbent design it argues against is shared-nothing: Teradata, Netezza, Greenplum, Vertica and the original Redshift (2013, derived from ParAccel) partition tables across nodes and run each node's share of the query next to its disks. That gives locality and isolation, but resizing means reshuffling the data, and the ratio of CPU to disk to memory is fixed by the node type even though a nightly bulk load and an interactive join want very different ratios. Hadoop clusters had the same coupling through HDFS. Google's Dremel and BigQuery had disaggregated storage from Colossus since around 2010, and Aurora (2017) disaggregated the storage of an OLTP engine, but neither had published how elasticity and multi-tenancy behaved under a real workload.\n\nDisaggregation moves the hard problem rather than removing it. Persistent data in S3 is durable and elastic but slow per request, and a query's **intermediate data** (join build sides, exchange buffers, spilled aggregation state) cannot live there without stalling every operator. Snowflake's answer was a per-VW ephemeral store on the compute nodes' memory and SSD, which also opportunistically caches table files so that most reads avoid S3. Academic work was arriving at the same split from the serverless direction: Pocket (OSDI 2018) and Locus (NSDI 2019) built ephemeral stores for intermediate data of serverless analytics jobs, and LegoOS (OSDI 2018) argued for disaggregating memory itself.\n\nTwo things had changed by the time of writing, and they drive the paper's second half. Cloud providers moved to per-second billing in late 2017, which undercut the economics of the pre-warmed node pool behind Snowflake's fast resizing, and the data showed that provisioned clusters were mostly idle. The authors' bet is that the next step is to share compute and ephemeral storage across tenants, which the per-VW isolation model forbids. The paper is therefore half system description, half research agenda, and it says so.",
  "contributions": [
-  "A description of Snowflake's four layers: Cloud Services, virtual warehouses of EC2 nodes, a distributed ephemeral storage system, and S3 for persistent data.",
-  "A workload study of 70 million queries over 14 days, released as the Snowset dataset.",
-  "Design of the ephemeral store: memory then SSD then S3 spill, used for intermediate data and as an opportunistic write-through cache of persistent files.",
-  "Locality-aware scheduling with consistent hashing and work stealing, and lazy consistent hashing so elastic resizing never reshuffles data.",
-  "A case for moving to a shared multi-tenant architecture, with open problems in storage disaggregation, caching across a deep hierarchy and isolation."
+  "A description of how Snowflake separates persistent, intermediate and metadata state, and why intermediate data needs its own storage layer rather than the object store.",
+  "The design of a per-warehouse ephemeral storage system on memory and local SSD that spills to S3 and doubles as a write-through, consistently hashed cache for table files.",
+  "Locality-aware task scheduling with work stealing, and lazy consistent hashing that avoids moving cached data when a warehouse is resized.",
+  "A characterisation of about 70 million queries over 14 days: query mix, intermediate data sizes, cache hit rates, elasticity usage and resource utilisation.",
+  "The public release of the per-query statistics as the Snowset dataset, with scripts that reproduce every figure.",
+  "A research agenda: decoupling compute from ephemeral storage, multi-tier caching, intra-query elasticity, and multi-tenant sharing with isolation under per-second pricing."
  ],
  "sections": [
   {
    "title": "1 Introduction",
    "page": 2,
-   "summary": "Shared-nothing architectures suffer from hardware-workload mismatch and lack of elasticity. Snowflake decouples compute from persistent storage, and the paper lists its key findings and three research directions.",
+   "summary": "The introduction argues that shared-nothing warehouses fail on two counts: node hardware cannot match a mixed workload's demands, and static partitioning makes elasticity expensive because adding nodes reshuffles data that the same nodes must also serve queries from. Snowflake's answer is to put persistent data in an object store and serve compute from a pool of pre-warmed instances. The authors then list five headline findings and three research directions (decoupling compute from ephemeral storage, deeper storage hierarchies, sub-second pricing), and close with an explicit caveat that this is one system on one cloud. Read the findings list as the paper's real abstract; the design sections exist to make the numbers interpretable.",
    "notes": [
     {
      "page": 3,
-     "quote": "of shared-nothing architectures are rooted in tight coupling of compute and storage",
+     "quote": "they provide stronger availability and durability semantics",
      "kind": "key",
-     "note": "The central claim. A node that owns its data cannot be resized without moving data, and its hardware shape cannot fit both bulk loading and heavy queries. Separating compute from storage removes both problems."
+     "note": "This is the design insight the rest of the paper hangs on. Intermediate data lives for seconds or minutes and can be regenerated by rerunning the producing stage, so paying for S3's eleven nines of durability and cross-zone replication buys nothing, while S3's tens of milliseconds per request and per-request pricing stall every operator. The general rule is to pick storage by lifetime and recovery cost, not by what is convenient. The same reasoning produced Spark's local shuffle files, Pocket and Locus for serverless jobs, and the disaggregated in-memory shuffle tier the Dremel retrospective describes in BigQuery.",
+     "refs": [
+      "pocket-elastic-ephemeral-storage-for-serverless-2018",
+      "shuffling-fast-and-slow-locus-2019",
+      "dremel-2020"
+     ]
     },
     {
      "page": 3,
-     "quote": "The amount of intermediate data generated by a query",
+     "quote": "has little or no correlation with the amount of persistent",
      "kind": "result",
-     "note": "Intermediate data size has little or no correlation with persistent data read or run time. That makes it close to unpredictable, which is why provisioning ephemeral storage up front is so hard."
+     "note": "The single most consequential finding. If intermediate size tracked input size or runtime, a scheduler could provision memory and SSD up front and the whole spill problem would mostly disappear. It does not: a join can multiply or collapse rows, and optimiser cardinality estimates are known to be off by orders of magnitude on multi-join queries (Leis et al., VLDB 2015). The design consequence is that ephemeral capacity must grow during a query rather than be sized before it, which is why the paper keeps returning to fine-grained elasticity. Note the evidence is scatter plots of totals; the paper does not test whether the optimiser's own estimates would have predicted the size."
     },
     {
      "page": 3,
-     "quote": "average CPU, Memory, Network Tx and Network Rx utilizations",
-     "kind": "result",
-     "note": "Averages of 51, 19, 11 and 32 percent show that peak provisioning leaves most resources idle. This is the empirical basis of the proposal to share resources."
+     "quote": "CPU, Memory, Network Tx and Network Rx utilizations",
+     "kind": "critique",
+     "note": "Read these averages carefully before using them in an argument. They are averages over running warehouses (suspended ones bill nothing and are presumably excluded), so they measure how busy provisioned capacity is, not the fleet. CPU at about 51% is respectable for analytics; memory at 19% is the striking number, because node types fix the memory-to-core ratio and the paper later shows memory demand varies differently from CPU. The figure gives no distribution across warehouses and no weighting by size, so a few huge idle clusters or many tiny busy ones could produce the same mean."
+    }
+   ]
+  },
+  {
+   "title": "2 Design Overview",
+   "page": 4,
+   "summary": "Section 2 splits system state into persistent data (tables, long-lived, durable), intermediate data (short-lived, latency-critical, recomputable) and metadata, then dismisses metadata as uninteresting. The architecture has four parts: Cloud Services for planning, transactions and scheduling; virtual warehouses of EC2 instances drawn from a pre-warmed pool; a per-warehouse ephemeral store on local memory and SSD; and S3 for tables, stored as immutable PAX-layout files read with ranged GETs. Each warehouse's ephemeral store is private, which is the source of both its isolation and its waste. The section is brief because the 2016 paper covers the rest; what matters here is which state lives where and why.",
+   "notes": [
+    {
+     "page": 4,
+     "quote": "and does not introduce interesting systems challenges",
+     "kind": "critique",
+     "note": "This sentence aged badly. Snowflake's own metadata layer (FoundationDB holding catalog, file lists, statistics and transaction state) is what makes micro-partition pruning, zero-copy cloning and time travel cheap, and it is one of the hardest services they run. The lakehouse papers that followed show metadata is often the bottleneck when it is not engineered: Delta Lake (2020) exists because listing S3 prefixes was too slow, LHBench (2023) found metadata handling dominated several workloads, and BigLake (2024) adds a metadata cache to make open tables fast. The authors mean metadata volume is small, which is true, but small and hot is still a systems problem.",
+     "refs": [
+      "snowflake-2016",
+      "delta-lake-2020",
+      "analyzing-and-comparing-lakehouse-storage-system-2023",
+      "biglake-bigquery-s-evolution-toward-a-multi-clou-2024"
+     ]
     },
     {
      "page": 4,
      "quote": "Our study has an important caveat.",
-     "kind": "limitation",
-     "note": "One system, one workload (SQL) and one cloud (S3). The authors argue such single-system studies have still been useful to the community."
-    }
-   ]
-  },
-  {
-   "title": "2 Design overview and 3 Dataset",
-   "page": 4,
-   "summary": "State is split into persistent data, short-lived intermediate data and metadata. Four components handle it: Cloud Services, virtual warehouses, ephemeral storage and S3. Queries are classified as read-only, write-only or read-write.",
-   "notes": [
-    {
-     "page": 4,
-     "quote": "Indeed, in case of failures happening during the (short)",
-     "kind": "key",
-     "note": "Intermediate data needs speed, not durability, because a lost piece can be recomputed. This asymmetry justifies a separate store rather than writing shuffles to S3."
-    },
-    {
-     "page": 4,
-     "quote": "Snowflake maintains a pool of pre-warmed EC2 instances",
-     "kind": "method",
-     "note": "A virtual warehouse (VW) is a set of EC2 nodes. Resizing takes tens of seconds because nodes come from a ready pool, not from instance start-up. The pool has a cost that matters later."
-    },
-    {
-     "page": 5,
-     "quote": "the values of each individual attribute or",
-     "kind": "method",
-     "note": "Tables are stored as large immutable files, with columns grouped and compressed as in PAX and with offsets in a header. S3 range reads then fetch only needed columns, which is the answer to S3's append-less, whole-object model.",
+     "kind": "hindsight",
+     "note": "The caveat proved prudent and the dataset release proved the paper's most useful act. Snowset became a standard input for research on autoscaling, caching and serverless query processing, because no other cloud warehouse trace existed. Amazon answered in 2024 with Redset, a Redshift fleet trace, which confirmed heavy-tailed query sizes but also showed what Snowset cannot: how repetitive real workloads are and how much of them is ingestion and small writes. Taken together the two traces are a better basis than TPC-DS for any warehouse design argument, and neither alone settles whether one vendor's customer mix is typical.",
      "refs": [
-      "delta-lake-2020"
+      "redset-2024"
      ]
     },
     {
-     "page": 6,
-     "quote": "The above classification is based on number of persistent data",
-     "kind": "context",
-     "note": "Read-only, write-only and read-write queries are about 28, 13 and 59 percent. Read-only queries peak in weekday daytime, while ingestion is steady, so the mix is not what a classic warehouse assumes."
+     "page": 5,
+     "quote": "We store persistent data in S3 despite the relatively modest",
+     "kind": "key",
+     "note": "The property that quietly makes the rest of the design simple is immutability: files can only be replaced whole. A cached copy of a file can therefore never be stale, only unused, so the cache needs no invalidation protocol, a node can drop any file at any time, and lazy rehashing in section 6 is safe because a file on the wrong node is merely wasted space. Updates become new files plus a metadata change in Cloud Services. The cost is write amplification for small updates and deletes, which Snowflake pays by rewriting micro-partitions, the same trade-off Delta Lake and Iceberg make with copy-on-write."
     }
    ]
   },
   {
-   "title": "4 Ephemeral storage system",
-   "page": 6,
-   "summary": "The store keeps intermediate data in memory, then local SSD, then spills to S3. It also caches persistent files opportunistically as a write-through cache, with intermediate data always taking priority.",
+   "title": "3 Dataset",
+   "page": 5,
+   "summary": "Section 3 describes Snowset: per-query aggregates for about 70 million queries from 14 days in February 2018, stripped of plans, schemas and per-file access counts for privacy, with the promise that every figure is reproducible from the public data. Queries are classed by persistent bytes read and written: read-only (about 28%, interactive OLAP with weekday daytime peaks), write-only (about 13%, steady ingestion) and read-write (about 59%, mostly ETL with read-to-write ratio near one). The authors argue this classification is a property of the queries, not of Snowflake. The choice to publish only aggregates is what made release possible, and it is also what limits the analysis, since nothing can be said about which operators or plans generate the intermediate data.",
    "notes": [
     {
      "page": 6,
-     "quote": "rather than designing a pure in-memory storage system, we decided to use both memory and local SSDs",
+     "quote": "artifact of Snowflake's architecture; rather, it is a property of",
+     "kind": "critique",
+     "note": "Only partly true. Bytes read after Snowflake prunes micro-partitions by min-max metadata and after columnar projection depend heavily on clustering, file layout and compression, which are Snowflake-specific; the same query on Hive over uncompressed text or on MySQL would read very different volumes. The three-way split by read and write survives this, but the nine orders of magnitude on the x-axis are not a pure workload property. A semantic classification (scan-filter, join-heavy, aggregation, CTAS) would have been more transferable, and the authors concede the dataset lacks the plans needed to do it."
+    },
+    {
+     "page": 6,
+     "quote": "Unlike read-only queries, we observe that the rate of submission for write",
+     "kind": "context",
+     "note": "Worth connecting to the cost argument in section 7. Ingestion is steady and interactive reads are diurnal, so a customer running both in one warehouse provisions for the daytime peak and idles at night, while a separate ingestion warehouse can be small and always on. That is exactly why many customers run one warehouse per workload, as the paper mentions, and why Snowflake later moved continuous ingestion (Snowpipe) and other background work onto shared serverless compute billed per use rather than per warehouse-hour."
+    }
+   ]
+  },
+  {
+   "title": "4 Ephemeral Storage System",
+   "page": 6,
+   "summary": "The ephemeral store writes intermediate data to memory first, spills to local SSD, and spills to S3 as a last resort rather than to peer nodes, which keeps it simple: no remote location tracking and no out-of-space failures. Provisioning to avoid S3 spills is hard because node types offer few CPU-to-storage ratios while query demands vary by six orders of magnitude, and because intermediate size cannot be predicted. Because intermediate data is short-lived, the same capacity is statistically multiplexed with a cache of table files, assigned to nodes by consistent hashing, evicted by LRU, always yielding to intermediate data and kept consistent by write-through. The section reports average hit rates near 80% for read-only and 60% for read-write queries with cache capacity about 0.1% of customer data, and flags joint capacity allocation and multi-tier caching as open problems.",
+   "notes": [
+    {
+     "page": 6,
+     "quote": "instead of other compute nodes, is preferable for a number of",
      "kind": "method",
-     "note": "Some queries exchange terabytes, so pure memory is too restrictive. Spilling to S3 as a last resort avoids tracking where data lives and avoids out-of-memory errors, keeping the store thin."
+     "note": "Spilling to S3 rather than to a peer's spare SSD is a deliberate simplicity trade. A peer spill would need a directory of where each fragment went, handling of the peer being resized away mid-query, and admission control across nodes; S3 needs none of that and never runs out. The price is that the queries already in trouble get much slower, because S3 throughput per node and per-request latency are far worse than local NVMe. Customers see this as remote spill bytes in the query profile, and the standard advice is to move to a larger warehouse, which is the coarse, manual elasticity the paper later criticises."
     },
     {
      "page": 7,
-     "quote": "the ratio of compute requirements and intermediate data sizes can vary by as much",
-     "kind": "limitation",
-     "note": "A ratio varying over six orders of magnitude cannot be matched by a handful of instance types. The authors conclude compute and ephemeral storage must also be decoupled, with fine-grained elasticity, which Snowflake does not yet do."
+     "quote": "by a query is hard, or even impossible, for most queries",
+     "kind": "critique",
+     "note": "The claim is stronger than the evidence. Figure 3 shows intermediate size is uncorrelated with input bytes and CPU time, which rules out those two predictors, not prediction in general. The dataset has no plans, so the paper cannot test the optimiser's estimates, history from recurring queries (Redset later found much of a warehouse workload repeats), or prediction partway through execution after the build side is known. Learned and history-based estimation for recurring jobs has since worked well in production systems. For ad-hoc queries the authors are probably right, and that is enough to motivate runtime elasticity."
     },
     {
      "page": 7,
      "quote": "intermediate data storage is always prioritized over",
      "kind": "method",
-     "note": "Intermediate data is short-lived, so average demand is low even if peak demand is high. The idle capacity is lent to caching persistent files, and priority guarantees caching never hurts exchange performance."
+     "note": "The priority rule is what lets caching be free: a query's own working set can never be slowed by someone else's cached file, so the cache is pure upside for intermediate data. It is not free overall, because a large join can evict the hot dimension tables that the next fifty dashboard queries need, and the paper itself admits a file read by many queries may deserve to outrank intermediate data read once. A cost-aware policy would weigh expected reuse against the penalty of a spill, which is exactly the kind of admission problem that later cache work (TinyLFU, Baleen) attacks for single-tier caches.",
+     "refs": [
+      "tinylfu-a-highly-efficient-cache-admission-polic-2017",
+      "baleen-ml-admission-prefetching-for-flash-caches-2024"
+     ]
+    },
+    {
+     "page": 7,
+     "quote": "the ephemeral storage system to act as a write-through cache",
+     "kind": "method",
+     "note": "Write-through here is about warmth more than consistency, since immutable files cannot go stale. Every file an ETL query writes lands both in S3 and on the node it hashes to, so the read that typically follows a load hits locally. Figure 4 shows the cost: ephemeral writes roughly match remote writes, doubling write traffic to local SSD and consuming cache capacity with files that may never be read. For write-only ingestion into tables nobody reads soon, a write-around policy would save SSD wear and capacity; the paper does not measure which way the trade falls."
     },
     {
      "page": 8,
-     "quote": "Even though our ephemeral storage capacity is significantly",
+     "quote": "avg. hit rate is close to 80%",
      "kind": "result",
-     "note": "With cache about 0.1 percent of the persistent data, average hit rate is around 80 percent for read-only and 60 percent for read-write queries, thanks to skewed and temporal access."
-    }
-   ]
-  },
-  {
-   "title": "5 Query scheduling",
-   "page": 8,
-   "summary": "Tasks go to the node where consistent hashing places their input file, so cache hits are likely. Work stealing relieves overloaded nodes at the price of remote reads.",
-   "notes": [
-    {
-     "page": 9,
-     "quote": "query parallelism is",
-     "kind": "key",
-     "note": "Because files hash across the whole VW, even a query on 100 files tends to touch every node. Parallelism is set by cache locality, not by query size, which raises the intermediate data exchanged over the network."
+     "note": "Read this with Figure 5's caption. The 80% is a mean over queries; weighted by bytes the read-only hit rate is much lower, because the 80% of queries with hit rates above 75% account for only about 60% of bytes read. Small dashboard queries over hot recent partitions hit; large scans of cold history miss. That is the expected shape for skewed access with a cache at roughly 0.1% of data. What the paper never shows is the payoff: no latency with and without the cache, no S3 request savings, and no breakdown of misses after resizes, so the cache's value is inferred, not measured."
     },
     {
-     "page": 9,
-     "quote": "Snowflake uses work stealing",
-     "kind": "method",
-     "note": "A node can take a task if its expected finish time (execution plus waiting) is lower there. The stolen task reads its file from S3 to avoid adding load to the busy node."
-    },
-    {
-     "page": 9,
-     "quote": "Neither of these extremes may be the right choice for all queries.",
-     "kind": "limitation",
-     "note": "Colocating all tasks with their cached data minimises persistent reads but maximises shuffle traffic. Putting everything on one node does the opposite. A scheduler that picks a middle set of nodes is left as future work."
-    }
-   ]
-  },
-  {
-   "title": "6 Resource elasticity",
-   "page": 9,
-   "summary": "Elasticity comes from the pre-warmed pool and from lazy consistent hashing, which avoids reshuffling cached files when a VW is resized. Few customers use elasticity, and those who do resize far more coarsely than their queries arrive.",
-   "notes": [
-    {
-     "page": 10,
-     "quote": "completely avoids any reshuffling",
-     "kind": "key",
-     "note": "When a node is added, files are not moved. A file is simply read from S3 by the new node the next time its task runs, and the old copy ages out of the LRU cache. This works only because S3 holds the authoritative copy."
-    },
-    {
-     "page": 10,
-     "quote": "82% of all VW never exploit elastic-",
-     "kind": "result",
-     "note": "Only about 20 percent of warehouses resize at all, though those that do can change by two orders of magnitude. The authors think customers lack visibility into demand to resize well."
-    },
-    {
-     "page": 10,
-     "quote": "is to build its own custom serverless-like compute platform",
+     "page": 8,
+     "quote": "Snowflake uses traditional two-tier",
      "kind": "context",
-     "note": "Serverless platforms offer fine-grained billing but poor security and performance isolation, which Snowflake's customers with sensitive data cannot accept. A custom serverless-like platform would need remote ephemeral storage and multi-tenant sharing.",
+     "note": "Two independent LRUs, memory over SSD and SSD over S3, behave poorly together: the lower tier sees only the upper tier's misses, so its recency signal is distorted, and the same file can sit in both tiers. Storage research has known this since multi-level buffer cache work in the early 2000s, which proposed exclusive caching and promotion hints between levels. The deeper point the authors make is right: once remote memory or disaggregated flash sits between local DRAM and the object store, a per-node LRU at each level wastes capacity and needs a coordinator that knows which tier holds what."
+    }
+   ]
+  },
+  {
+   "title": "5 Query (Task) Scheduling",
+   "page": 8,
+   "summary": "Cloud Services plans each query into tasks and places each scan task on the node to which its input file hashes, so the scheduler is a direct function of the cache layout. An overloaded node can lose tasks to a peer that would finish them sooner; the thief reads the files from S3 rather than from the loaded node's cache. The section's real content is its future-directions paragraph, which observes that hashing spreads every query across every node, minimising persistent reads but maximising exchange traffic, and asks for a scheduler that picks the right subset of nodes per query.",
+   "notes": [
+    {
+     "page": 9,
+     "quote": "As a result of this scheduling scheme, query parallelism is",
+     "kind": "critique",
+     "note": "This is the hidden cost of hashing files to nodes: degree of parallelism is set by the warehouse, not the query. A 100-file query on a 10-node warehouse fans out to all ten nodes, pays ten sets of task start-up and coordination, and turns any join into an all-to-all exchange, whereas two nodes might have finished sooner with less network. Engines with a shared slot pool, such as BigQuery, or with per-query scaling, choose parallelism per stage from estimated input size. Figure 6 shows the effect: intermediate bytes grow with node count. Choosing the node subset trades cache locality against exchange cost, and the paper names the problem without attempting it."
+    },
+    {
+     "page": 9,
+     "quote": "data files needed to execute the task are read from remote",
+     "kind": "method",
+     "note": "Reading a stolen task's input from S3 rather than from the busy node is the right call when the bottleneck is that node's CPU or network, since fetching from its cache would add load to exactly the machine that is behind. It is the wrong call when the busy node is idle on I/O but slow for another reason, and it means skewed hashing turns into extra S3 traffic. The paper gives no statistic on how often stealing occurs or what it costs, which matters because consistent hashing without virtual nodes is known to be lumpy, the reason Dynamo-style systems use many tokens per node."
+    }
+   ]
+  },
+  {
+   "title": "6 Resource Elasticity",
+   "page": 9,
+   "summary": "Compute elasticity comes from a pre-warmed instance pool, giving resizes in tens of seconds. The cache problem on resize is solved by lazy consistent hashing: after a node is added, tasks are scheduled by the new hash ring, the new owner fetches files from S3 on first use, and stale copies age out under LRU, so nothing is moved and running queries are not disturbed. The measurements show 82% of warehouses never resize, while some change size by a factor of a hundred, and customers resize at much coarser granularity than their query arrivals. The authors attribute this to poor visibility and ask for intra-query elasticity and a custom serverless-like platform, held back by isolation requirements. (The section's opening line names the system BlowFish, a slip that betrays a draft adapted from the Cornell group's earlier work.)",
+   "notes": [
+    {
+     "page": 10,
+     "quote": "of data upon elastic scaling of nodes by exploiting the fact",
+     "kind": "key",
+     "note": "Lazy rehashing works because the cache is not the system of record and the files are immutable; contrast Dynamo-style stores, where moving a key's owner means copying the only replicas before serving reads. Here a misplaced file is harmless and the new owner fetches it from S3 when first needed. Adding the n+1th node moves about 1/(n+1) of the key space, so the cost is a burst of cold misses on that fraction, spread over the next few queries instead of one up-front shuffle. The paper does not discuss scale-in, where a departing node's cache is simply lost and its intermediate data must drain first."
+    },
+    {
+     "page": 10,
+     "quote": "82% of all VW never exploit",
+     "kind": "critique",
+     "note": "The statistic counts resizes only, and that undersells how customers use elasticity. Snowflake's main elastic mechanism in practice is auto-suspend and auto-resume, where a warehouse stops billing after a few idle minutes and restarts on the next query, plus multi-cluster warehouses that add clusters for concurrency. Neither appears in Figure 8. A customer with a correctly sized warehouse that suspends overnight is exploiting elasticity fully. The finding that remains solid is Figure 9's: those who do resize do so on timescales of hours while queries arrive in seconds, so manual sizing cannot track demand."
+    },
+    {
+     "page": 10,
+     "quote": "First, we would like to achieve elasticity at intra-query",
+     "kind": "hindsight",
+     "note": "Snowflake built a version of this. The Query Acceleration Service, introduced around 2021 and 2022, offloads eligible scan and filter work from a running query to shared serverless compute and bills it separately, which is task-level elasticity without resizing the warehouse. Google had already gone further: BigQuery schedules slots per stage from a shared pool and the Dremel retrospective describes dynamic re-planning mid-query. In 2025 Snowflake announced adaptive warehouses that size themselves, closer still to the shared model this section argues for.",
      "refs": [
-      "firecracker-2020"
+      "dremel-2020"
+     ]
+    },
+    {
+     "page": 10,
+     "quote": "lack of support for isolation, both in terms of",
+     "kind": "context",
+     "note": "In 2018 Lambda ran on shared EC2 instances per customer with coarse performance isolation, and its functions had no local state, a few minutes of lifetime and no direct networking, which made a shuffle-heavy engine awkward. Firecracker (2020) fixed much of the security side with microVMs. Starling and Lambada (both SIGMOD 2020) then showed SQL engines on cloud functions could work for bursty scans using S3 as the exchange medium, at the latency and request cost this paper warns about. The performance isolation and ephemeral storage problems the authors raise remained the binding constraints.",
+     "refs": [
+      "firecracker-2020",
+      "serverless-in-the-wild-2020"
      ]
     }
    ]
@@ -162,112 +203,258 @@
   {
    "title": "7 Multi-tenancy",
    "page": 11,
-   "summary": "VWs isolate customers on separate nodes, but utilisation is low and bursts are unsynchronised across warehouses. Per-second cloud billing makes the pre-warmed pool costly, which favours a shared model.",
+   "summary": "Per-customer warehouses give isolation but waste capacity: utilisation is moderate on average, varies widely within a warehouse (CPU's coefficient of variation exceeds one for up to 30% of warehouses), and peaks of different warehouses do not coincide. Per-second billing removed the trick that made the pre-warmed pool cheap, so the authors argue for sharing compute and ephemeral storage across tenants behind the same T-shirt-size interface. The hard parts they list are tail latency under sharing, joint isolation of cache and intermediate data when cache entry lifetimes are unpredictable, scaling a shared store without disturbing other tenants' hashing, and memory disaggregation because memory and CPU vary independently.",
    "notes": [
     {
      "page": 11,
-     "quote": "we cannot charge unused",
-     "kind": "key",
-     "note": "With hourly billing an idle warm node used by one customer could be billed to them. With per-second billing, unused warm cycles belong to nobody, so the pool is pure cost. Statistical multiplexing across customers becomes attractive."
+     "quote": "However, with per-second billing, we cannot charge unused",
+     "kind": "critique",
+     "note": "The economics are plausible but asserted, not shown. Under hourly customer billing an idle pre-warmed node used briefly by a customer could be charged for the full hour; with per-second billing (Snowflake charges per second after a 60-second minimum) that idle time is the provider's cost. How much that matters depends on pool size relative to the fleet and on how fast nodes are reused, and the paper gives neither number. Snowflake still runs warm pools today and prices them into credits, so the argument justified research into sharing rather than forcing it."
     },
     {
      "page": 11,
-     "quote": "While a purely shared",
-     "kind": "limitation",
-     "note": "A shared design would give good average performance, but customers judge query completion time, so tail latency and isolation are the real risk. The compute side has prior work and the memory and storage side is less studied."
+     "quote": "maintaining good performance at tail is challenging",
+     "kind": "key",
+     "note": "This is the honest centre of the multi-tenancy argument. Sharing lifts averages through statistical multiplexing, but a warehouse customer judges the service by the slow query during the board meeting, and a shared cache or shuffle tier lets one tenant's terabyte join evict another's dashboard data. Borg-style priority and quota systems handle CPU isolation reasonably well; memory and cache are harder because capacity taken away cannot be returned instantly. The evidence offered for multiplexing, two warehouses over two hours in Figure 10, is an illustration rather than a fleet-level correlation analysis.",
+     "refs": [
+      "borg-2015"
+     ]
     },
     {
      "page": 12,
-     "quote": "Evicting idle cache entries from tenants and providing them to other",
-     "kind": "limitation",
-     "note": "A cache entry's next use cannot be predicted, so hard isolation conflicts with reclaiming idle space. Also, one global consistent-hash space means scaling for one tenant triggers cache movement for all."
+     "quote": "scaling up the ephemeral storage system capacity would end",
+     "kind": "hindsight",
+     "note": "The diagnosis is precise: one global hash ring means adding capacity for tenant A shifts cache ownership for everyone, so lazy rehashing becomes cross-tenant interference. The remedy they sketch, private address spaces per tenant reorganised only when that tenant grows, is what the same Cornell group built in Jiffy (EuroSys 2022), an elastic far-memory store for serverless analytics with hierarchical per-job namespaces and block-level allocation. Production systems took a coarser path: BigQuery's shared shuffle tier relies on quotas and reservations, not per-tenant hashing.",
+     "refs": [
+      "dremel-2020"
+     ]
+    },
+    {
+     "page": 12,
+     "quote": "Average memory utilization in",
+     "kind": "context",
+     "note": "Memory at 19% average is the strongest argument in the paper for disaggregation, because DRAM is a large share of server cost and node types lock memory to cores. The authors were writing as rack-scale memory disaggregation was an active research topic (LegoOS in 2018, remote-memory systems over RDMA). Industry's answer arrived as CXL memory expansion and pooling, with tiered-placement work such as TPP (2023), though deployments in 2024 and 2025 are still mostly per-host expansion, not pooled memory shared across tenants.",
+     "refs": [
+      "legoos-a-disseminated-distributed-os-for-hardwar-2018",
+      "tpp-transparent-page-placement-for-cxl-enabled-t-2023"
+     ]
     }
    ]
   },
   {
-   "title": "8 Related work",
+   "title": "8 Related Work",
    "page": 13,
-   "summary": "The paper compares Snowflake with Redshift, Aurora, BigQuery and Athena, and with ephemeral stores such as Pocket and Locus, and multi-tenant caches like Memshare and FairRide.",
+   "summary": "Related work places Snowflake against other SQL services (Redshift, Aurora, Athena, BigQuery, Synapse), noting that none had published a comparable workload analysis, and against research on disaggregating flash and ephemeral storage (Pocket, Locus) and on multi-tenant memory and cache sharing (ESX ballooning and idle-memory taxation, Memshare, FairRide). The common thread is that existing mechanisms either assume known intermediate sizes or ignore the coexistence of cache and intermediate data.",
    "notes": [
     {
      "page": 13,
      "quote": "Redshift [16] stores primary replicas of persistent data",
-     "kind": "context",
-     "note": "At the time, Redshift kept primary data on the compute cluster and used S3 only for backup, so it could not scale compute and storage independently.",
+     "kind": "hindsight",
+     "note": "Out of date on publication. Amazon launched RA3 nodes with Redshift Managed Storage in December 2019, two months before NSDI: primary data in S3 with local SSD as a cache, the same separation of compute and storage Snowflake had. Redshift later added concurrency scaling, data sharing and a serverless option, described in the 2022 Redshift paper. By 2020 every major warehouse had converged on object storage plus a local cache, so the differences that mattered moved to elasticity speed, multi-tenancy and pricing, exactly the topics of this paper's second half.",
      "refs": [
       "redshift-re-invented-2022"
      ]
     },
     {
      "page": 13,
-     "quote": "Pocket [22] and Locus [27] are ephemeral storage systems designed for",
+     "quote": "Locus [27] are ephemeral storage systems designed for",
      "kind": "context",
-     "note": "These serverless ephemeral stores need intermediate sizes known in advance, or suffer when they are not. That is the very thing the paper shows to be unpredictable."
+     "note": "The comparison is fair: Pocket needs a hint about a job's storage demand when it starts and Locus chooses a mix of fast and slow storage from a model of the job, both of which presume intermediate size is known, the very thing section 4 says is unknowable. Production shuffle disaggregation went its own way: BigQuery moved shuffle to a separate in-memory tier around 2014, LinkedIn's Magnet (2020) added push-based shuffle merging for Spark, and Exoshuffle (2023) made shuffle a library over a distributed object store. All three handle unknown sizes by spilling within a shared tier rather than by prediction.",
+     "refs": [
+      "pocket-elastic-ephemeral-storage-for-serverless-2018",
+      "shuffling-fast-and-slow-locus-2019",
+      "exoshuffle-2023",
+      "dremel-2020"
+     ]
     }
    ]
   }
  ],
+ "evaluation": "There is no experimental evaluation in the usual sense: no testbed, no baseline system, no ablation. The paper is a characterisation of per-query statistics from about 70 million production queries over 14 days in February 2018 on AWS, aggregated per query and released as Snowset. Every figure is a CDF, scatter plot or time series drawn from that trace.\n\nThe numbers worth keeping:\n- Query mix of 28% read-only, 13% write-only and 59% read-write by count, with read-only load showing weekday daytime peaks (Figure 2).\n- Intermediate data from zero to tens of terabytes per query, uncorrelated with input bytes or CPU time (Figure 3); compute-to-intermediate ratios spanning six orders of magnitude.\n- Cache capacity about 0.1% of customer data, with mean per-query hit rates near 80% (read-only) and 60% (read-write), lower when weighted by bytes (Figures 4 and 5).\n- 82% of warehouses never resized; resizes that did happen spanned up to 100 times (Figure 8).\n- Average utilisation of CPU 51%, memory 19%, network transmit 11% and receive 32% (Figure 10); CPU variability with a coefficient of variation at or above one for up to 30% of warehouses (Figure 11).\n\nWhat the trace cannot show, and the paper does not measure otherwise:\n- **Performance effects.** No query latency appears anywhere. The value of the cache, the slowdown from spilling to S3, the cost of cold misses after lazy rehashing and the effect of work stealing are all inferred, never quantified.\n- **Mechanism alternatives.** Lazy against eager rehashing, priority of intermediate data against a reuse-aware policy, spill to S3 against spill to peers: each is argued, none is compared.\n- **Elasticity beyond resizing.** Auto-suspend and multi-cluster scaling, the mechanisms most customers rely on, are absent, which skews the 82% figure.\n- **Cost.** The case for sharing rests on per-second billing economics with no figures for pool size, idle cost or the utilisation a shared design would reach.\n- **Generality.** One vendor, one cloud, two weeks, early 2018. Monthly and quarterly cycles are invisible, and Snowflake's customer mix then was younger and smaller than now.\n\nThe descriptive claims follow from the data and the release makes them checkable, which is rare for industrial papers. The prescriptive claims (decouple ephemeral storage, share across tenants, scale within a query) are well motivated by the distributions but remain hypotheses. The two VW examples in Figures 9 and 10 are chosen illustrations, so read them as anecdotes, not as evidence of fleet-wide anti-correlation.",
+ "strengths": [
+  {
+   "point": "Real data, released",
+   "detail": "Seventy million production queries with per-query statistics, published with scripts that regenerate every figure. Before Snowset no cloud warehouse trace was public, and researchers were designing autoscalers and caches against TPC benchmarks that have none of the skew shown here."
+  },
+  {
+   "point": "The right decomposition of state",
+   "detail": "Separating persistent, intermediate and metadata state by lifetime and recovery cost is the lens every later disaggregated design uses. It explains why object storage is right for tables and wrong for shuffle, and why a cache for tables and a buffer for intermediates can share capacity."
+  },
+  {
+   "point": "Simple mechanisms that compose",
+   "detail": "Immutable files, write-through caching, consistent hashing and lazy rehashing fit together with almost no protocol: no invalidation, no data movement on resize, no coordination for cache contents. The design shows how far immutability can carry a distributed cache."
+  },
+  {
+   "point": "Candour about its own shortcomings",
+   "detail": "Each section ends with what the current design gets wrong: coupled compute and ephemeral storage, two-tier LRU, all-node scheduling, manual resizing, idle capacity. Few vendor papers publish the data that argues against their shipping architecture."
+  },
+  {
+   "point": "An agenda that held up",
+   "detail": "Intra-query elasticity, disaggregated shuffle, shared multi-tenant compute and memory disaggregation all became active product and research directions within five years, and the paper's distributions are still cited to motivate them."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "No performance numbers",
+   "detail": "The paper never reports query latency, so the benefit of caching, the penalty of S3 spills and the impact of rehashing cannot be judged. A characterisation paper can stop at distributions, but a systems design paper needs at least one controlled comparison to show the mechanisms matter."
+  },
+  {
+   "point": "Mechanisms argued, not compared",
+   "detail": "Spill-to-S3, intermediate-first priority, write-through, all-node placement and remote reads on work stealing each have obvious alternatives, and the paper evaluates none of them. The future-directions paragraphs admit several may be wrong."
+  },
+  {
+   "point": "Narrow view of elasticity",
+   "detail": "Counting only resizes ignores auto-suspend and multi-cluster scaling, which is how most customers actually get elasticity. The headline that 82% of warehouses never use elasticity is therefore misleading if quoted alone."
+  },
+  {
+   "point": "Aggregates hide the interesting tails",
+   "detail": "Utilisation and hit-rate averages are unweighted and come without per-customer breakdowns or percentiles of spill impact. For a paper whose argument is about heavy tails, the tail is under-reported."
+  },
+  {
+   "point": "Metadata dismissed",
+   "detail": "Treating metadata as uninteresting missed the layer that later dominated lakehouse design and that Snowflake itself depends on for pruning, cloning and transactions. Delta Lake, Iceberg, LHBench and BigLake all show metadata handling deciding performance."
+  },
+  {
+   "point": "Economic claims without economics",
+   "detail": "The per-second billing argument for sharing is reasoned but unquantified: no pool sizes, idle costs or projected utilisation under sharing. A reader cannot tell whether the waste is a rounding error or the main cost line."
+  }
+ ],
+ "hindsight": "**What aged well.** The decomposition of state and the measurements. Every cloud warehouse now has object storage for tables, a local or regional cache, and a separate story for intermediate data. Redshift moved primary data to S3 with RA3 in December 2019 and added a serverless option in 2022; BigQuery had disaggregated shuffle in memory since around 2014, described in the 2020 Dremel retrospective; Databricks and Synapse took the same shape. The distributions in this paper, especially the unpredictability of intermediate data, are the usual citation for why shuffle and spill need elastic, shared capacity.\n\n**Snowset's afterlife.** The trace became a common input for research on autoscaling, cache sizing and serverless query engines. Its limits also became clear: no plans, no repetition information, no per-file access. Amazon's Redset (VLDB 2024) filled some of the gap from Redshift's fleet and found that a large share of queries repeat and that ingestion and small writes are a bigger part of real workloads than TPC suggests. Read together, the two traces argue for result and plan caching and for write paths designed as carefully as scans.\n\n**What Snowflake did next.** The agenda was partly realised in product. The Query Acceleration Service (around 2021 and 2022) provides task-level elasticity on shared compute; Snowpipe, serverless tasks and other background services run on shared pools billed per use; Snowpark Container Services (2023 onwards) put general workloads on Snowflake-managed compute; and in 2025 Snowflake announced adaptive warehouses that size themselves and Gen2 warehouses on newer hardware. The per-customer warehouse with private ephemeral storage remains the main model, which suggests the isolation concerns in section 7 were weightier than the per-second billing argument. Iceberg table support (generally available in 2024) and the Polaris catalog also loosened the proprietary-files assumption, joining the convergence BigLake describes from Google's side.\n\n**What the paper did not anticipate.** The open-format turn: within four years customers expected warehouses to read and write Iceberg and Delta tables they also query from Spark, which makes metadata, catalogs and cache invalidation across engines central concerns. It also did not foresee how far result caching and materialised views would go in cutting repeated work, which matters more than cache hit rates on table files for a repetitive workload. Finally, memory disaggregation arrived more slowly and in a different form than expected: CXL expansion within hosts rather than pooled DRAM shared across tenants.\n\n**Claims that proved too narrow.** That intermediate size is essentially unpredictable holds for ad-hoc queries but not for the recurring pipelines that Redset showed dominate many fleets, where history-based sizing works. And the 82% non-resizing figure is better read as evidence that customers prefer suspend and multi-cluster scaling to manual resizing.",
+ "future": "**Keep** the separation of persistent and intermediate state, immutable table files with a stateless cache in front, and the principle that intermediate data yields to nothing slower than local flash unless it must.\n\n**Change** the unit of elasticity. Today I would size compute per stage, not per warehouse: a shared pool hands slots to each stage based on estimated and observed input, as BigQuery does, with history-based sizing for recurring queries and adaptive re-planning for ad-hoc ones. Intermediate data would go to a shared, multi-tenant shuffle and spill tier on memory and NVMe, with per-tenant namespaces and quotas so one tenant's growth never rehashes another's data, along the lines of Jiffy and BigQuery's shuffle service. The table-file cache would be shared across warehouses of the same customer and keyed by content, so two warehouses reading the same Iceberg snapshot share cached bytes, with admission based on predicted reuse rather than plain LRU.\n\n**Hardware and economics.** Network bandwidth has grown faster than SSD bandwidth per dollar, 100 to 200 Gbit/s instances are common, and S3 Express One Zone (2023) offers single-digit millisecond object access, which narrows the gap between remote and local and makes spilling to a fast object tier far less painful than in 2018. Spot capacity can absorb burst stages if tasks are idempotent and intermediate data is off-node.\n\n**Open problems.** Isolation guarantees for shared caches whose entries have unknown future value; fair sharing of shuffle capacity under heavy tails; pricing that is per query yet predictable; and cache coherence across engines when open table formats let Spark, Trino and the warehouse all write the same table.",
+ "refs": [
+  "snowflake-2016",
+  "redset-2024",
+  "pocket-elastic-ephemeral-storage-for-serverless-2018",
+  "shuffling-fast-and-slow-locus-2019",
+  "dremel-2020",
+  "redshift-re-invented-2022",
+  "delta-lake-2020",
+  "analyzing-and-comparing-lakehouse-storage-system-2023",
+  "biglake-bigquery-s-evolution-toward-a-multi-clou-2024",
+  "legoos-a-disseminated-distributed-os-for-hardwar-2018",
+  "exoshuffle-2023",
+  "aurora-2018"
+ ],
  "terms": [
   {
-   "term": "Virtual Warehouse (VW)",
-   "meaning": "A customer's set of EC2 nodes that run queries, with its own ephemeral storage and sized in abstract T-shirt sizes."
+   "term": "Virtual warehouse (VW)",
+   "meaning": "A customer-owned cluster of compute nodes, sold in T-shirt sizes, that runs that customer's queries and holds its own private ephemeral store. The unit of billing, isolation and elasticity."
+  },
+  {
+   "term": "Cloud Services (CS)",
+   "meaning": "Snowflake's multi-tenant, replicated control layer that handles access control, planning, optimisation, scheduling, transactions and metadata for all warehouses."
   },
   {
    "term": "Persistent data",
-   "meaning": "Customer tables stored as immutable files in S3 with strong durability."
+   "meaning": "Customer tables stored as immutable PAX-layout files in S3; long-lived, shared across a customer's warehouses and requiring full durability."
   },
   {
    "term": "Intermediate data",
-   "meaning": "Short-lived data exchanged between operators during a query, which can be recomputed if lost."
+   "meaning": "Data produced and consumed within one query, such as join and exchange buffers and spilled state. Short-lived and recomputable, so it needs speed rather than durability."
   },
   {
    "term": "Ephemeral storage system",
-   "meaning": "Snowflake's distributed store on compute nodes (memory, SSD) for intermediate data and cached persistent files."
+   "meaning": "The per-warehouse store on node memory and local SSD that holds intermediate data and opportunistically caches table files, spilling to S3 when full."
+  },
+  {
+   "term": "Opportunistic caching",
+   "meaning": "Caching table files only in ephemeral capacity not needed by intermediate data, which always takes priority."
+  },
+  {
+   "term": "Write-through cache",
+   "meaning": "Files written by a query go to both S3 and the local cache of the node they hash to, so freshly written data is warm for the next reader."
   },
   {
    "term": "Lazy consistent hashing",
-   "meaning": "Changing the hash ring on resize without moving cached data, letting caches refill from S3 on demand."
+   "meaning": "On resize, tasks follow the new hash ring immediately but cached files are not moved; new owners fetch from S3 on first use and old copies age out."
   },
   {
    "term": "Work stealing",
-   "meaning": "Letting a less loaded node take a task from an overloaded one, reading the input from S3."
+   "meaning": "An idle node takes a queued task from an overloaded one when it would finish sooner, reading the task's files from S3 rather than from the busy node."
+  },
+  {
+   "term": "Pre-warmed pool",
+   "meaning": "Running instances held in reserve so warehouses can grow in seconds without waiting for EC2 to boot; its idle cost is the economic issue section 7 raises."
+  },
+  {
+   "term": "Remote spill",
+   "meaning": "Intermediate data that overflows memory and local SSD and is written to S3, much slower than local spill and a signal the warehouse is undersized."
+  },
+  {
+   "term": "Snowset",
+   "meaning": "The public per-query trace of about 70 million queries released with the paper."
+  },
+  {
+   "term": "Coefficient of variation",
+   "meaning": "Standard deviation over mean of a warehouse's resource use over time; values near or above one mean usage swings as much as its average."
   }
  ],
  "questions": [
-  "Why does Snowflake build a separate ephemeral store rather than put intermediate data in S3?",
-  "How does the ephemeral store serve both intermediate data and a cache of persistent data without hurting query performance?",
-  "How does lazy consistent hashing avoid reshuffling when a warehouse is resized, and what does it rely on?",
-  "Why does locality-aware scheduling cause even small queries to run on every node, and what is the trade-off?",
-  "Why did per-second cloud billing undermine the pre-warmed pool and push the authors toward a shared architecture?"
+  {
+   "q": "Why does a disaggregated warehouse need a separate storage layer for intermediate data instead of writing shuffle data to S3?",
+   "a": "Intermediate data is short-lived and can be regenerated by rerunning the producing stage, so it needs low latency and high throughput, not durability. S3 charges per request, adds tens of milliseconds per access and has per-prefix request limits, which would stall operators waiting on exchange. The paper's design keeps it in memory and local SSD and touches S3 only on overflow. The cost is that local capacity is fixed per node, so heavy-tailed queries spill remotely, which is the argument for a shared, elastic shuffle tier like BigQuery's."
+  },
+  {
+   "q": "Explain lazy consistent hashing. What does it buy and what does it cost?",
+   "a": "Files are assigned to nodes by consistent hashing for cache locality. On a resize, Snowflake changes the ring and schedules tasks by it immediately, but moves no cached files; the new owner reads from S3 on first access and the old copy ages out under LRU. It is safe only because files are immutable and S3 holds the authoritative copy. It buys resizing with no data movement and no interference with running queries; it costs a burst of cold misses on roughly 1/(n+1) of files and temporary duplicate cache use."
+  },
+  {
+   "q": "The paper says intermediate data size cannot be predicted. Do you agree, and what follows for design?",
+   "a": "It shows size is uncorrelated with input bytes and CPU time, which rules out naive predictors. It does not test optimiser estimates or query history, and Redset later showed many fleet queries repeat, where history predicts well. For ad-hoc joins, cardinality errors compound and prediction is unreliable. The design consequence is to make capacity elastic during a query, through a shared spill tier or per-stage scaling, rather than relying on up-front provisioning."
+  },
+  {
+   "q": "What is wrong with scheduling every scan task on the node its file hashes to?",
+   "a": "It couples a query's parallelism to warehouse size. A small query fans out to all nodes, paying start-up and coordination costs and turning joins into all-to-all exchanges, which Figure 6 shows as intermediate bytes rising with node count. The alternative extreme, one node, avoids exchange but reads everything remotely. A better scheduler chooses the node subset per query or stage, trading cache locality against exchange volume, informed by estimated input size and current load."
+  },
+  {
+   "q": "The cache is about 0.1% of customer data but hits 80% of the time. How should you read that number?",
+   "a": "It is a per-query mean dominated by many small queries over hot recent data. Weighted by bytes it is much lower, because large scans of history mostly miss. That is consistent with skewed access, where a tiny cache serves most requests but not most bytes. The paper does not show the latency benefit or the miss cost, so the number tells you the workload is skewed, not how much the cache is worth."
+  },
+  {
+   "q": "Would you move Snowflake to shared compute and ephemeral storage across tenants? What breaks?",
+   "a": "Sharing raises utilisation, which averages of 51% CPU and 19% memory say is needed, and removes the idle cost of pre-warmed pools under per-second billing. What breaks is tail latency and isolation: a tenant's terabyte join can evict others' cached files or fill shared spill capacity, and with a global hash ring, scaling for one tenant rehashes everyone's cache. You would need per-tenant namespaces and quotas, reuse-aware cache admission, and priority-based compute isolation. Snowflake's own path was hybrid: dedicated warehouses for customer queries, shared serverless pools for acceleration and background work."
+  },
+  {
+   "q": "Why does immutability of table files matter so much in this design?",
+   "a": "Immutable files can never be stale in a cache, only unused, so there is no invalidation protocol, any node can drop any file, and a file left on the wrong node after a resize is harmless. Write-through then serves warmth rather than consistency. Updates become new files plus a metadata change, which moves the consistency problem to the metadata layer. The cost is rewriting whole files for small updates and deletes, the same copy-on-write trade-off open table formats make."
+  },
+  {
+   "q": "What would you add to this paper's evaluation if you were reviewing it?",
+   "a": "Query latency distributions with and without the cache and with local against remote spills, so the mechanisms' value is measured. A comparison of lazy and eager rehashing during resizes, with miss rates over time. Work-stealing frequency and its S3 cost. Elasticity counted to include auto-suspend and multi-cluster scaling. And a cost model of the pre-warmed pool under per-second billing, to show whether sharing is worth its isolation risk."
+  }
  ],
  "related": [
   {
    "id": "snowflake-2016",
-   "why": "The original Snowflake paper covering SQL, storage format and architecture, which this paper complements with operational data."
+   "why": "The original design paper; this one supplies the production measurements and the critique of that design that the 2016 paper lacked."
+  },
+  {
+   "id": "redset-2024",
+   "why": "Amazon's Redshift fleet trace, the natural companion that confirms heavy tails and adds repetition and write-heavy behaviour Snowset cannot show."
   },
   {
    "id": "dremel-2020",
-   "why": "BigQuery's engine, which also decouples compute from storage and uses in-memory shuffle."
+   "why": "Describes BigQuery's disaggregated in-memory shuffle and shared slot scheduling, the production version of the shared ephemeral tier this paper calls for."
+  },
+  {
+   "id": "pocket-elastic-ephemeral-storage-for-serverless-2018",
+   "why": "Ephemeral storage for serverless analytics that assumes intermediate sizes are known up front, the assumption this paper's data undermines."
+  },
+  {
+   "id": "shuffling-fast-and-slow-locus-2019",
+   "why": "Models shuffle over a mix of fast and slow storage for serverless jobs, a direct alternative to Snowflake's memory, SSD and S3 spill hierarchy."
   },
   {
    "id": "redshift-re-invented-2022",
-   "why": "Redshift's later move to managed storage with disaggregation, answering the contrast drawn here."
+   "why": "Redshift's convergence on the same managed-storage and elastic-compute design, with its own answers to concurrency and serverless sizing."
   },
   {
-   "id": "aurora-2018",
-   "why": "A cloud database that separates compute from a custom storage service rather than a blob store."
+   "id": "exoshuffle-2023",
+   "why": "A later take on disaggregated shuffle as a library over a shared object store, addressing the unpredictable intermediate sizes measured here."
   },
   {
-   "id": "lakehouse-2021",
-   "why": "Argues for open table formats over object stores, the other line of work built on disaggregated storage."
-  },
-  {
-   "id": "firecracker-2020",
-   "why": "Lightweight isolation for serverless, relevant to the isolation barrier the paper raises for serverless compute."
-  },
-  {
-   "id": "napa-2021",
-   "why": "Google's warehouse also built on disaggregated storage, with different trade-offs around freshness and views."
+   "id": "biglake-bigquery-s-evolution-toward-a-multi-clou-2024",
+   "why": "Shows where cloud warehouses went next: open table formats, metadata caching and caches that must cope with files written by other engines."
   }
  ]
 }

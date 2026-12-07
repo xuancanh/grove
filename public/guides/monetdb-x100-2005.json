@@ -1,309 +1,496 @@
 {
  "id": "monetdb-x100-2005",
- "tldr": "X100 is a query engine for MonetDB that passes small, cache-resident vectors of about 1000 values between operators instead of single tuples or whole columns. Tight loops over vectors let the compiler and CPU use their parallelism, which makes analytic queries one to two orders of magnitude faster than contemporary systems.",
- "why": "Analytic databases of the early 2000s ran at about 0.7 instructions per cycle on CPUs able to do several, because the Volcano model interprets one tuple at a time. MonetDB avoided that by working a column at a time, but then every intermediate result was written to memory and bandwidth became the limit. The paper shows both failures with measurements and proposes the middle path. Vectorised execution became the standard design for columnar engines such as Vectorwise, DuckDB, ClickHouse and Photon.",
+ "version": 2,
+ "tldr": "X100 is a new execution engine for MonetDB that keeps the Volcano operator tree but makes next() return a vector of about a thousand values per column, so that the real work runs in tight, type-specialised loops over cache-resident arrays. Interpretation cost is paid once per vector instead of once per tuple, the compiler can pipeline the loops, and no intermediate result ever streams through main memory. On TPC-H Query 1 it runs 50 times faster than MySQL and within a factor of two of hand-written C. Verdict: the diagnosis and the design were right and now underpin most analytic engines, but the evaluation (in-memory, single-threaded, hand-written plans, no hash join) proves the execution model on Query 1 far better than it proves the whole system.",
+ "why": "Vectorised execution is the default design of modern analytic engines: Vectorwise, Snowflake, DuckDB, ClickHouse, Velox, DataFusion and Photon all descend from it, directly or by people. The paper is also the clearest demonstration of a method worth copying, which is to profile an existing system down to cycles per value, build a hand-coded upper bound, and design to close the gap. In interviews it anchors the vectorisation versus compilation question and any discussion of why row-at-a-time engines are slow on analytics.",
+ "context": "By the early 2000s decision-support queries were scanning tens of millions of rows and computing arithmetic over them, work with almost unlimited independence between rows. CPUs had changed shape to exploit exactly that kind of work: deep pipelines (31 stages on the Pentium 4), several issue slots per cycle, and on Itanium2 a VLIW design that relied on the compiler to find independent instructions. Yet measured database IPC sat around 0.7. Ailamaki, DeWitt, Hill and Wood (VLDB 1999) had shown that commercial engines spent half their time stalled, and the CWI group's own earlier work (Boncz, Manegold and Kersten, VLDB 1999) had attacked memory stalls with cache-conscious structures and radix-partitioned joins.\n\nTwo execution models were on offer, and the paper argues both were wrong for this hardware. The **Volcano** iterator model (Graefe, 1994), used by essentially every commercial system and by MySQL, pulls one tuple at a time through a tree of operators, and evaluates each expression by walking an expression tree with a function call per node per row. That generality is what lets one engine run any query, but it means each addition is a call, a few dependent instructions, and a return: nothing a compiler can schedule across rows. **MonetDB/MIL**, the group's own column store, took the opposite route. Each operator consumes whole columns and produces a whole column, so the inner loops are simple array code that compilers handle well. The price is full materialisation: every intermediate, even one consumed immediately by the next operator, is written to and read back from RAM, so the engine runs at memory bandwidth rather than CPU speed.\n\nContemporary alternatives addressed slices of the problem. Padmanabhan et al. (ICDE 2001) added block-oriented processing to parts of DB2 but kept row-format records. Zhou and Ross (SIGMOD 2004) buffered tuples between operators to improve instruction-cache locality without changing the operators. PAX (2001) improved cache behaviour of page layout. Column stores such as Sybase IQ existed, and C-Store appeared the same year as this paper, but their focus was storage and I/O, not the CPU efficiency of execution.\n\nThe authors' bet was that the right unit of work is neither a tuple nor a column but a small vertical slice of a column, sized so that all live slices fit in cache together. Pipelining between operators stops intermediates from reaching RAM; working on arrays restores the loops that compilers and superscalar CPUs need. The paper makes the case in an unusual order: a long empirical diagnosis first (MySQL, MIL, and a hand-written C function as a ceiling), then a design derived from it, then TPC-H numbers. That structure is a large part of why it persuaded people.",
  "contributions": [
-  "A diagnosis of why Volcano-style engines waste the CPU, using a profile of MySQL on TPC-H Query 1 and a hand-coded C baseline",
-  "A diagnosis of why column-at-a-time MonetDB/MIL is bound by memory bandwidth, not CPU",
-  "Vectorised execution: Volcano-style pipelining where each next() call returns a vector of about 1000 values that fits in the CPU cache",
-  "Generated vectorised primitives with selection vectors and compound primitives that fuse expression trees",
-  "Immutable column storage with delta structures for updates, enumeration compression and summary indices"
+  "A cycle-level diagnosis of TPC-H Query 1 on MySQL showing that the five operations doing real work take under 10% of the time, and that each arithmetic operation costs about 49 cycles against roughly 3 for a pipelined loop.",
+  "A bandwidth analysis of column-at-a-time MonetDB/MIL, using a cache-sized scale factor as a control, showing that full materialisation pins it to the 500 MB/s memory bandwidth of its host.",
+  "The vectorised iterator model: Volcano-style pipelining in which operators exchange small cache-resident vectors per column, with selection vectors to avoid copying after filters.",
+  "A generator that expands primitive patterns and signature requests into hundreds of type-specialised map, select and aggregate primitives, including compound primitives that fuse expression subtrees.",
+  "A storage sketch for a vectorised column store: immutable column fragments with delta columns and deletion lists, enumeration-type compression decoded by positional fetch joins, and coarse summary indices.",
+  "An experiment sweeping vector size from 1 to 4M that reproduces both tuple-at-a-time and column-at-a-time behaviour inside one engine and shows a broad optimum around 1,000 values."
  ],
  "sections": [
   {
-   "title": "1. Introduction",
+   "title": "Abstract and 1 Introduction",
    "page": 1,
-   "summary": "States the puzzle: analytic queries contain a lot of independent work, yet databases get poor instructions per cycle. Blames tuple-at-a-time interpretation for the Volcano engines and full materialisation for MonetDB, and proposes combining column-wise execution with pipelining.",
+   "summary": "The introduction poses a puzzle: analytic queries contain abundant independent work, yet databases achieve low IPC on CPUs built to exploit independence. It locates the cause in architecture rather than hardware, specifically in the way Volcano engines are usually implemented, which both adds interpretation overhead and hides parallelism from the compiler. It then turns the same lens on MonetDB/MIL and finds the opposite failure, bandwidth exhaustion from materialising every intermediate. The proposal follows from the two diagnoses: take column-wise primitives from MIL and incremental materialisation from Volcano.",
    "notes": [
     {
      "page": 1,
-     "quote": "the architecture employed by most DBMSs",
+     "quote": "tion is that the architecture employed by most DBMSs",
      "kind": "key",
-     "note": "The thesis: the problem is not cache misses alone but that tuple-at-a-time code stops the compiler from using loop pipelining and hides independent work from the CPU.",
+     "note": "This reframes the problem. Ailamaki et al. (1999) had attributed lost cycles mainly to memory stalls, and the fix on offer was cache-conscious data structures. The claim here is that even with perfect caching the per-tuple code path is too short and too branchy for a compiler to schedule, so the CPU idles between dependent instructions. That shifts the remedy from layout to execution model, and it explains why the paper spends a page on how CPUs work before saying anything about databases.",
      "refs": [
       "volcano-1995"
      ]
     },
     {
      "page": 1,
-     "quote": "its policy of full",
-     "kind": "key",
-     "note": "MonetDB/MIL has the opposite flaw. Materialising whole columns between operators produces huge data streams, so it hits the memory bandwidth ceiling and its CPU efficiency collapses."
-    },
-    {
-     "page": 1,
      "quote": "Therefore, we argue for combining the column-wise",
      "kind": "key",
-     "note": "The design in one sentence: keep column-wise primitives for compiler friendliness, but pipeline them in small chunks so intermediates never leave the cache."
+     "note": "The whole design follows from this sentence, and the reasoning is a two-sided bound. Units of work that are too small (one tuple) make fixed per-call overhead dominate; units that are too large (a whole column) push intermediates out of cache and make bandwidth dominate. Any size in between that keeps all live intermediates cache-resident escapes both. Section 5.1.1 later tests this directly by sweeping the vector size, which is what makes the argument more than a slogan."
     }
    ]
   },
   {
-   "title": "2. How CPUs work",
+   "title": "2 How CPUs Work",
    "page": 2,
-   "summary": "A short tour of pipelining, branch misprediction, superscalar execution and caches, and why a good program needs dozens of independent instructions in flight. Shows that data-dependent branches are costly and that compilers must find independence.",
+   "summary": "A compact tutorial on pipelining, branch misprediction, superscalar issue and memory latency, aimed at database readers. It argues that peak throughput needs dozens of independent instructions in flight, that data-dependent branches in selections are unpredictable around 50% selectivity, and that compilers must expose independence through loop pipelining because programming languages do not state it. The section ends by contrasting database IPC of about 0.7 with scientific code that reaches 2, and frames the paper's goal as exposing the independence that analytic queries already contain.",
    "notes": [
     {
      "page": 2,
-     "quote": "Pipelines introduce two dangers",
-     "kind": "context",
-     "note": "Dependent instructions must wait for each other, and mispredicted branches flush the pipeline. Both are worse as pipelines get longer, which is why a 31-stage Pentium 4 needs about 93 independent instructions in flight."
+     "quote": "put, an Itanium2 needs 7x6 = 42 independent instruc-",
+     "kind": "hindsight",
+     "note": "The hardware story is told through Itanium2 and Pentium 4, and Itanium's compiler-scheduled VLIW design died (Intel shipped the last parts in 2021). The argument survived because out-of-order cores grew reorder windows of several hundred instructions and added wide SIMD, so the demand for visible independent work only increased. What changed is the explanation: on modern x86 and Arm the benefit of vectorisation is less about the compiler's static schedule and more about fewer instructions per value, predictable branches, SIMD and memory-level parallelism from independent loads."
     },
     {
      "page": 3,
-     "quote": "The most important technique is loop pipelining",
-     "kind": "definition",
-     "note": "Loop pipelining reorders work over an array so that dependent operations on one element are separated by work on other elements. It only works if the compiler can see a loop over independent items, which tuple-at-a-time calls hide."
+     "quote": "transform the branch into a boolean calculation (the",
+     "kind": "hindsight",
+     "note": "Figure 2 shows that neither variant of a selection is best everywhere: branching wins at very high or very low selectivity, predication wins near 50%. A vectorised engine is the natural place to choose, because the choice can be made per primitive call with real statistics. Vectorwise later did exactly that in micro-adaptivity (Raducanu, Boncz and Zukowski, SIGMOD 2013), timing alternative primitive implementations at run time and picking the fastest per query. A compiled engine has to commit to one shape of code in advance."
     },
     {
      "page": 3,
-     "quote": "Normal CPUs like the AthlonMP show worst-case behav-",
-     "kind": "result",
-     "note": "A selection with branches is slowest at about 50% selectivity because the branch is unpredictable. A predicated version is flat but costs more on average. The lesson is that selection primitives need care for data-dependent control flow."
-    },
-    {
-     "page": 3,
-     "quote": "It has been shown that query execution in",
-     "kind": "context",
-     "note": "Commercial systems reach an IPC of about 0.7, while matrix multiplication reaches up to 2. The paper's goal is to close that gap for query work."
+     "quote": "commercial DBMS systems get an IPC of only 0.7 [6],",
+     "kind": "critique",
+     "note": "IPC is a symptom, not the target. A loop that executes ten useless instructions per value can have excellent IPC; MySQL's 49 cycles per addition are mostly instructions that should not exist at all. The paper's own data later shows X100 winning mainly by cutting instructions per tuple, from thousands to a few dozen, rather than by raising IPC on the same instruction stream. Reading the paper as an IPC story undersells the result: the real metric is cycles per value processed, which is what Table 5 eventually reports."
     }
    ]
   },
   {
-   "title": "3. Microbenchmark: TPC-H Query 1",
+   "title": "3 Microbenchmark: TPC-H Query 1 (3.1 relational systems)",
    "page": 3,
-   "summary": "Query 1 is a simple scan with arithmetic and four groups, so it measures expression evaluation and nothing else. The paper profiles MySQL, then MonetDB/MIL, then a hand-written C function to find the achievable baseline.",
+   "summary": "Query 1 is chosen because its plan is trivial: a scan selecting 98% of lineitem, a handful of fixed-point expressions and eight aggregates over four groups. Any difference between systems therefore reflects expression evaluation, not optimisation or join algorithms. A gprof trace of MySQL 4.1 shows that the operations doing real arithmetic take under 10% of time, hash-table work 28%, and the rest goes to navigating MySQL's record format. A per-call analysis of the addition routine explains the 49 cycles per operation as roughly 20 cycles of dependency stalls plus 20 of call overhead. Published TPC-H results, normalised to one CPU and scale factor 1, are used to argue that MySQL is representative of commercial engines.",
    "notes": [
     {
+     "page": 3,
+     "quote": "this query requires virtually no optimization or fancy",
+     "kind": "critique",
+     "note": "Query 1 is the best case for the thesis, chosen deliberately. It has almost no selectivity, four groups that fit in a tiny array, no joins, no strings in the hot path and fourteen arithmetic operations per row, so it is the purest test of expression interpretation. Boncz, Neumann and Erling's analysis of TPC-H choke points (TPCTC 2013) classes it as an arithmetic and aggregation stress test. That makes it a fair microscope for the execution model, but the headline speedups should not be extrapolated to join- or string-heavy workloads; Table 4 shows the gains narrowing on exactly those queries."
+    },
+    {
      "page": 4,
-     "quote": "The first observation to make is that the five",
+     "quote": "correspond to only 10% of total execution time. Closer",
      "kind": "result",
-     "note": "In MySQL the five operations doing real work account for only 10% of time. About 28% goes to hash table work and the rest to navigating record formats and copying."
+     "note": "Read Table 2 by its call counts as much as its percentages. Functions such as rec_get_nth_field and hash_get_nth_cell are called tens or hundreds of millions of times for six million rows, each for a few instructions: that is the signature of an interpreter whose dispatch and data navigation dwarf its payload. The 28% in hashing is notable because Query 1 has only four groups; a direct array lookup, as in the hand-coded version, removes it entirely. The trace was taken on a MIPS R12000 because no multi-threaded profiler worked on their Linux machines, so it is a single-system snapshot."
+    }
+   ]
+  },
+  {
+   "title": "3.1 (cont.) The cost of one interpreted addition",
+   "page": 5,
+   "summary": "The paper decomposes MySQL's cost for one addition, about 38 instructions at an IPC of 0.8. Because the routine computes one value per call, the compiler cannot interleave work from different rows, so four dependent instructions wait on each other; the call and stack handling roughly doubles the cost again. The commercial system DBMS X shows similar times on the same machine, and official TPC-H Query 1 results normalised per CPU and per scale factor fall in the same range, which the authors take as evidence that the MySQL trace is typical.",
+   "notes": [
+    {
+     "page": 5,
+     "quote": "for this high cost is the absence of loop pipelining . As",
+     "kind": "method",
+     "note": "This is the mechanism the whole paper rests on, so it is worth stating precisely. Loop pipelining, or software pipelining, overlaps the load for row i+1 with the add for row i, hiding instruction latency behind independent work. It needs a loop the compiler can see, over arrays it can prove do not alias. A function computing one value per call offers neither, so latency is exposed on every value and call overhead is added on top. Vectorisation fixes both at once, which is why a single change yields an order of magnitude."
     },
     {
      "page": 5,
-     "quote": "This is in sharp",
-     "kind": "result",
-     "note": "A multiplication that needs about 3 cycles on a MIPS machine costs MySQL 49 cycles, because each call does one addition (no loop pipelining) and pays about 20 cycles of call overhead."
-    },
-    {
-     "page": 6,
-     "quote": "However, closer inspection of Table 3 shows that almost all MIL operators are memory-",
-     "kind": "result",
-     "note": "Running the same plan at scale factor 0.001, where everything fits in cache, makes MonetDB/MIL nearly twice as fast. On the full data it sticks at about 500 MB/s, the machine's sustainable bandwidth."
-    },
-    {
-     "page": 6,
-     "quote": "Thus, the column-at-a-time policy in MIL turns out",
-     "kind": "key",
-     "note": "Column-at-a-time is a two-edged sword. It gives the compiler clean loops, but each intermediate column is written out and read back. Even a final aggregate can force gigabytes of temporary results."
-    },
-    {
-     "page": 7,
-     "quote": "Table 1 shows that this UDF implementation",
-     "kind": "result",
-     "note": "A hand-coded C loop does Query 1 in 0.22 s against 28 s for the commercial system and 3.7 s for MonetDB/MIL. This is the ceiling X100 aims at."
+     "quote": "see in the MySQL trace is likely representative of what",
+     "kind": "critique",
+     "note": "The evidence for this is circumstantial: one closed-source system with similar times on the same box, plus normalised TPC numbers in the same ballpark. Commercial engines of 2005 had compiled expression evaluators and block-oriented paths in places (DB2's work cited in Section 6 is one), so the internal breakdown could differ even if total time is similar. The conclusion has held up, since every major vendor later rebuilt its analytic path around batches or columns, but the paper's own data supports only the weaker claim that row-at-a-time engines of that era were roughly equally slow on this query."
     }
    ]
   },
   {
-   "title": "4. X100: a vectorised query processor",
+   "title": "3.2 Query 1 on MonetDB/MIL and 3.3 Baseline performance",
+   "page": 5,
+   "summary": "MIL operators have no degree of freedom: fixed parameter shapes and fixed expressions, so each compiles to a simple array loop. That eliminates interpretation overhead, and MIL runs Query 1 in 3.7 seconds against MySQL's 26.6. But running the same plan at a scale factor small enough to fit in cache nearly halves the time, showing that MIL is bound by memory bandwidth: its multiply runs at 500 MB/s, about 75 cycles per value, worse than MySQL per operation. The authors blame full materialisation, including positional joins needed to re-project columns after the selection. A hand-written C function with restrict pointers and a direct-indexed aggregation table then sets the ceiling at 0.22 seconds.",
+   "notes": [
+    {
+     "page": 6,
+     "quote": "put BAT. On SF=1, MonetDB gets stuck at 500MB/s,",
+     "kind": "result",
+     "note": "The experimental trick here is worth copying: rerun the same plan at SF=0.001 so every input and intermediate fits in cache, and the difference isolates memory traffic from computation. MIL becomes almost twice as fast, and per-operator bandwidth jumps above 1.5 GB/s. The absolute figures are dated (a modern core streams tens of GB/s), but the ratio that matters has moved the same way, because arithmetic throughput per core grew faster than bandwidth per core. Column-at-a-time engines with full materialisation remain bandwidth-bound for the same reason today."
+    },
+    {
+     "page": 6,
+     "quote": "However, we identify the following problems with",
+     "kind": "key",
+     "note": "Two separate costs hide under the word materialisation. One is writing intermediates that only feed the next function, which pipelining removes. The other is that after a selection MIL must run positional joins to fetch the matching values of every other column, six of them for Query 1; this is early versus late materialisation, studied systematically by Abadi et al. (ICDE 2007) for C-Store. X100's answer to the second is the selection vector: keep the columns as they are and carry a list of qualifying positions, so the re-projection never happens.",
+     "refs": [
+      "c-store-2005"
+     ]
+    },
+    {
+     "page": 6,
+     "quote": "as restrict pointers, such that the C compiler knows",
+     "kind": "method",
+     "note": "This detail is easy to skip and essential. Without restrict, the compiler must assume a store to one array might change another, so it cannot hoist loads or overlap iterations, and the loop runs as slowly as the interpreted version. The same annotation appears on every generated X100 primitive. It also explains why the hand-coded function is a good scalar ceiling rather than a hardware limit: it uses no explicit SIMD, uses double instead of decimal, and exploits domain knowledge (two single-byte group keys index a 65,536-entry array) that a general engine has to discover at run time."
+    }
+   ]
+  },
+  {
+   "title": "4 X100: A Vectorized Query Processor (4.1 Query language and algebra)",
    "page": 7,
-   "summary": "X100 targets bottlenecks at each level of the machine: disk, RAM, cache and CPU. Its query language is a relational algebra executed with Volcano pipelining but passing vectors, with selection vectors and a library of generated primitives.",
+   "summary": "X100 attacks each level of the memory hierarchy separately: sequential, vertically partitioned and lightly compressed I/O from disk; explicit, platform-tuned transfers from RAM; cache-resident vectors of about a thousand values for execution; and loop-pipelined primitives for the CPU. Decompression happens at the RAM-to-cache boundary, because only in cache is bandwidth free. The query language is an ordinary relational algebra, chosen over MIL so that operators can process several columns together and pass vectors between expressions while they are still in cache. Figure 6 traces a simplified Query 1: scan, a select primitive producing a selection vector, map primitives that honour it, and a direct aggregation. Joins are left-deep only, implemented as nested loops or as positional fetch joins over precomputed join indices.",
    "notes": [
     {
      "page": 7,
-     "quote": "Small (e.g. 1000 values) vertical chunks of cache-resident data",
+     "quote": "the boundary between RAM and cache. The",
      "kind": "key",
-     "note": "A vector of around 1000 values is large enough to amortise the cost of an interpreted next() call and to give the compiler a loop, and small enough that all vectors in a query stay in L1 and L2 cache."
+     "note": "Placing decompression here is a design principle, not a detail. Data stays compressed on disk and in RAM, where bandwidth is scarce, and is expanded only into cache-resident vectors, where it costs CPU cycles that vectorised code has to spare. The follow-up paper on super-scalar RAM-CPU cache compression (Zukowski et al., ICDE 2006) built the codecs (PFOR, PFOR-DELTA, PDICT) for this boundary. Later systems pushed further and execute directly on compressed vectors where they can, as C-Store argued and as DuckDB's dictionary and constant vectors do.",
+     "refs": [
+      "c-store-2005",
+      "btrblocks-2023"
+     ]
     },
     {
      "page": 7,
-     "quote": "The CPU cache is",
-     "kind": "method",
-     "note": "Decompression happens at the boundary between RAM and cache, so data stays compressed in memory and bandwidth is saved. The cache is the one place where bandwidth is not a concern."
+     "quote": "this compilation is statically steered, but it may",
+     "kind": "hindsight",
+     "note": "Here the authors anticipate run-time compilation of fused expressions, six years before HyPer made whole-query compilation to LLVM its central idea (Neumann, VLDB 2011). The CWI line itself measured the trade-off in 'Vectorization vs. Compilation in Query Execution' (Sompolski, Zukowski and Boncz, DaMoN 2011) and found that a vectorised engine with selectively compiled pieces beat either extreme. Vectorwise never adopted general JIT, and Photon (2022) later rejected code generation for debuggability and adaptivity, so this sentence marks the fork in the road rather than a promise kept.",
+     "refs": [
+      "efficiently-compiling-efficient-query-plans-for-2011",
+      "photon-2022"
+     ]
+    },
+    {
+     "page": 7,
+     "quote": "ColumnBM buffer manager is still under development.",
+     "kind": "critique",
+     "note": "One of the three stated goals is to scale with disk, and none of the experiments touch disk: X100 runs on MonetDB's in-memory BATs throughout. That matters because the bottleneck the paper removes, CPU work per value, only dominates once I/O is fast enough. With 2005 disks most real warehouses were I/O-bound, which is why the Vectorwise work that followed (cooperative scans, VLDB 2007; compression, ICDE 2006) spent so much effort on storage. Treat the abstract's mention of 100 GB TPC-H as an execution result, not a system result."
     },
     {
      "page": 8,
-     "quote": "Instead, the selection-vector is taken into account by",
-     "kind": "method",
-     "note": "A Select produces a list of surviving positions instead of copying the surviving values. Later primitives read through that list, which avoids a copy and keeps vectors aligned."
-    },
+     "quote": "X100 currently only supports left-deep joins. The",
+     "kind": "critique",
+     "note": "The algebra has no hash join. Joins are nested loops or positional fetches through join indices that were built in advance on every foreign-key path, so the TPC-H runs do much of their join work at load time. Hash join is precisely the operator where vectorisation is hardest, because probes into a large table are random cache misses that no loop pipelining hides. Later work showed vectorisation can help there too, by issuing many independent probes per vector and prefetching (one of Kersten et al.'s 2018 findings), but this paper does not demonstrate it.",
+     "refs": [
+      "everything-you-always-wanted-to-know-about-compi-2018"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "4.2 Vectorized Primitives",
+   "page": 8,
+   "summary": "The section argues that the point of the column-wise vector layout is not cache layout but low degree of freedom: a primitive knows only the arrays it touches, so the compiler sees restricted arrays of fixed type and pipelines the loop. Every primitive accepts an optional selection vector. Primitives are generated, not hand-written, from patterns (how to compute an operation for a type) and signature requests (which column and constant combinations to instantiate), which also gives user-defined types first-class speed. Compound primitives fuse expression subtrees and run about twice as fast because intermediate values stay in registers; simple vectorised primitives are otherwise load and store bound. Select primitives return position lists, and aggregate primitives are built from init, update and epilogue patterns.",
+   "notes": [
     {
-     "page": 8,
-     "quote": "Rather, vectorized execution primitives have the ad-",
-     "kind": "key",
-     "note": "The reason for column-wise vectors is not cache layout. It is that a primitive knows only its input columns and types, so it needs no interpretation of record layout and compiles to a tight loop."
+     "page": 9,
+     "quote": "that after a selection, leaving the vectors delivered by",
+     "kind": "method",
+     "note": "Selection vectors trade a copy for an indirection. Every later primitive reads through sel[j], which is a dependent load that blocks straightforward SIMD and touches inputs sparsely, and results are written at the input positions, so output vectors stay sparse too. At Query 1's 98% selectivity this costs almost nothing; at 1% the engine does full-width work on a mostly empty vector. Later engines differ here: Velox uses bitmaps, DuckDB selection vectors, and some engines compact when selectivity drops. Ngom et al. (DaMoN 2021) compared bitmaps and position lists and found neither dominates.",
+     "refs": [
+      "velox-meta-s-unified-execution-engine-2022",
+      "duckdb-2019"
+     ]
     },
     {
      "page": 9,
-     "quote": "We found that the compound primitives often perform twice as fast",
-     "kind": "result",
-     "note": "Fusing an expression such as a Mahalanobis distance into one primitive keeps intermediates in registers. Simple vectorised calculations are load/store bound, with 3 memory operations per arithmetic one."
-    },
-    {
-     "page": 9,
-     "quote": "X100 contains hundreds of vectorized primitives.",
-     "kind": "method",
-     "note": "Primitives are generated from short patterns and signature lists, so adding a type or operator means writing one line of C-like pattern, not hundreds of functions."
+     "quote": "itives often perform twice as fast as the single-function",
+     "kind": "critique",
+     "note": "This admission is the seed of the compilation argument. If fusing two operations into one loop doubles speed, then a single-operation primitive is leaving half its performance in loads and stores of intermediate vectors, and the factor of two to the hand-coded baseline is exactly that gap. Compiled engines remove it by construction. Kersten et al. (VLDB 2018) quantified the outcome with two engines built on shared code: compilation wins on computation-heavy queries such as Query 1, vectorisation on join-heavy ones where independent probes hide cache misses, and the differences are mostly under two times.",
+     "refs": [
+      "everything-you-always-wanted-to-know-about-compi-2018",
+      "efficiently-compiling-efficient-query-plans-for-2011"
+     ]
     }
    ]
   },
   {
-   "title": "4.3 Data storage",
+   "title": "4.3 Data Storage",
    "page": 10,
-   "summary": "Tables are vertically fragmented and treated as immutable. Updates go to delta columns and deletion lists, and lightweight compression and summary indices cost nothing to maintain because the base data never changes.",
+   "summary": "Tables are vertically fragmented, stored either as MonetDB BATs or in ColumnBM chunks larger than 1 MB. Column fragments are immutable; deletes add a row id to a deletion list and inserts append to delta columns stored together in PAX form, so each update costs one I/O, and storage is reorganised once the deltas exceed a small fraction of the table. Enumeration types compress low-cardinality columns to one- or two-byte codes decoded through automatically inserted fetch joins. Coarse summary indices on clustered columns record a running maximum and reverse running minimum every thousand rows, giving row-id bounds for range predicates without maintenance.",
    "notes": [
     {
      "page": 10,
-     "quote": "A disadvantage of vertical storage is an increased",
-     "kind": "method",
-     "note": "A single-row update would touch one block per column. Immutable fragments plus a delta area, stored together PAX-style, reduce an update to one I/O, and a reorganisation rebuilds the columns when deltas grow."
+     "quote": "cumvents this by treating the vertical fragments as",
+     "kind": "hindsight",
+     "note": "Immutable main storage plus a small mutable delta became the standard shape of analytic storage. Vectorwise refined it into positional delta trees (Héman et al., SIGMOD 2010), which merge updates by position during scans so that sorted order and compression survive; C-Store's writeable and read-optimised stores and SAP HANA's delta and main follow the same plan, as do deletion vectors in Delta Lake. What the paper leaves out is the hard part: transactions, concurrent merges, and how scan cost grows with delta size, since deltas are never indexed and always scanned.",
+     "refs": [
+      "c-store-2005",
+      "delta-lake-2020"
+     ]
     },
     {
      "page": 10,
-     "quote": "MonetDB/X100 supports enumeration types",
-     "kind": "method",
-     "note": "A low-cardinality column becomes a one- or two-byte index into a mapping table, and X100 inserts a Fetch1Join to decode it. The paper measures that decode at under 2 cycles per tuple."
-    },
-    {
-     "page": 10,
-     "quote": "MonetDB/X100 also supports simple",
-     "kind": "method",
-     "note": "Summary indices keep a coarse running max and min for almost-sorted columns, giving row id bounds for range predicates. They need no maintenance because the data is immutable."
-    },
-    {
-     "page": 7,
-     "quote": "the ColumnBM buffer manager is still under development",
-     "kind": "limitation",
-     "note": "All experiments run in memory on MonetDB's own storage. The disk-scaling goal is stated, not demonstrated."
+     "quote": "clustered (almost sorted). These summary indices con-",
+     "kind": "context",
+     "note": "These are small materialised aggregates in Moerkotte's sense (VLDB 1998), the idea now called zone maps or min-max indices. The running-maximum and reverse running-minimum form is a refinement for nearly sorted data: it still gives correct row-id bounds when a few values are out of place. Every modern analytic format carries the plain version, from Parquet row-group statistics to Snowflake's micro-partition metadata. They only help when data is clustered on the predicate column, which is why the TPC-H setup in Section 5 sorts orders by date and keeps lineitem clustered with it.",
+     "refs": [
+      "snowflake-2016"
+     ]
     }
    ]
   },
   {
-   "title": "5. TPC-H experiments",
+   "title": "5 TPC-H Experiments",
    "page": 10,
-   "summary": "All 22 TPC-H queries are hand-translated to X100 algebra and compared with MonetDB/MIL, at scale factors 1 and 100, plus a detailed trace of Query 1 and a sweep of vector size.",
+   "summary": "All 22 queries run on MIL (through its SQL front-end) and on X100 (hand-translated into X100 algebra) at SF=1 on a 1.5 GHz AthlonMP, and X100 also at SF=1 and SF=100 on a single 1.3 GHz Itanium2 with 12 GB of RAM. Both systems use join indices on all foreign keys; X100 additionally gets sorted and clustered tables, summary indices on dates and enumeration types. A 4-CPU Itanium2 DB2 result with 112 disks is listed for reference. The authors state plainly that all MonetDB numbers are in memory with no I/O, and argue that DB2 with that many disks is probably CPU-bound anyway.",
    "notes": [
     {
      "page": 10,
-     "quote": "We should clarify that all MonetDB TPC-H num-",
-     "kind": "limitation",
-     "note": "Every MonetDB result is in-memory with no I/O, queries were translated by hand, and the DB2 comparison used four CPUs and 112 disks. Treat the comparison as indicative, not like for like."
-    },
-    {
-     "page": 11,
-     "quote": "A first observation is that X100 manages to run all",
-     "kind": "result",
-     "note": "A multiplication costs 2.2 cycles per tuple against 49 in MySQL, and aggregation about 6 cycles. Query 1 runs in 0.31 s on Itanium2, within about a factor 2 of the hand-coded 0.14 s."
-    },
-    {
-     "page": 11,
-     "quote": "A second observation is that since a large part of",
-     "kind": "result",
-     "note": "Multiplication in MIL was stuck at 500 MB/s from RAM, while X100 passes 7.5 GB/s on the same operator because the data stays in cache."
-    },
-    {
-     "page": 11,
-     "quote": "Preferably, all vectors together",
-     "kind": "key",
-     "note": "Vector size is a trade-off. Too small and interpretation overhead returns. Too large and vectors spill out of cache."
-    },
-    {
-     "page": 12,
-     "quote": "When the vectors do not fit in any cache anymore,",
-     "kind": "result",
-     "note": "At a vector size of 1 X100 behaves like MySQL, at 4 million tuples like MonetDB/MIL, and between 128 and 8K values it is fast. The curve reproduces both failure modes."
+     "quote": "Linux2.4) at SF=1. We also hand-translated all TPC-",
+     "kind": "critique",
+     "note": "The MIL column comes from an SQL front-end and optimiser; the X100 column comes from plans written by the people who designed the engine, on a physical design (sorted orders, clustered lineitem, summary indices, enumerations) that MIL did not get. So Table 4's X100 to MIL ratios mix three effects: execution model, physical design and plan quality. The ratios show it: Query 1, where plan and design hardly matter, improves 7 times, while Query 19 improves 250 times and Query 17 more than 100 times, gains that no execution model alone produces. Query 1 is the clean measurement."
     }
    ]
   },
   {
-   "title": "6-7. Related work and conclusion",
+   "title": "5 (cont.) Table 4 and 5.1 Query 1 performance",
+   "page": 11,
+   "summary": "Table 4 shows X100 faster than MIL on every query and, on one CPU, faster than four-CPU DB2 on every query at SF=100. A trace of Query 1 on Itanium2 with hardware counters reports per-primitive costs: about 2 cycles per value for arithmetic and enumeration decoding, 3 for selection and around 6 for aggregation into the direct table, with bandwidths up to 7.5 GB/s because inputs come from cache. The vector-size sweep shows tuple-at-a-time behaviour at size 1, a broad optimum between 128 and 8K, and decline once all live vectors exceed the combined cache, ending near MIL's behaviour at 4M.",
+   "notes": [
+    {
+     "page": 11,
+     "quote": "DB2 hardware is more than four times stronger, Mon-",
+     "kind": "result",
+     "note": "Read Table 4 per machine and per CPU, and look at which queries lose ground. At SF=100 single-CPU X100 beats four-CPU DB2 by 58 times on Query 18 and 7.6 times on Query 1, but only 2.3 times on Query 13, 2.7 on Query 7 and 3.8 on Query 9. Those are the join-heavy and high-cardinality grouping queries. They also scale superlinearly from SF=1 to SF=100 on X100 (Query 13 goes from 1.04 to 148 seconds, Query 9 from 0.44 to 71), because their hash tables fit in cache at SF=1 and do not at SF=100. That is the memory-bound regime the design does not address."
+    },
+    {
+     "page": 11,
+     "quote": "tiplication ( map mul * ) is handled in 2.2 cycles per tu-",
+     "kind": "result",
+     "note": "Cycles per value is the right metric for an execution engine, and 2.2 against MySQL's 49 and MIL's 75 is the paper's core evidence. Two cautions. Per-primitive figures exclude operator overhead and the time spent between primitives, and Table 5's operator rows show Aggr accounting for most of the total because it includes its child expressions. And at 2 to 3 cycles per value on an in-order Itanium, the primitives are near the load and store limit the paper describes for simple binary operations, which is why compound primitives, and later SIMD, were the next steps."
+    },
+    {
+     "page": 11,
+     "quote": "seems to be 1000, but all values between 128 and 8K",
+     "kind": "hindsight",
+     "note": "The plateau is as important as the optimum: vector size is not a fragile tuning knob, and engines settled on round numbers near it. Vectorwise used 1,024, DuckDB uses 2,048, DataFusion's default batch is 8,192 rows, and ClickHouse uses much larger blocks of about 65,000 rows because it amortises different overheads. The caveat is that Query 1's live vectors total about 40 bytes per row; queries with many columns, wide strings or large hash tables competing for cache move the knee lower, and the paper tests only this one query.",
+     "refs": [
+      "duckdb-2019",
+      "apache-arrow-datafusion-2024",
+      "clickhouse-2024"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "5.1.1 Vector size impact (Figure 10) and 6 Related Work",
    "page": 12,
-   "summary": "Compares X100 with block-oriented processing in DB2 and with buffer operators, and concludes that vectorisation balances Volcano and MonetDB.",
+   "summary": "At the largest vector sizes X100 materialises everything in RAM and behaves like MIL, though still faster because it avoids MIL's post-selection joins. Related work positions X100 as the bridge between Volcano and column-at-a-time MonetDB, and distinguishes it from DB2's block-oriented processing, which kept row layout and applied only to aggregation and projection, and from Zhou and Ross's buffering operators, which batch calls to unmodified operators for instruction-cache locality. Storage is related to DSM, PAX and fractured mirrors.",
    "notes": [
     {
      "page": 12,
-     "quote": "The work closest to our paper is [14], where a",
-     "kind": "context",
-     "note": "DB2 added block processing for aggregation and projection but kept row layout (NSM). X100 is built around vectors and columns from the start, so every operator benefits."
-    },
+     "quote": "memory. Therefore, at the extreme vector size of 4M",
+     "kind": "key",
+     "note": "This is the paper's best-controlled experiment. One engine, one plan, one dataset, and a single parameter moves it from Volcano-like (size 1) to MIL-like (4M), with a hundredfold spread between the ends. It confirms both halves of the introduction's diagnosis without relying on comparisons across codebases, and it shows the remaining gap at 4M comes from MIL's extra re-projection joins. If you remember one figure from the paper, make it Figure 10 rather than Table 1."
+    }
+   ]
+  },
+  {
+   "title": "7 Conclusion and Future Work",
+   "page": 13,
+   "summary": "The conclusion restates the diagnosis and the vectorised design and lists next steps: more operators, porting the MIL SQL front-end, a histogram-based optimiser, extending ColumnBM with lightweight compression and shared disk access so that the same efficiency holds when data streams from disk, and using X100 for data mining, XML and information retrieval. It closes with the idea that a small, cycle-efficient engine could suit low-power embedded and mobile settings.",
+   "notes": [
     {
-     "page": 12,
-     "quote": "Thus, this paper proposes to do block-wise",
-     "kind": "context",
-     "note": "Buffer operators help instruction-cache locality without changing operator code. The authors say that vectorisation gives that benefit for free."
+     "page": 13,
+     "quote": "tors. We also plan to port the MonetDB/MIL SQL-",
+     "kind": "hindsight",
+     "note": "The SQL front-end never came from MonetDB. X100 left CWI as the startup VectorWise in 2008 and shipped in 2010 inside Ingres, which supplied the parser, optimiser and transactions; Ingres renamed itself Actian and the product became Actian Vector. In 2011 it held top TPC-H results for non-clustered systems at several scale factors. MonetDB itself continued with column-at-a-time execution. Marcin Zukowski went on to co-found Snowflake in 2012, which is one path by which these ideas reached the cloud warehouse.",
+     "refs": [
+      "snowflake-2016"
+     ]
     },
     {
      "page": 13,
-     "quote": "Therefore, we propose to strike a balance between",
-     "kind": "key",
-     "note": "The conclusion restates the thesis: Volcano interpretation and column materialisation are two ends of a scale, and cache-sized vectors sit between them."
+     "quote": "Finally, we are considering the use of X100 as an",
+     "kind": "hindsight",
+     "note": "The embedded idea came true, though not from X100. DuckDB, started at CWI in 2018 by Mark Raasveldt and Hannes Mühleisen in the same database group, is a vectorised in-process analytic engine that runs in Python, in browsers through WebAssembly and on laptops, and MotherDuck (2024) built a hybrid cloud service on top of it. The energy argument, more work per cycle, is now usually made in cloud terms: fewer cores per query means lower cost per query, which is how Photon and Snowflake sell vectorisation.",
+     "refs": [
+      "duckdb-2019",
+      "motherduck-2024"
+     ]
     }
    ]
   }
  ],
+ "evaluation": "The evaluation has two parts of very different strength. The **Query 1 study** is careful and, for its scope, convincing. Every system runs the same trivial plan on the same AthlonMP, so differences are expression-evaluation cost. Converting the times to cycles per row makes the gap concrete: MySQL spends about 6,800 cycles per lineitem row, MIL about 950, X100 about 128 and the hand-coded C function about 56. The supporting experiments are well designed: the SF=0.001 control separates MIL's bandwidth cost from its CPU cost, the hand-coded function gives a ceiling, Table 5 reports cycles per value per primitive from hardware counters, and Figure 10 reproduces both rival execution models inside X100 by varying one parameter.\n\nThe **full TPC-H comparison** is weaker, and the paper is admirably frank about why. Its limitations:\n\n- **In memory only.** No I/O happens in any MonetDB run, ColumnBM is unfinished, and the disk-scaling goal is untested.\n- **Hand-written plans and tuned physical design.** X100 gets plans written by its authors, sorted and clustered tables, summary indices and enumerations; MIL gets its SQL front-end. Ratios of 100 to 250 times on Queries 17 and 19 come from that, not from vectors.\n- **No hash join and a single thread.** Joins are nested loops or index-driven fetches, and nothing runs in parallel, so the hardest operator and multi-core scaling are both absent.\n- **Floating point for decimals**, which makes arithmetic cheaper than TPC-H rules allow.\n- **Power test only**, no concurrency or updates, and one or two machines.\n- **Comparisons with commercial systems by normalisation**, which assumes linear scaling and treats complete audited systems as engines.\n\nWhat the evidence supports: for scan, filter, arithmetic and small-group aggregation over cache-resident data, vectorised execution cuts per-value cost by more than an order of magnitude against tuple-at-a-time interpretation and by several times against column-at-a-time materialisation, and gets within about two times of hand-written scalar C. The claim of one to two orders of magnitude over existing technology holds against MySQL on the same hardware (53 times on Query 1). Against commercial systems it rests on the normalisation. The telling detail is in Table 4 at SF=100: on the join-heavy Queries 7, 9 and 13, single-CPU X100 is only 2 to 4 times faster than four-CPU DB2 per machine, and those queries scale superlinearly from SF=1, which marks out the memory-bound territory this paper does not conquer.",
+ "strengths": [
+  {
+   "point": "Diagnosis before design",
+   "detail": "The design is derived from measurements of two failure modes (MySQL's interpretation overhead and MIL's bandwidth wall) and checked against a hand-coded ceiling. Readers can follow every step from profile to primitive, which is why the argument persuaded people who did not share the authors' assumptions."
+  },
+  {
+   "point": "One parameter spans the design space",
+   "detail": "The vector-size sweep in Figure 10 turns a debate between architectures into a measurement within one engine. Size 1 reproduces Volcano's costs and 4M reproduces MIL's, so the optimum in between is not an artefact of comparing different codebases."
+  },
+  {
+   "point": "Specialisation without a compiler at run time",
+   "detail": "Generated, type-specialised primitives give near-compiled inner loops while the engine remains an interpreter, which keeps query start-up cheap, makes profiling per primitive natural (Table 5) and allows choosing implementations at run time. Vectorwise's micro-adaptivity and Photon's per-batch specialisation build directly on this property."
+  },
+  {
+   "point": "Cost reported in cycles per value",
+   "detail": "By reporting cycles per tuple per primitive, the paper gives a hardware-independent yardstick that later work adopted. It makes clear where the remaining time goes (aggregation at about 6 cycles, arithmetic at about 2) and therefore what to optimise next."
+  },
+  {
+   "point": "A complete sketch of a column engine",
+   "detail": "Beyond execution, it outlines immutable fragments with delta updates, decompression at the cache boundary, enumeration compression decoded by positional joins and coarse min-max indices. Each of these became standard in analytic storage within a decade."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "No disk, no parallelism",
+   "detail": "Everything runs single-threaded on in-memory BATs, so two of the system's real problems, feeding the CPU from storage and scaling across cores, are untested. Vectorwise had to add both, and Leis et al.'s morsel-driven parallelism (SIGMOD 2014) later argued that the exchange-operator parallelism such engines adopted balances load poorly on many cores."
+  },
+  {
+   "point": "The hard operator is missing",
+   "detail": "Without a hash join, the experiments avoid the operator whose cost is dominated by random cache misses rather than interpretation. TPC-H joins are served by precomputed join indices instead, which moves work to load time. Later studies (Kersten et al., 2018) showed vectorisation does well on hash joins, but this paper offers no evidence for it."
+  },
+  {
+   "point": "System comparisons are not like for like",
+   "detail": "Hand-written plans with tuned physical design are compared with an SQL front-end (MIL) and with audited disk-based commercial systems normalised per CPU. The resulting headline factors mix execution model, physical design and plan quality, and only Query 1 isolates the execution model cleanly."
+  },
+  {
+   "point": "Query 1 is the friendliest possible benchmark",
+   "detail": "Ninety-eight per cent selectivity, four groups that fit a direct array and pure arithmetic make Query 1 the ideal test case for vectorised expression evaluation. The paper's own Table 4 shows the advantage narrowing to 2 to 4 times per machine on join- and grouping-heavy queries at SF=100."
+  },
+  {
+   "point": "Intermediate vectors still cost loads and stores",
+   "detail": "The paper concedes that compound primitives are twice as fast as single ones, meaning simple primitives are load and store bound. That residual gap is the opening HyPer exploited with data-centric compilation (2011), and the debate was only settled as 'each wins somewhere' by Kersten et al. in 2018."
+  },
+  {
+   "point": "Updates sketched, not designed",
+   "detail": "Delta columns and deletion lists are described in a paragraph with no transactions, no concurrency control, no merge policy beyond a threshold and no measurement of scan cost as deltas grow. Positional delta trees (Héman et al., SIGMOD 2010) were needed to make this workable in Vectorwise."
+  }
+ ],
+ "hindsight": "Few database papers have had a cleaner afterlife. X100 became **VectorWise** in 2008, shipped inside Ingres in 2010, and topped TPC-H results for non-clustered systems in 2011; the product lives on as Actian Vector. The people spread the ideas further: Marcin Zukowski co-founded Snowflake in 2012, whose engine is columnar and vectorised, and the CWI database group later produced **DuckDB** (2019), a vectorised in-process engine that turned the paper's closing remark about small embedded deployments into a widely used product. Velox at Meta (2022), Photon at Databricks (2022), ClickHouse, DataFusion and the columnstore modes of SQL Server, DB2 BLU and Oracle all execute in batches of columnar values, and the Arrow format standardised what a vector looks like in memory.\n\nThe paper also started the decade's main argument about query execution. Neumann's HyPer compiler (VLDB 2011) took the other branch hinted at in Section 4: fuse whole pipelines into one LLVM-compiled loop so values stay in registers, removing the loads and stores that make single-function primitives slow. The CWI group responded with a hybrid study (Sompolski, Zukowski and Boncz, DaMoN 2011), and Kersten et al. (VLDB 2018) settled the debate as far as it can be settled by building both engines on shared code: compilation is faster for computation-heavy queries such as Query 1, vectorisation for join-heavy ones where it can issue independent memory accesses, and neither wins by more than about two times in most cases. Industry largely chose vectorisation for practical reasons the 2005 paper only touches: no compilation latency for short queries, per-primitive profiling, easier debugging and the ability to adapt per batch. Photon cites exactly those reasons, while Umbra and its successors kept compilation and attacked its latency with adaptive execution.\n\nWhat aged less well:\n\n- **The single-threaded, in-memory framing.** Real engines had to add parallelism (exchange operators first, then morsel-driven scheduling after Leis et al., 2014) and had to keep the CPU fed from disk and later from object storage, where caching and I/O scheduling dominate.\n- **Pull-based iteration.** DuckDB moved from pull to push-based vectorised pipelines in 2021, and morsel-driven designs generally push vectors through pipelines rather than calling next().\n- **Implicit SIMD.** X100 relied on the compiler; later work (Polychroniou, Raghavan and Ross, SIGMOD 2015) showed that explicit SIMD for selections, hashing and partitioning gives large further gains.\n- **TPC-H as the target.** Redset (2024) shows real cloud warehouse workloads are dominated by short, repetitive queries over modest data, where start-up cost, caching and metadata matter more than cycles per value in a long scan.\n\nThe diagnosis itself, that interpretation granularity and materialisation together decide CPU efficiency, has not been overturned.",
+ "future": "Keep the core: interpreted operators that exchange cache-sized columnar batches, with generated, type-specialised primitives and selection vectors. It remains the best balance of performance, start-up latency and debuggability, and it lets an engine adapt per batch to data it has just seen.\n\nChange the surroundings. Schedule work as morsels across all cores and push batches through pipelines rather than pulling them. Use a standard in-memory layout close to Arrow, including the short-string-inline format from Umbra that Arrow adopted as StringView, so batches cross engine and language boundaries without copying. Write the hot primitives with explicit SIMD for AVX-512 and Arm SVE, and keep several implementations per primitive with micro-adaptive selection. Execute on compressed data wherever possible: dictionary codes, run-length and constant vectors, frame-of-reference integers. Use exact decimal arithmetic from the start. Consider compiling only the hottest fused expression trees when a query will run long enough to repay it, which is what the 2005 paper already suggested.\n\nThe storage side would look different: data on object storage in columnar files with min-max metadata, a local cache tier, and immutable fragments with deletion vectors and delta files, much like Delta Lake or Iceberg tables.\n\nOpen problems remain. Hash joins and aggregations with large build sides are still dominated by cache and TLB misses; strings, nested types and JSON resist tight loops; choosing vector size per operator rather than globally is still mostly static; and for the short queries that dominate real cloud workloads the per-query overheads around execution, not the inner loops, are now the bottleneck.",
+ "refs": [
+  "volcano-1995",
+  "c-store-2005",
+  "efficiently-compiling-efficient-query-plans-for-2011",
+  "everything-you-always-wanted-to-know-about-compi-2018",
+  "morsel-driven-parallelism-2014",
+  "photon-2022",
+  "duckdb-2019",
+  "velox-meta-s-unified-execution-engine-2022",
+  "snowflake-2016",
+  "clickhouse-2024",
+  "apache-arrow-datafusion-2024",
+  "redset-2024",
+  "delta-lake-2020",
+  "motherduck-2024"
+ ],
  "terms": [
   {
-   "term": "Vectorised execution",
-   "meaning": "Operators exchange and process arrays of roughly 1000 values per call, so interpretation cost is shared and inner loops are simple."
+   "term": "IPC",
+   "meaning": "Instructions retired per CPU cycle. The paper uses database IPC of about 0.7 as the symptom of code that hides independent work from the processor."
   },
   {
    "term": "Loop pipelining",
-   "meaning": "A compiler transformation that interleaves independent iterations so dependent instructions do not stall the CPU pipeline."
+   "meaning": "A compiler transformation that overlaps the dependent steps for one array element with work on neighbouring elements, hiding instruction latency. It requires a visible loop over non-aliased arrays."
+  },
+  {
+   "term": "Branch predication",
+   "meaning": "Replacing a data-dependent branch with arithmetic on a boolean, so the cost no longer depends on how predictable the condition is. Itanium2 did it in hardware; Figure 2 does it by rewriting the selection loop."
+  },
+  {
+   "term": "Volcano iterator model",
+   "meaning": "Graefe's design in which every operator exposes open, next and close, and next returns one tuple. Generic and composable, but it pays interpretation overhead per tuple."
+  },
+  {
+   "term": "Column-at-a-time (MIL)",
+   "meaning": "MonetDB's execution model in which every operator consumes whole materialised columns and produces a whole column. Efficient loops, but all intermediates stream through RAM."
+  },
+  {
+   "term": "Vector",
+   "meaning": "A small slice of one column, about 1,000 values by default, that is the unit passed between X100 operators and processed by primitives while it sits in cache."
+  },
+  {
+   "term": "Vectorised primitive",
+   "meaning": "A generated, type-specialised function that runs one simple operation over whole vectors with restrict-qualified arrays, such as map_mul_flt_col_flt_col."
   },
   {
    "term": "Selection vector",
-   "meaning": "An array of positions that passed a predicate, passed downstream instead of copying the surviving values."
+   "meaning": "An array of qualifying positions produced by a select primitive. Later primitives process only those positions, so filtered vectors are never copied or compacted."
   },
   {
    "term": "Compound primitive",
-   "meaning": "A single vectorised function for a whole expression subtree, so intermediate values stay in registers."
+   "meaning": "A primitive generated for a whole expression subtree, keeping intermediate values in registers. About twice as fast as chaining single-operation primitives."
   },
   {
-   "term": "MIL",
-   "meaning": "MonetDB's column algebra, whose operators consume and produce fully materialised columns."
+   "term": "Fetch1Join",
+   "meaning": "A positional join that fetches column values by row id from a dense column. Used for foreign-key join indices and for decoding enumeration-compressed columns."
   },
   {
-   "term": "Enumeration type",
-   "meaning": "Lightweight compression that stores a column as a small integer index into a mapping table."
+   "term": "Direct aggregation",
+   "meaning": "Aggregation where the group key's bit pattern indexes an array of accumulators directly, possible only for small known domains such as two single-byte flags."
+  },
+  {
+   "term": "Summary index",
+   "meaning": "A coarse index storing, every thousand rows, a running maximum and reverse running minimum of a clustered column, used to bound row ranges for range predicates. A zone map in modern terms."
+  },
+  {
+   "term": "Delta columns",
+   "meaning": "Separate append-only columns for inserted rows plus a deletion list, which keep main column fragments immutable and are merged back when they grow past a threshold."
   }
  ],
  "questions": [
-  "Why does tuple-at-a-time execution stop the compiler from using loop pipelining, and what does that cost per addition in the MySQL trace?",
-  "Why is MonetDB/MIL memory-bandwidth bound even though its inner loops are efficient?",
-  "What decides the best vector size, and what goes wrong at each extreme in Figure 10?",
-  "Why do selection vectors help, and what does the select primitive do differently from a plain boolean map?",
-  "Why can X100 afford compression and summary indices with almost no maintenance cost?"
+  {
+   "q": "Why exactly is tuple-at-a-time interpretation slow on a modern CPU? Isn't it just function-call overhead?",
+   "a": "Call overhead is about half of it. The other half is that a function computing one value presents a short chain of dependent instructions, so the processor waits on each latency in turn; with a loop over arrays the compiler can interleave independent rows and hide that latency. MySQL's addition costs 49 cycles against about 3 for a pipelined loop, and the paper attributes roughly 20 to stalls and 20 to the call. On top of that the engine spends most of its time navigating record formats and hash tables, with real arithmetic under 10% of the profile."
+  },
+  {
+   "q": "If column-at-a-time execution already removes interpretation overhead, why not just use MonetDB/MIL?",
+   "a": "Because full materialisation makes it bandwidth-bound. Every intermediate column is written to RAM and read back, so the multiply runs at 500 MB/s, about 75 cycles per value, worse than MySQL per operation; the SF=0.001 control run, which fits everything in cache, nearly halves the time. MIL also needs positional joins after a selection to fetch the other columns. Vectors keep the good loops but stop intermediates from ever leaving cache, and selection vectors remove the re-projection joins."
+  },
+  {
+   "q": "How would you choose the vector size, and what changes it?",
+   "a": "Large enough to amortise per-call costs and give the compiler a long loop, small enough that all vectors live at once fit in cache together. Figure 10 shows a broad optimum from 128 to 8K values for Query 1, whose live vectors total about 40 bytes per row, so 1,000 values is about 40 KB. Wide rows, strings or large hash tables competing for cache push the right size down; very cheap primitives push it up. Engines today use 1,024 to 8,192 and rarely tune it per query, because the plateau is wide."
+  },
+  {
+   "q": "Vectorisation or compilation: which would you pick for a new analytic engine?",
+   "a": "Kersten et al. (2018) found each wins somewhere and rarely by more than two times: compilation on calculation-heavy pipelines because values stay in registers, vectorisation on join-heavy work because independent probes overlap cache misses. The deciding factors are usually engineering ones. Vectorised engines have no compile latency, which matters for the short queries that dominate real workloads, are easier to profile and debug per primitive, and can adapt per batch. Compilation gives the last factor on long arithmetic-heavy scans. A reasonable default is vectorised execution with optional compilation of hot expression trees, close to what this paper already suggested."
+  },
+  {
+   "q": "What are the costs of selection vectors, and when would you compact instead?",
+   "a": "Every downstream primitive reads through an index array, which adds a dependent load per value, defeats straightforward SIMD and touches inputs sparsely. At high selectivity, as in Query 1's 98%, this is nearly free and saves a copy of every column. At low selectivity the engine iterates over mostly dead vectors, so compacting survivors into dense vectors, or switching to a bitmap, pays off. Engines differ (DuckDB uses selection vectors, Velox bitmaps), and some choose per batch based on the observed selectivity."
+  },
+  {
+   "q": "How much of X100's TPC-H advantage over MIL and DB2 is due to vectorised execution?",
+   "a": "Query 1 isolates it best: a 7 times gain over MIL on the same box, and a hand-coded ceiling only about two times away. Other queries are confounded. X100 used hand-written plans and a tuned physical design (sorted and clustered tables, summary indices, enumerations) while MIL used its SQL front-end, which is how Query 19 improves 250 times. Against DB2 the comparison crosses disk versus memory and normalises per CPU; at SF=100 the per-machine gap shrinks to 2 to 4 times on the join-heavy Queries 7, 9 and 13."
+  },
+  {
+   "q": "The paper evaluates no hash join. How would you vectorise one, and where does it hurt?",
+   "a": "Hash the key column into a vector of hashes, compute bucket positions, then probe for the whole vector: gather candidate entries, compare keys with a select primitive producing a selection vector of matches, and loop for chains. Because each probe in a vector is independent, the CPU can keep many cache misses in flight, and software prefetching can be added between the hash and probe steps. It hurts when the build side far exceeds cache, when keys are skewed so chains are long, and when outputs explode; radix partitioning the build side (Manegold, Boncz and Kersten, 2002) keeps the random accesses cache-sized."
+  },
+  {
+   "q": "Why make column fragments immutable and send updates to delta structures?",
+   "a": "Updating a row in a column store costs one write per column, and in-place updates would break compression, sorting and summary indices. Appending inserts to small PAX-style delta columns and recording deletes in a list keeps each update to one I/O and leaves main storage untouched, so its indices need no maintenance. The cost moves to reads, which must merge deltas on every scan, and to periodic reorganisation. Later designs such as positional delta trees, Delta Lake deletion vectors and Iceberg delete files keep the same trade but make the merge cheaper and transactional."
+  }
  ],
  "related": [
   {
    "id": "volcano-1995",
-   "why": "The iterator model X100 keeps at the operator level while changing the unit of work from a tuple to a vector."
+   "why": "The iterator model X100 keeps in shape but changes in granularity, from one tuple per next() call to one vector."
   },
   {
    "id": "c-store-2005",
-   "why": "A column store from the same year that also operates on compressed data and passes blocks between operators."
+   "why": "The same year's column-store design, focused on storage, compression and projections rather than CPU efficiency of execution; the two are complementary halves of modern analytic engines."
   },
   {
    "id": "efficiently-compiling-efficient-query-plans-for-2011",
-   "why": "The competing answer to the same interpretation overhead: compile each pipeline to machine code instead of vectorising."
+   "why": "HyPer's data-centric compilation, the main competing answer to the interpretation overhead this paper diagnoses."
   },
   {
    "id": "everything-you-always-wanted-to-know-about-compi-2018",
-   "why": "A later head-to-head comparison of vectorised and compiled engines."
+   "why": "The controlled comparison of vectorised and compiled engines that settled what each is better at."
   },
   {
    "id": "morsel-driven-parallelism-2014",
-   "why": "Adds multi-core scheduling to a fast in-memory engine like X100."
-  },
-  {
-   "id": "photon-2022",
-   "why": "A modern vectorised C++ engine that follows the X100 design."
+   "why": "Adds the multi-core scheduling X100 lacks, and is how most vectorised engines now parallelise."
   },
   {
    "id": "duckdb-2019",
-   "why": "An embedded analytic database built on vectorised execution."
+   "why": "A vectorised in-process engine from the same CWI group, the closest modern descendant of X100's design."
+  },
+  {
+   "id": "photon-2022",
+   "why": "A 2022 industrial engine that chose vectorisation over code generation and extends it with per-batch adaptivity."
+  },
+  {
+   "id": "velox-meta-s-unified-execution-engine-2022",
+   "why": "Meta's reusable vectorised execution library, showing the model packaged as a component shared by several engines."
   }
  ]
 }

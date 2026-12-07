@@ -1,340 +1,446 @@
 {
  "id": "cache-craftiness-for-fast-multicore-key-value-st-2012",
- "tldr": "Masstree is an in-memory, persistent, ordered key-value store built around one shared tree: a trie in which every node is a B+-tree over an 8-byte slice of the key. Readers take no locks and never write shared memory, writers lock only the nodes they change, and node layout is tuned so that descending the tree costs as few overlapped DRAM waits as possible.",
- "why": "By 2012 a single server holding everything in RAM was limited by memory latency and by cache-line contention between cores, not by disk. Hash-table stores like memcached and Redis were fast but unordered, and tree-based databases such as MongoDB and VoltDB were 30 to 1000 times slower. Masstree showed that an ordered store with variable-length keys and durability could reach hash-table speed on 16 cores, and its design is still a reference for concurrent in-memory indexes.",
+ "version": 2,
+ "tldr": "Masstree is an in-memory, ordered, persistent key-value server built on one tree shared by all cores: a trie whose nodes are B+-trees, each indexed by an 8-byte slice of the key compared as a 64-bit integer. Its speed comes from treating DRAM latency as the cost model (wide nodes prefetched in one round trip) and from readers that take no locks and write nothing shared, validating per-node version words instead. The result is gets and puts within a factor of 2.5 of a tuned hash table while keeping range scans. Verdict: the concurrency design became the template for in-memory indexes; the trie layering and the system comparisons matter much less than the paper's framing suggests.",
+ "why": "Optimistic version validation for readers plus short-held node locks for writers, the scheme this paper made practical, is how most fast in-memory B-trees and tries are synchronised today, and Silo built a whole transaction system on top of Masstree a year later. The factor analysis is also one of the clearest demonstrations of how to attribute performance to individual design choices, which makes the paper a good source for interview questions on cache-conscious data structures, NUMA, and shared versus partitioned designs.",
+ "context": "By 2011 a commodity server had 16 to 48 cores and 64 GB or more of DRAM, enough to hold the hot data of many services entirely in memory. Once disk was off the read path, the bottleneck moved to two places that classic database design ignored. The first was **memory latency**: a lookup in a binary search tree or a textbook B-tree is a chain of dependent cache misses, each costing 80 to 150 ns on a multi-socket machine, so the number of serial DRAM round trips per lookup decided throughput. The second was **coherence traffic**: a reader-writer lock is a write to a shared cache line, so many cores reading the same hot node bounce that line between sockets even when nobody is modifying anything.\n\nThe systems of the day dodged one problem or the other. **memcached** and **Redis** used hash tables, which give about one miss per lookup but no order, so no range scans and no prefix grouping of the kind Bigtable relies on with reversed-URL row keys. **H-Store** and its commercial version **VoltDB** removed concurrency control by partitioning data across single-threaded executors, following Stonebraker's argument (VLDB 2007) that latching and locking were most of an OLTP engine's overhead; that works until load is skewed and one partition saturates while the rest idle. **MongoDB** 2.0 kept a B-tree index but behind a coarse lock. Research indexes had attacked pieces of the problem: CSB+-trees (Rao and Ross, 2000) and prefetching B+-trees (Chen, Gibbons and Mowry, 2001) for cache misses; **OLFIT** (Cha et al., VLDB 2001) for version-validated optimistic reads on a B-link tree; Bronson et al.'s concurrent AVL tree (PPoPP 2010) for splitting the version into change types; partial-key B-trees (Bohannon et al., 2001) for long keys; and **PALM** (VLDB 2011) for batched, SIMD lookups on fixed-length keys.\n\nNone of these was a complete, persistent server with variable-length binary keys, range queries, and a full concurrent remove. Mao, Kohler and Morris bet that a single shared tree could match partitioned hash stores if every cache line was engineered: wide nodes whose lines are prefetched together, integer comparisons on fixed 8-byte slices, a trie of B+-trees so long shared prefixes are compared once, readers that never dirty shared lines, and writes published by single aligned stores. Durability was to be kept off the critical path with per-core logs and background checkpoints. The paper is as much an argument against the partition-everything school as it is a data structure paper, and its evaluation is built to make that argument.",
  "contributions": [
-  "A trie of B+-trees, each tree indexed by a fixed 8-byte key slice, which handles long shared key prefixes without slow string comparisons",
-  "Node layouts tuned to cache lines: 15-way fanout, 4-cache-line nodes, integer key slices, and prefetching of a whole node before use",
-  "Optimistic concurrency: lock-free, write-free readers using per-node version counters, writers using per-node spinlocks, and a permutation word that publishes an insert in one atomic write",
-  "A factor analysis that attributes the speed to each technique, and a comparison showing a shared tree beats a hard-partitioned design on skewed workloads",
-  "Per-core logging and periodic checkpoints that keep durability off the critical path"
+  "A trie of B+-trees in which each layer is indexed by a fixed 8-byte key slice, giving integer comparisons inside each tree and comparing long shared prefixes once rather than at every level.",
+  "Node layouts sized to DRAM behaviour: 256-byte nodes with fanout 15 whose cache lines are prefetched together, slices stored byte-swapped so a native integer compare gives lexicographic order, and adaptive inline key-suffix storage.",
+  "A concurrency scheme in which readers take no locks and write no shared memory, validating per-node version words that separate insert and split counters, while writers hold short per-node spinlocks acquired bottom-up.",
+  "A 64-bit permutation word per border node that publishes an insert or remove with one aligned store, removing most reasons for readers to retry.",
+  "A factor analysis attributing throughput to each technique, plus experiments quantifying the cost of variable-length keys (under 1%), concurrency (13%), range support (a hash table is 2.5 times faster) and sharing versus hard partitioning under skew."
  ],
  "sections": [
   {
-   "title": "1 Introduction and 2 Related work",
+   "title": "Abstract and 1 Introduction",
    "page": 1,
-   "summary": "Motivates a single fast server for data that fits in memory but must survive restarts, with range queries and long shared key prefixes. Lists the techniques it borrows and where it differs from OLFIT, PALM, H-Store and VoltDB.",
+   "summary": "The introduction scopes the problem tightly: data that fits in memory but must survive restarts, small keys and values so that the network and disks are not the limit, arbitrary binary keys with possibly long shared prefixes, and range scans. Within that scope the paper claims query time is set by the serial DRAM fetches made while descending the tree, and lists the remedies: wide nodes, prefetching, cache-line-aware layout, lock-free reads, local write locks, and one tree shared by all cores. It is upfront that most techniques are borrowed and that the contribution is the combination.",
    "notes": [
     {
      "page": 1,
-     "quote": "Query time is dominated by the total DRAM fetch time of successive nodes",
+     "quote": "tree fanout was chosen to minimize total DRAM delay when",
      "kind": "key",
-     "note": "This sentence sets the design goal. Once the data is in RAM and the network is fast, each lookup is a chain of dependent cache misses down the tree. So the work is to make the chain short, overlap the misses, and make every fetched cache line carry useful bytes."
+     "note": "This is the B-tree argument of 1972 replayed one level up the memory hierarchy: the disk page becomes a group of cache lines and the seek becomes a DRAM round trip. The cost being minimised is serial latency, not comparisons or bytes. Because a prefetched node's lines arrive in parallel, a four-line node costs roughly one miss, so widening a node is nearly free until memory-level parallelism or the bandwidth spent on unused lines bites. That trade-off is hardware-specific, which is why the paper's 256-byte answer should be re-measured, not copied.",
+     "refs": [
+      "organization-and-maintenance-of-large-ordered-in-1979"
+     ]
     },
     {
      "page": 1,
      "quote": "Lookups use no locks or interlocked instructions",
      "kind": "key",
-     "note": "A read lock is a write to a shared cache line, so many readers on one hot node bounce the line between cores. Optimistic readers only read, so they scale and run alongside most writers."
+     "note": "The point is not avoiding blocking but avoiding writes. Even an uncontended reader-writer lock increments a counter in the node's cache line, which pulls the line exclusive into one core and invalidates every other copy, so read-only traffic on the root generates coherence storms. The price of write-free readers is paid elsewhere: every intermediate state a writer creates must be either harmless or detectable, freed memory must outlive all in-flight readers (hence epoch reclamation), and correctness arguments get much harder. Leis et al. later named the general pattern optimistic lock coupling (DaMoN 2016).",
+     "refs": [
+      "the-adaptive-radix-tree-2013"
+     ]
     },
     {
      "page": 1,
-     "quote": "Masstree shares a single tree among all cores to avoid load imbalances",
-     "kind": "context",
-     "note": "H-Store and VoltDB partition data per core to avoid locks. That is simple but one hot partition saturates one core while others idle. The paper tests this directly in section 6.6.",
+     "quote": "Masstree shares a single tree among all cores to avoid load",
+     "kind": "hindsight",
+     "note": "This is the paper's position in the 2010s debate between shared-everything and partitioned in-memory stores. Masstree's own data in section 6.6 shows the cost of sharing: hard partitioning is 1.5 times faster on uniform load because it avoids remote DRAM and interlocked instructions. MICA (NSDI 2014) went the other way for hash-based stores, steering requests to the owning core through NIC queues, and reported higher throughput than shared designs. Silo (SOSP 2013) and most later multicore OLTP engines sided with Masstree, so the answer depends on whether the workload needs ordered scans and cross-partition operations.",
      "refs": [
-      "hekaton-2013",
       "silo-2013"
-     ]
-    },
-    {
-     "page": 2,
-     "quote": "OLFIT [11] is a B link -tree",
-     "kind": "context",
-     "note": "OLFIT is the closest ancestor: a B-link tree where readers check node version numbers before and after reading. Masstree splits the version into insert and split parts so that fewer reads must retry.",
-     "refs": [
-      "the-bw-tree-2013"
      ]
     }
    ]
+  },
+  {
+   "title": "2 Related work",
+   "page": 2,
+   "summary": "A compact map of what is borrowed. Version-validated optimistic reads come from OLFIT, the split of the version into separate change kinds from Bronson et al., node prefetching from Chen et al., partial keys in nodes from Bohannon et al. and AlphaSort, and lock ordering from Lehman and Yao's B-link tree. PALM is dismissed for requiring fixed-length keys and adding latency through batching, and VoltDB's partitioning is contrasted with Masstree's sharing. The section is honest about lineage, which makes the later factor analysis the place where novelty has to be demonstrated.",
+   "notes": []
   },
   {
    "title": "3 System interface and 4.1 Overview",
    "page": 2,
-   "summary": "A network server offering get, put, remove and getrange over variable-length binary keys, with multi-column values. The tree is a trie with fanout 2^64 whose nodes are B+-trees, one layer per 8 bytes of key.",
+   "summary": "The interface is get, put, remove and a non-atomic getrange, with optional column subsets per value. The data structure is a trie with 2^64-way fanout implemented as layers of B+-trees: layer h is indexed by key bytes 8h to 8h+7, and a border node entry can hold a value or a pointer to the next layer. Invariants keep keys as shallow as possible and create a new layer only when two keys share the current 8-byte slice. The balance discussion argues that comparison cost matches a B-tree's O(l log n) and improves to O(l + log n) when prefixes are shared, and admits that range scans get worse because they cross layers.",
    "notes": [
     {
-     "page": 2,
-     "quote": "The second and third properties together constitute cache craftiness.",
-     "kind": "definition",
-     "note": "Cache craftiness means two things: readers never dirty shared cache lines, and the layout needs few cache lines per node and allows prefetching."
+     "page": 3,
+     "quote": "where each layer is indexed by a different 8-byte",
+     "kind": "key",
+     "note": "Eight bytes is the register width, so every comparison inside a layer is one integer compare with no pointer to chase for the key. The trie part pays only when keys share whole 8-byte prefixes; within a layer the B+-tree handles the dense, random part of the key space. Compare the design choices that followed: ART (ICDE 2013) uses one byte per level with adaptive node sizes, and HOT (SIGMOD 2018) chooses the discriminating bits per node. Masstree's span is the coarsest of the three, which keeps code simple and nodes wide but creates sparse lower layers when prefixes diverge just past a slice boundary.",
+     "refs": [
+      "the-adaptive-radix-tree-2013"
+     ]
     },
     {
      "page": 3,
-     "quote": "each layer is indexed by a different 8-byte slice of key",
-     "kind": "method",
-     "note": "Layer 0 handles bytes 0 to 7, layer 1 handles bytes 8 to 15 and so on. A key short enough to fit sits in layer 0. A longer key is stored under its first slice plus a pointer to a deeper tree. Comparing a fixed 8-byte slice is one integer comparison."
+     "quote": "1000 keys that share a 64-byte prefix",
+     "kind": "critique",
+     "note": "The complexity argument counts comparisons, but the paper's own cost model is DRAM round trips, and by that measure layering is not free. Each layer is a separate tree with its own root, so a key whose prefix forces eight layers costs at least eight dependent misses even if each layer holds a handful of keys, where a B-tree with prefix truncation would descend two or three nodes. Section 6.2 confirms the sparseness is real: layer-1 trees averaged 2.3 keys. The paper's defence is that it still beat a pkB-tree by 20%, but that comparison is reported in one sentence with no figure or workload details."
     },
     {
      "page": 3,
-     "quote": "Concurrent gets observe either the old state",
-     "kind": "method",
-     "note": "When a second key shares an 8-byte prefix, a new layer is built off to the side and swapped into the parent slot. Readers see the old entry or the new layer, never a gap, so the first key stays visible."
-    },
-    {
-     "page": 3,
-     "quote": "but each comparison considers fixed-size key slices",
-     "kind": "result",
-     "note": "A plain B-tree over strings costs O(l log n) character work. Masstree does O(log n) fixed-size comparisons in each of O(l) layers, the same total, but with shared prefixes it falls to O(l + log n) because the prefix is walked once instead of at every level."
-    },
-    {
-     "page": 3,
-     "quote": "range queries have higher worst-case complexity",
-     "kind": "limitation",
-     "note": "Scans may need to climb through several layers, so ranges cost more than in a flat B+-tree. The tree can also look unbalanced when keys share long prefixes, a trade the evaluation says is worth it."
+     "quote": "more memory on some key distributions, since its nodes are",
+     "kind": "critique",
+     "note": "This is the only acknowledgement of memory cost, and the paper never reports bytes per key for any configuration. Wide 256-byte nodes at about 75% occupancy, separate suffix storage, sparse lower layers and copy-on-write values all add up. Later comparisons were less kind: the HOT paper (SIGMOD 2018) and Wang et al.'s index study (SIGMOD 2018) both place Masstree among the more memory-hungry ordered indexes they measured. For an in-memory store, memory per key is capacity and money, so its absence from the evaluation is a real gap."
     }
    ]
   },
   {
-   "title": "4.2-4.3 Layout and sequential modification",
+   "title": "4.2 Layout",
    "page": 3,
-   "summary": "Interior and border (leaf) nodes hold 15 keys. Keys are stored as byte-swapped 64-bit integers so the CPU's integer compare gives string order. Node size was chosen by measurement, not tradition.",
+   "summary": "Interior and border nodes are B+-tree nodes of width 15. Slices are stored as byte-swapped 64-bit integers, border nodes add key lengths to distinguish keys that pad to the same slice, all keys with one slice live in one border node, and suffixes beyond the slice are stored inline or out of line adaptively. Every node's four cache lines are prefetched before use, which is why a 256-byte node costs about one DRAM latency and why that size won on the test machine.",
    "notes": [
     {
      "page": 3,
      "quote": "byte-swapped if necessary so that native less-than",
      "kind": "method",
-     "note": "A small trick the authors call their most valuable: store the slice so that a single integer comparison equals lexicographic comparison. It raised throughput by 13 to 19 percent."
+     "note": "On a little-endian x86 machine, loading eight key bytes as an integer puts the first byte in the least significant position, so integer order is not string order. Swapping to big-endian once at insert time makes a single compare instruction do the work of memcmp, and the paper credits this alone with 13 to 19%. It also explains the keylen field on the next page: zero-padding makes \"ABC\" and \"ABC\\0\" identical as integers, so binary-safe keys need a length tiebreak. The trick is now routine in key-value engines that encode keys as order-preserving byte strings."
     },
     {
      "page": 4,
-     "quote": "Masstree prefetches all of a tree node’s cache lines in parallel",
-     "kind": "key",
-     "note": "Issuing loads for all lines of a node at once means a four-line node costs about one DRAM latency, not four. Wider nodes make the tree shallower, so the optimum is the widest node whose prefetch still overlaps well, here 256 bytes and fanout 15."
-    },
-    {
-     "page": 4,
-     "quote": "Border nodes store the suffixes of their keys",
-     "kind": "method",
-     "note": "Rest-of-key bytes live beside the node, inline when they fit, to avoid an extra pointer chase. Choosing placement adaptively saved up to 16 percent memory."
-    },
-    {
-     "page": 4,
-     "quote": "removal without rebalancing has theoretical and practical advantages",
-     "kind": "context",
-     "note": "Remove never merges or redistributes nodes. It only frees empty ones. That keeps the concurrency protocol much simpler at the cost of some space."
+     "quote": "tree nodes of four cache lines (256 bytes, which allows a",
+     "kind": "critique",
+     "note": "Two constraints meet here and the paper only discusses one. The DRAM argument sets node size by prefetch behaviour on a 2009 AMD Opteron with 64-byte lines. But fanout 15 is also forced by the permutation word: sixteen 4-bit fields fit in 64 bits, one for the count and fifteen for slot indexes. So the node cannot simply grow on a machine with more memory-level parallelism or adjacent-line prefetching without changing the atomic publish mechanism. Readers porting the design to modern Intel or ARM servers should treat 256 bytes as a measured local optimum, not a principle."
     }
    ]
   },
   {
-   "title": "4.4-4.6 Concurrency",
+   "title": "4.3 Nonconcurrent modification and 4.4 Concurrency overview",
    "page": 4,
-   "summary": "Writers use per-node spinlocks, held for a short time and acquired bottom-up to avoid deadlock. Readers use optimistic version checks and retry on conflict. A permutation word makes an insert visible in one atomic write, and splits use hand-over-hand validation so a reader can never lose a key.",
+   "summary": "Sequential B+-tree insert and split are the starting point, with removal that frees empty nodes but never rebalances, citing Sen and Tarjan's result that deletion without rebalancing is sound in practice. Border nodes are doubly linked for scans in both directions and because concurrent remove needs the back links. The concurrency overview states the plan: fine-grained per-node locks for writers, no locks and no shared writes for readers, a version counter as the only channel between them, and a correctness condition of no lost keys.",
    "notes": [
     {
      "page": 4,
-     "quote": "reader operations, such as get , acquire no locks whatsoever",
-     "kind": "key",
-     "note": "A reader copies a node's version, reads the contents, then re-reads the version. If it changed or was marked dirty, the reader retries. The cost shifts to the rare conflict case."
-    },
-    {
-     "page": 4,
-     "quote": "Masstree’s correctness condition can be summarized as",
-     "kind": "definition",
-     "note": "The correctness rule. A concurrent put may give the old or new value, but a get must never miss a key that is present. Splits and removes are the hard cases because they move keys away while a reader is looking."
-    },
+     "quote": "A get ( k ) operation must return a correct value",
+     "kind": "critique",
+     "note": "The correctness condition is per-key and covers only get: a get overlapping a put returns old or new. It says nothing about getrange, which the interface already declared non-atomic, so a scan can see a key inserted after a key it missed. The argument that follows is informal and covers one split case in detail; concurrent remove, the hardest part, is explicitly cut for space. That is typical for systems papers of the period, but anyone reusing the design should know the protocol was never proved, and that the transactional guarantees Silo later layered on top had to add their own phantom checks using node versions.",
+     "refs": [
+      "silo-2013"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "4.5 Writer-writer coordination",
+   "page": 5,
+   "summary": "Writers use a spinlock bit inside each node's version word. Some fields are protected by a neighbour's lock (a node's parent pointer by the parent, a border node's prev pointer by its left sibling) so a split need not lock all moved children. Splits hold the node, its new sibling and the parent together, and locks are always taken upward, which rules out deadlock as in B-link trees. The authors report that lock-free compare-and-swap variants they tried were no faster.",
+   "notes": [
     {
      "page": 5,
-     "quote": "The current locking protocol performs as well or better",
-     "kind": "result",
-     "note": "The authors tried lock-free writers using compare-and-swap too. Both pay the cache-coherence cost of taking exclusive ownership of a line, and Masstree never holds a lock for long, so plain spinlocks were no worse."
+     "quote": "of locking, namely the cache coherence protocol, is also",
+     "kind": "hindsight",
+     "note": "This sentence is a small, correct rebuttal of the lock-free enthusiasm of the time. A compare-and-swap pays the same exclusive cache-line acquisition as taking a spinlock, so when critical sections are a few dozen instructions the lock costs nothing extra and the code is far simpler. Later work confirmed it at scale: the Bw-tree, designed around lock-free CAS on a mapping table, was measured slower than lock-based optimistic B-trees and ART in Wang et al. (SIGMOD 2018), and LeanStore and Umbra use hybrid latches in the Masstree style. The caveat is preemption: a writer descheduled while holding a spinlock stalls everyone behind it.",
+     "refs": [
+      "the-bw-tree-2013",
+      "leanstore-2018"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "4.6 Writer-reader coordination (updates, inserts, new layers, splits)",
+   "page": 5,
+   "summary": "The section starts from a correct but slow protocol, where readers snapshot every version they touch and retry on any change, and shows how to cut the cost. Value updates are single aligned stores with old values freed by epoch-based reclamation, so they never disturb readers. Inserts write into a free slot and publish through the permutation word, so they need no version change. New layers use an UNSTABLE marker during the multi-store switch. Splits are the only operation that moves keys between visible nodes, so they set dirty bits bottom-up, while readers validate top-down, and the proof sketch for an interior split shows a reader either finds the key or retries from the root. Border nodes split rightwards and keep a fixed low key, so a reader that lands on a stale node can walk the sibling list.",
+   "notes": [
+    {
+     "page": 6,
+     "quote": "keys, so writers expose a new sort order and a new key",
+     "kind": "key",
+     "note": "The permutation is the most reusable idea in the paper. A normal B-tree insert shifts keys to keep them sorted, creating intermediate states that a lock-free reader could observe, so it must bump the version and force retries. Here the keys never move: the new key goes into an unused slot, then one 64-bit store installs a new ordering and count. Readers see old or new, never a half-shifted node. The cost is an extra indirection when searching a node and the hard cap of 15 slots. Removes reuse the same trick by dropping an index from the permutation, which creates the slot-reuse hazard discussed in 4.6.5."
     },
     {
      "page": 6,
-     "quote": "Masstree’s border-node permutation field makes each insert visible in one",
-     "kind": "method",
-     "note": "A border node keeps a 64-bit permutation word holding the key count and the sorted order of the 15 slots. An insert writes the new key into a free slot, then publishes it by writing a new permutation in a single aligned store. Readers see the old order or the new one, nothing in between, so no version bump is needed."
+     "quote": "A compiler fence, and on some architectures a machine",
+     "kind": "critique",
+     "note": "This is where portable correctness lives, and the paper gives it two lines. On x86's total store order, stores become visible in program order, so writing the key and value before the permutation needs only a compiler barrier. On ARM or POWER, the permutation store needs release semantics and the reader's loads need acquire or dependency ordering, or a reader can see the new permutation pointing at a slot whose key is not yet visible. With ARM servers now common, implementations built on hand-placed fences rather than C++11 atomics are a known source of rare, platform-specific bugs in optimistic data structures."
     },
     {
      "page": 7,
-     "quote": "Inserts retry locally, while splits require retrying from the root.",
+     "quote": "lower levels of the tree are locked and marked",
      "kind": "method",
-     "note": "A split changes which node owns a key range, so a reader that raced with one must restart from the top. An insert only affects one node, so a local retry will do. Keeping separate insert and split counters lets the reader tell the two apart."
+     "note": "The protocol works because the writer's order and the reader's order are mirror images. A split marks the child before the parent, and a reader reads the child's version before re-checking the parent's. Either the reader saw the parent before the split touched it, in which case it also captured the child's version before the splitting mark and will notice the change, or it saw the parent after, in which case the new sibling is already linked. Getting this ordering backwards is the classic bug in hand-rolled optimistic trees: a reader validates the parent, then steps into a child that has already given away the key."
     },
     {
      "page": 7,
-     "quote": "in an insert test with 8 threads, less than 1",
+     "quote": "splits require retrying from the root",
      "kind": "result",
-     "note": "In an 8-thread insert test fewer than one insert in a million had to restart from the root because of a split, so the expensive path is almost never taken. Concurrent inserts were seen 15 times more often than splits."
-    },
-    {
-     "page": 8,
-     "quote": "Remove thus must not clear the mem-",
-     "kind": "limitation",
-     "note": "Removes only edit the permutation, leaving the old value in place so late readers do not crash. But if the slot is then reused, a stale reader could see the wrong value, so reuse must bump the insert counter. Deleted nodes are freed later by epoch-based reclamation, a technique in the read-copy-update family."
+     "note": "Separate vinsert and vsplit counters are an easy optimisation with a measured payoff. Under an 8-thread insert test fewer than one insert in a million had to restart from the root, and concurrent inserts were seen 15 times more often than splits, so making inserts retry locally removes most wasted work. The rarity of root restarts is a property of fanout 15 and uniform keys; with sequential or hot-range inserts, splits concentrate at the right edge and the numbers would differ. Border nodes avoid even that by moving right along the sibling list, the Lehman and Yao B-link idea applied only at the leaf level because remove without rebalancing breaks the interior-node invariant."
     }
    ]
   },
   {
-   "title": "4.7-5 Values, networking and persistence",
+   "title": "4.6.5 Removes, 4.7 Values and 4.8 Discussion",
    "page": 8,
-   "summary": "Values are immutable blocks replaced on update. Each core logs its own updates in the background and the system checkpoints periodically, so durability costs little throughput.",
+   "summary": "Concurrent remove is implemented but described only in outline. A removed slot cannot be cleared because an overlapping reader may still return the old value, so reuse of a removed slot by a later insert must bump the insert counter. Empty nodes are marked deleted, unlinked with compare-and-swap on the doubly linked list, and reclaimed by epochs; empty lower-layer trees are cleaned up later. Values are immutable objects replaced by pointer swap, with an alternative per-column layout for large values. Over 30% of lookup time is computation, mostly in-node search, and PALM-style batched lookups gave 34% on a 24-core Intel machine but nothing on the AMD test machine.",
    "notes": [
     {
      "page": 8,
-     "quote": "Modifications don’t act in place, since this could expose intermediate states",
-     "kind": "method",
-     "note": "A put builds a new value object and swaps the pointer, so readers never see a half-updated multi-column value. This is cheap for small values and wasteful for large ones, where Masstree stores columns separately."
+     "quote": "preclude a full discussion, but we mention several interesting",
+     "kind": "critique",
+     "note": "Remove is where optimistic trees usually break, and this is the part the paper leaves least checkable. The slot-reuse example is a genuine ABA hazard: without the extra version bump a get could return another key's value. Removal also never rebalances, so a delete-heavy workload leaves sparse nodes that cost the same DRAM fetches as full ones, and no experiment in the paper deletes anything. A related footnote on page 5 admits the 32-bit insert counter could wrap under extreme churn on one node. None of these is likely to bite in practice, but a reviewer should note that the hardest operation is the one without evidence."
     },
     {
      "page": 8,
-     "quote": "A put operation appends to the query thread’s log buffer",
-     "kind": "method",
-     "note": "Puts reply before the log is on disk, and the logger forces it at least every 200 ms. That means a crash can lose the last fraction of a second of writes, a deliberate durability trade for speed."
+     "quote": "Instead, put creates a new value object",
+     "kind": "critique",
+     "note": "Copy-on-write values are what let updates skip the version bump: the border node's slot changes with one pointer store and readers never retry. The cost is an allocation and a copy on every update, plus deferred freeing through epochs, which pushes load onto the allocator (section 6.2 shows how much the allocator matters). For small values this is cheap; for large values or high update rates it is not. It also shapes the system evaluation, because every put in section 7 is an update of an existing key, which is exactly the cheapest path through this design."
+    },
+    {
+     "page": 8,
+     "quote": "One important PALM optimization is parallel lookup",
+     "kind": "hindsight",
+     "note": "This deserved more weight than a paragraph. Section 6.5 shows roughly 2,000 to 2,800 cycles per get spent stalled on DRAM against 1,000 computing, so the only big lever left after fixing node layout is overlapping misses from different lookups. Later work made that practical without PALM's sorting and batching latency: AMAC (VLDB 2015) interleaves independent lookups as state machines, and coroutine-based interleaving (Psaropoulos et al., VLDB 2017) does the same with little code change. The 34% gain on Intel against zero on AMD also hints that the result depends on how many outstanding misses each core can sustain."
+    }
+   ]
+  },
+  {
+   "title": "5 Networking and persistence",
+   "page": 8,
+   "summary": "Masstree serves long-lived TCP connections with per-core NIC queues. Each core appends puts to its own in-memory log buffer, a logging thread on the same core flushes it in batches and forces it at least every 200 ms, and logs sit on separate SSDs. Recovery replays logs in parallel up to a cutoff timestamp and applies each value's updates in version order; periodic checkpoints shorten replay and let logs be truncated. Checkpointing 140 million pairs takes 58 seconds, recovery from it 38 seconds, and a put workload runs at 72% speed during a checkpoint.",
+   "notes": [
+    {
+     "page": 8,
+     "quote": "responds to the client without forcing that buffer to",
+     "kind": "critique",
+     "note": "Acknowledged writes are not durable: anything in a log buffer when the machine fails, up to about 200 ms of updates per core, is lost after the client has been told it succeeded. That is a reasonable choice for a cache-like store, and Redis's default everysec fsync makes a similar trade, but it means \"logging enabled\" in the headline numbers is not the same durability a database with group commit provides. There is also no replication, so a dead server means downtime until recovery. Throughput comparisons with systems that force or replicate before acknowledging should be read with that in mind."
     },
     {
      "page": 9,
-     "quote": "which is the minimum of the logs’ last timestamps",
+     "quote": "calculates the recovery cutoff point, which is the minimum",
      "kind": "method",
-     "note": "With one log per core, recovery replays only up to the earliest of the logs' final timestamps. That ensures a consistent prefix of history even though the logs were written independently."
-    },
-    {
-     "page": 9,
-     "quote": "It takes Masstree 58 seconds to create a checkpoint",
-     "kind": "result",
-     "note": "A checkpoint of 140 million pairs (9.1 GB) takes 58 seconds, and restoring takes 38 seconds. The authors present persistence as not limiting performance, though a concurrent checkpoint cuts put throughput to 72 percent."
+     "note": "Each log is known complete only up to its own last timestamp, so beyond the minimum of those some log may be missing updates that happened earlier than ones another log has. Cutting every log at that point restores a state in which no later update survives while an earlier one is lost, which is the consistent-prefix property recovery needs. The cost is that one slow or failed disk drags the cutoff back for everyone, discarding updates that did reach other disks. Silo's durability follow-up, SiloR (OSDI 2014), kept the per-core log design but organised it around epochs and showed recovery of hundreds of gigabytes in minutes.",
+     "refs": [
+      "silo-2013"
+     ]
     }
    ]
   },
   {
    "title": "6 Tree evaluation",
    "page": 9,
-   "summary": "A factor analysis adds one technique at a time to a binary tree. Then the cost of each flexibility feature (variable keys, shared prefixes, concurrency, range queries) is measured, followed by scalability and skew.",
+   "summary": "The tree is measured on 16 cores of a 48-core, eight-socket AMD Opteron 8431 server with small keys and values. A cumulative factor analysis (Figure 8) walks from a lock-free binary tree to Masstree; a full-system check shows the tree's advantage survives networking and logging (1.90 times on gets, 1.53 on puts); flexibility experiments price variable-length keys, concurrency and range support; a scaling curve reaches 12.7 times one-core throughput at 16 cores; and a skew experiment compares the shared tree with 16 hard partitions.",
    "notes": [
     {
      "page": 9,
-     "quote": "we focus on Masstree’s central data structure",
-     "kind": "context",
-     "note": "Throughout, keys are small and values are 1 to 10 bytes, so the benchmark isolates index and memory behaviour and is not limited by disk or network."
+     "quote": "to 16 cores on up to three chips, and use DRAM attached to",
+     "kind": "critique",
+     "note": "Two things follow from this setup. First, the machine is NUMA: 16 cores span three six-core sockets, so most DRAM accesses from any core are remote, which explains why hard partitioning wins on uniform load (section 6.6) and memcached edges out Masstree in Figure 13. Second, the paper stops at 16 of 48 available cores, and section 6.5 shows per-operation DRAM stall rising from 2,050 to 2,800 cycles over that range. The decision to mimic a smaller machine is defensible, but it leaves open whether the shared tree keeps scaling across all eight sockets."
     },
     {
      "page": 10,
-     "quote": "A balanced binary tree has log 2 n depth",
-     "kind": "method",
-     "note": "A binary tree over 140 million keys means about 27 serial cache misses per lookup. The 4-way tree nearly halves that, then the 15-way B-tree with prefetch overlaps the misses of each node."
-    },
-    {
-     "page": 10,
-     "quote": "Unfortunately this tree reduces put throughput by 12%",
-     "kind": "result",
-     "note": "Plain B-tree inserts shuffle keys inside a node and the nodes are only 75 percent full on average. Prefetching adds 9 to 31 percent back, and the permutation word adds a further 4 percent on puts. Each optimisation is only worth a few tens of percent, the speed comes from stacking them."
+     "quote": "Finally, Masstree itself improves throughput by",
+     "kind": "critique",
+     "note": "Read Figure 8 as relative bars, binary-tree get at 1.00. Gets go 1.00, 0.99 (Flow allocator), 1.36 (superpages), 1.68 (integer compare), 2.42 (4-tree), 2.51 (B-tree), 3.18 (prefetch), 3.19 (permuter), 3.33 (Masstree). The big steps are superpages, wider nodes and prefetching, all generic cache-conscious engineering any B-tree could adopt. The trie of slices, the structure in the paper's headline, adds 4 to 8% on this workload, and B-tree without prefetching was barely better than 4-tree. Masstree's distinctive layering earns its keep only on shared prefixes (Figure 9), not on typical short keys."
     },
     {
      "page": 11,
-     "quote": "Masstree has 3.4 × the throughput",
-     "kind": "result",
-     "note": "With keys that share a long prefix, a B-tree has to fetch each key's suffix from memory at every comparison. Masstree compares the prefix once. This is the case the trie layers exist for."
+     "quote": "Despite the resulting imbalance, Masstree has 3.4",
+     "kind": "critique",
+     "note": "The 3.4 times win on long keys comes from a workload built to show it: every key shares an identical prefix of up to 40 bytes and only the last 8 bytes vary. The baseline stores only 16 bytes of each key inline, so beyond that it takes a cache miss per comparison. A fairer baseline would truncate the common prefix per node, as prefix B-trees have done since 1977, or store a few distinguishing bytes as partial-key trees do. The 1.4 times win at 16 bytes, where the baseline has everything inline, is the more convincing number: it comes from comparing the shared prefix once instead of at every level."
     },
     {
      "page": 11,
-     "quote": "of these features, only",
+     "quote": "Masstree beats concurrent Masstree by just 13%",
      "kind": "result",
-     "note": "Variable-length keys cost 0.8 percent and concurrency 13 percent versus a single-core version. A hash table is 2.5 times faster than Masstree, so ordered range queries are the one expensive feature."
+     "note": "This is the number that answers the H-Store argument. Harizopoulos et al. (SIGMOD 2008) and Stonebraker et al. (VLDB 2007) had argued that latching and locking eat a large share of an OLTP engine's instructions, so partitioning to single-threaded executors was worth its inflexibility. Masstree shows that a concurrency scheme designed for reads that never write costs about an eighth of single-thread throughput, measured on a put workload where the scheme does the most work. Pair it with the 0.8% cost of variable-length keys and the 2.5 times hash-table advantage, and the honest summary is that ordering, not concurrency, is the expensive feature."
     },
     {
      "page": 11,
-     "quote": "Masstree scales to 12.7",
+     "quote": "but average per-operation DRAM stall time",
      "kind": "result",
-     "note": "At 16 cores gets run 12.7 times faster than on one core. The shortfall is memory: DRAM stall time per operation rose from 2050 to 2800 cycles, while compute stayed near 1000 cycles."
+     "note": "These cycle counts are the most informative numbers in the paper about where time goes. At 2.4 GHz, 2,050 stalled cycles is about 850 ns per get, several serial misses even with prefetching, against about 1,000 cycles of computation. Growth to 2,800 cycles at 16 cores is consistent with contention in the memory system or interconnect rather than in Masstree's own synchronisation, which supports the claim that the concurrency control scales. It also says the next gains lie in hiding latency across operations, not in shaving instructions, which the authors note for PALM-style batching but do not pursue."
     },
     {
      "page": 12,
-     "quote": "Masstree’s shared data is an advantage with skewed workloads",
-     "kind": "result",
-     "note": "Under skew a hot partition caps the whole partitioned design, with 80 percent of CPU idle at delta 9, while Masstree stays flat and gives 3.5 times the throughput. On uniform loads the partitioned version wins by 1.5 times, since it avoids remote DRAM and atomic instructions."
+     "quote": "Masstree throughput is constant",
+     "kind": "critique",
+     "note": "The skew experiment is real evidence but its setup magnifies the effect. Skew is modelled at partition granularity, partitions are static and equal in key count, and clients wait for the hot partition in order to hold the skew ratio, so at delta 9 most cores sit idle by construction. Real partitioned systems rebalance ranges, replicate hot keys, or hash keys so that many popular items spread across partitions. Within a shared tree, hot keys also bring a cost the experiment avoids: this is a get-only workload, so there is no writer contention on hot border nodes, where spinlocks and reader retries would appear."
     }
    ]
   },
   {
    "title": "7 System evaluation and 8 Conclusions",
    "page": 12,
-   "summary": "Compares full systems on 16 cores with logging and network traffic on: MongoDB, VoltDB, Redis and memcached, using simple get/put tests and a YCSB variant.",
+   "summary": "Masstree is compared with MongoDB 2.0, VoltDB 2.0, Redis 2.4 and memcached 1.4, each in the multi-process configuration that gave it the best throughput on 16 cores, using uniform get and put workloads and a modified YCSB (MYCSB) with Zipfian popularity, ten 4-byte columns and narrowed range queries. Masstree leads on almost everything, by 26 to 1000 times over the tree-based stores, with memcached 7.4% faster on uniform gets. The conclusion restates the design and the six-million-queries-per-second headline.",
    "notes": [
     {
      "page": 12,
      "quote": "the comparisons in this section are not entirely fair",
-     "kind": "limitation",
-     "note": "The others offer richer features such as transactions and secondary indexes, and the authors turned off what they could. Treat these as context for Masstree's absolute speed, not a verdict on other designs."
+     "kind": "critique",
+     "note": "The authors say it themselves, and Figure 13 shows why. MongoDB at 0.04 million requests per second reflects its process-wide lock and document overheads in version 2.0, and VoltDB runs every call as a stored-procedure transaction, so the 26 to 1000 times gaps measure whole-system design, not tree design. memcached's puts are limited by a client library without batched puts. The comparisons that isolate the index are the internal ones (Figures 8, 9 and 11), and those are the numbers to quote. Missing entirely: latency, let alone tail latency, for any system, including Masstree itself."
     },
     {
      "page": 13,
-     "quote": "Masstree outperforms the other systems on almost all workloads",
-     "kind": "result",
-     "note": "Masstree reaches 9.1 Mreq/s on uniform gets and 5.84 Mreq/s on puts. MongoDB and VoltDB reach under 7 percent of Masstree on every workload, and Redis reaches 27 to 66 percent on gets. Only memcached on uniform gets was slightly ahead, by 7.4 percent."
-    },
-    {
-     "page": 13,
-     "quote": "Batched query support is vital on these",
-     "kind": "context",
-     "note": "Network overhead per request is large compared with a tree lookup, so clients that batch requests see far higher throughput. Memcached's lack of batched puts is a visible weakness in this table.",
-     "refs": [
-      "memcache-at-facebook-2013"
-     ]
+     "quote": "Puts in this section’s benchmarks modify existing keys’",
+     "kind": "critique",
+     "note": "This detail changes how to read MYCSB-A and MYCSB-B. An update of an existing key is a pointer swap that changes no version and causes no split, the cheapest write Masstree has, so the Zipfian mixed workloads never exercise inserts, splits or layer creation under contention. The put row in the uniform section starts from 20 million keys and also modifies existing keys. The insert-heavy numbers live only in section 6, without skew. A hot-range insert workload, such as time-ordered keys arriving at the right edge of one tree, is the obvious missing stress test."
     }
    ]
   }
  ],
+ "evaluation": "The evaluation has two layers, and they deserve different levels of trust. Section 6 isolates the tree: each server thread generates its own load, keys are mostly 1 to 10 decimal bytes drawn uniformly from 140 million, values are 1 to 10 bytes, and the machine is an eight-socket 2.4 GHz AMD Opteron 8431 of which 16 cores on three sockets are used. Section 7 adds 25 client machines on 10 GbE, logging to four SSDs, and other systems.\n\nThe numbers worth keeping:\n- **Figure 8**: Masstree reaches 3.33 times a lock-free binary tree on gets and about 2.6 times on puts. The steps that matter are superpages (27 to 37%), integer comparison (15 to 24%), fanout 4 (41 to 44%) and prefetching on wide nodes (up to 31%). The trie layering adds 4 to 8%.\n- **Cost of features**: variable-length keys 0.8%, concurrency 13%, ordering 2.5 times (a hash table at 30% occupancy with superpages).\n- **Figure 9**: 3.4 times a B-tree baseline on 40-byte keys with identical prefixes, 1.4 times at 16 bytes.\n- **Scaling**: 12.7 times one core at 16 cores for gets, with DRAM stall per get rising from 2,050 to 2,800 cycles.\n- **Figure 11**: shared beats hard-partitioned by 3.5 times at heavy partition skew; partitioned wins by 1.5 times on uniform load.\n- **Figure 13**: about 9 to 10 million gets and 6 million puts per second end to end.\n\nWhat is missing is substantial. There are no latency measurements at all, mean or tail, even though PALM is criticised for latency. There is no memory-per-key figure. There is no workload with deletes, no insert workload under skew, and no long-key workload drawn from real data such as URLs, only synthetic identical prefixes. Scaling stops at 16 of 48 cores. Recovery time from logs, as opposed to checkpoints, is not measured, and durability is weaker than the phrase logging enabled suggests because acknowledged writes can be lost for up to 200 ms.\n\nThreats to validity: one 2009-era AMD platform, where the authors themselves found that linear search and batched lookups behave differently than on Intel; static, equal-sized partitions in the skew test, with closed-loop clients that idle the cold cores; and cross-system comparisons whose gaps mostly reflect locking and protocol overheads in MongoDB 2.0 and VoltDB, not tree design.\n\nDo the claims follow? The claim that a cache-conscious, optimistically synchronised shared tree reaches hash-store throughput on small requests is well supported. The claim that the trie of B+-trees is the reason is not; the factor analysis itself shows that most of the gain comes from techniques any B+-tree could adopt, with the trie mattering for shared-prefix keys.",
+ "strengths": [
+  {
+   "point": "Factor analysis that attributes the speed",
+   "detail": "Figure 8 adds one technique at a time on a fixed workload and reports relative throughput for gets and puts separately. It shows, against the paper's own branding, that allocator, superpages, integer compare, fanout and prefetching matter more than the trie. That honesty makes the paper transferable: readers can adopt the cheap wins without the whole design."
+  },
+  {
+   "point": "Readers that never write shared memory",
+   "detail": "Version-validated optimistic reads with an insert/split distinction, top-down validation and bottom-up marking give a protocol that scales reads without coherence traffic. The measured overhead against a single-threaded variant is 13% on puts. The pattern became the default for in-memory B-trees and tries."
+  },
+  {
+   "point": "Atomic publication by one aligned store",
+   "detail": "The permutation word turns an insert into slot write plus one 64-bit store, and copy-on-write values do the same for updates, so most writes create no state a reader must retry on. This removes the main source of optimistic-read retries rather than tolerating them."
+  },
+  {
+   "point": "Prices every feature",
+   "detail": "Section 6.4 measures what variable-length keys, concurrency and range queries each cost, ending with a deliberately favourable hash table that is 2.5 times faster. Few systems papers volunteer their own upper bound; it lets a reader decide whether ordering is worth paying for."
+  },
+  {
+   "point": "Complete system, not a microbenchmark",
+   "detail": "Masstree ships networking, per-core logging, checkpoints, recovery and a full concurrent remove, and section 6.3 shows the tree's advantage survives them (1.90 times on gets). It was solid enough that Silo used it unchanged as its index a year later."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "The headline structure adds little on common keys",
+   "detail": "The trie of 8-byte-slice B+-trees contributes 4 to 8% in the factor analysis, and its big win appears only on synthetic keys with identical long prefixes. Sparse lower layers (2.3 keys on average) cost extra serial misses that the comparison-count complexity argument does not capture."
+  },
+  {
+   "point": "No latency and no memory figures",
+   "detail": "Every result is throughput. Tail latency under contention, retry storms on hot nodes, and memory per key are all unreported, although later index studies (HOT and Wang et al., both SIGMOD 2018) found Masstree among the more memory-hungry structures. For an in-memory store these are first-order metrics."
+  },
+  {
+   "point": "Weak durability presented as persistence",
+   "detail": "Puts are acknowledged before the log is forced, with forcing at least every 200 ms, and recovery discards everything after the slowest log's last record. There is no replication. This suits a cache-like store but is not comparable to databases that acknowledge only durable writes."
+  },
+  {
+   "point": "Hardest paths are unevaluated and unproved",
+   "detail": "Concurrent remove is described in outline only, with no delete experiment; inserts and splits are never tested under skew because system-level puts update existing keys. Correctness rests on an informal argument for one split case and on hand-placed fences that assume x86 ordering."
+  },
+  {
+   "point": "Single platform, partial scaling",
+   "detail": "All results come from one AMD Opteron generation using 16 of 48 cores, and the authors' own notes show search strategy and batching behave differently on Intel. DRAM stall per operation rises with cores, so scaling beyond three sockets is unknown."
+  },
+  {
+   "point": "Cross-system comparison measures the wrong thing",
+   "detail": "The 26 to 1000 times margins over MongoDB and VoltDB reflect global locks, transactions and protocol costs, and memcached's put numbers reflect its client library. The paper flags this, but the abstract's comparison still leans on them."
+  }
+ ],
+ "hindsight": "Masstree's longest-lived contribution is its concurrency discipline rather than its shape. **Silo** (SOSP 2013), from the same group, used Masstree as its index and extended the idea of validating version words from single operations to whole transactions, using border-node versions to detect phantoms. FOEDUS (SIGMOD 2015) built its Master-Tree on Masstree's design, ERMIA (SIGMOD 2016) and the STO framework (EuroSys 2016) used Masstree as their index, and Masstree became a standard baseline in in-memory OLTP and index papers. Huawei's openGauss memory-optimised engine also adopted it. The open-source masstree-beta code kept the design reachable for a decade.\n\nThe general pattern of optimistic reads with version words and short writer latches spread far beyond Masstree. Leis, Scheibner, Kemper and Neumann's **optimistic lock coupling** (DaMoN 2016) applied it to ART and B+-trees with very little code, and LeanStore (ICDE 2018) and Umbra build their hybrid latches on it. Wang et al.'s open Bw-tree study (SIGMOD 2018) compared Masstree, ART, a skip list, an OLC B+-tree and the Bw-tree, and found the lock-free Bw-tree generally slowest, vindicating the paper's view that compare-and-swap buys nothing over well-placed spinlocks.\n\nThe data structure itself aged less well. **ART** (ICDE 2013) and later **HOT** (SIGMOD 2018) offered tries with adaptive or bit-level spans that are usually smaller and often faster on string keys; DuckDB, HyPer and Umbra use ART, not Masstree. Wormhole (EuroSys 2019) added a hash table over the leaf level to cut the descent. Benchmarks in those papers consistently show Masstree using more memory per key than the alternatives.\n\nThings the paper did not anticipate:\n- **Latency hiding across requests** became the main lever for in-memory indexes. AMAC (VLDB 2015) and coroutine interleaving (VLDB 2017) overlap DRAM misses of independent lookups, the direction the paper noted for PALM and set aside.\n- **Weak memory models** matter now that ARM servers are mainstream; optimistic protocols built on x86 store ordering need explicit acquire and release semantics.\n- **Partitioning did not lose**. For hash-based key-value stores, MICA (NSDI 2014) showed that steering requests to the owning core through NIC queues beat shared designs, and Seastar-style shard-per-core servers (ScyllaDB, Redpanda) went further. The real answer is workload-dependent, as the paper's own uniform-load result suggests.\n- **Durability** expectations rose. SiloR (OSDI 2014) kept per-core logging but showed recovery at hundreds of gigabytes; most production stores now replicate before acknowledging.\n\nThe claim that turned out too broad is that the trie of B+-trees is the reason for the speed. It is one useful tool for shared-prefix keys; the gains generalise through prefetched wide nodes, integer comparisons and write-free readers.",
+ "future": "**Keep** the write-free readers with version validation, the separate insert and split counters, the permutation word or an equivalent single-store publish, epoch-based reclamation, and the habit of pricing every feature against a stripped-down variant.\n\n**Change:**\n- **Node structure inside a layer.** Use adaptive tries (ART or HOT style) or prefix-truncated B+-tree nodes with SIMD search, so shared prefixes are handled without whole extra layers and memory per key drops.\n- **Latency hiding.** Batch independent lookups from one network packet and interleave them with coroutines or AMAC-style state machines; on modern cores with deep miss queues this is likely worth more than any layout change left.\n- **Memory model.** Write the protocol against C++ atomics with explicit acquire and release, and test it on ARM; ideally model-check the split and remove protocols.\n- **NUMA and chiplets.** Today's 100-plus-core servers have several memory domains per socket. Replicate upper levels per domain or partition by range with work stealing, rather than choosing pure sharing or pure partitioning.\n- **Beyond memory.** Pointer swizzling and an NVMe-backed buffer pool, as in LeanStore or Bf-Tree, so the same index works when data outgrows DRAM, plus durability through group commit or replication before acknowledgement.\n\n**Open problems.** Write contention on hot border nodes under skewed inserts, where spinlocks and reader retries interact badly; consistent range scans without full transactions; memory efficiency for long string keys without losing the one-integer-compare inner loop; and verified concurrent removal for optimistic trees.",
+ "refs": [
+  "silo-2013",
+  "the-adaptive-radix-tree-2013",
+  "the-bw-tree-2013",
+  "leanstore-2018",
+  "bf-tree-2024",
+  "organization-and-maintenance-of-large-ordered-in-1979",
+  "bigtable-2006"
+ ],
  "terms": [
   {
-   "term": "Border node",
-   "meaning": "Masstree's leaf node. Besides keys and values, it can hold a pointer to a deeper trie layer."
-  },
-  {
    "term": "Key slice",
-   "meaning": "An 8-byte piece of the key that indexes one layer, stored as a 64-bit integer so comparison is one machine instruction."
+   "meaning": "An 8-byte piece of a key, stored as a byte-swapped 64-bit integer so that one native comparison gives lexicographic order. Layer h of the trie is indexed by slice h."
   },
   {
-   "term": "Permutation word",
-   "meaning": "A 64-bit field in a border node holding the key count and the sort order of its slots, so an insert becomes visible in one atomic write."
+   "term": "Layer",
+   "meaning": "One level of the trie, made of B+-trees indexed by the same slice position. A border-node entry either holds a value or points to a tree in the next layer, created only when two keys share the current slice."
   },
   {
-   "term": "Optimistic concurrency control",
-   "meaning": "Readers take no locks and check a version counter before and after reading, retrying if a writer interfered."
+   "term": "Border node",
+   "meaning": "Masstree's leaf node: it stores slices, key lengths, suffixes and value-or-layer pointers, is doubly linked to its siblings, and owns a fixed low key for its lifetime."
   },
   {
-   "term": "Hand-over-hand locking or validation",
-   "meaning": "Moving through a tree while holding or checking a node and its neighbour at the same time, so no change slips between steps."
+   "term": "Permutation",
+   "meaning": "A 64-bit word in each border node holding the key count and a 15-entry array of 4-bit slot indexes in sorted order. Rewriting it with one store publishes an insert or remove atomically."
+  },
+  {
+   "term": "Version word",
+   "meaning": "A per-node 32-bit field holding a lock bit, inserting and splitting dirty bits, insert and split counters, and root and border flags. Readers compare snapshots of it to detect concurrent changes."
+  },
+  {
+   "term": "Optimistic concurrency control (here)",
+   "meaning": "Readers take no locks, read a node between two version checks, and retry if the version changed or was dirty. This is per-operation synchronisation, not transactional concurrency control."
+  },
+  {
+   "term": "Hand-over-hand validation",
+   "meaning": "During descent, the reader loads the child's stable version before re-checking the parent's, the mirror image of splits marking child before parent, so a split between the two reads is always detected."
   },
   {
    "term": "Epoch-based reclamation",
-   "meaning": "Freeing removed memory only after every thread that might still be reading it has moved past the epoch when it was unlinked."
+   "meaning": "Memory unlinked from the tree is freed only after every thread has passed a later epoch boundary, so no reader can still hold a pointer to it. It is the RCU-like technique that lets readers run without reference counts."
+  },
+  {
+   "term": "Hard-partitioned Masstree",
+   "meaning": "The paper's comparison configuration: 16 single-core Masstree instances, each owning a static, equal share of keys and memory on its local NUMA node, with clients routing each query to its owner."
+  },
+  {
+   "term": "Recovery cutoff",
+   "meaning": "The minimum, over all per-core logs, of each log's last timestamp. Recovery discards updates at or after it so that the restored state is a consistent prefix across logs."
+  },
+  {
+   "term": "MYCSB",
+   "meaning": "The paper's modified YCSB: Zipfian key popularity, ten 4-byte numbered columns, puts that update existing keys, and range scans returning one column, sized so no system is limited by the network or SSDs."
   }
  ],
  "questions": [
-  "Why does Masstree use a trie of B+-trees instead of one B+-tree over whole keys, and in which workload does that choice pay off most?",
-  "A reader takes no lock. How does the version counter let it detect that a concurrent split might have moved the key it wanted?",
-  "Why is a four-cache-line node with fanout 15 better than a node that fits in one cache line, and what limits making nodes even wider?",
-  "In what circumstances does a single shared tree beat a hard-partitioned design, and when does it lose?",
-  "What does the permutation word buy compared with sorting keys inside the node on insert, and what must a remove do to stay safe with it?"
+  {
+   "q": "The paper is famous for the trie of B+-trees. According to its own factor analysis, what actually makes Masstree fast?",
+   "a": "Figure 8 shows superpages (27 to 37%), integer key comparison (15 to 24%), moving to a wider 4-way tree (41 to 44%) and prefetching wide B+-tree nodes (up to 31%) as the large steps, with the trie layering adding 4 to 8%. Those are generic cache-conscious techniques any B+-tree could adopt. The trie matters when keys share long prefixes, where Figure 9 shows 1.4 to 3.4 times gains, but on short random keys a well-built B+-tree with Masstree's concurrency control would get most of the speed. A good answer separates the concurrency design, which generalises, from the key layout, which is workload-specific."
+  },
+  {
+   "q": "Why do Masstree readers avoid even read locks, and what does that cost the writers?",
+   "a": "A read lock writes to the node's cache line, so concurrent readers of hot upper nodes invalidate each other's copies and serialise on coherence traffic. Write-free readers keep those lines shared across all cores. Writers pay by making every intermediate state either invisible (permutation publish, pointer-swapped values) or detectable (dirty bits and counters), by ordering their marks bottom-up, and by deferring every free through epoch-based reclamation. The measured overhead of the whole scheme against a single-threaded build is 13% on puts."
+  },
+  {
+   "q": "Walk through how a reader is protected from a concurrent split of an interior node.",
+   "a": "The split marks the node and its new sibling as splitting, moves children, then locks and marks the parent as inserting, links the sibling, and unlocks, bumping the split counters. The reader, descending top-down, loads the child's stable version before re-validating the parent. If it followed the old pointer before the parent was marked, it captured the child's version before the splitting mark, so the later check of that child fails and it restarts from the root. If it arrives after the parent changed, the new sibling is already linked and holds the moved keys. Border nodes additionally recover by walking right, because each keeps a fixed low key."
+  },
+  {
+   "q": "What problem does the permutation field solve, and what does it constrain?",
+   "a": "A sorted-array insert shifts keys, creating states where a lock-free reader might miss or duplicate a key. With the permutation, the writer fills an unused slot and then installs a new ordering and count with one 64-bit store, so readers see either the old node or the new one and no version bump is needed. The constraint is that sixteen 4-bit fields fit in 64 bits, so a border node holds at most 15 keys; growing nodes on hardware with more memory-level parallelism requires a different publish mechanism, such as a 128-bit store or a version bump."
+  },
+  {
+   "q": "Masstree argues for one shared tree over per-core partitions. When is it wrong?",
+   "a": "Its own data shows hard partitioning 1.5 times faster on uniform load, because each partition's memory is local to its socket and no interlocked instructions are needed, and memcached beats Masstree by 7.4% on uniform gets for the same reason. Sharing wins under skew, by 3.5 times at the paper's heaviest setting, but that setup used static equal partitions and clients that idle cold cores. MICA (NSDI 2014) and shard-per-core servers later showed partitioning with request steering can win for hash stores. Sharing is the better default when you need ordered scans or cross-key operations; partitioning when requests are point operations and skew can be handled by rebalancing or replicating hot keys."
+  },
+  {
+   "q": "What does \"persistent\" mean in this paper, and how would you strengthen it?",
+   "a": "Puts are appended to a per-core in-memory log and acknowledged immediately; logs are forced at least every 200 ms, and recovery keeps only updates before the minimum last timestamp across logs, so acknowledged writes can be lost and one lagging disk discards others' updates. There is no replication. To strengthen it, acknowledge only after a group commit (per-core logs with a shared durable epoch, as SiloR did), replicate to another node before acknowledging, and measure log replay time, which the paper does not."
+  },
+  {
+   "q": "Which of the paper's comparisons would you trust, and which would you discount?",
+   "a": "Trust the internal ones: the factor analysis, the variable-length key and concurrency costs, the hash-table bound, and the shared versus partitioned experiment, since they change one thing at a time in the same codebase on the same machine. Discount the 26 to 1000 times margins over MongoDB 2.0 and VoltDB, which reflect global locks, transaction machinery and client libraries, and memcached's put result, which reflects a client without batched puts. Note too that all results are throughput only, on one AMD platform, and that system-level puts are updates of existing keys, the cheapest write path."
+  },
+  {
+   "q": "The paper notes over 30% of lookup time is computation and the rest is DRAM stall. Where would you look for the next 2 times?",
+   "a": "Not in instruction counts: the stall figures (2,050 to 2,800 cycles per get against about 1,000 computing) say the core waits on memory most of the time. The lever is memory-level parallelism across independent lookups: process a batch from one packet and interleave their descents, using AMAC-style state machines or coroutines, so several misses are in flight per core. PALM's batched lookups gave 34% on Intel in the authors' test. Secondary levers are smaller nodes per useful key (prefix truncation, adaptive tries) and NUMA-local replicas of the upper levels."
+  }
  ],
  "related": [
   {
-   "id": "the-bw-tree-2013",
-   "why": "Another concurrent in-memory ordered index from the same year, using latch-free delta records and a mapping table instead of version-checked nodes."
+   "id": "silo-2013",
+   "why": "Uses Masstree unchanged as its index and extends its version-validation idea from single operations to serialisable transactions."
   },
   {
    "id": "the-adaptive-radix-tree-2013",
-   "why": "A competing in-memory ordered index that uses a radix tree with adaptive node sizes, also designed around cache behaviour."
+   "why": "The main competing in-memory ordered index: a byte-wise adaptive trie that is usually smaller and later received the same optimistic lock coupling scheme."
   },
   {
-   "id": "silo-2013",
-   "why": "A multicore in-memory transaction system that uses Masstree as its index."
-  },
-  {
-   "id": "hekaton-2013",
-   "why": "Microsoft's main-memory engine, which uses lock-free structures to avoid locking on multicore machines."
-  },
-  {
-   "id": "memcache-at-facebook-2013",
-   "why": "The hash-table cache that Masstree is compared against; shows what a partitioned unordered store gives up."
+   "id": "the-bw-tree-2013",
+   "why": "The lock-free alternative built on compare-and-swap through a mapping table, later measured slower than lock-based optimistic trees including Masstree."
   },
   {
    "id": "organization-and-maintenance-of-large-ordered-in-1979",
-   "why": "The B-tree that Masstree adapts to RAM and to multicore, with fanout tuned to cache lines instead of disk pages."
+   "why": "The original B-tree cost model, which Masstree re-applies with cache lines and DRAM latency in place of disk pages and seeks."
   },
   {
-   "id": "bigtable-2006",
-   "why": "Its permuted-URL keys are the motivating example of long shared key prefixes."
+   "id": "leanstore-2018",
+   "why": "Carries optimistic version-validated latches into a buffer-managed engine for data larger than memory."
+  },
+  {
+   "id": "bf-tree-2024",
+   "why": "A modern concurrent range index for larger-than-memory data that revisits the same read and write trade-offs with record-level caching."
+  },
+  {
+   "id": "skip-lists-a-probabilistic-alternative-to-balanc-1990",
+   "why": "The randomised ordered structure most in-memory stores chose instead because it is simpler to make concurrent, at the cost of more pointer chasing."
   }
  ]
 }

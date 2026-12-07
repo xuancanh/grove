@@ -1,270 +1,480 @@
 {
  "id": "alibaba-hpn-2024",
- "tldr": "Alibaba Cloud's HPN is an Ethernet network built for LLM training. It connects 15,000 GPUs in a two-tier network, avoids the hash collisions that hurt training traffic with a dual-plane design, and removes the top-of-rack switch as a single point of failure with a non-stacked dual-ToR scheme.",
- "why": "Datacentre networks assume millions of small, steady flows that hash evenly across paths. LLM training sends a few huge, synchronised bursts at full NIC speed, so hashing collides and one slow flow stalls the whole job. Training also fails as a unit, so a single ToR crash costs hours of repeated work. HPN shows what changes when the network is designed around that traffic and failure cost.",
+ "version": 2,
+ "tldr": "HPN is Alibaba Cloud's Ethernet backend network for LLM training: every GPU gets its own 400 Gbps NIC whose two 200 Gbps ports go to two independent ToR switches, 1,024 GPUs share a single switching tier, and two physically separate planes join 15 segments into a 15,360-GPU pod with only two tiers. The idea that makes it work is to treat the NIC's two ports as both the redundancy mechanism and the load-balancing mechanism: dual-homing removes the access-layer single point of failure, and pinning each port to its own plane removes the cascaded ECMP hashing that polarised elephant flows. Verdict: a sound, influential production design whose multi-plane, flat-first-tier recipe spread quickly, backed by an evaluation that is a before-and-after migration rather than a controlled comparison.",
+ "why": "Every large GPU cluster now faces the questions HPN answers: how to spread a handful of 400 Gbps synchronised flows over many paths, how big the first switching tier can be, and whether to dual-home NICs or rely on spares and restart. It is the clearest published account of a two-tier multi-plane training fabric, and it reads well alongside Meta's RoCE paper from the same conference, which made different choices for the same problem.",
+ "context": "By 2023 Alibaba Cloud was renting GPU clusters for LLM training to dozens of customers and training its own Qwen models, and it ran that work on **DCN+**, its previous training network: a three-tier Clos with full bisection bandwidth, 128 GPUs per segment and four segments (512 GPUs) per pod. That design descended from the general-purpose datacenter fabrics of the previous decade, the commodity fat tree (Al-Fares et al., 2008), VL2 (2009) and Google's Jupiter (2015), all of which assume the traffic they carry is a large number of small, independent flows. Under that assumption, hashing each flow's five-tuple to one of the equal-cost uplinks (ECMP) balances load well, because the law of large numbers smooths out the collisions.\n\nLLM training breaks the assumption. Each GPU opens a few dozen to a few hundred RDMA connections, and during gradient synchronisation every NIC bursts to its full 400 Gbps for seconds at a time, in step with every other NIC in the job. With so few flows, two elephants hashing to the same uplink halve each other's throughput, and in a three-tier Clos the same five-tuple is hashed at the ToR, the aggregation and the core, so the collisions correlate rather than average out (hash polarisation). Because the job is synchronous, the slowest flow sets the pace for everyone. The load-balancing literature had answers, CONGA (2014), LetFlow (2017), DRILL (2017), HULA (2016) and Google's PLB (2022), but they either need stateful switch features that commodity chips lacked, or change the transport, which on RDMA NICs lives in hardware.\n\nThe second problem was failure. Synchronous training turns one dead NIC-to-ToR link into a crashed job, and checkpoints were taken only every two to four hours because writing 30 GB per GPU took around 100 seconds, so each crash threw away hours of work across thousands of GPUs. Vendors sold dual-ToR as stacked pairs (Cisco vPC, MLAG), but Alibaba's own failure reports blamed those stacks for over 40% of critical failures in its conventional datacenters, through state synchronisation bugs and version skew during upgrades.\n\nThe bet was threefold. First, newly available 51.2 Tbps single-chip switches, run at 200 Gbps per port, give enough radix to put 1,024 GPUs under one tier, which covers almost all jobs Alibaba actually ran. Second, the two ports of every NIC can be wired to two independent switches and two independent planes, removing both the access single point of failure and one layer of hashing without adding switch ports. Third, the remaining path choice can be made on the host, in the collective library, because Alibaba's earlier RePaC work (ATC 2021) let hosts predict exactly how switches would hash a flow. All of this stays on Ethernet: a footnote rejects InfiniBand to avoid lock-in to one vendor.",
  "contributions": [
-  "A non-stacked dual-ToR access design that bundles two independent switches into one LACP peer, using BGP host routes for failover.",
-  "A 1024-GPU first tier built from 51.2 Tbps single-chip switches, dual ToRs and a rail-optimized layout, so 96.3% of jobs fit in one segment.",
-  "A dual-plane second tier that removes hash polarization and reaches 15K GPUs in two tiers, with a search for disjoint paths over at most 60 links.",
-  "Production evidence: 14.9% higher end-to-end training throughput than the previous three-tier network, and no ToR-related single-point failure in eight months."
+  "A non-stacked dual-ToR design in which two independent ToRs present one LACP partner to the host using a reserved virtual MAC and offset port IDs, with ARP-derived /32 host routes in BGP handling failover.",
+  "A 1,024-GPU single-tier segment built from 51.2 Tbps single-chip switches with 200 Gbps downlinks, rail-optimised wiring and dual-homing, plus a custom vapour-chamber heat sink so the chip can run at full load.",
+  "A dual-plane tier 2 in which each NIC port and its ToRs belong to a separate plane, which removes hash polarisation at aggregation, halves ToR-to-aggregation links and doubles pod size to 15,360 GPUs.",
+  "Host-side path selection in the collective library that opens connections on predicted disjoint paths and sends each message on the connection with the fewest outstanding bytes, over a search space of at most 60 uplinks.",
+  "A sizing argument for tier 3 at 15:1 oversubscription, relying on placing only pipeline-parallel traffic across pods, and a separate dual-homed frontend network for storage, management and inference.",
+  "Operational lessons: asymmetric link failures from NIC firmware bugs, wiring errors caught with INT probes, and why rail-only tier 2 and NCCL-level rerouting were rejected."
  ],
  "sections": [
   {
-   "title": "1 Introduction and 2 Background and goals",
+   "title": "1 Introduction and 2 Background and Our Goals",
    "page": 1,
-   "summary": "Compares LLM traffic and failure behaviour with general cloud computing, then sets three goals: scale to 15K GPUs, high performance with few hops, and tolerance of a single ToR failure.",
+   "summary": "The paper sets out two problems with running LLM training on a conventional datacenter network. Traffic is low-entropy and bursty: few connections per GPU, each saturating the NIC during gradient synchronisation, so ECMP hashing collides and, across three tiers, polarises. Training is synchronous, so a single NIC-to-ToR link or ToR failure crashes the job, and with checkpoints every few hours each crash is expensive. From production data it sets three goals: house 15K GPUs per pod with a path to 100K, minimise hops and hashing stages, and remove the single-ToR failure mode at the topology level.",
    "notes": [
     {
      "page": 1,
-     "quote": "On the contrary, LLM training generates very few but periodically",
+     "quote": "LLM training generates very few but periodically bursty flows, resulting in low entropy",
      "kind": "key",
-     "note": "General cloud traffic has many low-utilisation flows, under 20% of NIC capacity. Training has few flows that burst to the full 400 Gbps. ECMP only balances well in the first case, which is the premise for the whole design.",
+     "note": "This observation drives the whole design. ECMP is a statistical load balancer: with thousands of flows per link the variance of a random assignment is small, but with a handful of 400 Gbps flows a single collision halves two flows' throughput. Synchronous collectives make it worse, since an AllReduce finishes when its slowest flow finishes, so the job runs at the speed of the worst hash outcome, not the average. Note the two possible responses: increase entropy (more queue pairs, packet spraying, the route Meta and NVIDIA Spectrum-X took) or remove the hashing decisions themselves, which is HPN's route.",
      "refs": [
       "roce-at-meta-2024"
      ]
     },
     {
-     "page": 3,
-     "quote": "the forwarding of an elephant flow would go",
-     "kind": "method",
-     "note": "In a three-tier network the same five-tuple is hashed at ToR, aggregation and core. Correlated hashes on identical input compound the imbalance, which is hash polarization. Cross-pod traffic is hit hardest because it crosses all three layers."
+     "page": 1,
+     "quote": "a fault in LLM training can cost the company 20",
+     "kind": "critique",
+     "note": "The 20x figure is asserted from internal statistics with no method. Page 3 gives the arithmetic it presumably rests on: about 20,000 dollars per hour for a 3K-GPU job and a 30,000 dollar loss per failure, which is 1.5 hours of rolled-back work. That cost is set mostly by the checkpoint interval, not by the network. A cluster that checkpoints to host or peer memory every few minutes, as GEMINI (2023) and later ByteRobust do, cuts the cost of every failure by an order of magnitude, whatever its cause. So the number argues for better recovery at least as strongly as for dual-homing.",
+     "refs": [
+      "gemini-2023",
+      "byterobust-2025"
+     ]
     },
     {
      "page": 3,
-     "quote": "and high overhead ( e.g. , 100s), our customers",
-     "kind": "context",
-     "note": "Checkpoints cost about 30 GB per GPU and 100 seconds, so customers take them every two to four hours even at about 5% overhead. A failure then rolls back hours of work on thousands of GPUs, which is why network failures are so costly here."
-    },
-    {
-     "page": 3,
-     "quote": "0.057% of NIC-ToR links fail each month",
+     "quote": "0.057% of NIC-ToR links fail each month, and about 0.051% of",
      "kind": "result",
-     "note": "With 0.051% of ToRs also crashing monthly, a single job sees one or two crashes a month. Dual redundancy at the aggregation tier did not help because each NIC attached to one ToR over one link."
+     "note": "Do the arithmetic and the paper's own framing shifts. A 3K-GPU job uses about 3,000 NIC-to-ToR links, so 0.057% per month gives roughly 1.7 link failures a month, matching the quoted one or two crashes. The same job touches a few dozen ToRs, so a 0.051% monthly ToR failure rate contributes about 0.02 crashes a month. By count, links, not ToRs, are what hurt; ToR failures matter for their blast radius. Dual-homing helps both, but the evidence says the access link (optics, cables, NIC ports) is the component to engineer around."
+    },
+    {
+     "page": 3,
+     "quote": "number of GPUs required by a single training job in production is less than 3K",
+     "kind": "hindsight",
+     "note": "This is the sizing decision the rest of the paper rests on: a 15K-GPU pod is five times the largest job seen, and the 15:1 core oversubscription is acceptable because almost nothing crosses pods. Within a year the frontier moved past it. Llama 3 405B trained on 16K H100s in 2024, xAI's Colossus put 100K GPUs on one Ethernet fabric that year, and 2025 clusters went further. For a public cloud renting clusters to many customers the 3K observation may still hold, but for frontier pre-training the pod is no longer the job boundary.",
+     "refs": [
+      "llama-3-infrastructure-2024"
+     ]
     }
    ]
   },
   {
-   "title": "3 Architecture overview",
+   "title": "3 HPN Architecture Overview",
    "page": 4,
-   "summary": "Introduces the backend network with eight rail NICs per host, each with two 200 Gbps ports on different ToRs, and separate frontend, segment, pod and core layers.",
+   "summary": "Each host has eight GPUs on NVLink and nine 2x200 Gbps NICs: one for a separate frontend network and eight for the backend, one per GPU (a rail). Both ports of each backend NIC go to different ToRs, so a host connects to 16 ToRs. Tier 1 is a rail-optimised segment of 1,024 GPUs, tier 2 joins segments through two planes into a 15K-GPU pod, and tier 3 joins pods at 15:1 oversubscription. The frontend, at 1:1, carries storage, management and inference.",
    "notes": [
     {
      "page": 4,
-     "quote": "The two ports of each NIC are",
-     "kind": "method",
-     "note": "Each of the eight backend NICs gives one GPU 400 Gbps as two 200 Gbps ports, each to a different ToR. A host therefore reaches 16 ToRs in total, and any one failure removes only half a NIC."
-    },
-    {
-     "page": 4,
-     "quote": "The traffic sent from port 0 of the source NIC",
+     "quote": "The two ports of each NIC are connected to different ToRs, respectively, forming a dual-ToR design",
      "kind": "key",
-     "note": "In dual-plane, traffic from port 0 only meets traffic from port 0 and never crosses to the other plane. Two physically separate fabrics keep the 1:1 bisection but halve the paths that need hashing."
-    },
-    {
-     "page": 4,
-     "quote": "we opted for an oversubscription of 15:1",
-     "kind": "method",
-     "note": "A deliberately thin core connects pods. Most jobs never leave a pod, and the paper shows cross-pod traffic can be limited to pipeline-parallel messages, which need little bandwidth."
+     "note": "A detail that is easy to miss: dual-homing costs no extra switch ports. Each NIC delivers 400 Gbps either as one 400G port to one ToR or as two 200G ports to two ToRs, and both use the same switch bandwidth. Running ToR downlinks at 200 Gbps actually doubles the effective radix of the 51.2 Tbps chip, which is where Table 2's first doubling comes from. The real costs are twice as many cables and optics at the access layer, more complex wiring, and the custom LACP and BGP work in section 4."
     }
    ]
   },
   {
-   "title": "4 Access: non-stacked dual-ToR",
+   "title": "4 Access: Non-stacked Dual-ToR",
    "page": 5,
-   "summary": "Explains why vendor stacked dual-ToR designs failed in production and how HPN removes the link between the two ToRs while still presenting them as one switch to the host.",
+   "summary": "Stacked dual-ToR pairs synchronise MAC and ARP state over a direct link and elect a primary over an out-of-band network. That makes the pair a small distributed system with correlated failure modes: a half-failed data plane can cause the healthy peer to shut itself down, and mixed software versions during upgrades break the synchronisation protocol. HPN removes the link. A customised LACP makes both ToRs answer with the same reserved virtual MAC and different port IDs, hosts duplicate ARP to both ports, every learned ARP entry becomes a /32 BGP host route, and a link failure withdraws that route so the fabric converges on the other ToR. An ARP proxy forces intra-segment traffic through layer 3 so stale MAC entries cannot black-hole it.",
    "notes": [
     {
      "page": 5,
-     "quote": "Nevertheless, directly applying these commodity solutions causes",
-     "kind": "limitation",
-     "note": "Stacked designs keep two ToRs synchronised over a direct link and a primary/secondary control plane. A fault in one data plane that its control plane does not notice can drag both switches offline, which defeats the purpose of redundancy."
-    },
-    {
-     "page": 6,
-     "quote": "The root cause of failures in stacked dual-ToR is the strong depen-",
-     "kind": "key",
-     "note": "The fix is to remove the dependency. The two ToRs run independently and nothing has to stay in sync, so there is no shared fate."
-    },
-    {
-     "page": 6,
-     "quote": "Building non-stacked dual-ToR",
+     "quote": "two ports in the same NIC share the same Queue Pair (QP) contexts",
      "kind": "method",
-     "note": "The host expects one LACP partner. Both ToRs are configured to answer with the same reserved virtual-router MAC and with different port IDs, offset by a constant above 256, without ever talking to each other."
+     "note": "This is what makes dual-homing invisible to NCCL. RDMA reliable connections keep their state (sequence numbers, retransmission state) in the NIC's QP context; if failover required a new QP, the collective library would see a broken connection and the job would abort. Because both ports belong to one NIC and one bonded interface, traffic can move from a dead port to the live one with only retransmissions. The cost is that redundancy stops at the NIC: a failed NIC, PCIe link or GPU still takes the rank down, and Llama 3's interruption data shows GPU and host faults are by far the larger share.",
+     "refs": [
+      "llama-3-infrastructure-2024"
+     ]
     },
     {
-     "page": 6,
-     "quote": "In HPN, all ARPs learned on the ToRs are converted to /32 host",
-     "kind": "method",
-     "note": "When a NIC-to-ToR link fails, the ToR withdraws the host's /32 route, and BGP steers everyone to the surviving ToR via the longest-prefix match. An ARP proxy forces local traffic through layer 3 to avoid black-holes while MAC tables age out."
-    },
-    {
-     "page": 6,
-     "quote": "Using BGP requires all hosts to participate",
+     "page": 5,
+     "quote": "Suppose that the data plane of ToR1 does not function due to the MMU overflow",
      "kind": "context",
-     "note": "Running BGP on every host would slow convergence and make upgrades awkward at 10K devices. Reusing LACP and BGP keeps the design inside what Ethernet vendors already support."
+     "note": "This scenario is a textbook gray failure: the control planes keep negotiating over the out-of-band network and believe all is well, while the data plane of the primary is dead. The secondary, seeing inconsistent state, follows its safety rule and shuts itself down, turning one bad switch into a dead rack. Redundancy that depends on the redundant parts agreeing about health converts a partial failure into a total one. The non-stacked design removes the agreement step, so each ToR fails on its own.",
+     "refs": [
+      "gray-failure-2017"
+     ]
+    },
+    {
+     "page": 5,
+     "quote": "70% of upgrades in our ToRs do not meet this assumption of",
+     "kind": "result",
+     "note": "This statistic is worth remembering for interviews about upgrade safety. In-service software upgrade works only when old and new versions speak a compatible synchronisation protocol, and in practice most upgrades changed enough to violate that. Any active-active pair that exchanges state has the same problem, which is why stateless or independently failing replicas are preferred for infrastructure that must be upgraded often. Together with the over 40% share of critical failures attributed to stacking, it is the paper's strongest operational evidence."
+    },
+    {
+     "page": 6,
+     "quote": "we choose an RFC-reserved virtual router MAC ad",
+     "kind": "method",
+     "note": "The trick is to make two independent switches look like one LACP partner without them ever talking. LACP requires the partner's system ID to match on both links and the port IDs to differ; HPN configures both from static values (the VRRP virtual router MAC and a fixed port-ID offset per switch). It is safe only because every dual-ToR set is its own layer 2 domain under pure layer 3 forwarding, so the reused MAC never meets itself. The general pattern, replacing runtime negotiation with configuration that is correct by construction, is a sound way to remove coordination from a failure path."
+    },
+    {
+     "page": 6,
+     "quote": "all ARPs learned on the ToRs are converted to /32 host routes in BGP",
+     "kind": "critique",
+     "note": "Failover now depends on BGP convergence, and the paper reports no convergence times. Host routes for every NIC port put tens of thousands of /32 prefixes into a pod's routing tables, and a ToR failure withdraws over a hundred at once. The fault-injection test in section 9.3 shows a link failure costing 6.25% throughput rather than a crash, but not how long traffic was black-holed before routes converged, nor how this interacts with RDMA retransmission timeouts. For a design whose purpose is to keep synchronous jobs alive, that interval is the number one would want."
     }
    ]
   },
   {
-   "title": "5 Tier 1: 1K GPUs in one segment",
+   "title": "5 Tier1: 1K GPUs in one Segment",
    "page": 6,
-   "summary": "Shows how a 51.2 Tbps single-chip ToR and a rail-optimized layout put 1024 GPUs behind one switch tier, and what that chip costs in cooling.",
+   "summary": "A 51.2 Tbps single-chip ToR runs 128 active and 8 backup 200 Gbps downlinks and 60 400 Gbps uplinks, close to 1:1. Single-chip switches are chosen over higher-capacity multi-chip chassis because the chassis fail far more often per unit. The new chip draws 45% more power than its predecessor at the same junction temperature limit, and neither heat pipes nor the vendor's vapour chamber kept it below the limit under stress, so Alibaba designed a vapour chamber with more wicked pillars at the chip centre. Rail-optimised wiring then lets 16 ToRs serve 128 hosts, giving 1,024 GPUs in one hop.",
    "notes": [
     {
-     "page": 7,
-     "quote": "multi-chip chassis switches introduce more stability",
-     "kind": "result",
-     "note": "In Alibaba's fleet, single-chip switches outnumber multi-chip ones 32.6 to 1, yet multi-chip ones have 3.77 times more critical failures overall. Fabric and inter-chip faults are the cause, so HPN uses single-chip switches only."
+     "page": 6,
+     "quote": "8 backup 200Gbps downstream ports",
+     "kind": "method",
+     "note": "The eight spare ports per ToR wire in 64 backup GPUs per segment, so a host with a failed GPU, NIC or NVLink can be swapped for a warm spare already inside the same one-hop domain. This is the same idea as MegaScale's and ByteRobust's standby machines, placed in the topology rather than in the scheduler. Because the spare is in the segment, replacing a host does not push the job across an extra tier and reintroduce the hashing problem. The paper does not say how often spares are used or how long a swap takes.",
+     "refs": [
+      "megascale-2024",
+      "byterobust-2025"
+     ]
     },
     {
      "page": 7,
-     "quote": "the power consumption of",
-     "kind": "limitation",
-     "note": "The 51.2 Tbps chip draws 45% more power than the previous generation but has the same junction temperature limit. Off-the-shelf heat pipes and vapour chambers shut down under load, so Alibaba redesigned the heat sink for 15% better cooling."
+     "quote": "our operational single- chip switches outnumber multi-chip switches by 32.6",
+     "kind": "critique",
+     "note": "Taken at face value, 32.6 times fewer devices with 3.77 times more critical failures means a chassis is about 120 times as likely to fail critically as a single-chip box. The direction is believable, since a chassis is a distributed system of line cards and fabric chips. The comparison is not controlled, though: chassis typically sit in spine and core roles with more ports, more optics, longer service and different software, so role and age are confounded with architecture. The decision is defensible; the statistic is an operator's rule of thumb rather than a measurement."
     },
     {
      "page": 7,
-     "quote": "In a rail-optimized network, NICs in the same rail are con-",
+     "quote": "NICs in the same rail are con- nected through the same set of dual-ToR switches",
      "kind": "definition",
-     "note": "NICs of the same rail index across hosts share the same dual-ToR set. Traffic between different rails goes over NVLink inside a host first, using intra-host bandwidth that is 4 to 9 times a NIC's. This multiplies segment size by 8 and cuts traffic that reaches the aggregation layer."
+     "note": "Rail optimisation, from NVIDIA's DGX SuperPOD reference design, wires GPU k of every host to the same switch group. Traffic between same-index GPUs crosses one switch; traffic between different-index GPUs first hops over NVLink inside the host (NCCL's PXN does this automatically since 2022) and then travels on the destination's rail. It multiplies segment size by eight because each switch group serves one GPU per host across 128 hosts instead of all eight GPUs of 16 hosts. The bet is that NVLink bandwidth, here 4 to 9 times the NIC, makes the extra intra-host hop nearly free."
     }
    ]
   },
   {
-   "title": "6 Tier 2 and 7 larger scale, 8 frontend",
+   "title": "6 Tier2: 15K GPUs in one Pod",
    "page": 8,
-   "summary": "Describes the dual-plane aggregation layer, how it shrinks the path-selection problem, the oversubscribed core, and the separate frontend network.",
+   "summary": "Dual-ToR alone does not remove polarisation: with a normal Clos above it, 60 aggregation switches hash downstream traffic onto the two ToRs serving a NIC, and the paper measures a threefold imbalance between the two ports. Dual-plane splits the fabric so that port 0 of every NIC, its ToRs and one set of 60 aggregation switches form plane 1, and port 1 forms plane 2; once a flow has chosen an uplink its path in the pod is fixed. The collective library then uses RePaC to predict hash results, opens connections on disjoint paths, and sends each message on the connection with the fewest outstanding bytes. Dual-plane also halves ToR-to-aggregation links per plane, which with 15:1 oversubscription to the core gives 15,360 GPUs per pod.",
    "notes": [
     {
      "page": 8,
-     "quote": "the queue length at the ToR downstream ports decreases by",
+     "quote": "once a flow enters one of the uplinks in the ToR, its forwarding path inside the Pod is completely determined",
+     "kind": "key",
+     "note": "This is the central mechanism. In a pod with two tiers there are two choices: which uplink the source ToR uses and which downlink the aggregation uses to reach the destination's ToR pair. Dual-plane removes the second by giving each aggregation switch exactly one ToR per destination segment and NIC port. With one hash per path, the host can steer each connection by choosing its source port, and collisions become a placement problem the host can solve. Dual-plane, dual-ToR and rail wiring are really the same wiring decision seen from three angles; DeepSeek's eight-plane fabric is the generalisation.",
+     "refs": [
+      "deepseek-v3-insights-2025"
+     ]
+    },
+    {
+     "page": 8,
+     "quote": "The load of these two ports is significantly different (3",
      "kind": "result",
-     "note": "In a typical Clos, two ports toward the same NIC differed 3 times in load during a real GPT-3 175B run. Dual-plane evened this out, cut downstream queue length by 91.8% and gave up to 71.6% better cross-segment performance."
+     "note": "Figures 13 and 14 are the most direct evidence in the paper: on a production GPT-3 175B variant, two ToR ports feeding the same NIC carried a threefold load difference with queues of 267 KB and 3 KB, and dual-plane evened them out to about 20 KB. This shows the mechanism working, and the 91.8% queue reduction is credible because it is measured on the same traffic. It is a single job and a single NIC pair, though, and the paper does not show the distribution across ports or jobs."
     },
     {
      "page": 8,
-     "quote": "blindly select multiple paths and balance load on them according to congestion signals",
-     "kind": "context",
-     "note": "Switch-side load-aware schemes need hardware unavailable or unproven at scale. Host-side multipath schemes need transport changes that hardware-offloaded RDMA does not allow. HPN stays in the collective library."
+     "quote": "the host can directly reprint the exact hash results in each switch",
+     "kind": "critique",
+     "note": "Host-side path control depends on the host knowing each switch's hash function, seeds and current ECMP group membership. RePaC exploits the linearity of common switch hash functions to do that, and the paper puts the job of keeping hosts in sync with link state in a host-switch system it declares out of scope. That system is the hard part: a stale view after a link flap (5K to 60K a day, per section 2) puts carefully separated flows back on the same link. It also ties path selection to one vendor's hash behaviour, which is a form of the lock-in the footnote set out to avoid."
     },
     {
      "page": 8,
-     "quote": "HPN gets precise disjoint equal paths efficiently and balances the load on them",
+     "quote": "records the total number of bytes in the current active",
      "kind": "method",
-     "note": "The host computes switch hash results to find source ports giving disjoint paths, opens connections on them and sends each message on the connection with the fewest bytes queued. The gain is up to 34.7% on concurrent AllReduce."
+     "note": "Choosing the connection with the fewest outstanding bytes is join-the-shortest-queue applied to RDMA queue pairs. Bytes posted but not yet completed are a delayed congestion signal: a congested path completes work more slowly, so its counter stays high. It needs no switch support and no transport change, which is why it deploys on commodity NICs. Its limits are reaction time, bounded by the message size and completion latency, and the fact that it balances only among the paths one host opened, with no view of other jobs' flows on the same links."
     },
     {
      "page": 8,
-     "quote": "Table 1 illustrates the calculation costs under different network",
-     "kind": "result",
-     "note": "Path selection involves 60 links in HPN against thousands for SuperPod, Jupiter or a fat tree. Fewer tiers mean fewer hashing stages, hence one to two orders of magnitude less search."
-    },
-    {
-     "page": 9,
-     "quote": "PP generates the lowest traffic",
-     "kind": "method",
-     "note": "In Table 3, pipeline parallelism moves 6 MB per step against 5.5 GB for data parallelism and 560 MB for tensor parallelism. Placing only PP across pods makes the thin core harmless."
-    }
-   ]
-  },
-  {
-   "title": "9 Evaluation and 10 Lessons",
-   "page": 10,
-   "summary": "Compares HPN with the earlier three-tier DCN+, covers reliability tests with injected link faults and shares operating lessons and rejected alternatives.",
-   "notes": [
-    {
-     "page": 10,
-     "quote": "improved by more than 14.9%. This end-to-end performance gain",
-     "kind": "result",
-     "note": "A real model moved from DCN+ to HPN went 14.9% faster. The job spanned 19 segments before and only 3 after, and cross-segment traffic fell 37%. The gain mostly comes from topology, not tuning."
-    },
-    {
-     "page": 11,
-     "quote": "HPN can increase Multi-AllReduce’s per-",
-     "kind": "result",
-     "note": "Up to 158.2% better for the case where all data crosses the inter-host network, because load is better balanced. AllReduce uses NVLS in the switch and AllGather is bounded by NVSwitch, so those gains are smaller."
-    },
-    {
-     "page": 11,
-     "quote": "the failure of a single link only causes",
-     "kind": "result",
-     "note": "With dual-ToR a failed link costs 6.25% throughput and recovers on repair. With a single ToR, training stops at once and cannot resume if repair takes more than two minutes."
-    },
-    {
-     "page": 11,
-     "quote": "Asymmetric link states are possible.",
-     "kind": "limitation",
-     "note": "A NIC firmware bug ignored the switch's fault signal in one direction, so the NIC kept sending on a bad link. It appeared only at scale, and dual-ToR turned a possible job crash into slowdown."
-    },
-    {
-     "page": 12,
-     "quote": "However, rail-only tier2 heavily relies on models only gener-",
-     "kind": "context",
-     "note": "A rail-only second tier would reach over 120K GPUs per pod, but fails for MoE all-to-all traffic and multi-tenant hosts. Alibaba chose any-to-any and handles bigger scale with a third tier.",
+     "quote": "this optimized path selection can improve the collective communication performance by up to 34.7%",
+     "kind": "critique",
+     "note": "The only evaluation of path selection is four concurrent AllReduce jobs on 512 GPUs, reported as a best case. There is no ablation separating disjoint-path setup from least-loaded scheduling, no end-to-end training effect, and no comparison with simply opening more queue pairs per connection, the entropy-raising fix Meta's RoCE paper and NCCL settings use. Without those, the reader cannot tell how much of HPN's headline gain is topology and how much is path selection.",
      "refs": [
       "roce-at-meta-2024"
      ]
+    },
+    {
+     "page": 9,
+     "quote": "saving the overall network building cost by around 30% according to our statistics",
+     "kind": "critique",
+     "note": "This is the only cost figure in the paper, and it compares one 15K pod against several smaller pods joined by more core switches, not HPN against DCN+ or a rail-optimised three-tier fabric per GPU. Dual-homing doubles access cables and optics, and dual-plane plus rail wiring raised wiring errors enough to need INT probes. A cost-per-GPU and power-per-GPU comparison with the previous generation would have let readers judge whether the reliability and balance gains came cheaply."
+    }
+   ]
+  },
+  {
+   "title": "7 Supporting Larger Scale and 8 Independent Frontend Network",
+   "page": 9,
+   "summary": "For clusters beyond one pod, tier 3 connects pods at 15:1 oversubscription. The justification is traffic volume by parallelism: in a GPT-3 175B configuration, pipeline sends are about 6 MB against 560 MB for tensor parallelism and 5.5 GB for data parallelism, so a scheduler that places only pipeline stage boundaries across pods needs little core bandwidth. Core switches keep the dual-plane split and use a fixed per-port mapping instead of five-tuple hashing. The frontend is a separate classic three-tier network at 1:1 with dual-homed 2x200 Gbps NICs, carrying storage, images, checkpoints and inference.",
+   "notes": [
+    {
+     "page": 9,
+     "quote": "we can ensure that only PP traffic passes through Core layers",
+     "kind": "critique",
+     "note": "The 15:1 core is safe only if the scheduler cooperates and the job's parallelism maps cleanly onto pods, so that whole data-parallel groups sit inside one pod and pipeline boundaries line up with pod boundaries. That holds for the dense GPT-3 example but is fragile: MoE expert parallelism produces all-to-all traffic that does not respect pods, context parallelism adds large ring traffic, and a pod partly filled by other tenants forces awkward placements. Table 3's units are also unclear (per iteration, per micro-batch, per GPU), which makes the 1,000-fold gap hard to check."
+    },
+    {
+     "page": 9,
+     "quote": "The frontend network primarily handles management and storage traffic",
+     "kind": "hindsight",
+     "note": "Keeping storage off the backend fabric protects training collectives from checkpoint bursts, and section 10 adds that external data cannot reach a backend network anyway. The cost is that checkpoint and data-loading bandwidth per host is 400 Gbps against 3.2 Tbps on the backend. DeepSeek's Fire-Flyer instead ran storage over the same fabric with traffic isolation, and the industry trend after 2024 was to move checkpoints to host and peer memory, which reduces reliance on either network for the frequent saves. HPN gives no measurement of checkpoint time on the frontend.",
+     "refs": [
+      "fire-flyer-ai-hpc-2024"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "9 Evaluation",
+   "page": 10,
+   "summary": "HPN is compared with DCN+, Alibaba's previous training network, on H800 hosts with BlueField-3 NICs. A proprietary model trained on 2,300+ GPUs ran 14.9% faster after migrating from DCN+ (19 segments) to HPN (3 segments), with 37% less cross-segment traffic and much shorter aggregation queues. On 448 GPUs, LLaMA-7B, LLaMA-13B and GPT-3 175B trained 7.9%, 14.4% and 6.3% faster; NCCL AllReduce gained up to 59.3%, AllGather nothing, and Megatron-style multi-AllReduce up to 158.2%. Fault injection on 256 GPUs shows a single link failure crashing a single-ToR job but costing a dual-ToR job 6.25% throughput.",
+   "notes": [
+    {
+     "page": 10,
+     "quote": "This model was first trained on DCN+, and then migrated to HPN",
+     "kind": "critique",
+     "note": "The headline 14.9% is a before-and-after on a live job, not an A/B test. Between the two runs the framework version, NCCL settings, node health and even the parallel configuration may have changed, and the paper does not say they were held fixed. The comparison also bundles four changes: segment size (19 segments down to 3), rail wiring, dual-plane and path selection. The gain is plausible and the direction is surely right, but the number cannot be attributed to any one design choice."
+    },
+    {
+     "page": 10,
+     "quote": "under 448 GPUs (56 hosts)",
+     "kind": "critique",
+     "note": "At 448 GPUs the job fits inside one HPN segment but spans four DCN+ segments of 128 GPUs, so these results compare a one-tier network with a two-tier one rather than HPN's tier 2 design against a Clos. That explains why the gains are largest for bandwidth-bound collectives and why AllGather, bounded by NVSwitch, shows none. It shows the value of a large first tier, which is real, but says nothing about how dual-plane behaves under cross-segment load except in the small appendix ablation."
+    },
+    {
+     "page": 11,
+     "quote": "with dual-ToR, the failure of a single link only causes",
+     "kind": "result",
+     "note": "6.25% is exactly one sixteenth, the share of a host's 16 backend ports that one failed link removes, which hints that traffic was spread across rails (for example by NCCL's PXN) so no single collective was halved. It also suggests LLaMA-7B on 256 GPUs was far from bandwidth-bound; a bandwidth-bound ring through the degraded NIC would slow by much more. The test compares against a single-ToR network, while the real alternative in industry is single-homing plus warm spares and fast restart, as at Meta and ByteDance, which the paper does not evaluate.",
+     "refs": [
+      "megascale-2024"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "10 Experience & Lessons",
+   "page": 11,
+   "summary": "One 15K-GPU pod fits an 18 MW building, so all backend fibres are under 100 m and cheaper multi-mode optics suffice. Asymmetric link failures appeared at scale through a NIC firmware bug in link fault signalling, causing heavy packet loss that dual-homing contained. Wiring errors in the more complex topology were caught with INT probes that check every hop against the blueprint. The authors explain why they kept tier 2 any-to-any rather than rail-only (MoE and multi-tenant traffic cross rails), why storage stays on the frontend, and why they abandoned a prototype that rerouted around failures through NCCL.",
+   "notes": [
+    {
+     "page": 11,
+     "quote": "The optical signal quality in the NIC->ToR direction is abnormal",
+     "kind": "context",
+     "note": "One-directional link failures are a classic gray failure: each end has a different view of whether the link is up, and the side that thinks it is healthy keeps sending into a black hole. Health checks that only look at link state cannot catch it; end-to-end probes or loss counters can. The lesson that this bug only appeared at deployment scale echoes Meta's RoCE paper and every large-cluster report since: rare component faults become daily events across tens of thousands of links.",
+     "refs": [
+      "gray-failure-2017",
+      "roce-at-meta-2024"
+     ]
+    },
+    {
+     "page": 12,
+     "quote": "training the increasingly popular MoE models [65] involves substantial all-to-all traffic",
+     "kind": "hindsight",
+     "note": "This is the decision in the paper that aged best. Meta's 2023 rail-only proposal would have given eight times larger pods by dropping cross-rail connectivity at tier 2, on the assumption that dense models only talk within rails. Within a year the frontier moved to sparse models such as Mixtral, DeepSeek-V2 and V3 and Qwen MoE, whose expert-parallel all-to-all sends tokens between arbitrary GPUs. DeepSeek-V3 even shaped its routing to fit network limits. Keeping tier 2 any-to-any cost scale but kept the fabric useful for the workloads that came.",
+     "refs": [
+      "deepseek-v3-insights-2025"
+     ]
+    },
+    {
+     "page": 12,
+     "quote": "We actually implemented a proto- type of this solution, but it was abolished",
+     "kind": "context",
+     "note": "Rerouting a failed rail's traffic over NVLink to a healthy rail is attractive on paper, since rail-optimised hosts already have 16 paths out. Alibaba built it and dropped it because noisy monitoring triggered false reroutes that could double communication time, and because it required changes to NCCL that customers would not run. It is a useful counterexample to clever software resilience: a control loop acting on noisy health signals can do more harm than the failures it handles. Hardware redundancy below the library was the safer choice."
+    }
+   ]
+  },
+  {
+   "title": "Appendix A Performance of Dual-plane",
+   "page": 15,
+   "summary": "The appendix isolates dual-plane by running AllReduce on 32 to 256 GPUs split evenly across two segments, so all traffic crosses tier 2, with 4 GB messages. Dual-plane raises AllReduce bus bandwidth by 50.1% to 63.7% over a single-plane tier 2 on the same hardware.",
+   "notes": [
+    {
+     "page": 15,
+     "quote": "By employing dual-plane, the performance of AllRedcue increases by 50.1% to 63.7%",
+     "kind": "result",
+     "note": "This is the only controlled ablation of the paper's main topological idea, and it is relegated to an appendix the paper itself notes was not peer-reviewed. The setup is adversarial on purpose: every GPU pair crosses segments and messages are large, so hashing collisions dominate. Real jobs keep most traffic in a segment, which is why the end-to-end gains are a fraction of this. It would be stronger with jobs at production scale, multiple concurrent jobs, and a comparison against a single-plane fabric with more queue pairs per connection."
     }
    ]
   }
  ],
+ "evaluation": "The evaluation has three parts: a production job before and after migration, small-scale training and collective benchmarks, and fault injection. Everything runs on H800 hosts with eight BlueField-3 2x200 Gbps NICs for the backend and NVLink at 400 GB/s, and the only baseline is **DCN+**, Alibaba's previous three-tier, dual-ToR Clos with 128-GPU segments.\n\nThe headline, **14.9% higher end-to-end throughput** on a proprietary model using 2,300+ GPUs, is the most important number and the weakest experiment. It is a migration, so anything else that changed between runs is folded in, and it bundles every HPN change at once: the job spans 3 segments instead of 19, cross-segment traffic falls 37%, and aggregation queues shrink. The 448-GPU results (LLaMA-7B 7.9%, LLaMA-13B 14.4%, GPT-3 175B 6.3%) and the NCCL tests (AllReduce up to 59.3%, multi-AllReduce up to 158.2%, AllGather flat because NVSwitch is the bottleneck) mostly compare a job inside one HPN segment against the same job spread over four DCN+ segments. They show the value of a large flat first tier, not of dual-plane or path selection. Those two get a single production trace of queue lengths (Figures 13 and 14), a 34.7% best case for four concurrent AllReduces on 512 GPUs, and an appendix ablation (50.1% to 63.7% on cross-segment AllReduce).\n\nReliability evidence is thinner still. Eight months without a ToR-related single-point failure is an absence of events, with no interruption-rate comparison against DCN+ or against single-homed clusters with spares. The fault-injection case uses LLaMA-7B on 256 GPUs and compares dual-ToR with a single-ToR network, showing a crash versus a 6.25% slowdown, but reports neither BGP convergence time nor behaviour under ToR (rather than link) failure.\n\nMissing entirely: congestion control (DCQCN, PFC settings, or Alibaba's own HPCC are never mentioned, though they decide behaviour under incast), MoE all-to-all workloads, multi-tenant interference within a pod, cost and power per GPU against DCN+, and tail iteration time rather than mean throughput. The claims about direction follow from the evidence. The magnitudes should be read as production anecdotes from one operator's fleet, which is the usual standard for SIGCOMM experience papers and is useful as such.",
+ "strengths": [
+  {
+   "point": "Redundancy and load balance from one wiring choice",
+   "detail": "Splitting each NIC's two ports across two ToRs and two planes gives access-layer redundancy and removes a hashing stage without adding switch bandwidth. Table 2 makes each factor of scale explicit, so the design can be reasoned about and reproduced with other chips."
+  },
+  {
+   "point": "Diagnosis from production data",
+   "detail": "The paper grounds each goal in fleet measurements: connections per host, burst shape, monthly link and ToR failure rates, the job size distribution, and a three-year attribution of critical failures to stacked ToRs. Few network papers state their requirements this concretely."
+  },
+  {
+   "point": "Sizing the first tier to the job distribution",
+   "detail": "With 96.3% of jobs under 1,024 GPUs, making that the single-hop domain puts most jobs on a network with no tier 2 contention at all. Matching the pod to an 18 MW building also lowers optics cost and simplifies operations."
+  },
+  {
+   "point": "Honest negative results",
+   "detail": "The lessons section explains rejected designs (rail-only tier 2, NCCL rerouting, storage on the backend) with reasons, including a prototype that was built and then abandoned. That is more useful to practitioners than another positive result."
+  },
+  {
+   "point": "Deployable on commodity parts",
+   "detail": "Every mechanism uses standard Ethernet features (LACP, BGP, ARP proxy) configured unusually, plus host software, rather than custom switch silicon or NIC transports. That is why the design could be built in 2023 when adaptive routing and spraying-capable NICs were not yet widely available."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "No controlled end-to-end comparison",
+   "detail": "The 14.9% gain comes from migrating one job between networks over time, mixing topology, segment size and path selection with any other change. Even a short run of the same code on both networks would have isolated the effect."
+  },
+  {
+   "point": "Baseline is the previous in-house network",
+   "detail": "DCN+ has 128-GPU segments, a small first tier for 2023. A rail-optimised three-tier fabric in the style of DGX SuperPOD, or Meta's RoCE fabric with more queue pairs per connection, would be the fair modern baseline, and neither is measured."
+  },
+  {
+   "point": "Path selection depends on an unpublished control system",
+   "detail": "Disjoint-path selection needs hosts to know current hash functions and ECMP group membership, and the system that keeps them current is declared out of scope. Its correctness under thousands of daily link flaps is exactly where such schemes fail."
+  },
+  {
+   "point": "Congestion control and losslessness are absent",
+   "detail": "The paper never says whether the fabric runs PFC, which congestion control it uses or how incast is handled, although these dominate RoCE behaviour at scale and were the core of Meta's companion paper. Readers cannot tell how much balance comes from topology and how much from tuning they are not shown."
+  },
+  {
+   "point": "Dual-homing addresses a minority of interruptions",
+   "detail": "Redundancy stops at the NIC. GPU, memory, PCIe and host failures, which Llama 3 and Meta's RSC study found dominate interruptions, still crash the job, so the overall interruption rate falls less than the network-only framing suggests."
+  },
+  {
+   "point": "Dual-plane failover is not explained",
+   "detail": "If a destination's port 0 fails, plane-1 traffic toward it has no path inside the pod, since the planes are physically separate. The paper describes BGP withdrawal for dual-ToR but not how senders move such flows to plane 2 or how long that takes."
+  },
+  {
+   "point": "Core oversubscription constrains future jobs",
+   "detail": "The 15:1 tier 3 assumes only pipeline traffic crosses pods and that the scheduler can always arrange this. Jobs of 50K to 100K GPUs, MoE all-to-all and multi-tenant placement make the assumption harder to keep, and later frontier clusters chose flatter or less oversubscribed designs."
+  }
+ ],
+ "hindsight": "**What spread.** The multi-plane idea became standard within a year. DeepSeek described an eight-plane, two-tier fat tree for V3 training (ISCA 2025), with each of a host's NICs in its own plane, which is HPN's dual-plane generalised. NVIDIA's ConnectX-8 SuperNIC (2024) and its Spectrum-X reference designs support multiple planes per NIC, and multi-plane topologies appear in vendor reference architectures for 100K-GPU clusters. Using the largest single-chip switch to make one flat tier as big as possible is now the default way to size the first tier; Broadcom's 102.4 Tbps Tomahawk 6 (2025) roughly doubles it again, as section 10 anticipated.\n\n**Where the field went differently.** HPN controls paths from the host because 2023 RDMA NICs could not tolerate reordering. The industry's longer-term answer is the opposite: spray packets over all paths and reorder at the receiver. NVIDIA Spectrum-X combines switch adaptive routing with reordering in BlueField-3 SuperNICs, and the Ultra Ethernet Consortium (formed 2023, specification 1.0 in 2025) puts multipath packet spraying and out-of-order delivery into the transport. Google's Falcon (2025) is a hardware transport built for similar multipath behaviour. With spraying, the number of hashing stages matters much less, and host-side hash prediction becomes unnecessary.\n\n**Dual-homing.** Non-stacked dual-ToR did not become universal. Meta's backend (RoCE at Meta, SIGCOMM 2024) and the Llama 3 clusters single-home each NIC and rely on fast detection, spares and restart; ByteDance's MegaScale and ByteRobust likewise invest in recovery rather than access redundancy. Multi-plane wiring gives a form of dual-homing for free, though: when each NIC port goes to a different plane, losing one switch or link removes a fraction of bandwidth rather than the host, which is HPN's dual-ToR in another guise.\n\n**Ethernet versus InfiniBand.** The footnote's bet on Ethernet was vindicated at the top end. Meta trained Llama 3 on 24K-GPU RoCE and InfiniBand clusters and reported comparable performance, xAI built its 100K-GPU Colossus on Spectrum-X Ethernet in 2024, and most large new builds since have been Ethernet.\n\n**What was too narrow.** The sizing assumption that jobs stay under 3K GPUs, and so within a pod, held for a public cloud's tenants but not for frontier pre-training, where single jobs reached 16K to 100K GPUs in 2024 and 2025. The insistence on any-to-any tier 2 because MoE crosses rails was vindicated by the shift to MoE models. And the reliability problem HPN attacks at the network layer was attacked more broadly by recovery systems: in-memory checkpoints and automated eviction (GEMINI, ByteCheckpoint, ByteRobust) reduce the cost of every failure, network or not.",
+ "future": "**Keep** the flat first tier sized to the job distribution, the multi-plane split (and probably more than two planes, one per NIC port), a separate frontend for traffic that reaches outside the cluster, and the discipline of grounding each requirement in fleet failure data. The non-stacked principle, never make redundant components agree with each other on the failure path, applies to any active-active pair.\n\n**Change** path control. With NICs that reorder and switches that do adaptive routing, I would spray packets across all uplinks in a plane and drop the dependency on predicting vendor hash functions; where that hardware is unavailable, raise entropy with more queue pairs before building a host-switch control system. Publish and tune congestion control as a first-class part of the design, since incast from MoE all-to-all is the main source of tail latency in modern training. Revisit the 15:1 core: frontier jobs now span pods, so either flatten tier 3 or make the scheduler's placement contract explicit and enforced. Treat checkpoints as a memory-tier problem (host and peer memory) rather than a frontend bandwidth problem.\n\n**Open problems.** How scale-up domains of 72 or more GPUs on NVLink (GB200 NVL72) change rail design, since cross-rail traffic can now stay inside a rack; how to make access-layer redundancy and multi-plane failover converge in milliseconds rather than BGP time; whether dual-homing is worth its optics cost once restart takes seconds; and how to evaluate fabric changes with controlled experiments on production-scale jobs rather than migrations.",
+ "refs": [
+  "roce-at-meta-2024",
+  "deepseek-v3-insights-2025",
+  "llama-3-infrastructure-2024",
+  "megascale-2024",
+  "byterobust-2025",
+  "gemini-2023",
+  "bytecheckpoint-2025",
+  "fire-flyer-ai-hpc-2024",
+  "a-scalable-commodity-data-center-network-archite-2008",
+  "vl2-2009",
+  "jupiter-rising-2015",
+  "falcon-2025",
+  "rsc-reliability-2025",
+  "gray-failure-2017"
+ ],
  "terms": [
   {
-   "term": "ToR",
-   "meaning": "Top-of-rack switch, the first switch a host's NIC connects to."
+   "term": "ECMP",
+   "meaning": "Equal-cost multipath: a switch hashes each packet's five-tuple to pick one of several equal-cost next hops, so all packets of a flow take the same path."
   },
   {
-   "term": "Hash polarization",
-   "meaning": "Load imbalance that arises when successive switches hash the same flow fields and so make correlated choices."
+   "term": "Hash polarisation",
+   "meaning": "Load imbalance that arises when successive tiers hash the same five-tuple with correlated functions, so flows that collided at one tier keep colliding at the next."
   },
   {
-   "term": "Dual-ToR",
-   "meaning": "Connecting the two ports of each NIC to two different ToRs, so one switch failure does not disconnect the host."
+   "term": "Low-entropy traffic",
+   "meaning": "Traffic made of few large flows, so a random assignment to paths leaves large imbalance; the opposite of the millions of small flows general cloud traffic produces."
   },
   {
-   "term": "Rail-optimized",
-   "meaning": "A layout where the same-index GPU or NIC of every host connects to the same set of ToRs, using NVLink within hosts to reach other rails."
+   "term": "Segment",
+   "meaning": "HPN's tier 1 domain: 16 ToRs serving 128 hosts, 1,024 active GPUs plus 64 spares, all reachable through one switch hop."
   },
   {
-   "term": "Segment, Pod",
-   "meaning": "A segment is 1024 GPUs under one ToR tier. A pod joins about 15 segments through an aggregation tier."
+   "term": "Pod",
+   "meaning": "HPN's tier 2 domain: 15 segments joined by two planes of 60 aggregation switches, 15,360 GPUs, sized to fit one 18 MW building."
+  },
+  {
+   "term": "Rail",
+   "meaning": "The set of same-index GPUs across hosts (GPU k of every host) and the NICs and switches that connect them; cross-rail traffic first moves over NVLink inside the host."
+  },
+  {
+   "term": "Stacked dual-ToR",
+   "meaning": "Vendor redundancy schemes such as vPC and MLAG where two ToRs share forwarding state over a direct link and elect a primary, so they appear to the host as one switch."
+  },
+  {
+   "term": "Non-stacked dual-ToR",
+   "meaning": "HPN's scheme: two ToRs with no link between them, made to look like one LACP partner by static configuration, with failover handled by BGP host routes."
   },
   {
    "term": "Dual-plane",
-   "meaning": "Splitting the aggregation fabric into two isolated planes, one per NIC port."
+   "meaning": "Splitting tier 2 so that port 0 of every NIC and port 1 of every NIC reach disjoint sets of ToRs and aggregation switches; a flow never changes plane inside a pod."
+  },
+  {
+   "term": "LACP",
+   "meaning": "Link Aggregation Control Protocol: negotiates a bundle of links between a host and a partner identified by a system ID, which both ToRs must present identically."
+  },
+  {
+   "term": "RePaC",
+   "meaning": "Alibaba's earlier system (ATC 2021) that uses the linearity of switch hash functions to let hosts predict, and so choose, the exact path a five-tuple will take."
+  },
+  {
+   "term": "Oversubscription",
+   "meaning": "Ratio of downlink to uplink bandwidth at a tier; HPN's tier 1 and 2 are near 1:1, its aggregation-to-core link is 15:1."
+  },
+  {
+   "term": "Queue pair (QP)",
+   "meaning": "An RDMA connection's state on the NIC; because both ports of an HPN NIC share QP contexts, traffic can move between ports without breaking connections."
   }
  ],
  "questions": [
-  "Why does ECMP work for cloud traffic but poorly for LLM training, and which parts of HPN reduce the damage?",
-  "What went wrong with stacked dual-ToR, and how does non-stacked dual-ToR avoid the shared-fate problem?",
-  "How does the dual-plane design both avoid hash polarization and increase the number of GPUs a pod can hold?",
-  "Why did Alibaba choose single-chip switches over chassis switches, and what did it cost?",
-  "What assumption would break a rail-only second tier, and why did the authors avoid it?"
+  {
+   "q": "Why does ECMP work in a normal cloud datacenter but fail for LLM training?",
+   "a": "ECMP balances load statistically, so it needs many independent flows per link to average out collisions. Cloud traffic has millions of small, continuous flows; LLM training has a few dozen to hundreds of connections per GPU that burst to line rate together. With few flows a single collision halves two flows' throughput, and synchronous collectives run at the pace of the slowest flow. In a three-tier Clos the same five-tuple is hashed at each tier, so collisions correlate and polarise rather than average out."
+  },
+  {
+   "q": "What does dual-plane buy, and what does it give up?",
+   "a": "It makes a flow's path inside a pod fully determined once the source ToR picks an uplink, removing the aggregation-layer hash and the polarisation that came with it, and it halves ToR-to-aggregation links per plane, doubling pod size. It gives up the ability of a flow in one plane to use the other plane's capacity when its own is congested or degraded. Failover across planes inside a pod is not possible at all, so recovery from a port failure has to happen at the sending NIC, a step the paper does not describe."
+  },
+  {
+   "q": "Why remove the link between the two ToRs in a dual-ToR pair? Isn't synchronised state safer?",
+   "a": "Synchronised state makes the pair a small distributed system, and its failure modes are correlated: a gray data-plane failure on the primary led the healthy secondary to shut itself down, and version skew during upgrades broke the synchronisation protocol. Alibaba attributes over 40% of critical failures in three years to these two causes. Independent ToRs fail independently, and the state the stack synchronised is replaced by static configuration (shared virtual MAC, offset port IDs) and BGP host routes. The cost is dependence on BGP convergence for failover."
+  },
+  {
+   "q": "Dual-homing or warm spares with fast restart: which would you choose for a new 20K-GPU cluster?",
+   "a": "They address different parts of the failure mix. Dual-homing turns access-link and ToR failures, about 1.7 link failures a month for a 3K-GPU job on HPN's numbers, into small slowdowns, but does nothing for GPU and host faults, which dominate interruptions in Llama 3's data. Spares plus in-memory checkpoints and automated eviction handle every failure type, with a cost of minutes per event. With multi-plane wiring you get much of dual-homing's benefit for free, so I would combine multi-plane NICs with a strong recovery stack and not pay for custom dual-ToR machinery."
+  },
+  {
+   "q": "How would you design an experiment that isolates HPN's contribution?",
+   "a": "Run the same job, same code and same parallel configuration on both fabrics at the same time, or alternate short runs, and report iteration-time distributions rather than one mean. Then ablate one mechanism at a time on HPN: single-plane versus dual-plane tier 2, path selection on and off, and segment size by forcing a job across segments. Add a modern baseline with more queue pairs per connection and a rail-optimised three-tier fabric. Include MoE all-to-all and concurrent jobs, since those stress the cross-segment paths the headline experiment largely avoided."
+  },
+  {
+   "q": "Is 15:1 oversubscription to the core reasonable?",
+   "a": "Only under a placement contract: data-parallel and tensor-parallel groups stay inside a pod and only pipeline boundaries cross pods, where traffic in the paper's GPT-3 example is about 6 MB against gigabytes for data parallelism. That holds for dense models with a cooperative scheduler. It breaks with MoE expert parallelism, context parallelism, or a pod partly occupied by other tenants. For a cloud whose jobs are under 3K GPUs it is a sound cost trade; for frontier jobs of tens of thousands of GPUs, it is a constraint the scheduler must enforce or the core must be widened."
+  },
+  {
+   "q": "Why does HPN choose paths on the host rather than using adaptive routing or packet spraying in the switches?",
+   "a": "In 2023, commodity RDMA NICs required in-order delivery, so per-packet spraying caused spurious retransmissions, and stateful switch load balancing such as CONGA or flowlet switching was unavailable or unproven at scale on the chips Alibaba used. Host-based schemes such as PLB need transport changes, which RDMA implements in hardware. Choosing source ports to place each connection on a known disjoint path needs only host software plus hash prediction. The trade-off is dependence on accurate, current knowledge of switch hashing and link state."
+  },
+  {
+   "q": "What does the 6.25% slowdown under a link failure tell you, and what doesn't it?",
+   "a": "It is one sixteenth, the share of a host's backend ports lost, which suggests traffic was spread across rails and the job was not bandwidth-bound; a bandwidth-bound ring through the degraded NIC would have slowed far more. It shows dual-homing prevents a crash for a link failure on a small job. It does not show the black-hole interval before BGP converged, behaviour under a full ToR failure that removes half the bandwidth of 128 hosts, or what happens to a large bandwidth-bound job where every collective passes through the weak NIC."
+  }
  ],
  "related": [
   {
    "id": "roce-at-meta-2024",
-   "why": "Meta's Ethernet fabric for the same low-entropy traffic, solved with routing and library changes rather than topology."
+   "why": "Same conference, same problem: Meta single-homes NICs and fixes balance with routing changes and more queue pairs rather than planes and dual-ToR."
   },
   {
-   "id": "tpuv4-resiliency-2024",
-   "why": "Google's alternative of a reconfigurable optical torus for fault tolerance at scale."
+   "id": "deepseek-v3-insights-2025",
+   "why": "Generalises HPN's dual-plane to an eight-plane two-tier fat tree and shapes MoE routing to the network."
   },
   {
-   "id": "a-scalable-commodity-data-center-network-archite-2008",
-   "why": "The fat-tree design whose assumptions about flow counts HPN revisits."
-  },
-  {
-   "id": "jupiter-rising-2015",
-   "why": "Google's three-tier Clos fabric, compared in HPN's path-selection table."
-  },
-  {
-   "id": "megascale-2024",
-   "why": "Network and failure handling for LLM training at ByteDance."
+   "id": "fire-flyer-ai-hpc-2024",
+   "why": "Another cost-driven Chinese training cluster that made the opposite storage choice, running storage over the training fabric."
   },
   {
    "id": "llama-3-infrastructure-2024",
-   "why": "Meta's training cluster built on the RoCE fabric."
+   "why": "Supplies the interruption taxonomy showing GPU and host faults outnumber network faults, which bounds what dual-homing can achieve."
+  },
+  {
+   "id": "megascale-2024",
+   "why": "ByteDance's contemporaneous answer to the same failure problem through detection, spares and fast restart rather than network redundancy."
+  },
+  {
+   "id": "jupiter-rising-2015",
+   "why": "The general-purpose Clos lineage whose many-small-flows assumption HPN argues no longer holds for training."
+  },
+  {
+   "id": "a-scalable-commodity-data-center-network-archite-2008",
+   "why": "The commodity fat tree that ECMP-based datacenter fabrics, including DCN+, descend from."
+  },
+  {
+   "id": "gray-failure-2017",
+   "why": "Explains the differential-observability failures behind both the stacked dual-ToR outage and the asymmetric link bug."
   }
  ]
 }

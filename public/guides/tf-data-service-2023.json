@@ -1,299 +1,439 @@
 {
  "id": "tf-data-service-2023",
- "tldr": "tf.data service moves ML input preprocessing off the accelerator host onto a pool of remote CPU workers managed by a dispatcher. Disaggregation lets each job get the right amount of CPU and RAM, share preprocessed batches between jobs, and coordinate reads so synchronous trainers get similar-sized batches, all made simple by relaxing the rule that every sample is seen exactly once per epoch.",
- "why": "GPUs and TPUs are expensive, but the data preprocessing that feeds them runs on the host CPU, and different jobs need very different CPU to accelerator ratios. A fixed ratio per host either leaves accelerators waiting on data or wastes CPU. Meta had reported a closed disaggregated system, but there was no open one and no measurement of what disaggregation buys. This paper supplies both, from Google production use.",
+ "version": 2,
+ "tldr": "tf.data service runs TensorFlow input pipelines on a separately scaled pool of CPU workers, coordinated by a metadata-only dispatcher, instead of on the CPUs of the accelerator host. Disaggregation lets each job buy as much preprocessing as it needs, and two further features build on it: an in-memory sliding-window cache shared by concurrent jobs, and coordinated reads that give every synchronous trainer a batch of similar length each step. The enabling decision is to drop exactly-once visitation for at-most-once, which makes workers stateless and lets slow consumers simply miss data. Verdict: a sound idea that became standard practice, backed by real production data, but the headline averages, the cost accounting and the accuracy claim all lean in the service's favour.",
+ "why": "Accelerators idling while they wait for data is one of the most common and expensive inefficiencies in ML training, and this is the clearest public account of the fix large operators converged on: run preprocessing as its own elastic service. The paper is also a compact lesson in relaxing a guarantee on purpose, and in reading a cost evaluation critically. It matters to anyone sizing training clusters, building data loaders for vision, multimodal or recommendation models, or answering 'the GPUs are idle, what do you do?' in an interview.",
+ "context": "Training input pipelines are small dataflow programs that run online, inside the training job: read files from a distributed file system, decode and parse, apply random augmentation, shuffle, batch, prefetch, and hand a tensor to the accelerator every step. tf.data (Murray et al., VLDB 2021) gave TensorFlow a graph-based pipeline API with an autotuning runtime that sizes thread pools and buffers, and Plumber (MLSys 2022) diagnosed bottlenecks within a host. All of that assumed the pipeline runs on the accelerator host's CPUs.\n\nThe assumption broke as accelerators outpaced the CPUs packaged with them. A TPU v4 or A100 can consume images faster than a few dozen cores can decode and augment them, and Google's fleet data (Figure 1, more than 73,000 jobs in one day) shows host CPU, memory and memory-bandwidth demand for preprocessing spread over a wide, heavy-tailed range. Datacenter operators want few server types, so any fixed CPU-to-accelerator ratio is wrong for most jobs: input-bound jobs leave expensive accelerators idle, model-bound jobs strand host CPU. Lending spare host CPU to other tenants is unattractive because preprocessing load is bursty and Google keeps accelerator hosts dedicated.\n\nThe alternatives each covered part of the problem. GPU-side preprocessing (NVIDIA DALI) relieves CPUs by taking accelerator time and memory. Caching decoded or augmented data across epochs or jobs (data echoing, CoorDL, Cachew) trades storage for CPU, but is bounded by capacity and still needs enough CPU for the first pass. General engines such as Spark and Beam handle offline preprocessing well but were built around different latency, API and guarantee assumptions. Meta had described a disaggregated preprocessing tier, DPP, in its ISCA 2022 study of recommendation-model ingestion, without measuring what disaggregation bought, and the system is closed.\n\ntf.data service, deployed inside Google from 2020 and open-sourced the same year, applies disaggregation with care: serialise the tf.data graph, send it to stateless remote workers, let a dispatcher hand out work, and have trainers pull batches over gRPC. The more interesting bet is about guarantees rather than architecture. ML practice treats each epoch as exactly-once over the dataset; Google's production models train on huge, continuously refreshed datasets where an occasional skipped example does not matter. Accepting **at-most-once** makes failure handling trivial, lets jobs share a cache without waiting for each other, and keeps coordination inside single workers. The SoCC 2023 paper is the published version of a 2022 arXiv report written jointly by the Google tf.data team and the ETH Zurich group behind Cachew, and it can be read as the input-pipeline instance of the same disaggregation that separated storage from compute in warehouses such as **Snowflake**.",
  "contributions": [
-  "An open-source disaggregated input processing service for tf.data: a dispatcher for metadata and a pool of stateless workers that clients fetch batches from.",
-  "Horizontal scale-out evaluated on production models: 31.7x average speedup and 26.2x average cost saving for input-bound jobs.",
-  "Ephemeral data sharing, where concurrent jobs with the same pipeline read from a sliding-window cache on the workers instead of preprocessing separately.",
-  "Coordinated reads, which give every client in a synchronous training step a batch of similar size, for a 2.2x average speedup on NLP jobs.",
-  "The argument that production ML can relax data visitation to at-most-once, which keeps fault tolerance and sharing simple."
+  "An open-source disaggregated input-processing service for tf.data: a metadata-only dispatcher with a write-ahead journal, stateless workers that run a serialised pipeline graph, and clients that pull batches from many workers.",
+  "A measured case for horizontal scale-out on production models: 2.6x to 110x faster and 2x to 89x cheaper training for four input-bound jobs, with a worker sweep showing where remote processing breaks even.",
+  "Sharding policies with explicit visitation semantics (none, dynamic first-come-first-served, static) and worker recovery that simply drops an unfinished shard.",
+  "Ephemeral data sharing through per-worker sliding-window caches with one read pointer per job, so concurrent jobs with the same pipeline share preprocessing without waiting for each other.",
+  "Coordinated reads, in which one worker per step supplies every client with batches from the same length bucket, cutting padding and stragglers in synchronous NLP training by 2.2x on average.",
+  "Fleet evidence from Google: deployments up to more than 5,000 workers, jobs using up to 25x the host's CPU, and about 20% of accelerator usage benefiting from going beyond the host."
  ],
  "sections": [
   {
-   "title": "1 Introduction",
+   "title": "Abstract and 1 Introduction",
    "page": 1,
-   "summary": "Accelerators must be kept busy, preprocessing needs vary widely across jobs, and colocated hosts cannot be sized for all of them. Disaggregation is proposed, with three benefits and a relaxed visitation guarantee.",
+   "summary": "Accelerators are expensive, so they must be fed at the rate they consume data, and preprocessing runs on host CPUs whose required ratio to accelerators varies widely across jobs (Figure 1). A fixed ratio wastes either accelerators or CPU, and colocating other work on spare host CPU is hard because preprocessing is bursty (Figure 2). Disaggregating preprocessing lets each job size its CPU independently. The paper claims three benefits, horizontal scale-out (31.7x faster and 26.2x cheaper on average), ephemeral sharing between jobs and coordinated reads (2.2x), and frames the design around relaxing visitation to at-most-once, which it says leaves accuracy unaffected for production datasets.",
    "notes": [
     {
      "page": 1,
-     "quote": "ML jobs require diverse ratios of host CPU/RAM and ML accelerator resources",
-     "kind": "key",
-     "note": "The motivating observation. Figure 1 shows heavy-tailed CPU and memory needs across 73k Google jobs, so any single host shape is wrong for most jobs: too much CPU for some, too little for others, leaving accelerators idle."
+     "quote": "to the peak usage for each resource. As the distributions are",
+     "kind": "critique",
+     "note": "Figure 1 is the paper's motivation and is hard to use quantitatively. Each axis is normalised to the fleet peak for that resource, so the CDFs show spread but not how many cores per accelerator a typical job needs or where the host's supply sits on the curve. The jobs are ones that ran colocated on existing hardware, so jobs that could not fit are absent. The more useful number arrives only in section 5: about 20% of accelerator usage benefits from more CPU than the host has. That is a strong case for a large minority, not for most jobs."
     },
     {
      "page": 2,
-     "quote": "the bursty nature of ML data preprocessing makes it difficult to share host",
+     "quote": "that their internal closed-source ML data preprocessing",
      "kind": "context",
-     "note": "The obvious alternative is to lend the spare host CPU to other workloads. Preprocessing CPU use spikes per batch and then drops while the accelerator computes, so colocated neighbours would suffer interference."
-    },
-    {
-     "page": 2,
-     "quote": "disaggregating ML data processing does not come for free",
-     "kind": "limitation",
-     "note": "Costs are extra remote nodes, new failure modes and moving large preprocessed tensors over the network. The paper's design is about making those trade-offs acceptable."
+     "note": "Meta's DPP, described in the ISCA 2022 study of recommendation-model ingestion by Zhao et al., is the closest prior system and came from a harsher workload: recommendation training with large feature-engineering pipelines, where that study found ingestion could draw power comparable to the trainers themselves. DPP already scaled preprocessing onto separate CPU hosts. The novelty here is therefore not the idea of disaggregation but an open implementation, measured benefits on vision and NLP jobs, and the features built on top. DPP is excluded from the evaluation because it is closed, so the two designs are never compared."
     },
     {
      "page": 3,
      "quote": "relaxing data visitation to at-most-once (instead of",
      "kind": "key",
-     "note": "Exactly-once per epoch is the academic default. At production dataset sizes it barely affects accuracy, and dropping it removes the need for logging, persistence and cross-job waiting. Much of the design is cheap because of this one choice."
+     "note": "This is the decision the rest of the design hangs on. Exactly-once per epoch requires someone to remember which examples each consumer has seen; at-most-once lets the system forget. That buys three things: a crashed worker restarts from nothing and drops its unfinished shard, a shared cache never holds data back for a slow job, and coordinated reads need no agreement between workers. The cost lands on the model, and the evidence offered is the phrase 'negligible impact' with no numbers anywhere in the paper. It plausibly holds for very large, continuously refreshed datasets. It does not hold for evaluation passes, which must see every example once, or for small fine-tuning sets."
     }
    ]
   },
   {
-   "title": "2 Background and related work",
+   "title": "2 Background and Related Work",
    "page": 3,
-   "summary": "Explains ML input pipelines, why generic batch frameworks do not fit them, and how prior work (autotuning, GPU offload, caches, Meta's DPP) falls short.",
+   "summary": "Input processing is an ETL pipeline run on the fly; jobs are input-bound when the accelerator waits for data and model-bound otherwise, and input-bound jobs are the costly case. Generic engines (Beam, Flume, Spark) suit offline preprocessing but, the authors argue, not online preprocessing, citing overheads, API mismatch and the lack of relaxed visitation. ML-specific loaders (PyTorch DataLoader, DALI, tf.data) run colocated. Exactly-once visitation per epoch is customary, and matters most for small datasets. Prior fixes tune a single node (Plumber, autotuning), offload to GPUs (DALI) or cache (data echoing, CoorDL, Cachew); DPP disaggregates but reports no measurements; FastFlow builds on this service.",
    "notes": [
     {
      "page": 3,
-     "quote": "If the ML computation does not have to wait for data, the job is considered",
-     "kind": "definition",
-     "note": "Model-bound jobs are limited by the accelerator, input-bound jobs by preprocessing. Input-bound jobs waste scarce hardware, but model-bound ones can still waste CPU, so the goal is right-sizing, not just adding workers."
+     "quote": "recommends batching work at 50ms granularity",
+     "kind": "critique",
+     "note": "This is the weakest argument in the related work. A training step needs a new batch each step, but with prefetching what matters is sustained throughput, not the latency of producing any one batch; an engine with 50 ms micro-batches can feed a sub-millisecond step if it keeps enough batches in flight. The real mismatches are the others listed: API, tensor formats, per-step randomness and integration with the trainer. Ray Data's streaming executor, which feeds GPU training from a general-purpose engine, later showed a generic system can do this job once those mismatches are addressed.",
+     "refs": [
+      "ray-2018",
+      "spark-rdds-2012"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "3 Design principles and 3.1 System Architecture",
+   "page": 4,
+   "summary": "Three principles drive the design: remove input stalls, avoid redundant preprocessing across jobs, and simplify by relaxing visitation guarantees. A job orchestrator starts a dispatcher and workers; clients register their pipeline, the dispatcher sends the graph to workers and tells clients where workers are, and clients fetch batches over gRPC. The dispatcher tracks workers, clients, pipelines and tasks but touches no data. Workers read source data from Colossus or GCS, run the pipeline and buffer results; they can be remote, which costs serialisation, or local inside the client process. At Google, Borg runs workers on shared machines and Autopilot scales them; Kubernetes works outside Google.",
+   "notes": [
+    {
+     "page": 5,
+     "quote": "as part of the client’s main TensorFlow process and hence",
+     "kind": "hindsight",
+     "note": "Local workers make the split between on-host and remote processing a deployment choice rather than an architectural one, and by default clients read from both. That is the hook FastFlow (VLDB 2023) and Pecan (USENIX ATC 2024) used: decide per pipeline which prefix of transformations runs on the trainer's CPUs and which runs remotely, because the cheapest place to cut is often after a decode or filter that shrinks data, or before an augmentation that inflates it. The paper notes the catch for heavy scale-out: trainer CPUs are then busy deserialising remote batches and have little left for local work."
     },
     {
-     "page": 3,
-     "quote": "while ML training jobs often have step times below 1ms.",
+     "page": 5,
+     "quote": "multi-tenant machines with fungible resources",
      "kind": "context",
-     "note": "Generic frameworks like Spark, Beam and Flume are fine for offline feature work but not for on-the-fly augmentation, because their per-batch overhead (about 50 ms) is far above training step times that can be under 1 ms.",
+     "note": "This asymmetry is where much of the cost advantage comes from, and why the fault model matters. Trainer hosts are dedicated and charged in full; workers are ordinary Borg containers packed onto shared machines, where they can use capacity that would otherwise sit idle and can be resized by Autopilot. Shared machines are also where eviction, resizing and machine maintenance happen. At 400 or more workers per job, losing workers is routine rather than exceptional, which turns the cheap at-most-once recovery into a practical necessity.",
      "refs": [
-      "spark-rdds-2012",
-      "flumejava-2010"
+      "borg-2015"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "3.2 API and Pipeline Optimizations and 3.3 Source Data Sharding",
+   "page": 6,
+   "summary": "Users opt in with one call, distribute(), which serialises the upstream pipeline definition and sends it to the dispatcher; the training loop iterates over the dataset as before. Options cover compression, local versus remote workers and the transport protocol. Pipelines keep tf.data's static graph optimisations and runtime autotuning. Sharding decides how source files are split across workers: OFF has every worker process the whole dataset in its own random order (zero or more visits per example), DYNAMIC hands out disjoint shards on request so each example is seen at most once and exactly once absent failures, and static policies assign shards up front.",
+   "notes": [
+    {
+     "page": 6,
+     "quote": "use tf.data service, we apply the distribute transformation",
+     "kind": "key",
+     "note": "One call moves everything upstream of distribute() to remote workers, and that works because a tf.data pipeline is a TensorFlow graph that can be serialised and run anywhere TensorFlow runs. The flip side is a hard constraint the paper does not stress: transformations must be graph operations. Arbitrary Python inside a pipeline, such as tf.py_function or a call into a Python imaging library, cannot run on a remote worker that lacks the client's interpreter state. PyTorch's DataLoader is built on arbitrary Python and has no such hermetic representation, which is why PyTorch-world equivalents ship code and environments to workers, as Ray does.",
+     "refs": [
+      "tensorflow-2016"
      ]
     },
     {
-     "page": 4,
-     "quote": "However, this tuning does not scale resources beyond a",
-     "kind": "limitation",
-     "note": "Autotuning, GPU offload and caching each help but hit a ceiling: a node's own CPU, GPU contention with training, RAM capacity for caches, or SSD I/O. Only scaling out removes the ceiling."
+     "page": 6,
+     "quote": "data element contributes to at most one batch which is seen",
+     "kind": "method",
+     "note": "Dynamic sharding is a work queue of file-level shards: an idle worker pulls the next shard, so faster workers do more and load balances itself, provided there are many more shards than workers. The granularity has two consequences. A worker that dies mid-shard loses the rest of a whole file, which can be large, so at-most-once may mean skipping a sizeable contiguous block rather than scattered examples. And shuffling now happens within each worker's buffer and through the interleaving of workers at the client, so the randomness of the data order differs from a colocated pipeline's, a quality question the paper does not examine."
     },
     {
-     "page": 4,
-     "quote": "However, they do not quantify the performance and cost benefits of disaggregated data processing",
-     "kind": "context",
-     "note": "Meta's DPP showed that disaggregation is used in practice but gave no numbers. This paper's novelty is the quantified comparison plus features beyond scale-out."
+     "page": 6,
+     "quote": "Each worker typically processes data in a different",
+     "kind": "critique",
+     "note": "With OFF and n workers, one pass through the service is n passes through the data in different orders, so the notion of an epoch disappears; learning-rate schedules and evaluation cadences keyed to epochs stop meaning what the user expects. The paper's own API example (Figure 4) uses OFF, and the scale-out evaluation never states which policy M1 to M3 used. If it was OFF, those runs did not even have at-most-once semantics, and the accuracy statement in section 4.1 covers zero-or-more visitation. Anyone reproducing the results needs to know."
     }
    ]
   },
   {
-   "title": "3 tf.data service design",
-   "page": 4,
-   "summary": "A dispatcher and worker pool run the pipeline, clients pull batches, and sharding, fault tolerance, ephemeral sharing and coordinated reads are built on top.",
+   "title": "3.4 Fault tolerance",
+   "page": 6,
+   "summary": "More workers mean more failures, so workers are stateless: a restarted worker registers like a new one and fetches the pipeline definition. With no sharding it reprocesses the dataset in a new random order; with dynamic sharding it asks for a new shard, and the remainder of the shard it was processing is lost, giving at-most-once visitation. Exactly-once would require logging shard assignments at the dispatcher and persisting per-operator progress at workers, which the authors decline for simplicity and speed. The dispatcher journals its state and replays the journal on restart; while it is down, existing workers keep serving their current shards and training continues.",
    "notes": [
     {
-     "page": 5,
-     "quote": "To avoid bottlenecks, the dispatcher does not perform any data processing.",
-     "kind": "method",
-     "note": "The dispatcher is control plane only: it tracks workers, clients and tasks, assigns shards and tells clients which workers to ask. Batches flow directly from workers to clients, so the dispatcher stays small."
-    },
-    {
-     "page": 5,
-     "quote": "Workers are logically disaggregated components, however they can be deployed on remote CPU servers",
-     "kind": "method",
-     "note": "A worker can be local (in the client process, direct function calls) or remote (serialise, optionally compress, send over gRPC). Local is right for light jobs, remote for heavy ones, and clients read from both by default."
-    },
-    {
-     "page": 6,
-     "quote": "user programs simply iterate over the Python dataset object",
-     "kind": "method",
-     "note": "Adopting the service is one distribute() call on an existing tf.data pipeline. The graph is serialised and sent to the dispatcher, which hands it to workers, so user code does not change."
-    },
-    {
-     "page": 6,
-     "quote": "Sharding policies dictate how source data should be partitioned across workers.",
-     "kind": "method",
-     "note": "OFF gives every worker the whole dataset in its own random order, which is the weakest guarantee (zero-once-or-more) but needs no coordination. DYNAMIC hands out disjoint shards on demand, and static policies assign upfront."
+     "page": 7,
+     "quote": "the remaining data in that split is lost",
+     "kind": "hindsight",
+     "note": "The sketch of exactly-once, log shard assignments at the dispatcher and per-operator progress at the worker, is close to what tf.data already did locally by checkpointing iterator state, so the cost being avoided is distributed coordination rather than new machinery. Large-model training later decided that cost was worth paying. Weeks-long runs are preempted many times, and dropping data on every restart makes runs irreproducible and complicates debugging loss spikes. Google's Grain loader for JAX and PyTorch's stateful data loaders made deterministic, resumable data order a headline feature, the opposite trade from this one."
     },
     {
      "page": 7,
-     "quote": "tf.data service workers are designed to be stateless",
-     "kind": "key",
-     "note": "A restarted worker re-registers and gets the pipeline again. With dynamic sharding the half-processed split is simply lost, so samples are seen at most once. Exactly-once would need a shard log and persisted operator state, which the authors judged not worth it."
-    },
-    {
-     "page": 7,
-     "quote": "The dispatcher writes its state changes to a write-ahead journal",
-     "kind": "method",
-     "note": "On restart the dispatcher replays the journal. While it is down, running jobs continue on current shards and unsharded workers, so a short outage is invisible to training."
+     "quote": "state changes to a write-ahead journal, including registered",
+     "kind": "critique",
+     "note": "A single dispatcher with a journal is enough for correctness but leaves availability under-examined. While it is down no new jobs register and, with dynamic sharding, no worker gets a new shard, so workers stall one by one as their current shards run out; how fast depends on shard size, and the paper gives neither shard sizes nor failover times. One dispatcher also absorbs heartbeats from every client and worker, and the largest deployment has more than 5,000 workers. The phrase 'if the dispatcher downtime is short' is doing a great deal of work."
     }
    ]
   },
   {
-   "title": "3.5 to 3.6 Ephemeral data sharing and coordinated reads",
+   "title": "3.5 Ephemeral Data Sharing",
    "page": 7,
-   "summary": "Two features that need disaggregation: sharing preprocessed batches across jobs through an in-memory sliding window, and coordinating which worker supplies each training step so batches have equal size.",
+   "summary": "Jobs that run the same pipeline at overlapping times, typically hyperparameter sweeps, can share one deployment. Each worker keeps a sliding-window cache of the batches it produced and one read pointer per job; a read returns the batch at the job's pointer and advances it. Jobs at the front of the window drive production of new batches and eviction of the oldest, and a slower job whose next batch was evicted simply skips to the oldest remaining one. With equal speeds k jobs cost one job's preprocessing; in the worst case, sequential jobs, sharing saves only one window per job. Unlike CoorDL or Cachew, sharing needs no lockstep and no exactly-once, but jobs must overlap in time.",
    "notes": [
     {
      "page": 7,
-     "quote": "Each worker stores a sliding window cache of batches it produces.",
-     "kind": "method",
-     "note": "Each job has a pointer into the cache. Jobs at the front produce new batches and push out the oldest, so slow jobs may lose batches. That is acceptable only because visitation is relaxed, and it avoids making fast jobs wait for slow ones."
-    },
-    {
-     "page": 7,
-     "quote": "10% of unique input data pipelines executed over a one month period in the fleet",
-     "kind": "context",
-     "note": "A small number of pipelines account for most runs (77%), mostly through hyperparameter tuning and model search, which is why sharing pays."
-    },
-    {
-     "page": 8,
-     "quote": "Ephemeral data sharing differs from related work on ML data caching in several ways.",
-     "kind": "limitation",
-     "note": "Compared with CoorDL and Cachew, the cache is in memory with a short lifetime, so it only helps jobs that overlap in time, and it does not give exactly-once visits. The benefit is that partially concurrent, unsynchronised jobs can share."
-    },
+     "quote": "to the back of the cache will not be able to see the discarded",
+     "kind": "critique",
+     "note": "Evicting data that slow jobs have not read keeps the fastest job unthrottled, and it also biases the comparison a sweep exists to make. Trials in a hyperparameter search differ in speed precisely because they differ in configuration: larger models, bigger batches or costlier optimisers run slower, and under sharing they silently see fewer distinct examples than fast trials. All trials also share one data order and one set of augmentation draws, which shrinks trial-to-trial variance. Neither effect is measured, because the evaluation uses identical M4 trials that run at the same speed."
+    }
+   ]
+  },
+  {
+   "title": "3.6 Coordinated Reads",
+   "page": 8,
+   "summary": "In synchronous data-parallel training every step waits for the slowest client, and with variable-length inputs (NLP) a client that draws a long batch becomes the straggler. tf.data can pad per batch rather than to a fixed size, and TensorFlow can run variable shapes, but that makes per-client step times differ. Coordinated reads bucket examples by length and, for each step, have one worker, chosen round-robin, supply all m clients with batches from the same bucket, so every client does similar work with little padding. Each worker has n-1 steps to prepare its m batches, and coordination stays within a worker. Users configure it with bucket_by_sequence_length, group_by_window and consumer indices.",
+   "notes": [
     {
      "page": 8,
-     "quote": "synchronous training requires careful coordination of input data batches to avoid stragglers",
+     "quote": "it is susceptible to synchronization overheads in distributed",
      "kind": "key",
-     "note": "In NLP, batches have variable length, and a synchronous step is as slow as the client with the longest batch. Padding everything to a fixed size wastes compute, while unpadded batches cause stragglers."
+     "note": "The straggler mechanism is worth spelling out. In synchronous data parallelism each step waits for the slowest of m clients, and with variable-length inputs a client's step time follows its batch's padded length. The expected maximum of m draws grows with m, so the larger the job, the more each step is paced by the longest batch anywhere. On TPUs there is a second cost: XLA compiles a program per distinct input shape, so unconstrained dynamic shapes mean frequent recompilation. Bucketing caps the set of shapes and, coordinated across clients, makes each step's work nearly uniform.",
+     "refs": [
+      "the-tail-at-scale-2013"
+     ]
     },
     {
      "page": 9,
-     "quote": "Workers take turns in round-robin fashion to supply batches for a training step.",
-     "kind": "method",
-     "note": "Samples are bucketed by length, and in each step one worker supplies same-bucket batches to all clients. Each worker has n-1 steps to prepare its batches, and coordination stays within a worker, so workers do not talk to each other."
+     "quote": "Disaggregation is essential for enabling coordinated reads",
+     "kind": "critique",
+     "note": "This is overstated. What clients need is agreement on which length bucket each step draws from, and they can reach it without a service: give every rank the same random seed for the bucket sequence and let each fill its batch from its own shard's per-bucket buffers. Length-grouped, rank-synchronised samplers of this kind are routine in PyTorch training code. The service makes it convenient and copes with uneven bucket supply across shards, which is a real benefit, but the evaluation never compares against a local, seed-synchronised bucketing baseline, so the share of the 2.2x that needs disaggregation is unknown."
+    },
+    {
+     "page": 9,
+     "quote": "service such that coordination only takes place within",
+     "kind": "critique",
+     "note": "Confining coordination to one worker per step keeps workers independent, but it turns a worker straggler into a whole-job stall: no client can start the step that worker owns until it delivers all m batches. Round-robin gives each worker n-1 steps of slack, which hides jitter only if production is steady. In the evaluation M6 and M8 run with a single worker, so there is no round-robin at all, just one remote process emitting same-bucket batches, which suggests the gain comes from bucketing rather than from distribution."
     }
    ]
   },
   {
-   "title": "4.1 to 4.2 Methodology and horizontal scale-out",
+   "title": "4.1 Methodology",
    "page": 9,
-   "summary": "Eight production models and ResNet50, a colocated tf.data baseline and an ideal baseline, a cost model, and the scale-out results.",
+   "summary": "Eight unpublished production models are used: M1 to M3 (input-bound vision) and open-source ResNet-50 with AutoAugment for scale-out, M4 for sharing, and M5 to M8 (NLP, not input-bound) for coordinated reads. Production clients are TPU v4 hosts with two 240-core AMD EPYC CPUs and 400 GB of DRAM; workers run on shared fleet machines; open-source runs use a Cloud TPU v2-8 and n2-standard-8 workers on Kubernetes. Baselines are colocated tf.data and an ideal fed by a single cached batch. Cost charges workers for used CPU and memory, trainers for reserved resources and accelerators, ignores network, and keeps production prices confidential; open-source runs use June 2023 Google Cloud prices.",
    "notes": [
     {
      "page": 10,
-     "quote": "This command retrieves the first element produced by the input pipeline, caches it",
-     "kind": "method",
-     "note": "The ideal baseline caches one batch and repeats it, which simulates an infinitely fast input pipeline. It shows how close the service gets to a model-bound run."
+     "quote": "that the models achieved approximately the same loss and",
+     "kind": "critique",
+     "note": "This sentence is the only empirical support for the paper's central design choice, and it carries no numbers, no list of models, no variance across seeds and no definition of 'approximately'. For production models where small accuracy differences are worth money, at-most-once visitation, shared caches and coordinated bucketing could each move results by fractions of a point, inside run-to-run noise yet material in aggregate. A table of final metrics with and without the service, over several seeds, would have settled it. As written, readers must take the claim on trust."
     },
     {
      "page": 10,
-     "quote": "We use CPU and memory utilization (as opposed to reservation) for tf.data service workers",
-     "kind": "method",
-     "note": "The cost model charges accelerator hosts fully (non-fungible) but charges workers by use, since idle worker resources go back to a shared pool. This favours disaggregation somewhat, so read cost savings with that in mind."
+     "quote": "to reservation) for tf.data service workers, as reserved but",
+     "kind": "critique",
+     "note": "The asymmetry is defensible inside Google, where unused worker reservations really do return to a shared pool, but it tilts every comparison the same way. Trainers pay for all host CPU and memory even when idle; workers pay only for what they use. Network transfer is excluded because intra-zone bandwidth is free on Google Cloud, yet bandwidth is the resource that decides whether disaggregation works at all, as section 4.2's network discussion concedes. And production unit prices are withheld, so the 89x saving for M2 cannot be checked."
     },
+    {
+     "page": 10,
+     "quote": "v2-8 VM, and 0.08$/h for a n2-standard-8 VM",
+     "kind": "critique",
+     "note": "Check this price against the ResNet-50 result. A TPU cost of $31.20 at $4.50 an hour implies about 6.9 hours, and 17 VMs at $0.08 an hour over that time give exactly the $9.40 service cost reported, so every worker is charged $0.08. That is close to the spot price of an n2-standard-8 in us-central1; the on-demand list price was about $0.39. At on-demand rates the service would cost about $46 and the run about $77 against $80 colocated, so the 2x saving rests on spot-priced CPUs beside on-demand TPUs. Spot workers are a reasonable choice, but the comparison should say so."
+    }
+   ]
+  },
+  {
+   "title": "4.2 Horizontal Scale-Out",
+   "page": 10,
+   "summary": "With 442, 421, 128 and 16 workers, M1, M2, M3 and ResNet-50 train 11.7x, 110.3x, 2.9x and 2.6x faster than colocated, reaching the ideal except for M2, which falls 8% short because receiving and deserialising 580 batches a second saturates its hosts. Cost falls 10.8x, 89.3x, 2.8x and 2x because accelerators are released sooner. With data in another continent, colocated M3 is 13.3x off ideal while the service still reaches it by adding workers. A worker sweep on M1 shows 8 workers 83% slower than colocated, break-even at 16 and the ideal around 512. Network bandwidth below the ingestion rate makes disaggregation a loss; latency can be hidden with more workers.",
+   "notes": [
     {
      "page": 10,
      "quote": "The average speedup across these jobs is 31.7",
-     "kind": "result",
-     "note": "Speedups range from 2.57x (ResNet50) to 110x (M2), with 442 workers for M1 and 421 for M2. Averages are dominated by M2, so the spread matters more than the mean."
+     "kind": "critique",
+     "note": "The abstract's headline is the arithmetic mean of 11.7, 110.3, 2.9 and 2.57, and M2 alone supplies most of it. The geometric mean, the usual summary for ratios, is about 10x and the median about 7x; for cost the geometric mean is about 8.5x rather than 26.2x. Those are still large wins, and they come from jobs chosen because they were input-bound on their hosts. Quote the per-job speedups with their worker counts (11.7x with 442 workers, 2.6x with 16) rather than 31.7x."
     },
     {
      "page": 11,
-     "quote": "The average cost saving across these jobs is 26.2",
+     "quote": "concert with the need to deserialize and copy all batches",
      "kind": "result",
-     "note": "Savings of 1.97x to 89x track speedups because accelerator time dominates cost. For ResNet50 the job costs about $40.6 against $80.2, even after paying $9.4 for the workers."
+     "note": "M2 exposes the limit of disaggregation: the trainer still has to receive, deserialise and copy every batch, and at 580 batches a second that work saturates the host, leaving the job 8% short of ideal. The ideal baseline hides this cost, because a cached single batch needs no deserialisation. Moving preprocessing off the host therefore moves the bottleneck to the host's network stack and memory copies. The remedies are known (ship tensors in their final layout, keep images as uint8 until they reach the accelerator, receive into pinned or device memory) and none is evaluated."
     },
     {
      "page": 11,
-     "quote": "training with local tf.data preprocessing",
+     "quote": "With 8 workers, training time and cost is 83% higher than",
      "kind": "result",
-     "note": "With data in another region, colocated training is 13.3x slower than ideal against 2.9x in region. Remote workers hide latency by adding parallelism, at the price of more workers."
+     "note": "The sweep is the most honest figure in the paper. Eight remote workers with roughly the CPU of the colocated host run 83% slower, because the same cores now also serialise data and handle RPCs, and the trainer spends cycles receiving. Sixteen workers break even, speedup grows almost linearly to 128 workers, and the curve reaches the ideal between 256 and 512. Read it as a fixed tax followed by linear scaling: disaggregation loses for jobs that need only a little more CPU than the host has, and wins for jobs that need many times more."
     },
     {
      "page": 12,
-     "quote": "disaggregation is strongly discouraged",
+     "quote": "gation is strongly discouraged, as the colocated deployment",
      "kind": "limitation",
-     "note": "If network bandwidth between workers and clients is below what colocated preprocessing could deliver, disaggregation loses. It also needs about 16 workers to beat colocated for M1, because of serialisation and RPC costs."
+     "note": "A quick bandwidth check shows when this bites. An ImageNet-style batch of 1,024 images at 224 by 224 by 3 is about 150 MB as uint8 and 600 MB as float32. At ten batches a second that is roughly 12 to 48 Gbps into one host before protocol overhead, a large share of a 100 Gbps NIC, and video or high-resolution multimodal batches are bigger still. The in-region runs never hit the limit, but the wire format (normalise before or after transfer) can decide whether disaggregation works at all, and the paper does not discuss it."
     }
    ]
   },
   {
-   "title": "4.3 to 6 Sharing, coordinated reads, fleet use and discussion",
+   "title": "4.3 Ephemeral Data Sharing and 4.4 Coordinated Reads",
    "page": 12,
-   "summary": "Results for sharing and coordinated reads, adoption inside Google, and what disaggregation implies for accelerator host design and multi-tenant services.",
+   "summary": "For sharing, M4 hyperparameter sweeps of 1 to 16 jobs (tested to 64) run in three modes: one shared deployment with sharing, one shared deployment without it, and a dedicated deployment per job. With sharing, job time stays flat and preprocessing cost and storage reads stay constant; without it, 128 workers suffice for four jobs and then jobs slow 1.75x at 8 and 3x at 16; dedicated deployments keep speed but cost grows linearly. For coordinated reads, four NLP models that are not input-bound run with a similar amount of preprocessing CPU as colocated, buckets every 64 or 128 tokens up to 512, and train 1.5x to 3.5x faster, 2.2x on average.",
    "notes": [
     {
      "page": 13,
-     "quote": "mode (A) of employing a shared tf.data service incurs no performance overhead on the job time",
-     "kind": "result",
-     "note": "With sharing, up to 64 tuning jobs ran with a constant 128 workers and unchanged job time. Without sharing, one service handles four jobs, then job time rises 1.75x at 8 jobs and 3x at 16. Dedicated services keep time but cost grows linearly."
+     "quote": "tf.data service incurs no performance overhead on the job",
+     "kind": "critique",
+     "note": "Flat job time up to 64 tuners is the expected result for this setup: identical M4 jobs on 16 accelerators each run at the same speed, so they read the cache in lockstep and nothing is evicted before everyone has read it. The interesting regimes, trials that start at different times, run at different speeds or are stopped early by a tuner, are exactly where the sliding window drops data, and the paper does not report how many batches any job missed. The no-sharing mode also shows the obvious alternative, more workers, without pricing it."
     },
     {
      "page": 13,
-     "quote": "we observe speedups ranging from 1.5",
-     "kind": "result",
-     "note": "Coordinated reads give 1.5x to 3.5x, 2.2x on average, even though the NLP jobs were not input-bound. The gain is all from less padding and shorter waits for stragglers."
-    },
+     "quote": "Since none of these models are input-bound with colocated",
+     "kind": "critique",
+     "note": "Because these jobs are not input-bound, the service is doing something other than adding CPU here: it buckets examples so each step's batches have similar lengths. The speedup therefore mixes two effects the introduction names separately, less padding and fewer stragglers, and the evaluation cannot tell them apart. The baseline appears to be per-batch padding with no bucketing at all, the weakest reasonable configuration. Per-client bucketing would remove most of the padding effect and isolate the straggler effect, which is the part that is distinctive to coordination."
+    }
+   ]
+  },
+  {
+   "title": "4.5 Fleetwide Usage and 5 Discussion",
+   "page": 14,
+   "summary": "Launched internally in Q2 2020 and open-sourced in Q3 2020, the service is used across Google; most jobs deploy 2 to 32 workers, the largest more than 5,000, and the ten most CPU-hungry jobs use 1.1x to 25x the CPU available on their hosts. The discussion maps features to domains (scale-out for image, video and audio; sharing for sweeps; coordinated reads for NLP), notes that about 20% of accelerator usage needs more CPU than TPU hosts provide, argues for leaner accelerator hosts or fully separated accelerator arrays, and sketches a long-lived multi-tenant service with global policies for caching, autoscaling and shared execution across jobs.",
+   "notes": [
     {
      "page": 14,
-     "quote": "the largest model uses more than 5K workers",
-     "kind": "context",
-     "note": "Fleet data: most jobs use 2 to 32 workers, a few use thousands. Worker CPU use is up to 25x what colocated hosts offered, showing how input-bound the heavy jobs would otherwise be."
-    },
-    {
-     "page": 14,
-     "quote": "approximately 20% of accelerator usage benefits from distributed data processing",
-     "kind": "context",
-     "note": "A minority of jobs needs more than a 96-core host offers, which is why the authors suggest wimpier accelerator hosts with remote preprocessing as an option."
-    },
-    {
-     "page": 15,
-     "quote": "Cachew [30] is a system built on top of tf.data service",
-     "kind": "context",
-     "note": "Future work is a multi-tenant long-lived service with a global view of jobs. Cachew and FastFlow are examples already built on the service, adding cross-tenant caching, autoscaling and local/remote split."
+     "quote": "we find that approximately 20% of accelerator usage benefits",
+     "kind": "key",
+     "note": "This is the most important fleet number, and it frames the paper honestly: four-fifths of accelerator usage at Google does not need more CPU than its host provides. Disaggregation is a fix for a heavy tail, not for the median job, which is why the authors turn the question into host design: if most jobs fit, buy lean hosts and serve the tail from a CPU pool rather than over-provisioning every accelerator host for the worst case. GPU platforms later went the other way, pairing accelerators with large CPUs (Grace Hopper puts a 72-core CPU beside each H100), which narrows the tail without closing it."
     }
    ]
   }
  ],
- "terms": [
+ "evaluation": "Each question uses different jobs. Scale-out uses three input-bound production vision models (M1 to M3) on TPU v4 hosts with 480 CPU cores and 400 GB of DRAM, plus open-source ResNet-50 with AutoAugment on a Cloud TPU v2-8; sharing uses M4 in a hyperparameter sweep; coordinated reads use four NLP models (M5 to M8) that are not input-bound. The baseline is colocated tf.data with autotuning, and the ideal is the same model fed by one cached batch.\n\nThe numbers to keep: speedups of 11.7x, 110.3x, 2.9x and 2.6x with 442, 421, 128 and 16 workers, at or near ideal except M2 (Figure 8a); cost savings of 10.8x, 89.3x, 2.8x and 2.0x (Figure 8b); M1's sweep, where 8 workers with roughly the host's CPU run 83% slower than colocated, 16 break even and about 512 reach the ideal 12.3x (Figure 9); sharing that holds job time flat to 16 tuners (tested to 64) against 1.75x and 3x slowdowns without it at 8 and 16 (Figure 10); and 1.5x to 3.5x from coordinated reads (Figure 11).\n\nHow to read them. The 31.7x and 26.2x averages are arithmetic means of four values, one of them 110x; geometric means are about 10x and 8.5x, and the jobs were picked for being input-bound. The worker sweep is the most informative figure: remote preprocessing carries a fixed tax (serialisation, RPC handling, trainer-side deserialisation) that roughly halves useful CPU at small scale, so disaggregation pays only when a job needs far more CPU than its host has.\n\nThe cost model leans one way at every choice: workers are charged for CPU and memory used, trainers for everything reserved, network is free and production prices are undisclosed. The open-source run prices an n2-standard-8 at $0.08 an hour, near its spot price; at the on-demand list price of roughly $0.39 the 17 service VMs would cost about $46 instead of $9.40, and the ResNet-50 saving would nearly vanish ($77 against $80). The opportunity-cost argument for releasing accelerators sooner is real but unquantified.\n\nMissing: any number behind the claim that relaxed visitation leaves accuracy unchanged, the sharding policy used in the scale-out runs, how many batches slow jobs skip under sharing, coordinated reads against per-client or seed-synchronised bucketing, dispatcher failover time and load at 5,000 workers, and comparisons with DALI-style GPU preprocessing or Cachew-style persistent caching.",
+ "strengths": [
   {
-   "term": "Input-bound / model-bound",
-   "meaning": "A job is input-bound when the accelerator waits for data, and model-bound when preprocessing keeps up."
+   "point": "Production data behind the motivation and results",
+   "detail": "Fleet CDFs over 73,000 jobs, deployments up to 5,000 workers, per-job CPU multiples of up to 25x and the 20% figure give rare visibility into how input processing behaves at a hyperscaler. The case for disaggregation rests on observed demand rather than a synthetic benchmark."
   },
   {
-   "term": "Disaggregated preprocessing",
-   "meaning": "Running input transformations on separate CPU machines whose number can be set per job, instead of on the accelerator host."
+   "point": "A deliberately relaxed guarantee",
+   "detail": "Choosing at-most-once visitation is stated as a principle and then used consistently: stateless workers, a cache that never waits for slow jobs, and coordination confined to one worker. The design is simpler because of it, and the paper sketches what exactly-once would cost instead of hiding the trade."
+  },
+  {
+   "point": "A one-call API",
+   "detail": "Wrapping an existing pipeline with distribute() leaves training code unchanged, which is why the service could spread across Google's fleet. It works because tf.data pipelines are serialisable graphs, a property worth copying in any data loader."
+  },
+  {
+   "point": "An honest scaling curve and network caveat",
+   "detail": "The M1 sweep shows remote processing losing badly at small scale before it wins, and section 4.2 says plainly when disaggregation should not be used. These are the figures a practitioner needs to size a deployment."
+  },
+  {
+   "point": "Open source that seeded follow-on work",
+   "detail": "Cachew, FastFlow, data echoing studies and Pecan were built on the open-source service, which makes the design testable outside Google in a way Meta's DPP is not."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "The accuracy claim is unquantified",
+   "detail": "The premise that relaxed visitation does not hurt models is supported by a single sentence with no metrics, seeds or model list. Readers cannot judge the claim for their own workloads, and evaluation passes or small datasets clearly violate it."
+  },
+  {
+   "point": "Headline averages mislead",
+   "detail": "31.7x and 26.2x are arithmetic means dominated by M2's 110x; geometric means are about 10x and 8.5x. The jobs were also chosen because they were input-bound, so the averages describe the tail the service targets, not training in general."
+  },
+  {
+   "point": "Cost accounting favours disaggregation",
+   "detail": "Workers are charged by utilisation and trainers by reservation, network is free, and the open-source workers are priced near spot rates beside on-demand TPUs. At on-demand CPU prices the ResNet-50 saving nearly disappears."
+  },
+  {
+   "point": "Coordinated reads lack a fair baseline",
+   "detail": "The comparison is against no bucketing at all, not against per-client bucketing or a seed-synchronised bucketed sampler that needs no service. The claim that disaggregation is essential for coordination is not supported by the evaluation."
+  },
+  {
+   "point": "Sharing can bias hyperparameter sweeps",
+   "detail": "Slow trials silently skip evicted batches and all trials share one data order and augmentation stream. The evaluation uses identical, equally fast trials, so the effect on sweep outcomes is never measured."
+  },
+  {
+   "point": "Tied to TensorFlow graphs",
+   "detail": "Only pipelines expressible as TensorFlow graph operations can run remotely, which excludes arbitrary Python preprocessing and most PyTorch pipelines. As new work moved to PyTorch and JAX, the ideas spread mainly through other implementations."
+  },
+  {
+   "point": "Dispatcher availability under-examined",
+   "detail": "One journaled dispatcher serves deployments of thousands of workers, and with dynamic sharding its downtime starves workers once their shards run out. Failover time, shard sizes and dispatcher load are not reported."
+  }
+ ],
+ "hindsight": "The architectural argument won. Disaggregated preprocessing is now standard wherever input pipelines are heavy: Meta runs DPP for recommendation training, and in the PyTorch world Ray Data's streaming executor feeds GPU training and batch inference from separately scaled CPU nodes, the same separation implemented on a general-purpose runtime (**Ray**). Research built directly on the service continued: Cachew (USENIX ATC 2022) added autoscaling and persistent caching, FastFlow (VLDB 2023) split pipelines between local and remote workers, and Pecan (USENIX ATC 2024) reorders and places transformations automatically. The CrossTrainerCache option in TensorFlow is the shipped form of ephemeral sharing. The pattern also matches a broader move across the field: storage separated from compute in warehouses, state separated from operators in **Flink 2.0**, and here CPU preprocessing separated from accelerators.\n\nTwo shifts changed where it matters. The dominant workload became LLM pretraining, where input is pre-tokenised text read from shards and preprocessing is nearly free, so those jobs are almost never input-bound and gain nothing from disaggregation. Heavy preprocessing moved to vision, video and multimodal training, where decoding frames can again outrun host CPUs, and to recommendation models with large feature pipelines; there the paper's argument applies with more force than in 2023. Meanwhile accelerator hosts gained bigger CPU complements (Grace Hopper pairs each H100 with 72 Arm cores), which moves the input-bound threshold without removing the heavy tail.\n\nThe relaxed guarantee aged less cleanly. Large-model training came to value precisely what at-most-once gives up: a deterministic, checkpointable data order, so that a job preempted after weeks resumes without repeating or skipping data and runs can be reproduced when debugging loss spikes. Google's Grain loader for JAX made deterministic, resumable iteration its headline property, and PyTorch's stateful data loaders and MosaicML Streaming followed. At-most-once remains a good choice for huge, continuously refreshed recommendation and vision datasets; it is the wrong default for curated corpora consumed over a small number of passes. The contrast with **ExoFlow** (OSDI 2023) is instructive: ExoFlow keeps exactly-once and asks which checkpoints it can skip, while this paper asks whether the application needs exactly-once at all.\n\nThe TensorFlow dependency limited reach. Only graph-expressible pipelines run on the service, and as PyTorch and JAX displaced TensorFlow for new work, coordinated reads were mostly reimplemented as length-grouped, rank-synchronised samplers inside trainers, with no service involved.",
+ "future": "Keep the core: stateless workers running a serialised pipeline, a dispatcher that never touches data, and clients that pull. Change the following.\n\n- **Make the visitation guarantee a per-job contract.** Offer at-most-once for large streaming datasets and deterministic exactly-once with checkpointable positions for curated corpora and evaluation. The mechanism is the one the paper sketches: log shard assignments at the dispatcher and per-shard offsets at the client.\n- **Remove the trainer-side tax.** Send batches in their final tensor layout with zero-copy framing, keep pixels as uint8 until the accelerator normalises them, and receive into pinned host memory or directly into device memory, so M2's ceiling disappears.\n- **Run it as a shared, multi-tenant service** with admission control and autoscaling on throughput per dollar, as Cachew does, plus a persistent cache keyed by pipeline fingerprint so jobs that do not overlap in time also share work.\n- **Place transformations automatically** across trainer CPU, remote CPU and accelerator (decode on CPU, augment on GPU), instead of all-local or all-remote.\n- **Be framework-neutral.** Accept PyTorch and JAX pipelines, which means running arbitrary Python safely in workers, the problem Ray Data solves with its own runtime.\n\nOpen problems: pricing preprocessing against accelerator time when both are shared, queued pools; video and multimodal pipelines whose per-example cost varies by orders of magnitude; and keeping data order deterministic while the worker count changes elastically.",
+ "refs": [
+  "ray-2018",
+  "exoflow-2023",
+  "snowflake-2016",
+  "disaggregated-state-management-in-apache-flink-2-2025",
+  "spark-rdds-2012",
+  "tensorflow-2016",
+  "borg-2015"
+ ],
+ "terms": [
+  {
+   "term": "Disaggregated input processing",
+   "meaning": "Running the preprocessing pipeline on CPU machines separate from the accelerator hosts, sized independently per job."
+  },
+  {
+   "term": "Input-bound / model-bound",
+   "meaning": "A job is input-bound when the accelerator waits for data and model-bound when data arrives faster than the model consumes it."
   },
   {
    "term": "Dispatcher",
-   "meaning": "The control component that registers workers and clients, assigns shards and tracks tasks, without touching data."
+   "meaning": "The service's metadata server: registers pipelines, workers and clients, assigns shards, tracks heartbeats and journals its state; it never handles data."
   },
   {
-   "term": "Visitation guarantee",
-   "meaning": "How often each sample is seen per epoch: exactly-once, at-most-once or zero-once-or-more."
+   "term": "Worker",
+   "meaning": "A stateless process that runs the serialised tf.data pipeline on its assigned source data and buffers finished batches for clients; it may be remote or local to a client."
+  },
+  {
+   "term": "Client",
+   "meaning": "A training process that fetches batches from many workers in parallel into a local buffer."
+  },
+  {
+   "term": "Sharding policy",
+   "meaning": "How source files are divided among workers: OFF (every worker reads everything), DYNAMIC (disjoint shards handed out on request) or static pre-assignment."
+  },
+  {
+   "term": "Exactly-once visitation",
+   "meaning": "Every example is seen once per epoch before any is repeated, the usual assumption in ML training."
+  },
+  {
+   "term": "At-most-once visitation",
+   "meaning": "Each example is seen no more than once per epoch, but some may be skipped, for instance when a worker fails mid-shard."
+  },
+  {
+   "term": "Zero-or-more visitation",
+   "meaning": "The weakest guarantee, given by the OFF policy: examples may be skipped or repeated, with each worker reading the whole dataset in its own order."
   },
   {
    "term": "Ephemeral data sharing",
-   "meaning": "Concurrent jobs reading preprocessed batches from a worker's in-memory sliding window instead of each preprocessing the data."
+   "meaning": "Concurrent jobs with identical pipelines reading from per-worker sliding-window caches, so batches are preprocessed once and slower jobs may miss evicted ones."
+  },
+  {
+   "term": "Sliding-window cache",
+   "meaning": "A bounded queue of recent batches per worker with one read pointer per job; the fastest jobs drive production and eviction."
   },
   {
    "term": "Coordinated reads",
-   "meaning": "Workers take turns supplying all clients with batches from the same length bucket in each training step."
+   "meaning": "For each training step, one worker in round-robin order supplies all clients with batches from the same sequence-length bucket."
+  },
+  {
+   "term": "Ideal baseline",
+   "meaning": "Training fed by take(1).cache().repeat(), one cached batch reused forever, approximating an infinitely fast input pipeline."
   }
  ],
  "questions": [
-  "Why does a fixed CPU to accelerator ratio on training hosts lose for most jobs, and why not lend spare host CPU to other workloads?",
-  "What does relaxing to at-most-once visitation simplify in worker recovery, in data sharing and in coordinated reads, and when would it be unsafe?",
-  "Why does the ephemeral sharing cache let slow jobs lose batches, and why is that acceptable?",
-  "Why do coordinated reads help models that are not input-bound, and why does the design avoid worker-to-worker communication?",
-  "Under what network or latency conditions does disaggregation stop paying, and how does the paper handle high latency?"
+  {
+   "q": "Our accelerators are idle waiting for data. Why not just buy accelerator hosts with more CPU?",
+   "a": "Demand is heavy-tailed: most jobs need little preprocessing and a minority needs many times the host's CPU, so any fixed ratio either strands CPU on most hosts or starves the tail; at Google about 20% of accelerator usage needs more than its host. Lending spare host CPU to other tenants is awkward because preprocessing is bursty and interferes with co-tenants. A separate CPU pool can be sized per job and filled from cheap shared capacity. Bigger hosts are still reasonable if your fleet is homogeneous and your jobs sit near one ratio, and they avoid the network and deserialisation tax that disaggregation adds."
+  },
+  {
+   "q": "Why were 8 remote workers slower than colocated processing with about the same CPU?",
+   "a": "Remote processing adds work that colocated processing never does: serialising batches, handling RPCs and pushing data through the network stack on the worker, then receiving and deserialising on the trainer. With equal CPU, less of it goes to actual preprocessing, and the trainer loses some of its own CPU to receiving. The sweep shows break-even at 16 workers and near-linear gains after that. The lesson is that disaggregation has a fixed tax and only pays when a job needs well over the host's capacity."
+  },
+  {
+   "q": "What does at-most-once visitation buy the design, and when is it unacceptable?",
+   "a": "It removes the need to remember what each consumer has seen. Failed workers restart stateless and drop their unfinished shard, a shared cache can evict without waiting for slow jobs, and coordinated reads need no agreement between workers. It is unacceptable for evaluation, where every example must be counted once, for small or curated datasets where skipped examples skew the distribution, and for long runs that must resume deterministically after preemption without repeating or skipping data. In those cases you log shard assignments and per-shard offsets, roughly what the paper sketches, or use a deterministic loader such as Grain."
+  },
+  {
+   "q": "How do coordinated reads remove stragglers, and do you need a service to get them?",
+   "a": "Synchronous training waits for the slowest client each step, and with variable-length inputs that is whoever drew the longest batch; the expected maximum grows with the number of clients. Coordinated reads bucket examples by length and have one worker per step give every client a batch from the same bucket, so step times even out and padding shrinks. A service is convenient but not required: ranks that share a seed for the bucket sequence can each draw from their own shard's bucket buffers and reach the same effect. The paper does not compare against that, so how much of the 2.2x needs disaggregation is unknown."
+  },
+  {
+   "q": "When is disaggregated preprocessing the wrong choice?",
+   "a": "When bandwidth between workers and trainers is below the rate the trainer consumes data, or below what colocated processing already achieves; a batch of 1,024 ImageNet-sized images is about 150 MB as uint8, so ten batches a second is around 12 Gbps per host, four times that as float32. When the job is model-bound with spare host CPU, since remote processing then only adds cost. When the trainer would saturate on deserialisation, as M2 did at 580 batches a second. And when the pipeline cannot be serialised, for example arbitrary Python transformations."
+  },
+  {
+   "q": "How would you report the paper's headline results to a colleague?",
+   "a": "As per-job numbers with their resource cost: 11.7x faster with 442 workers, 110x with 421, 2.9x with 128 and 2.6x with 16, on jobs selected for being input-bound, and a geometric mean near 10x rather than the 31.7x arithmetic mean. I would add the worker sweep, where 8 workers were 83% slower and 16 broke even, because it shows the fixed tax. For cost I would flag that workers were charged by utilisation and, in the open-source run, at near-spot prices, so the 2x ResNet-50 saving depends on that choice."
+  },
+  {
+   "q": "A team wants to share one tf.data service deployment across a 32-trial hyperparameter sweep. What would you warn them about?",
+   "a": "Sharing saves preprocessing only while trials overlap in time and run at similar speeds; trials that start late or run slower read from the back of the window and silently skip evicted batches. Because slower trials are often the larger or costlier configurations, they would see less data than fast ones, biasing the comparison against them, and all trials would share one data order and augmentation stream, shrinking the variance the sweep may need to see. I would ask them to log skipped batches per trial, or use a persistent cache keyed by pipeline so every trial sees the full dataset."
+  },
+  {
+   "q": "How would you add exactly-once visitation to this design?",
+   "a": "Make the dispatcher log every shard assignment durably, and have each client record, per shard and worker, the offset of the last element it consumed, saved with the model checkpoint. On worker failure, reassign the unfinished shard from that offset; on trainer restart, restore offsets and resume. Within a worker, tf.data can already checkpoint iterator state, so the new piece is distributed bookkeeping. The cost is dispatcher write load, slower recovery and loss of the free eviction that sharing relies on, which is why it should be an opt-in mode."
+  }
  ],
  "related": [
   {
-   "id": "exoshuffle-2023",
-   "why": "Also targets ML data loading, with full distributed shuffle pipelined into training instead of preprocessing workers."
-  },
-  {
    "id": "tensorflow-2016",
-   "why": "The ML framework whose tf.data input pipelines this service distributes."
-  },
-  {
-   "id": "borg-2015",
-   "why": "The cluster manager that places and autoscales the dispatcher and workers at Google."
-  },
-  {
-   "id": "flumejava-2010",
-   "why": "A generic data-parallel pipeline library, the kind of framework the paper says is too heavy for online ML preprocessing."
+   "why": "The framework whose graph representation makes pipelines serialisable and therefore remotely executable."
   },
   {
    "id": "ray-2018",
-   "why": "Another system that runs data preprocessing and training together, with a different architecture."
+   "why": "A general-purpose runtime on which Ray Data later implemented the same separation of CPU preprocessing from GPU training for PyTorch users."
   },
   {
-   "id": "spark-rdds-2012",
-   "why": "Generic batch processing baseline whose per-batch overheads do not fit ML step times."
+   "id": "exoflow-2023",
+   "why": "The opposite trade on guarantees: keeps exactly-once and skips checkpoints selectively, where this paper drops exactly-once."
+  },
+  {
+   "id": "snowflake-2016",
+   "why": "The canonical storage-compute disaggregation that this paper explicitly draws its analogy from."
+  },
+  {
+   "id": "disaggregated-state-management-in-apache-flink-2-2025",
+   "why": "The same disaggregation move applied to stream processing state."
+  },
+  {
+   "id": "borg-2015",
+   "why": "The cluster manager that places workers on shared machines and, through Autopilot, scales them."
+  },
+  {
+   "id": "the-tail-at-scale-2013",
+   "why": "The general analysis of how the slowest of many parallel components sets latency, the effect coordinated reads target in synchronous training."
   }
  ]
 }

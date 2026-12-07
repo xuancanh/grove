@@ -1,224 +1,457 @@
 {
  "id": "mooncake-2025",
- "tldr": "Mooncake is the serving platform behind the Kimi chatbot. It separates prefill and decoding clusters and pools the CPU memory, SSD and network of the GPU machines into a shared KV cache, then schedules every request around where its cached prefix lives. Because the service is permanently overloaded, it also predicts decoding load so it can reject doomed requests before wasting prefill work.",
- "why": "Earlier work on disaggregation, such as Splitwise and DistServe, assumed resources were adequate and every request would be served. A real chatbot with long contexts runs out of GPUs at peak, so wasted prefill is expensive, and recomputing shared prefixes burns compute that spare memory and SSD could save. Mooncake is one of the few papers describing a disaggregated system in production under overload, with a released trace.",
+ "version": 2,
+ "tldr": "Note: the PDF here is the arXiv technical report 'Mooncake: A KVCache-centric Disaggregated Architecture for LLM Serving', not the FAST 2025 paper of the catalogue title; the system is the same, but this version lacks the FAST paper's storage-for-compute analysis and transfer-engine evaluation and reports different numbers. Mooncake, the serving platform behind Moonshot AI's Kimi chatbot, splits prefill and decode onto separate GPU pools and pools the idle CPU memory and SSD of those servers into a cluster-wide KV cache, so a global scheduler can send each request to where its prefix is already cached while predicting whether it will meet time-to-first-token and time-between-tokens targets. Because the service is chronically overloaded, it also rejects requests before prefill when they would miss their SLOs. Verdict: the right architecture, later widely copied, backed in this version by thin and baseline-friendly experiments.",
+ "why": "Mooncake is the clearest description of KV-cache-centric disaggregated serving from a production operator, and its open-sourced trace and transfer engine shaped the 2025 generation of serving stacks (SGLang and vLLM disaggregation, NVIDIA Dynamo, LMCache). It is the paper to cite for prompt caching at cluster scale, cache-aware routing and overload control in LLM serving, all common system design interview topics.",
+ "context": "Moonshot AI launched Kimi in late 2023 with an unusually long context window, and its traffic is dominated by long inputs: documents, files and multi-turn chats that resend most of their history. In the trace released with this paper the mean input is 8,590 tokens against 182 output tokens. For such traffic the expensive step is prefill, and much of each prompt is a prefix the service has processed before.\n\nThe GPU supply behind it was constrained. US export rules from October 2022 cut off A100 and H100 sales to China, and the October 2023 update also caught the A800 and H800 variants NVIDIA had built for that market. A Chinese provider growing quickly could not buy its way out of peak load, which explains two features of this paper that look odd beside Western work: the experiments run on A800 nodes, and the system is designed to reject work rather than assume every request will be served.\n\nThree ideas were in the air. **Prefill/decode disaggregation**: Splitwise (arXiv, November 2023) and DistServe (January 2024) argued that the compute-bound prefill phase and the memory-bound decode phase interfere when batched together, so they should run on separate machines with KV moved between them. **Chunked prefill**: Sarathi (2023) and Sarathi-Serve (OSDI 2024) argued the opposite, that splitting prompts into chunks and mixing them with decodes removes most interference without moving KV. **Prefix caching**: vLLM's block hashing and SGLang's RadixAttention (December 2023) reused KV for shared prefixes, but only inside one GPU's memory, and AttentionStore (2024) proposed spilling it to host memory and disk for multi-turn chat.\n\nNone of these combined the pieces at cluster scale. A local prefix cache in HBM holds a few hundred thousand tokens at the 320 KB per token of a LLaMA-2-70B-shaped model; a cluster's CPU DRAM and SSD can hold orders of magnitude more, but only if any GPU can fetch any cached block quickly over RDMA and the scheduler knows where blocks live. Mooncake's bet is to make the KV cache the object the whole system is organised around: store it in otherwise idle host memory across the cluster, schedule prefill to maximise reuse subject to a time-to-first-token target, schedule decode to maximise batch size subject to a time-between-tokens target, and turn away requests that cannot meet both. The authors, a Moonshot AI and Tsinghua MadSys team, present it as a description of a running system with preliminary studies, and the paper reads that way.",
  "contributions": [
-  "A KVCache-centric disaggregated architecture: separate prefill and decoding pools plus a distributed cache built from idle CPU, DRAM and SSD",
-  "Chunked pipeline parallelism for long-context prefill, and layer-wise loading and storing of the cache that hides transfer time",
-  "A cache-aware global scheduler (Conductor) that trades prefix reuse against queueing, and hot-spot replication without predicting block usage",
-  "Overload-oriented scheduling: early rejection and a system-level load predictor that damps the oscillation early rejection causes",
-  "An open-sourced one-hour trace of 23,608 requests with block hashes, for studying KV reuse"
+  "A KV-cache-centric disaggregated architecture: separate prefill and decode pools plus a distributed KV cache built from the CPU DRAM, SSD and RDMA NICs of the GPU servers, coordinated by a global scheduler called Conductor.",
+  "A cache-aware prefill scheduler that estimates time to first token per instance from prefix match, queue time and transfer time, plus heuristic hot-spot replication that copies popular prefix blocks as a side effect of routing.",
+  "Chunked pipeline parallelism for long-context prefill across nodes, and layer-wise KV load and store that overlaps transfer with computation so prefill nodes need little HBM for KV.",
+  "Overload-oriented scheduling: rejecting requests before prefill when decode will be overloaded, and a system-level load prediction that damps the oscillation this early rejection causes.",
+  "An open-source one-hour Kimi trace of 23,608 requests with timestamps, lengths and remapped prefix block hashes, the first public trace usable for studying KV reuse."
  ],
  "sections": [
   {
-   "title": "1 Introduction",
+   "title": "Abstract and 1 Introduction",
    "page": 1,
-   "summary": "Kimi's goal is to maximise effective throughput while meeting TTFT and TBT limits. The paper frames KV cache scheduling as the central problem, since reuse saves compute but remote reuse can add latency, and large batches help utilisation but hurt TBT.",
+   "summary": "As a model-as-a-service provider, Kimi's goal is to maximise throughput that meets latency SLOs for time to first token and time between tokens. The paper argues for breaking GPU servers into disaggregated resource pools, and for treating KV cache scheduling as the centre of serving: reuse as much KV as possible to save compute, and batch as many tokens as possible in decode to raise utilisation, both constrained by SLOs. It also introduces overload as a first-class problem, since GPU supply grows more slowly than demand, and previews early rejection, chunked pipeline parallelism, cache-aware scheduling and the open trace.",
    "notes": [
     {
      "page": 1,
-     "quote": "we found that the scheduling of KVCache is central to LLM serving scheduling.",
+     "quote": "Unlike traditional studies that assume all",
      "kind": "key",
-     "note": "This is the organising idea. Where cached blocks live decides which prefill node is cheapest, how long a transfer takes and which blocks to copy, so every scheduling decision starts from cache placement."
+     "note": "The overload framing is the paper's most distinctive contribution and the one most often missed. Academic serving papers measure latency against a request rate the system can sustain; Kimi's operators face a rate it cannot, every day at peak, and cannot add GPUs. The objective then changes from minimising latency to maximising completed requests that meet SLOs, and the scheduler must decide what not to serve. That turns admission control, long standard in web services (WeChat's DAGOR, Meta's Defcon), into a core part of LLM serving rather than an afterthought.",
+     "refs": [
+      "defcon-2023"
+     ]
     },
     {
-     "page": 2,
-     "quote": "The hottest blocks should be replicated to multiple nodes to avoid fetching congestion",
-     "kind": "context",
-     "note": "Popular blocks such as system prompts would turn one node's NIC into a bottleneck. Copying hot blocks and evicting cold ones is a cache-placement problem as much as a model-serving one."
-    },
-    {
-     "page": 2,
-     "quote": "existing research on LLM serving assumes sufficient resources and focuses on",
-     "kind": "key",
-     "note": "The paper's distinctive angle. With scarce GPUs a provider must decide which requests to refuse, and doing that badly wastes whole prefills."
+     "page": 1,
+     "quote": "architecture enables Kimi to handle 75% more requests",
+     "kind": "result",
+     "note": "Headline numbers differ across versions of this work. This report says 75% more requests under real workloads and up to 525% higher throughput in simulation; the FAST 2025 paper reports 59% to 498% more effective capacity and 115% (A800) and 107% (H800) more requests from production statistics, using a LLaMA-3-70B-shaped model. The 75% here comes from one replayed-trace experiment with a strict time-between-tokens threshold (section 8.1.3). Treat every figure as a point estimate tied to a baseline configuration and an SLO definition, not as a property of the architecture."
     }
    ]
   },
   {
-   "title": "2-3 Background and architecture",
+   "title": "2 Preliminary and Problem Definition",
    "page": 3,
-   "summary": "Defines prefill, decoding, TTFT, TBT and goodput, then describes the components: prefill and decoding pools, a paged CPU-memory KV pool, a Messenger service for RDMA transfers and the global Conductor.",
+   "summary": "The section recaps prefill and decode: prefill processes all input tokens in parallel and its time grows superlinearly with length; decode adds one token per step, is memory-bound, and its time grows sublinearly with batch size. Prefill is judged by time to first token and decode by time between tokens. SLOs are expressed as P90 multiples of the uncontended latency in experiments and as fixed values in production. Because the cluster cannot scale out, the goal is goodput, with the twist that a request counts only if it completes within its SLOs, so a request that will fail should be rejected as early as possible.",
    "notes": [
     {
      "page": 4,
-     "quote": "only requests that fully complete their execution are counted in the measure of goodput",
+     "quote": "that fully complete their execution are counted in the measure of goodput",
      "kind": "definition",
-     "note": "Tokens from a request that is later dropped count for nothing. That makes rejecting early the rational choice, and it is why overload handling is part of the throughput objective rather than an afterthought."
-    },
-    {
-     "page": 5,
-     "quote": "KVCache is stored as paged blocks.",
-     "kind": "method",
-     "note": "Each block carries a hash derived from its tokens and the preceding block, so a request can find its longest cached prefix by comparing hashes. Blocks sit in CPU memory and move to GPUs over GPUDirect RDMA."
-    },
-    {
-     "page": 5,
-     "quote": "Conductor selects a pair of prefill nodes and a decoding",
-     "kind": "method",
-     "note": "A request goes through four steps: reuse a cached prefix, run incremental prefill in chunks, stream the new cache layer by layer to the decoder's DRAM, then join continuous batching. The decoder is pre-selected but its local scheduler rechecks the TBT SLO, and may reject the request after prefill."
+     "note": "This is stricter than the goodput of DistServe, which counts requests meeting their SLOs among those served. Here partial work has zero value: a request that is prefilled and then dropped, or that violates its time-between-tokens target halfway, wastes everything spent on it. Two consequences follow. Rejection must happen before prefill, which motivates section 7. And the right comparison between systems is completed-within-SLO requests per GPU-hour at overload, which the paper only approximates with rejection counts.",
+     "refs": [
+      "distserve-2024"
+     ]
     }
    ]
   },
   {
-   "title": "4 Trace and cache analysis; 5 Prefill pool",
-   "page": 7,
-   "summary": "The trace shows how much KV reuse is realistic and how skewed block popularity is. The prefill pool stays separate from decoding, uses chunked pipeline parallelism for long inputs and overlaps cache transfer with compute.",
+   "title": "3 Overview of Mooncake's Disaggregated Architecture",
+   "page": 4,
+   "summary": "Mooncake separates prefill and decode nodes and groups the CPU, DRAM, SSD and RDMA resources of the GPU cluster into a disaggregated KV cache. KV is stored as paged blocks in host memory, each tagged with a hash of its tokens and its whole prefix so identical prefixes deduplicate. A process called Messenger moves blocks over GPUDirect RDMA. For each request Conductor picks a prefill node and a decode node; the prefill node loads the reusable prefix from the pool, computes the rest in chunks and streams each layer's new KV to the decode node's host memory, and the decode node adds the request to its continuous batch once all KV has arrived.",
    "notes": [
     {
-     "page": 8,
-     "quote": "with over 50% of cache blocks remaining unused while certain blocks are accessed tens of thousands of times",
+     "page": 5,
+     "quote": "to provide the context caching API to outside users for a higher reuse of KVCache.",
+     "kind": "hindsight",
+     "note": "Selling cached prefixes to customers is the business face of this architecture. Within months, cached-input pricing became standard: Google's Gemini context caching (mid 2024), DeepSeek's disk-based caching and Anthropic's prompt caching (August 2024), OpenAI's automatic prompt caching (October 2024), all charging a fraction of the normal input price for a cache hit. Those prices only make sense if a hit really costs much less than prefill, which is the storage-for-compute trade Mooncake's pool exists to exploit. DeepSeek's choice to cache on disk is the most direct confirmation that SSD-backed KV is economical."
+    },
+    {
+     "page": 6,
+     "quote": "double-checking may lead to the rejection of the request",
+     "kind": "critique",
+     "note": "Disaggregation introduces a gap between two decisions: Conductor picks a decode node before prefill, but the decode node's load can change while prefill runs, especially for long prompts. When the decode node's local check fails, the prefill work is wasted, which is exactly the outcome the goodput definition punishes. This is an inherent cost of splitting phases that colocated systems do not pay, and the paper's answer in section 7 is to predict decode load ahead of time. A reservation of decode capacity at admission would be the alternative, at the cost of some idle slots."
+    }
+   ]
+  },
+  {
+   "title": "4 Sampled Real-world Request Trace",
+   "page": 6,
+   "summary": "The authors release a one-hour sample of 23,608 Kimi requests with arrival timestamps, input and output lengths, and remapped hash IDs for 512-token prefix blocks, with no text. Inputs average 8,590 tokens and outputs 182. A simulation over one global cache shows hit rates rising from 34% at 1,000 blocks to 55% at 50,000 blocks and barely beyond, with LRU slightly ahead of LFU and a length-aware policy. Block popularity is highly skewed: over half the blocks are never reused, while some are hit tens of thousands of times, which motivates replicating hot blocks.",
+   "notes": [
+    {
+     "page": 7,
+     "quote": "this is the first open-source dataset that can",
+     "kind": "context",
+     "note": "Before this trace, KV reuse studies used ShareGPT conversations or synthetic prefixes, which overstate reuse because benchmark prompts share long templates. A trace with prefix hashes from a real long-context service let others size caches and test eviction and routing policies against realistic skew, and it has been used that way in later KV-cache and routing work. Its limits are worth stating: one hour, one product, Kimi's document-heavy mix, and remapped hashes that hide which prefixes are system prompts and which are user documents."
+    },
+    {
+     "page": 7,
+     "quote": "8,590 tokens and an average output length of 182 tokens",
      "kind": "result",
-     "note": "Popularity is extremely skewed. A bigger cache helps only up to a point (hit rate rises from 34 to 55 percent when going from 1,000 to 50,000 blocks), and replication of hot blocks matters more than capacity."
+     "note": "The ratio of these means is about 47, yet the text reports an average input to output ratio of about 720. Both can be true only because 720 is the mean of per-request ratios, which a minority of requests with very short outputs pull upward. The distinction matters for capacity planning: prefill compute per request scales with input and decode occupancy with output, so the ratio of means, not the mean of ratios, sets the prefill to decode node ratio. It is a small example of why the trace is more useful than the summary statistics quoted about it."
+    },
+    {
+     "page": 7,
+     "quote": "Increasing the cache capacity from 1,000 to 50,000 blocks",
+     "kind": "result",
+     "note": "Fifty thousand 512-token blocks is about 25 million tokens. At roughly 320 KB of KV per token for a LLaMA-2-70B-shaped model, that is about 8 TB to reach the 55% ceiling for a one-hour sample of the traffic. No single node's DRAM holds that, which is the quantitative case for pooling host memory and SSD across the cluster, and the full production stream needs proportionally more. Note also that the ceiling itself is modest: even with infinite cache, 45% of input tokens must be computed."
     },
     {
      "page": 8,
-     "quote": "However, after careful consideration, we decided to maintain Mooncake’s disaggregated architecture.",
-     "kind": "context",
-     "note": "The authors weigh the alternative of chunked prefill inside decoding batches, which Sarathi-Serve proposes. They keep separation because long prefills need different parallelism and because inlining chunks keeps the KV cache in GPU memory for longer.",
+     "quote": "a notable imbalance in cache block popularity",
+     "kind": "key",
+     "note": "Two lessons sit in this skew. The first, which the paper draws, is that hot blocks such as system prompts must be replicated or every request will queue on the node holding them. The second, which it does not, is that storing every block is wasteful when over half are never read again: a write-everything policy spends network, DRAM and SSD bandwidth on dead blocks. An admission filter of the TinyLFU kind, or keeping only prefixes that recur within a session, would raise the effective capacity of the same pool.",
      "refs": [
-      "sarathi-serve-2024"
+      "tinylfu-a-highly-efficient-cache-admission-polic-2017"
      ]
+    }
+   ]
+  },
+  {
+   "title": "5 Implementation of the Prefill Pool",
+   "page": 8,
+   "summary": "The authors defend separate prefill nodes against the chunked-prefill alternative, keeping a hybrid in which a prefill is inlined into a decode batch only if it needs no chunking and will not break the time-between-tokens target. Long contexts need more than one node, and they reject cross-node tensor parallelism (two all-reduces per layer over RDMA) and sequence parallelism (per-layer communication, lower utilisation, contention with KV traffic) in favour of chunked pipeline parallelism, where chunks of one prompt occupy different pipeline stages at once. Layer-wise prefill overlaps each layer's KV load and store with computation, so a prefill node's HBM only needs to hold one request.",
+   "notes": [
+    {
+     "page": 8,
+     "quote": "necessary with the introduction of chunked prefill",
+     "kind": "context",
+     "note": "This is the central architectural argument of 2024 serving, and Mooncake is candid that it is unsettled. Chunked prefill keeps every node identical and lets prefill tokens fill decode batches, raising utilisation; disaggregation removes interference and lets each phase use its own parallelism. Mooncake's answer is a hybrid: short prompts can be inlined into decode batches, long ones go to the prefill pool. Most later production stacks converged on the same split by context length, with chunked prefill inside each pool."
     },
     {
      "page": 9,
      "quote": "implements chunked pipeline parallelism (CPP) for long context prefill",
-     "kind": "method",
-     "note": "Chunks of one request run on different nodes in a pipeline. Communication happens only at stage boundaries, so it overlaps with compute and does not compete with KV transfers. Tensor parallelism across nodes needs costly all-reduces per layer, and sequence parallelism still communicates every layer."
+     "kind": "key",
+     "note": "The insight is that causal attention lets chunk k of a prompt start on stage 1 as soon as chunk k-1 has moved to stage 2, because a chunk only needs earlier chunks' KV, which the same stage already holds. Communication is one activation hand-off per stage boundary, easy to overlap and light on the network that also carries KV. It is TeraPipe's token-level pipelining (ICML 2021) applied to inference, and it scales a single prompt's prefill without regrouping nodes as sequence parallelism would. The price is pipeline fill and drain for short prompts and stage imbalance when chunks attend to very different prefix lengths.",
+     "refs": [
+      "gpipe-2019"
+     ]
     },
     {
      "page": 9,
-     "quote": "we aim to minimize the VRAM occupation by states, primarily the KVCache.",
-     "kind": "method",
-     "note": "Layer-wise prefill stores each layer's cache to DRAM as it is produced, so GPU memory is held only for the layer in flight. Prefill scheduling can then ignore VRAM size as long as one request fits."
+     "quote": "this is the first",
+     "kind": "critique",
+     "note": "The claim of novelty for inference is plausible for 2024, but the report contains no experiment on CPP at all: no time-to-first-token scaling with the number of pipeline stages, no comparison with sequence parallelism on the same nodes, no measure of the network traffic saved. Every argument for it in this section is qualitative. Later work on million-token prefill, such as Medha's sequence pipeline parallelism (2025), measured similar ideas carefully; here the design should be read as an engineering choice whose benefit is asserted."
+    },
+    {
+     "page": 9,
+     "quote": "inlined with other decoding requests in chunked prefill",
+     "kind": "key",
+     "note": "The VRAM argument is subtle and easy to skip. KV memory cost is size multiplied by residence time. Chunked prefill in a colocated system spreads one long prompt over many iterations, so its growing KV occupies decode-node HBM for longer, shrinking the decode batch. With layer-wise streaming, a prefill node writes each layer's KV out while computing the next, so prefill scheduling needs only DRAM and enough HBM for one request. The paper shows the overlap reduces store latency (Figure 7) but never quantifies the HBM saved or the resulting gain in decode batch size, which is the claim that matters."
     }
    ]
   },
   {
-   "title": "6 KVCache-centric scheduling",
-   "page": 10,
-   "summary": "Conductor picks the prefill instance with the shortest estimated TTFT, counting prefix match length, queue time and cache transfer time. A heuristic migrates hot blocks instead of forecasting usage.",
+   "title": "6 KVCache-centric Scheduling",
+   "page": 9,
+   "summary": "For each request Conductor hashes its prompt into prefix blocks, finds each prefill instance's prefix match, and estimates time to first token as queue time plus predicted prefill time for the uncached part; if a remote instance holds a much longer prefix, it adds the transfer time of fetching it. It picks the instance with the lowest estimate, selects a decode instance by load, and rejects the request with HTTP 429 if either SLO cannot be met. When a request is routed away from the best match and fetching beats recomputing, the chosen node pulls and keeps the blocks, so hot prefixes replicate without explicit popularity prediction. An overnight experiment on 8 prefill and 8 decode instances shows lower time to first token than random or load-only routing.",
    "notes": [
     {
      "page": 10,
-     "quote": "it may be beneficial to schedule them to other nodes to ensure overall system balance",
-     "kind": "method",
-     "note": "The best prefix match is not always the best node, because the node may be busy. Conductor estimates prefill time given the cached prefix, adds queue time, and may instead fetch the cache from another node when a threshold says transfer is cheaper."
+     "quote": "the open-source version of vLLM only supports local KVCache caching",
+     "kind": "hindsight",
+     "note": "This gap closed within a year, partly because of Mooncake. vLLM added a KV connector interface with LMCache and Mooncake backends and later NIXL, SGLang shipped prefill/decode disaggregation using Mooncake's transfer engine and a hierarchical cache (HiCache) that can spill to a Mooncake store, and NVIDIA's Dynamo (March 2025) added a KV block manager across GPU, host and storage with a KV-aware router. Cluster-wide prefix caching moved from one company's internal system to a standard layer in open-source serving.",
+     "refs": [
+      "vllm-pagedattention-2023",
+      "sglang-2024"
+     ]
     },
     {
      "page": 11,
-     "quote": "it is impossible to accurately predict future usage.",
-     "kind": "limitation",
-     "note": "Workload shifts quickly in a growing service, so the authors drop block-usage forecasting. Hot blocks are replicated when a request is routed away from the node holding its best match, which spreads popular blocks without a model."
+     "quote": "it is impossible to accurately predict future usage",
+     "kind": "key",
+     "note": "The hot-spot scheme replaces popularity prediction with a side effect of routing: when the node with the best prefix is too busy, another node fetches the blocks and keeps a copy, so a prefix gains replicas in proportion to the demand that overflowed its holders. It is the cache-on-read behaviour of a CDN applied to KV, and it needs no global statistics. Its weakness is the reverse direction: nothing coordinates eviction across replicas, so cold copies linger until local LRU removes them, and replication is triggered by load rather than by expected future value."
     },
     {
-     "page": 12,
-     "quote": "Our KVCache-centric scheduling algorithm outperforms both random and load-balancing scheduling",
-     "kind": "result",
-     "note": "On 23,000 real requests across 8 prefill and 8 decoding instances, cache-aware scheduling lowers average TTFT and raises SLO attainment compared with random and pure load balancing."
+     "page": 11,
+     "quote": "This threshold is currently adjusted manually",
+     "kind": "critique",
+     "note": "The kvcache_balancing_threshold decides when a remote prefix is long enough to be worth fetching instead of recomputing, which is the central storage-for-compute decision of the whole design. Setting it by hand means the trade-off is not derived from bandwidth, model size and load as it could be. The FAST 2025 version adds the missing analysis, deriving the bandwidth at which loading beats recomputing for a given model and prefix; in this report the reader has a footnote."
+    },
+    {
+     "page": 11,
+     "quote": "consisting of 8 prefill instances and 8 decoding instances",
+     "kind": "critique",
+     "note": "The scheduling experiment ran on idle machines overnight and Figure 8 shows average time to first token and SLO attainment for four policies, with no numbers in the text. It compares against random and least-loaded routing, not against the obvious practical competitor: prefix-affinity routing (consistent hashing on the first blocks) with load spill-over, as SGLang's router does. It shows cache-awareness helps, which few would doubt, but not how much of the gain needs Conductor's per-instance TTFT estimation as opposed to a simpler affinity rule."
     }
    ]
   },
   {
-   "title": "7 Overload-oriented scheduling",
+   "title": "7 Overload-oriented Scheduling",
    "page": 12,
-   "summary": "Under overload the system must reject requests. Rejecting after prefill wastes work, so Mooncake checks decoding load before prefill, which causes load oscillation. Predicting future decoding load fixes most of it.",
+   "summary": "Serving every request is neither economical nor possible when demand outgrows capacity, so the system must reject or defer some. Because prefill and decode are separate, load is measured directly as predicted SLO attainment on each pool. Rejecting only at decode wastes prefill work, so early rejection checks the greater of prefill and decode load before prefill starts. That causes anti-phase oscillation between prefill and decode load, because decisions use current decode load while admitted requests arrive at decode only after prefill. The fix predicts decode load at the time a new request would reach it, assuming every decode takes the same time, and admits on that prediction.",
    "notes": [
     {
      "page": 12,
-     "quote": "we use SLO satisfaction as a direct load measurement.",
-     "kind": "definition",
-     "note": "Load is the predicted maximum TTFT or TBT on an instance divided by its limit, which makes the metric comparable across the two pools."
+     "quote": "Thus we use SLO satisfaction as a direct load measurement",
+     "kind": "key",
+     "note": "Defining load as predicted SLO margin rather than utilisation or queue length is the right move, and it is only practical because disaggregation makes each pool's latency predictable: no prefill-decode interference to model. The idea echoes Prequal (NSDI 2024), which argued that balancers should act on latency-relevant signals rather than CPU load. The cost is dependence on the prediction models of section 6, whose accuracy is not reported.",
+     "refs": [
+      "prequal-2024"
+     ]
     },
     {
      "page": 13,
-     "quote": "It highlights significant anti-phase fluctuations between prefill and decoding machines.",
+     "quote": "significant anti-phase fluctuations between prefill and decoding machines",
      "kind": "key",
-     "note": "Early rejection uses current decoding load, but the decoding effect of a request arrives a prefill later. The system admits a flood, then the decoders fill and it rejects, then they empty and it floods again. This is a delayed feedback loop."
+     "note": "This is a textbook control-loop failure: a feedback controller acting on a delayed signal oscillates. Admission sees low decode load and accepts a burst, which arrives at decode one prefill-time later and drives rejection, which starves decode one prefill-time after that. The longer the prefill, the worse, which is why it is sharpest with long prompts and few prefill nodes. The paper's fix is feed-forward prediction; damping (admitting at a smoothed rate, token-bucket admission) would be the other classic fix and is not compared."
     },
     {
      "page": 14,
      "quote": "we currently utilize a system-level prediction strategy",
-     "kind": "method",
-     "note": "Rather than predict each request's output length, which is inaccurate, it assumes a uniform decoding time, adds requests finishing prefill and removes those that will finish, then estimates the future TBT ratio. Simple, and good enough to damp the oscillation."
+     "kind": "critique",
+     "note": "The predictor assumes every request's decode phase lasts the same time, then rolls the decode pool forward. With heavy-tailed output lengths that is crude per request, but it can be adequate in aggregate because admission cares about the sum over hundreds of requests. The paper offers no accuracy figures and leaves request-level output prediction to future work. Reasoning models, whose outputs run to thousands of tokens with high variance, make this assumption much weaker than it was for Kimi's 182-token average."
     }
    ]
   },
   {
    "title": "8 Evaluation",
    "page": 15,
-   "summary": "Mooncake is compared with vLLM on public datasets, simulated long-context workloads and real traces, then on overload handling. All runs use a dummy model with LLaMA2-70B architecture, to protect proprietary details.",
+   "summary": "Experiments use a dummy model with LLaMA-2-70B's architecture on nodes of eight A800 80 GB GPUs with up to 800 Gbps RDMA. Against four colocated vLLM instances, Mooncake with three prefill and one decode node gains 20% (ArXiv Summarization) and 40% (L-Eval) in throughput under SLOs, and 50% to 525% on simulated 16K to 128K prompts. On the replayed Kimi trace with 10 prefill and 10 decode nodes against 20 vLLM instances, both meet the 30 s time-to-first-token limit, but only 57% of vLLM's requests meet the 0.1 s time-between-tokens limit versus nearly all of Mooncake's, giving about 75% more requests served. Under 2x overload, early rejection with prediction cuts rejections from 4,183 to 3,589.",
    "notes": [
     {
      "page": 15,
-     "quote": "Mooncake-[3P+1D] achieves throughput improvements of 20% and 40%, respectively",
-     "kind": "result",
-     "note": "On ArXiv Summarization and L-Eval, three prefill and one decoding instance beat four vLLM instances under SLOs. The 2P+2D split did worse on TTFT, which shows the prefill to decode ratio needs tuning to the workload."
+     "quote": "set by multiplying the lowest observed RPS values",
+     "kind": "critique",
+     "note": "SLO thresholds are multiples (10 times for TTFT, 5 times for TBT) of latency at the lowest tested request rate, and all plots are normalised to those limits. The text does not make clear whether each system is normalised to its own low-load latency or both to one reference, and section 2 defines the multiples differently, relative to an uncontended single request. Relative SLOs can make a system with slow low-load latency look better. Absolute latencies, which a reader could compare with other papers, are not shown."
+    },
+    {
+     "page": 15,
+     "quote": "We establish a baseline using a cluster of four vLLM",
+     "kind": "critique",
+     "note": "The baseline is vLLM with no version or flags stated. Whether it had prefix caching or chunked prefill enabled matters a great deal: L-Eval has over 80% cache ratio and the text credits part of Mooncake's gain to prefix caching. Equal GPU counts (four nodes each) are a fair choice, but Mooncake also gets a pooled host-memory cache across nodes and an 800 Gbps RDMA fabric that the baseline does not use. The FAST version improved this with three vLLM variants; this report's comparison is closer to architecture versus a default engine."
+    },
+    {
+     "page": 16,
+     "quote": "vLLM processes requests individually, rather than in batches",
+     "kind": "critique",
+     "note": "For the simulated long-context experiments, the baseline was configured to serve one request at a time because long prefills otherwise wrecked its decode latency. That is the setting behind the abstract's 'up to 525%' figure. It shows that a colocated engine without chunked prefill cannot meet a strict time-between-tokens target with 64K to 128K prompts, which is a fair point about interference, but it compares Mooncake with batch size one. A colocated vLLM with chunked prefill and a token budget would be the fair competitor."
     },
     {
      "page": 17,
-     "quote": "only 57% of the requests for vLLM-[20M] meet this",
+     "quote": "only 57% of the requests for vLLM",
      "kind": "result",
-     "note": "On real traces both systems meet TTFT, but only 57 percent of vLLM requests meet the TBT limit, while almost all Mooncake requests do. This is the interference that disaggregation removes."
+     "note": "The real-trace result turns entirely on the 0.1 s time-between-tokens limit. Time to first token is essentially identical for both systems; the difference is that colocated vLLM's decode steps stall when 8K-token prefills join the batch, so 43% of requests exceed the limit, while disaggregated decode nodes never run prefill. That is the clearest evidence in the paper for disaggregation's core claim. How 57% versus about 100% becomes '75% more requests' is not explained, and a looser TBT limit, or chunked prefill in the baseline, would shrink the gap."
     },
     {
      "page": 17,
-     "quote": "the system rejects 4,183 requests",
+     "quote": "Mooncake rejects 3,771 and 3,589 requests, respectively",
      "kind": "result",
-     "note": "Rejections fall to 3,771 with early rejection and 3,589 with prediction. Fewer rejections means fewer wasted prefills and more completed requests under the same load."
+     "note": "Out of 23,000 requests replayed at twice speed, rejections fall from 4,183 to 3,589, so accepted requests rise from about 18,800 to about 19,400, roughly 3%. That is a modest gain from one run, with no measure of how many accepted requests then met their SLOs, how much prefill work was wasted under each policy, or how load oscillation changed. It supports the direction of the argument in section 7 but not its importance; the qualitative explanation of the oscillation is more valuable than the table."
+    }
+   ]
+  },
+  {
+   "title": "9 Related Work and 10 Future Work",
+   "page": 18,
+   "summary": "Related work credits vLLM, Orca and Sarathi for engine techniques, Splitwise, DistServe and TetriInfer for disaggregation, and Prompt Cache, SGLang and AttentionStore for KV reuse, distinguishing Mooncake by its long-context scale and its combination of cache storage with cache-aware scheduling. The authors report that only 55% of KV could be reused on their workload even with unlimited capacity, against 90% for a paper-chat service. Future work proposes heterogeneous accelerators, with bandwidth-oriented memory devices for decode, separating attention from the linear layers, KV compression, and better priority and P/D-ratio scheduling.",
+   "notes": [
+    {
+     "page": 18,
+     "quote": "up to only 55% of the KVCache can be reused",
+     "kind": "critique",
+     "note": "This is an important correction to benchmark-driven optimism: open benchmarks with shared few-shot templates suggest very high reuse, and a real chat product reaches 55% at best. The 90% figure for a paper-chat service shows reuse depends on the application, not the system. The architecture's value therefore varies widely by product; for traffic with little shared prefix, Mooncake still offers disaggregation's latency isolation but the storage half does little. Non-prefix reuse, as in CacheBlend for retrieval-augmented prompts, is one way to raise the ceiling.",
+     "refs": [
+      "cacheblend-2025"
+     ]
+    },
+    {
+     "page": 18,
+     "quote": "current GDDR and even LPDDR solutions can be an order of magnitude",
+     "kind": "hindsight",
+     "note": "The authors expected cheap high-bandwidth memory to serve memory-bound decode. The industry moved partly the other way: NVIDIA's Rubin CPX, announced in 2025, pairs a compute-heavy die with GDDR7 for the compute-bound context (prefill) phase and keeps HBM parts for decode. Both bets rest on the same insight from this line of work, that once prefill and decode are separated each can run on hardware matched to its bottleneck, which Splitwise argued first with power-capped and older GPUs.",
+     "refs": [
+      "splitwise-2024"
+     ]
+    },
+    {
+     "page": 19,
+     "quote": "Therefore, it is possible to separate the attention operator from",
+     "kind": "hindsight",
+     "note": "Decode attention's arithmetic intensity is fixed by the ratio of query heads to KV heads and does not improve with batch size, so it stays memory-bound while the linear layers become compute-bound as batches grow. Two lines of later work followed. DeepSeek's multi-head latent attention, already noted here, raises attention's intensity by compressing KV. Attention-FFN disaggregation, as in ByteDance's MegaScale-Infer (2025) for mixture-of-experts models, puts attention and expert layers on different GPUs and pipelines micro-batches between them.",
+     "refs": [
+      "deepseek-v3-insights-2025",
+      "nanoflow-2025"
+     ]
     }
    ]
   }
  ],
+ "evaluation": "This report's evaluation is thinner than the FAST 2025 version's, and readers should weigh it accordingly. The testbed is nodes of eight A800 80 GB GPUs with NVLink and up to 800 Gbps of RDMA per node, each running either a prefill or a decode instance of a dummy model shaped like LLaMA-2-70B (to avoid revealing Kimi's model). Workloads are ArXiv Summarization (about 8K input, near-zero reuse), L-Eval (19K input, over 80% reuse), simulated 16K to 128K prompts with 50% reuse, and a replayed one-hour Kimi trace. The baseline is vLLM with continuous batching and PagedAttention, version and options unstated.\n\nThe numbers to keep: 20% and 40% more throughput under SLOs on the two public datasets with 3 prefill and 1 decode node against four vLLM nodes; 50% to 525% on simulated long prompts, where vLLM ran one request at a time; on the real trace, near-identical time to first token but 57% versus about 100% of requests meeting a 0.1 s time-between-tokens limit, reported as 75% more requests; and 4,183 versus 3,589 rejected requests under 2x overload. Read Figures 11 and 12 by the request rate at which each normalised curve crosses 1.0; the 2P+2D configuration's poor TTFT shows that the prefill to decode ratio must match the workload.\n\nWhat the evidence supports: disaggregation removes decode stalls caused by long prefills, which a colocated engine without chunked prefill cannot avoid, and cache-aware routing lowers time to first token when reuse exists.\n\nWhat is missing:\n- **A fair colocated baseline**: vLLM with chunked prefill, prefix caching and cache-aware routing together.\n- **Component evidence**: no measurement of chunked pipeline parallelism, the distributed pool's hit rate versus local caches, transfer bandwidth, or prediction accuracy for prefill, transfer and decode load.\n- **Absolute latencies and clear SLO definitions**: everything is normalised to thresholds defined two different ways.\n- **Overload metrics**: rejections are counted, but not wasted prefill or SLO attainment of accepted requests.\n- **Cost**: no accounting for the RDMA fabric, DRAM and SSD that the pool relies on.\n\nThe production claim (Kimi serving more traffic on the same fleet) is plausible and was later supported by the FAST version's operational statistics, but this report's experiments demonstrate the direction of each claim rather than its size.",
+ "strengths": [
+  {
+   "point": "Organises the system around the right object",
+   "detail": "Making the KV cache, its location and its reuse the centre of scheduling explains prefix caching, disaggregation and routing in one frame. Most serving stacks built in 2025 adopted this framing."
+  },
+  {
+   "point": "Takes overload seriously",
+   "detail": "Defining goodput over completed requests and rejecting before prefill reflects how a capacity-constrained service actually runs. The analysis of oscillation caused by delayed load signals is a genuine and transferable insight."
+  },
+  {
+   "point": "Uses resources already paid for",
+   "detail": "GPU servers come with terabytes of DRAM, SSDs and RDMA NICs that sit mostly idle during inference. Turning them into a cluster cache raises reuse without buying more GPUs."
+  },
+  {
+   "point": "Released a realistic trace",
+   "detail": "The open trace with prefix hashes gave the community real reuse skew and length distributions from a long-context product, correcting benchmark-driven estimates of how much KV can be reused."
+  },
+  {
+   "point": "Honest about trade-offs",
+   "detail": "The paper states that the value of separating prefill is debatable given chunked prefill, keeps a hybrid, and reports the low 55% reuse ceiling rather than hiding it."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Baselines favour the system",
+   "detail": "The vLLM baseline's version and flags are unstated, it lacks chunked prefill or cluster-wide caching, and for long prompts it ran one request at a time. The 525% headline comes from that configuration; the FAST version later added stronger vLLM variants."
+  },
+  {
+   "point": "Key mechanisms unmeasured",
+   "detail": "Chunked pipeline parallelism, layer-wise VRAM savings, transfer-time prediction and the distributed pool's benefit over local caching are argued qualitatively. A reader cannot tell which part of the gain comes from which mechanism."
+  },
+  {
+   "point": "Needs a high-end network",
+   "detail": "The design assumes multiple RDMA NICs per node and hundreds of gigabits per second. Clusters on commodity Ethernet, or cloud instances without GPUDirect RDMA, cannot move KV fast enough for remote prefixes to beat recomputation."
+  },
+  {
+   "point": "Static, hand-tuned knobs",
+   "detail": "The prefill to decode ratio is fixed between large load shifts and the remote-fetch threshold is set by hand. Products with volatile traffic need elastic ratios, which later systems such as NVIDIA Dynamo's planner added."
+  },
+  {
+   "point": "Crude load prediction",
+   "detail": "Assuming a uniform decode duration ignores heavy-tailed output lengths. It works in aggregate for short chat outputs but weakens for reasoning and agent traffic with long, variable outputs."
+  },
+  {
+   "point": "Cache pool operations left vague",
+   "detail": "Replica consistency, eviction coordination across replicas, node failure and the write amplification of storing blocks that are never reused are barely discussed. The cache is soft state, so failure costs recomputation, but the capacity and bandwidth costs are real."
+  }
+ ],
+ "hindsight": "Mooncake's architecture became a template faster than almost any serving paper. The FAST 2025 version, retitled around trading storage for computation, won the conference's best paper award and added what this report lacks: a derivation of the bandwidth at which loading KV beats recomputing it, a description of the transfer engine with measured throughput, and stronger vLLM baselines.\n\nWhat aged well:\n- **KV-centric disaggregation.** Prefill and decode pools linked by fast KV transfer became the standard large-scale design in 2025. DeepSeek described its V3 and R1 serving as disaggregated with expert parallelism; SGLang and vLLM shipped disaggregated modes; NVIDIA released Dynamo (March 2025) with the NIXL transfer library, a KV-aware router and a planner that resizes the pools.\n- **The transfer engine and store.** Mooncake open-sourced its Transfer Engine and a KV store. SGLang adopted the transfer engine for disaggregation and vLLM gained connectors to it, so code from this system now runs in many other providers' stacks.\n- **Cluster-scale prompt caching.** LMCache, SGLang's HiCache, Dynamo's KV block manager and DeepSeek's 3FS (whose use for KV caching appears in its open-source release) all store KV beyond GPU memory. Commercial cached-input pricing from Google, Anthropic, OpenAI and DeepSeek in 2024 is the market version of the same economics.\n- **Smaller KV makes the store more valuable.** Grouped-query and multi-head latent attention (DeepSeek-V2 and V3) and FP8 KV cut bytes per token, so the same pool holds more tokens and hits more often, as the future-work section predicted.\n\nWhat did not, or remains open:\n- **Static pool ratios.** Fixed prefill to decode ratios suited Kimi's stable traffic; newer products and bursty agent workloads pushed systems towards elastic pools and role switching.\n- **Uniform decode prediction.** Reasoning models (OpenAI o1 in 2024, DeepSeek-R1 in early 2025) produce long, highly variable outputs, which undermines a uniform decode-time assumption and makes decode pools, not prefill, the scarcer resource for many services.\n- **Disaggregation everywhere.** For short prompts and smaller deployments, chunked prefill on colocated nodes remained simpler and competitive; most stacks treat disaggregation as an option for large models and long contexts rather than the default.\n- **Network dependence.** The design presumes high-end RDMA fabrics; on clusters without them the storage-for-compute trade often fails, which keeps the approach mainly in large providers' hands.",
+ "future": "Keep the core: KV as the scheduled object, a pooled host-memory and SSD cache with prefix-hash addressing, topology-aware RDMA transfer, layer-wise streaming and SLO-based admission. Change several things:\n\n- **Elastic pools.** Resize prefill and decode pools, or switch nodes between roles, from live SLO attainment rather than fixing the ratio. Reasoning traffic shifts load towards decode within hours.\n- **Admission into the cache, not only eviction.** Over half the blocks are never reused; admit blocks by predicted reuse (session continuation, system prompts, repeated documents) and keep the rest out of the pool.\n- **Smaller and cheaper KV in the store.** Store compressed or FP8 KV, and exploit multi-head latent attention's small cache, to multiply effective capacity and lower transfer cost.\n- **Non-prefix reuse.** Retrieval-augmented prompts repeat documents in different positions; CacheBlend-style partial recomputation would raise the 55% ceiling.\n- **Explicit trade-off model.** Replace the hand-set fetch threshold with a cost model of bandwidth, compute and queueing per request, and measure prediction errors continuously.\n- **Tenant-aware rejection.** Make rejection part of per-tenant quotas and priorities rather than a global 429, so overload falls on the traffic that agreed to it.\n\nOpen problems: elastic disaggregation that does not thrash; caching for agents whose contexts branch and are edited rather than only extended; and whether attention and feed-forward layers should themselves be split across different hardware.",
+ "refs": [
+  "splitwise-2024",
+  "distserve-2024",
+  "sarathi-serve-2024",
+  "vllm-pagedattention-2023",
+  "sglang-2024",
+  "cacheblend-2025",
+  "deepseek-v3-insights-2025",
+  "fire-flyer-ai-hpc-2024",
+  "llumnix-2024",
+  "nanoflow-2025"
+ ],
  "terms": [
   {
    "term": "KVCache-centric scheduling",
-   "meaning": "Placing and routing requests mainly by where reusable KV cache blocks live, then balancing against load and SLOs."
+   "meaning": "Choosing where to run each request mainly by where its reusable KV blocks are and what moving them costs, subject to latency SLOs, rather than by load alone."
   },
   {
    "term": "Conductor",
-   "meaning": "Mooncake's global scheduler, which pairs prefill and decoding instances, estimates TTFT and replicates or moves cache blocks."
+   "meaning": "Mooncake's global scheduler, which picks a prefill and decode instance per request, estimates time to first token, triggers block replication and rejects requests."
+  },
+  {
+   "term": "Distributed KVCache pool",
+   "meaning": "Paged KV blocks kept in the CPU DRAM and SSD of the GPU servers, addressable cluster-wide and moved over RDMA."
+  },
+  {
+   "term": "Prefix block hash",
+   "meaning": "A hash over a block's tokens chained with the previous block's hash, so equal hashes mean an identical prefix up to that block and the KV can be reused."
+  },
+  {
+   "term": "Messenger",
+   "meaning": "The per-node process that moves KV blocks between GPU and host memory across machines using GPUDirect RDMA."
   },
   {
    "term": "Chunked pipeline parallelism (CPP)",
-   "meaning": "Splitting a long prompt into chunks processed by different prefill nodes in a pipeline, so only stage boundaries need cross-node communication."
+   "meaning": "Splitting a long prompt into chunks processed by a pipeline of prefill nodes, so different chunks occupy different stages at once and nodes communicate only at stage boundaries."
+  },
+  {
+   "term": "Layer-wise prefill",
+   "meaning": "Loading a layer's cached KV before its attention and storing its new KV right after, asynchronously, so transfer overlaps computation and little HBM is held."
+  },
+  {
+   "term": "Hot-spot migration",
+   "meaning": "Replication of popular prefix blocks that happens when a request is routed to a node that fetches and keeps the blocks instead of recomputing them."
   },
   {
    "term": "Early rejection",
-   "meaning": "Refusing a request on arrival if the decoding pool would not have room after prefill, to avoid wasted prefill work."
+   "meaning": "Deciding before prefill, from both prefill and decode load, whether a request will meet its SLOs, so no prefill work is wasted on requests that will be dropped."
   },
   {
-   "term": "Goodput",
-   "meaning": "Throughput counting only requests that finish while meeting their SLOs."
+   "term": "Prediction-based early rejection",
+   "meaning": "Admitting requests based on forecast decode load at the time they would reach decode, to remove oscillation caused by acting on current load."
+  },
+  {
+   "term": "Goodput (this paper's sense)",
+   "meaning": "Throughput counting only requests that complete within their TTFT and TBT SLOs; partial work on dropped requests counts as waste."
+  },
+  {
+   "term": "TTFT and TBT",
+   "meaning": "Time to first token, governed by queueing and prefill, and time between tokens, governed by decode step time; Mooncake's two SLO metrics."
   }
  ],
  "questions": [
-  "Why does early rejection based on current decoding load cause oscillation, and how does predicting load fix it?",
-  "Why does Mooncake keep a separate prefill pool even though chunked prefill could be mixed into decoding batches?",
-  "What does Conductor weigh when choosing a prefill node, and why is the longest prefix match not always the winner?",
-  "Why does the paper replicate hot blocks by a heuristic instead of forecasting usage?",
-  "How does defining goodput as completed requests only change what scheduling should do under overload?"
+  {
+   "q": "Why not simply use chunked prefill on colocated nodes instead of separate prefill and decode pools?",
+   "a": "Chunked prefill bounds interference and keeps nodes interchangeable, and it is the simpler choice for short prompts. For very long prompts, a colocated node either stretches the prefill over many iterations, holding growing KV in decode-node HBM and stalling time to first token, or accepts longer decode steps. Separate pools let prefill use its own parallelism (Mooncake's chunked pipeline across nodes), keep decode steps free of prefill entirely, and stream KV out layer by layer. Mooncake keeps a hybrid, inlining short prefills into decode batches when the TBT target allows."
+  },
+  {
+   "q": "When does fetching a cached prefix over the network beat recomputing it?",
+   "a": "When transfer time plus any queueing at the source is less than the prefill compute saved. Compute saved grows with prefix length and model FLOPs per token; bytes moved grow with prefix length and KV bytes per token. So the trade improves for larger models (more compute per KV byte), with GQA or MLA (fewer KV bytes), and with faster links, and it worsens under congestion at the holder. Mooncake sets the threshold by hand in this report; the FAST version derives a minimum bandwidth, on the order of a single 100 Gbps NIC per server for a 70B model."
+  },
+  {
+   "q": "How does Mooncake replicate hot prefixes without predicting popularity, and what is the weakness?",
+   "a": "When the node with the longest match is overloaded, Conductor routes to another node that fetches the blocks and keeps them, so popular prefixes gain replicas in proportion to overflow demand. No global statistics or forecasts are needed. The weakness is that replication is driven by load at the moment rather than expected reuse, and nothing coordinates eviction, so stale copies use DRAM until LRU removes them, and simultaneous fetches of a newly hot prefix can congest its single holder."
+  },
+  {
+   "q": "Explain the load oscillation caused by early rejection and how you would fix it.",
+   "a": "Admission uses current decode load, but requests admitted now reach decode only after prefill. When decode is lightly loaded, many requests are admitted; they arrive at decode together and push it over its limit, so admission rejects, prefill goes idle, decode drains, and the cycle repeats. It is a feedback loop with dead time. Mooncake predicts decode load at arrival time with a uniform decode-duration model; other fixes are smoothing admission with a token bucket, reserving decode capacity at admission, or using output-length predictions."
+  },
+  {
+   "q": "Is the 75% more requests result convincing?",
+   "a": "It convincingly shows that colocated vLLM without chunked prefill misses a strict 0.1 s time-between-tokens target for 43% of requests on long-prompt traffic, while disaggregated decode does not. It does not show the size of the gain against a strong colocated baseline, since chunked prefill and cluster-wide caching were not enabled, the conversion from 57% attainment to 75% more requests is unexplained, and the result depends on the TBT threshold chosen. I would ask for attainment curves across several thresholds and a chunked-prefill baseline."
+  },
+  {
+   "q": "What breaks if you deploy Mooncake on a cloud cluster with 25 Gbps Ethernet and no GPUDirect RDMA?",
+   "a": "Remote prefix fetches become slower than recomputation for most models, so the distributed pool degrades into per-node caches, and the prefill-to-decode KV transfer itself adds seconds for long prompts, hurting time to first token. Layer-wise streaming can hide some transfer behind compute only when the link keeps up with per-layer output. You would keep disaggregation only for very long prompts, rely on local prefix caching and affinity routing, and reconsider colocated chunked prefill."
+  },
+  {
+   "q": "How would reasoning models change Mooncake's assumptions?",
+   "a": "Outputs become thousands of tokens with high variance, so decode, not prefill, dominates GPU time and KV growth happens mostly on decode nodes. The prefill to decode ratio shifts towards decode and varies with the mix, which calls for elastic pools. The uniform decode-time predictor becomes a poor model of load. Prefix reuse still matters for system prompts and multi-turn context, but the share of compute it saves falls, while KV capacity on decode nodes and transfer of long decode contexts between turns matter more."
+  },
+  {
+   "q": "What does the 55% reuse ceiling tell you about the value of a cluster-wide KV cache?",
+   "a": "That the benefit depends on the product. Even with infinite capacity, 45% of input tokens in Kimi's trace must be computed, so the cache can at most roughly halve prefill compute, and the ceiling was reached only with about 25 million cached tokens for a one-hour sample. For services built around repeated documents, such as paper chat at 90%, the gain is much larger. The ceiling also shows why admission policy and non-prefix reuse are the next levers."
+  }
  ],
  "related": [
   {
    "id": "splitwise-2024",
-   "why": "The early phase-splitting work that motivated Mooncake's disaggregation."
+   "why": "Earlier phase-splitting design that the authors say motivated Mooncake, adding heterogeneous and power-capped hardware per phase."
   },
   {
    "id": "distserve-2024",
-   "why": "Concurrent disaggregation design that tunes parallelism per phase for goodput."
+   "why": "Concurrent disaggregation work optimising per-GPU goodput with phase-specific parallelism, without the shared KV cache."
   },
   {
    "id": "sarathi-serve-2024",
-   "why": "Chunked prefill, the colocated alternative the authors considered and rejected."
-  },
-  {
-   "id": "vllm-pagedattention-2023",
-   "why": "The baseline and source of the paged KV block layout."
+   "why": "Chunked prefill is the colocated alternative to disaggregation that Mooncake argues against for long contexts."
   },
   {
    "id": "sglang-2024",
-   "why": "RadixAttention prefix reuse, a single-node counterpart to Mooncake's distributed prefix cache."
+   "why": "RadixAttention's per-GPU prefix cache and cache-aware routing, which Mooncake extends to a cluster-wide pool."
+  },
+  {
+   "id": "cacheblend-2025",
+   "why": "Reuses KV for text that is not a prefix, the main way to raise the reuse ceiling Mooncake measured."
+  },
+  {
+   "id": "llumnix-2024",
+   "why": "Cross-instance scheduling by moving KV between replicas, balancing memory rather than cache locality."
+  },
+  {
+   "id": "deepseek-v3-insights-2025",
+   "why": "MLA and DeepSeek's disaggregated, expert-parallel serving carry forward the smaller-KV and disaggregation directions Mooncake points to."
+  },
+  {
+   "id": "vllm-pagedattention-2023",
+   "why": "The paged KV layout and local prefix hashing Mooncake builds on, and the baseline it compares against."
   }
  ]
 }

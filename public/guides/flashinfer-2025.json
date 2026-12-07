@@ -1,224 +1,428 @@
 {
  "id": "flashinfer-2025",
- "tldr": "FlashInfer is a GPU attention library for LLM serving built on three pieces: a block-sparse matrix format that represents every KV cache layout, a JIT-compiled template for custom attention variants, and a scheduler that balances work across SMs while staying compatible with CUDAGraph. It is the attention backend behind SGLang, vLLM and MLC-Engine.",
- "why": "Serving engines use many cache layouts (page tables, radix trees, tree masks), many attention variants (GQA, sliding window, soft-cap, sigmoid) and batches whose lengths change every step. Training-oriented kernels such as FlashAttention assume regular batches, so each serving system wrote its own partial solution. FlashInfer unifies these concerns in one engine, and its kernels are now widely used in production inference.",
+ "version": 2,
+ "tldr": "FlashInfer is an attention kernel library for LLM serving that treats every KV-cache layout (page tables, radix trees, tree masks for speculative decoding, sparse importance masks) as a block-sparse matrix, gathers the selected KV rows into shared memory and then runs ordinary FlashAttention-2 or -3 tiles on them. Attention variants are plugged in as small CUDA functors and compiled just in time, and a CPU-side planner splits ragged batches into balanced work so a persistent kernel can run inside CUDA Graphs. Verdict: the right abstraction, and it won in practice as the shared kernel layer under SGLang, vLLM and MLC, but the paper's end-to-end evidence rests on a weak baseline and its generality claims (MLA, determinism) needed more work after publication.",
+ "why": "Attention is the one operator in a serving engine whose shape depends on the scheduler: paging, prefix sharing, speculative trees and ragged batches all change what each query reads. FlashInfer is the answer to 'should each engine write its own attention kernels?' and the counterpoint to vAttention's argument that paging belongs in the GPU's virtual memory. Engineers who touch serving performance will meet it as a dependency, and its ideas (attention-state merging, plan and run, CUDA Graph compatible scheduling) come up whenever kernels and schedulers meet.",
+ "context": "By 2024 attention kernels for inference had fragmented. FlashAttention (2022) and FlashAttention-2 (2023) made exact attention IO-aware and fast for training and prefill, but serving needed more: vLLM wrote its own PagedAttention decode kernels to read KV through block tables, SGLang wrote Triton kernels for its radix-tree cache, speculative decoding systems such as SpecInfer and Medusa needed tree masks, TensorRT-LLM shipped closed-source FMHA and XQA kernels, and Flash-Decoding (2023) showed that long-context decode needs the KV dimension split across thread blocks to fill the GPU. On top of that, model architectures kept adding variants: grouped-query attention, sliding windows, logit soft-capping in Gemma 2 and Grok, sigmoid attention, DeepSeek's multi-head latent attention. Each engine reimplemented a subset for each GPU generation, and none was fast for all of them.\n\nTwo hardware and workload facts shaped the problem. First, decode attention is memory-bound no matter how many requests are batched, because every request reads its own KV; batching amortises weights for the matrix multiplies, not KV for attention. Only sharing (GQA head groups, common prefixes) raises its arithmetic intensity. Second, serving batches are ragged and change every step, which clashes with two things GPUs like: uniform work per thread block, and CUDA Graphs, which replay a frozen sequence of launches with fixed grids and pointers to remove CPU launch overhead.\n\nThe authors came from the TVM and MLC compiler world (Zihao Ye's earlier SparseTIR work on composable sparse formats, Tianqi Chen and Luis Ceze), with NVIDIA, Perplexity and SGLang contributors. Their bet was to apply sparse-compiler thinking: express 'which KV does each query read' as a block-sparse matrix, make the column block size as small as one token by gathering into shared memory before tensor-core math, use the associative merge of partial softmax results to split and recombine work freely, and separate a cheap inspector step that plans the ragged work from an executor kernel that never changes shape. The library was open-sourced in early 2024 and was already the default attention backend in SGLang when the paper appeared (arXiv January 2025, MLSys 2025 best paper).",
  "contributions": [
-  "Block-sparse row (BSR) format as a single abstraction for page tables, radix trees and tree-attention masks, with arbitrary block sizes",
-  "Composable formats that store shared prefixes in large blocks served from shared memory, and unique suffixes in small blocks",
-  "A customisable CUDA template with a JIT compiler for attention variants specified as functors",
-  "A load-balanced, deterministic, CUDAGraph-compatible scheduler split into plan and run phases",
-  "End-to-end gains: 29-69% lower inter-token latency than a Triton backend, 28-30% on long-context StreamingLLM and 13-17% for parallel generation"
+  "A unified representation of KV-cache layouts (paged, radix-tree, tree-mask, sparse) as block-sparse row matrices with arbitrary block sizes, including column blocks of a single token, executed on tensor cores by gathering into shared memory.",
+  "Composable formats that split one sparsity pattern into several block-sparse matrices with different row block sizes, so queries sharing a prefix read it once through shared memory while unique suffixes use a fine-grained format, combined exactly through the attention-state merge operator.",
+  "A customisable CUDA/CUTLASS attention template over FlashAttention-2 and -3 pipelines, with query, key, value, logits and output functors JIT-compiled into specialised kernels, and a tile-size selection heuristic for decode and prefill.",
+  "A load-balanced, deterministic plan-and-run scheduler that splits long KV sequences and assigns chunks to persistent thread blocks, with a fixed-address workspace that makes the kernels capturable in CUDA Graphs.",
+  "Kernel and end-to-end evaluations in SGLang and MLC-Engine on A100 and H100: 29 to 69 percent lower inter-token latency than SGLang's Triton backend, 28 to 30 percent lower latency for StreamingLLM with fused RoPE, and up to 13 to 17 percent for parallel generation."
  ],
  "sections": [
   {
    "title": "1 Introduction",
    "page": 1,
-   "summary": "Attention is the operator that reads the KV cache, and LLM serving stresses it with diverse workloads and diverse attention variants. Existing systems each build a partial specialised solution.",
+   "summary": "The introduction names two problems: serving workloads are diverse and dynamic (prefill, batched decode, prefix reuse, speculative trees, ragged and changing lengths), and hardware and models demand specialised kernels (paged and radix layouts, architecture-specific pipelines, a growing list of attention variants). Each engine currently builds its own partial solution. FlashInfer's answer has three parts: a block-sparse format to unify KV layouts, a customisable template with JIT compilation for variants, and a load-balanced scheduler that stays compatible with CUDA Graphs. The abstract notes integration into SGLang, vLLM and MLC-Engine.",
    "notes": [
     {
      "page": 1,
-     "quote": "LLM applications exhibit diverse workload patterns and input dynamics.",
-     "kind": "context",
-     "note": "Prefill, decode, prefix sharing and tree decoding for speculative inference are all different attention shapes, and query and KV lengths change per request and per step. A kernel tuned for one fixed shape leaves SMs idle on the others."
+     "quote": "29-69% inter-token-latency reduction compared to compiler backends for LLM serving benchmark, 28-30%",
+     "kind": "critique",
+     "note": "Read 'compiler backends' as 'SGLang's own Triton attention kernels in late 2024', which is the only end-to-end baseline. The abstract frames this as a comparison with state-of-the-art serving solutions, but neither vLLM's kernels, FlashAttention's paged decode inside an engine, nor TensorRT-LLM appear in Figure 7. The 69 percent comes from the 8B model on the variable-length workload, where the Triton backend's inter-token latency of about 30 ms is far above what an H100 needs for an 8B decode step, so the number says as much about the baseline as about FlashInfer."
     },
     {
      "page": 2,
-     "quote": "leading to high maintenance overhead and potential inefficiencies",
+     "quote": "a specialized attention solution based on a subset of",
      "kind": "context",
-     "note": "Each serving system carrying its own attention code is the problem FlashInfer targets. A shared engine concentrates the optimisation work in one place."
+     "note": "This is the real problem the paper solves, and it is an engineering-economics problem more than a performance one. In 2024 vLLM, SGLang, TGI, LMDeploy and TensorRT-LLM each maintained attention kernels for overlapping subsets of layouts, variants and GPU generations, and every new model feature (soft-capping, sliding windows, MLA) had to be reimplemented several times. FlashInfer's pitch is to be the cuBLAS of serving attention: one library whose maintainers absorb the combinatorics so engines do not have to."
     }
    ]
   },
   {
    "title": "2 Background",
    "page": 3,
-   "summary": "Reviews FlashAttention, the composition of partial attention results through a log-sum-exp operator, and block-sparse formats.",
+   "summary": "Three building blocks. FlashAttention computes exact attention tile by tile with an online softmax, never materialising the score matrix; its arithmetic intensity depends on query length, so decode is memory-bound and only GQA's head sharing raises it. Attention over disjoint KV sets can be computed separately and merged exactly from each part's output and log-sum-exp, an associative and commutative operator that FlashInfer adopts as its canonical reduction. Block-sparse row (BSR) formats skip empty blocks and suit tensor cores, and gathering scattered rows into contiguous shared memory lets even single-row column blocks use tensor cores.",
    "notes": [
     {
      "page": 3,
-     "quote": "In LLM serving, the query length is either equal to (prefill) or smaller than",
+     "quote": "(Yu et al., 2022) do not alter this operational",
      "kind": "key",
-     "note": "Attention's operational intensity grows with query length, so decode is memory-bound and prefill is compute-bound. Grouped-query attention raises intensity by the group size, which is why tile size must change by workload."
+     "note": "This line explains most of LLM serving performance in one sentence. Batching more requests amortises weight reads in the matrix multiplies, but each request's attention reads its own KV, so decode attention stays at about one multiply-add per byte loaded regardless of batch size. The only ways to raise its intensity are sharing: GQA lets several query heads read one KV head, shared prefixes let several requests read one KV block, and MLA (DeepSeek-V2, 2024) shares a single latent across all heads. FlashInfer's head-group fusion and composable formats both exploit exactly that sharing."
     },
     {
      "page": 3,
-     "quote": "We define the Attention State for",
-     "kind": "definition",
-     "note": "An attention state is the output plus its log-sum-exp scale. States over disjoint key sets combine with an associative, commutative operator, so work can be split across blocks or SMs and merged afterwards, like a sum in a matrix multiply."
+     "quote": "In FlashInfer, the Attention State is",
+     "kind": "key",
+     "note": "Making the pair (output, log-sum-exp) the canonical result, and the merge operator the canonical reduction, is what lets one kernel family do split-KV decode, shared-prefix cascades, chunked prefill over cached and new KV, and load balancing that cuts long sequences anywhere. The same identity underlies FlashAttention's online softmax, Flash-Decoding and Ring Attention. Elevating it to an API also made it reusable outside the library: engines merge partial attention from different backends or devices with it, as vLLM's cascade attention and context-parallel decode do."
     },
     {
      "page": 3,
-     "quote": "Block Compressed Sparse Row (BSR) is a hardware-",
-     "kind": "definition",
-     "note": "BSR groups non-zeros into dense blocks so tensor cores can be used and empty blocks skipped. FlashInfer extends it to blocks as thin as one column, so fine-grained page sizes still work."
+     "quote": "demonstrated that efficient utilization of the tensor core can",
+     "kind": "method",
+     "note": "The trick that makes a page size of one viable is to separate addressing from arithmetic: gather the KV rows a tile needs from wherever they sit in HBM into a contiguous shared-memory tile, then run dense tensor-core instructions on it. The cost moves into the load path, which must compute an address per row instead of streaming a contiguous block, and cannot use Hopper's tensor memory accelerator for arbitrary gathers. Appendix B measures what that costs, and the answer is very little for decode and about 10 percent for prefill on Hopper."
     }
    ]
   },
   {
-   "title": "3.1 KV cache storage",
+   "title": "3.1 KV-cache storage",
    "page": 4,
-   "summary": "A page table, a radix tree and a tree mask are all sparse matrices from queries to cached tokens. FlashInfer stores them in BSR and uses several formats at once to exploit shared prefixes.",
+   "summary": "Paged and radix-tree caches store KV non-contiguously at block or token granularity, and the paper shows these, together with speculative tree masks and query-aware sparsity masks, are all block-sparse matrices: rows are queries, columns are KV slots in the pool, and non-zero blocks mark what each query reads. Queries and outputs are packed as ragged tensors without padding. Row block size is the query tile; column block size is set by the cache manager (the page size). Composable formats decompose one pattern into several block-sparse matrices with different row block sizes, so requests sharing a prefix can read it once through shared memory, using only extra index arrays and no data movement.",
    "notes": [
     {
      "page": 4,
-     "quote": "We demonstrate that these diverse data structures can be unified under a block sparse format",
+     "quote": "structures can be unified under a block sparse format, as",
      "kind": "key",
-     "note": "One kernel interface then serves vLLM-style pages, SGLang-style radix trees and speculative tree attention. The page size becomes the block column width and the query tile becomes the block row height.",
-     "refs": [
-      "vllm-pagedattention-2023",
-      "sglang-2024",
-      "specinfer-2024"
-     ]
+     "note": "The abstraction works because every serving layout answers the same question, which KV slots each query reads, and a sparse matrix is the standard data structure for that answer. It also cleanly separates concerns: the cache manager owns the indices, the kernel owns the arithmetic. What BSR does not describe is how KV is stored inside a slot: quantisation scales for FP8 or FP4 KV, head-major versus token-major layout, or a compressed latent as in MLA. Those still need kernel specialisation, which is where much of FlashInfer's later engineering effort went."
     },
     {
      "page": 5,
-     "quote": "While larger B r values improve shared memory and register reuse",
-     "kind": "method",
-     "note": "A tall block lets several requests read the same KV entries from fast shared memory, but wastes space if the requests do not really share. Composable formats resolve that by using tall blocks only for the shared prefix and small blocks for unique parts, without moving data."
+     "quote": "of the KV cache sparse matrix based on prior knowledge.",
+     "kind": "critique",
+     "note": "Composable formats only help if the engine tells FlashInfer which requests share which prefix and builds separate index arrays for the shared and unique parts each step. With radix trees that knowledge exists; with hash-based prefix caching it must be reconstructed. Few engines wired this up in 2024, which is why the paper's demonstration is in MLC-Engine rather than SGLang. vLLM's V1 engine later added cascade attention for a common prefix across the batch, a simpler two-level version of the same idea, and enabled it only when the shared prefix is long enough to pay off."
     }
    ]
   },
   {
-   "title": "3.2 Compute abstraction and JIT compiler",
+   "title": "3.2 Compute abstraction",
    "page": 5,
-   "summary": "CUDA and CUTLASS templates implement FlashAttention 2 and 3 over dense and sparse cache with many tile sizes. A JIT compiler fills the template with user-defined variant functors.",
+   "summary": "FlashInfer builds CUDA/CUTLASS templates on the FlashAttention-2 algorithm for Turing to Ada and FlashAttention-3 for Hopper. A load module gathers sparse KV tiles into shared memory using the BSR indices (or affine addressing for dense KV), after which sparse and dense kernels are identical. Tile sizes come from a menu chosen by a heuristic on average query length (with GQA heads fused into the query dimension) and SM resources; single-row decode tiles use CUDA cores. Attention variants are expressed as functors for query, key, value, logits, mask and output transforms, inserted into templates and compiled just in time through PyTorch's extension mechanism.",
    "notes": [
     {
      "page": 5,
-     "quote": "FlashInfer offers FA2 kernels with tile sizes",
-     "kind": "method",
-     "note": "Decode has few query rows, so a large tile wastes the tensor core, and small-memory GPUs such as Ada cannot hold large tiles at good occupancy. FlashInfer picks the tile from average query length and register and shared-memory limits, and uses CUDA cores for single-row queries."
+     "quote": "we only use TMA for contiguous KV-Cache on Hopper",
+     "kind": "critique",
+     "note": "This is the cost of the unified format on Hopper. The tensor memory accelerator, which FlashAttention-3 relies on to free registers and overlap loads, only handles affine tiles, so paged KV falls back to Ampere-style asynchronous copies with manual address arithmetic. That needs more registers, forces smaller KV tiles and costs about 10 percent in prefill (Appendix B). Blackwell's TMA adds limited row-gather support, and NVIDIA-contributed Blackwell kernels in FlashInfer use larger pages to keep TMA usable, a quiet retreat from page size one toward coarser blocks where performance demands it."
     },
     {
      "page": 6,
-     "quote": "Supporting various attention variants in CUDA library is not sustainable",
+     "quote": "For query tile size 1 , we use CUDA Cores template since",
+     "kind": "method",
+     "note": "A single decode query per head cannot fill a 16-row tensor-core instruction, so pure decode without GQA runs on CUDA cores, which is fine because it is memory-bound anyway. With GQA, head-group fusion (Appendix A) folds the query heads that share a KV head into the row dimension, so an 8-to-1 group yields eight rows and tensor cores become usable. The menu of tile sizes and the choice by average query length are what let one library serve decode, short chunked prefills, speculative verification and long prefills efficiently, where FlashAttention's fixed tiles were tuned for training-shaped prefill."
+    },
+    {
+     "page": 6,
+     "quote": "we designed a customizable CUDA template and a",
      "kind": "context",
-     "note": "Specialising a kernel per variant gives speed but the variants keep multiplying. Following FlexAttention, FlashInfer asks users for small functors such as LogitsTransform or LogitsMask and generates the kernel."
+     "note": "The design deliberately mirrors FlexAttention (PyTorch, August 2024), which compiles user-written score and mask modifications into block-sparse Triton kernels. The difference is the trade: FlexAttention is Python, generates backward passes through torch.compile and runs wherever Triton does; FlashInfer takes CUDA strings, is forward-only and NVIDIA-only, but reaches lower-level features such as warp specialisation and PTX intrinsics. Both converged on the same insight, that variants differ in a few elementwise hooks around a fixed tiled skeleton, and FlashInfer explicitly offers itself as a forward backend for FlexAttention."
     },
     {
      "page": 6,
-     "quote": "query and key transformation functors making it possible to fuse normalization, RoPE",
-     "kind": "method",
-     "note": "Transform hooks allow fusing rotary embedding into the attention kernel, which matters for StreamingLLM because it avoids a separate pass over the cache."
+     "quote": "CUDA code is compiled with PyTorch’s JIT compiler 2 and",
+     "kind": "critique",
+     "note": "Just-in-time compilation of CUTLASS templates is not cheap: each specialisation (head dimension, data types, variant, tile configuration, sparse or dense) can take tens of seconds to minutes in nvcc, and a serving deployment may need dozens. In production that is a cold-start and reproducibility problem, since a new node or a changed configuration compiles on first use. The paper does not measure compile time or cache behaviour. The project later shipped ahead-of-time compiled kernels and cached JIT artefacts, which is the usual resolution: JIT for flexibility in development, prebuilt binaries for deployment."
     }
    ]
   },
   {
-   "title": "3.3-3.4 Runtime scheduler and interface",
+   "title": "3.3-3.4 Dynamism-aware runtime and programming interface",
    "page": 7,
-   "summary": "A scheduler splits long KV ranges into chunks, assigns chunks to thread blocks by cost, and merges partial outputs. The plan is computed on the CPU, outside the CUDA graph, and the kernels are persistent.",
+   "summary": "A load-balancing scheduler inspired by Stream-K takes per-request query and KV lengths, computes a maximum KV chunk size from total work and the number of thread blocks, splits long sequences into chunks, sorts them by length and assigns each to the least-loaded block using a linear cost model. Partial outputs go to a workspace and are merged with the attention-state operator in a contraction stage fused into the same persistent kernel. Planning happens on the CPU once per generation step and is reused for all layers; the plan is copied to fixed workspace offsets so pointers and grid size never change, making attention capturable in CUDA Graphs. The API mirrors this as an init that compiles kernels, a plan call per step and a run call inside the graph.",
    "notes": [
     {
      "page": 7,
-     "quote": "the load-balanced scheduling algorithm aims to minimize SM idle time",
+     "quote": "Define the cost of a tile",
      "kind": "method",
-     "note": "With very different sequence lengths, a fixed one-block-per-request mapping leaves SMs idle. Chunks of bounded size are assigned greedily to the least loaded block using a cost of query length plus KV length."
+     "note": "The scheduler is classic longest-processing-time-first list scheduling: sort chunks by size, give each to the currently least-loaded worker, with a cost model linear in query and KV length whose two weights are tuned hyperparameters. Capping chunk size at total work divided by the number of thread blocks guarantees no single long request dominates. It is simple and good enough because chunks are small relative to total work. The paper never reports how sensitive results are to the two weights, or how far the plan is from the best achievable balance."
     },
     {
      "page": 7,
-     "quote": "because LLM serving requires deterministic outputs, we did not incorporate atomic aggregation",
-     "kind": "limitation",
-     "note": "Stream-K merges partials with atomics, which changes summation order between runs. FlashInfer keeps a fixed aggregation order given identical lengths, giving up some flexibility for reproducible results."
+     "quote": "in Stream-K implementation to avoid non-deterministic be-",
+     "kind": "hindsight",
+     "note": "Avoiding atomics makes results deterministic for a given set of sequence lengths, but not for a given request. The chunk size is derived from the whole batch's total work, so the same request is split differently, and its floating-point reduction order changes, depending on what else is in the batch. Thinking Machines' 2025 analysis of nondeterminism in LLM inference identified exactly this batch variance in split-KV attention as a main cause of run-to-run differences, and SGLang and vLLM added batch-invariant modes that fix split sizes at some cost in load balance."
     },
     {
      "page": 7,
-     "quote": "FlashInfer guarantees both attention and contraction stage are compatible with CUDAGraphs",
+     "quote": "The scheduler runs per generation step to produce plan infor-",
+     "kind": "critique",
+     "note": "Planning on the CPU each step assumes the CPU knows the sequence lengths before the step launches. That holds in a simple synchronous engine, but modern engines overlap CPU scheduling of step N+1 with GPU execution of step N, and speculative decoding decides accepted lengths on the GPU. Either the plan must be conservative, or the engine must synchronise, or planning must move to the device. The plan's cost is amortised across layers, which keeps it small, but it is still CPU work on the critical path in an era when CPU overhead was becoming the bottleneck for small models."
+    },
+    {
+     "page": 7,
+     "quote": "We set the fixed offset for each section",
      "kind": "method",
-     "note": "CUDAGraph needs a fixed grid and pointers, but lengths vary. Persistent kernels with a fixed grid and a workspace with fixed offsets let the plan change per step while the captured graph stays valid."
+     "note": "CUDA Graphs freeze kernel arguments, so a captured kernel must find its dynamic inputs at the same addresses every replay. FlashInfer satisfies this by giving the persistent kernel a fixed grid and placing plan data and partial outputs at fixed workspace offsets, sized for the maximum batch and length (Appendix D). The price is memory reserved for the worst case and one captured graph per batch-size bucket and format configuration. vLLM's V1 engine at first captured graphs piecewise with attention left outside, and only later captured full graphs for backends such as FlashInfer that support this."
     },
     {
      "page": 8,
-     "quote": "The plan and run division is inspired by the Inspector-Executor",
+     "quote": "division is inspired by the Inspector-Executor (IE) model",
      "kind": "context",
-     "note": "plan() runs on the CPU once per generation step and is reused by all layers, so its cost is amortised, while run() is the capturable GPU work."
+     "note": "The plan and run split is an old idea from irregular scientific computing (Saltz and colleagues, around 1990): inspect the irregular structure once, build a communication or work schedule, then execute it many times. Sparse libraries such as MKL's inspector-executor sparse BLAS and cuSPARSE's analysis phase follow the same pattern. Here the inspection is per decoding step and reused across all layers of the model, which is the reuse that makes it pay. Naming the lineage helps explain why FlashInfer's API looks unlike FlashAttention's single function call."
     }
    ]
   },
   {
    "title": "4 Evaluation",
    "page": 8,
-   "summary": "Compares end-to-end ITL and TTFT with a Triton backend in SGLang, kernel utilisation against FlashAttention, a fused-RoPE StreamingLLM case and parallel generation with composable formats.",
+   "summary": "Experiments use FlashInfer v0.2 on A100 40GB and H100 80GB with FP16. End to end, SGLang with FlashInfer is compared with SGLang's Triton backend on Llama 3.1 8B and 70B with ShareGPT and a variable-length workload, reporting median inter-token latency and time to first token. Kernel benchmarks compare bandwidth and FLOP utilisation with FlashAttention at batch 16 across constant, uniform and Zipf-skewed lengths. Customisability is shown by a fused RoPE kernel for StreamingLLM, and composable formats by parallel generation in MLC-Engine with n from 1 to 64.",
    "notes": [
     {
      "page": 8,
-     "quote": "FlashInfer backend shows consistent speedup in all settings",
-     "kind": "result",
-     "note": "On Llama 3.1 8B and 70B, median inter-token latency and TTFT improve over SGLang with Triton, up to 69 percent in ITL on a variable-length workload."
+     "quote": "however, its attention kernels are closed-source, which lim-",
+     "kind": "critique",
+     "note": "Read this paragraph closely: it says FlashInfer is compared against two settings, names only SGLang with Triton, then describes 'the latter' as a leading engine optimised for NVIDIA GPUs with closed-source attention kernels, which fits TensorRT-LLM, not Triton. A comparison appears to have been removed and the text not updated. The practical consequence is that the strongest proprietary baseline of the time is absent, and the only end-to-end comparison is against an open Triton backend that SGLang itself treated as the fallback."
+    },
+    {
+     "page": 8,
+     "quote": "the request rate is adjusted to maintain P99 TTFT below 200ms",
+     "kind": "critique",
+     "note": "The end-to-end setup controls load by a latency target, but the paper does not state the resulting request rates, whether both backends ran at the same rate, or the throughput achieved. Without that, lower inter-token latency could partly reflect lighter load. Figure 7 reports medians (labelled 'medium'), not tails, and the TTFT gains are much smaller (5 to 22 percent) than the inter-token gains, as expected when prefill is dominated by matrix multiplies rather than attention at these lengths."
     },
     {
      "page": 9,
-     "quote": "FlashInfer’s kernel significant outperforms FlashAttention kernels in uniform and skewed sequence length distributions",
+     "quote": "to 16 and select three different sequence length distributions:",
      "kind": "result",
-     "note": "With constant lengths the gap is small, but with skewed lengths the load-balancing scheduler lifts bandwidth utilisation clearly. That is where decoding in real serving lives."
+     "note": "The kernel comparison is fair in method, reporting utilisation rather than raw time, and its most interesting result is on skewed lengths, where FlashAttention leaves thread blocks idle and FlashInfer's planner keeps them busy. Decode bandwidth utilisation peaks around 70 percent of H100 HBM bandwidth, which is good but leaves headroom. The setting is narrow: batch 16 and average length 1,024 is a small, short-context decode batch, and the gains over FlashAttention come largely from FlashAttention's tile choice for decode, which its own later versions improved."
     },
     {
      "page": 9,
-     "quote": "FlashInfer can generate such fused kernels with merely 20 additional lines of code",
-     "kind": "result",
-     "note": "A fused RoPE and attention kernel needs about 20 lines and reduces StreamingLLM latency by 28 to 30 percent, with 1.6 to 3.7 times higher bandwidth utilisation than unfused."
+     "quote": "of Streaming-LLM (we noticed that the original implementa-",
+     "kind": "critique",
+     "note": "The 28 to 30 percent StreamingLLM speed-up compares FlashInfer's fused RoPE-plus-attention kernel with the same harness using unfused RoPE and FlashAttention, after the authors rewrote StreamingLLM because the original was slow. That isolates the value of fusion, which is real (1.6 to 3.7 times higher bandwidth utilisation at kernel level), but it is fused against unfused, not FlashInfer against another fused kernel. The point it proves is the productivity one: about 20 lines of functor code produced a kernel nobody had shipped."
     },
     {
      "page": 10,
-     "quote": "Smaller values of n do not benefit from composable formats due to insufficient increase in block size.",
-     "kind": "limitation",
-     "note": "Composable formats help only for moderate parallel generation, 4 to 32 samples. At small n the block is too short to gain, and at large n attention is no longer the bottleneck."
+     "quote": "Smaller values of n do not benefit from composable formats",
+     "kind": "result",
+     "note": "Figure 10 is more mixed than the abstract's 13 to 17 percent suggests. At n of 1, composable formats make inter-token latency 10 percent worse for 8B and 19 percent worse for 70B, because there is no sharing to exploit and the second format adds work. Gains peak at n of 4 and fade toward zero at 64, where ShareGPT's short prompts mean attention is no longer the dominant cost. The useful conclusion is conditional: shared-prefix decomposition pays when many queries share a long prefix and attention is a large share of the step."
+    }
+   ]
+  },
+  {
+   "title": "5-6 Related work and discussion",
+   "page": 10,
+   "summary": "Related work positions FlashInfer as extending FlashAttention-2 and -3 to sparse KV and Stream-K-style balancing to variable lengths; as unifying shared-prefix kernels (RelayAttention, Hydragen, ChunkAttention) under the normal page table; as improving vector-sparse tensor-core work to arbitrary block sizes; and as a CUDA counterpart to FlexAttention. It claims compatibility with vAttention's contiguous layout. The discussion admits the library is forward-only and argues the template covers most attention functions, including MLA and the intra-chunk part of linear attention.",
+   "notes": [
+    {
+     "page": 10,
+     "quote": "decoding attention but require separate KV-Cache manage-",
+     "kind": "context",
+     "note": "This is the practical advantage over earlier shared-prefix kernels. RelayAttention, Hydragen and ChunkAttention all get their speed by storing the shared prefix separately from per-request suffixes, which means the engine's memory manager must know about prefixes. FlashInfer computes on the engine's existing page table and only needs extra index arrays, so an engine can adopt prefix-aware attention without changing how it allocates memory. That is a large part of why a library could be adopted by several engines with different cache designs."
+    },
+    {
+     "page": 11,
+     "quote": "generates CUDA code instead of Triton because Triton",
+     "kind": "hindsight",
+     "note": "The bet on CUDA and CUTLASS paid off on NVIDIA hardware: FlashInfer became the place where NVIDIA itself contributed TensorRT-LLM attention, MoE and GEMM kernels for Blackwell during 2025, and vLLM made it the default attention backend on Blackwell when FlashAttention-3 did not support those GPUs. The cost is portability. AMD and other accelerators rely on separate kernels (AMD's AITER, Triton backends), and the kernel-language field kept moving toward Python DSLs such as NVIDIA's CuTe DSL and Triton's lower-level extensions, which FlashInfer has started to use."
+    },
+    {
+     "page": 11,
+     "quote": "combined with vAttention by generating kernels for",
+     "kind": "context",
+     "note": "vAttention's case was that paging should live in GPU virtual memory so attention kernels can stay unmodified and fast. FlashInfer's Appendix B undercuts the performance half of that argument: with gathering into shared memory, a page size of one costs under 1 percent in decode and about 10 percent in Hopper prefill. What remains of vAttention's argument is the maintenance burden of paged kernels, and FlashInfer's answer is to centralise that burden in one library. The two approaches are compatible, but in practice engines kept user-space paging."
+    },
+    {
+     "page": 11,
+     "quote": "such as Multi-head Latent Attention (MLA) (DeepSeek-AI",
+     "kind": "critique",
+     "note": "The claim that the template covers MLA is true of the formula and misleading about performance. Efficient MLA decode absorbs the up-projections so all 128 heads attend over one shared 512-dimensional latent plus a 64-dimensional RoPE part, which gives asymmetric key and value head dimensions and a very large effective group size; it needs its own tiling and pipeline. When DeepSeek-V3 serving took off in early 2025, FlashInfer and others shipped dedicated MLA kernels, alongside DeepSeek's own FlashMLA, rather than instances of the generic template."
+    }
+   ]
+  },
+  {
+   "title": "Appendices A-D: head-group fusion, sparse gathering cost, backend choice, memory management",
+   "page": 18,
+   "summary": "Appendix A explains head-group fusion for GQA, mapping KV heads to thread blocks and folding the query heads of a group into the row dimension so one shared-memory KV load serves the whole group. Appendix B measures the cost of sparse gathering with page size one: within 1 percent for decode and about 10 percent for prefill, larger on the FA3 template because TMA cannot gather. Appendix C justifies CUDA/CUTLASS over Triton by access to warp specialisation, TMA and PTX. Appendix D describes the pinned host and device workspaces, fixed-address sections for CUDA Graphs, write-through for unsplit requests and workspace size estimation.",
+   "notes": [
+    {
+     "page": 18,
+     "quote": "head-group fusion strategy: different KV heads are mapped",
+     "kind": "method",
+     "note": "This is one of the most consequential optimisations in the library and is relegated to an appendix. A naive GQA decode kernel assigns each query head its own thread block, so the shared KV head is read from HBM once per query head, losing the very saving GQA was designed for. Fusing the group into the row dimension reads each KV tile once per group, cutting decode memory traffic by the group size (8 for Llama 3 70B) and making tensor-core tiles fill. TensorRT-LLM's XQA kernel does the same, and every serious decode kernel now does."
+    },
+    {
+     "page": 18,
+     "quote": "For decode kernels, the performance gap between sparse",
+     "kind": "result",
+     "note": "This is the number to quote when someone argues paging is expensive. With 32 heads and head dimension 128 across batch and length combinations on an H100, vector-sparse decode is within 1 percent of dense, because decode is memory-bound and per-row address computation hides under the memory latency. Prefill, which is compute-bound and uses TMA in the dense FA3 path, loses about 10 percent. The test uses MHA, not GQA, and FP16; with FP8 KV and higher group sizes the balance between address computation and useful work shifts, so the gap should be rechecked on current configurations."
     }
    ]
   }
  ],
- "terms": [
+ "evaluation": "The evaluation has two strong parts and two weak ones.\n\n**Strong: kernel utilisation under skew.** Figure 8 measures achieved bandwidth (decode) and FLOP utilisation (prefill) against FlashAttention's main branch for MHA and GQA on A100 and H100. Reporting utilisation rather than time makes the comparison interpretable, and the skewed-length case shows the planner doing what it claims: FlashAttention's static work split leaves thread blocks idle on Zipf-distributed lengths while FlashInfer stays near its uniform-case utilisation.\n\n**Strong: the cost of generality.** Appendix B, easy to miss, shows page size one costs under 1 percent in decode and about 10 percent in Hopper prefill. That is the empirical core of the paper's argument that a unified sparse format need not be slow.\n\n**Weak: end to end.** Figure 7 compares SGLang with FlashInfer only against SGLang's Triton backend, reporting medians at an unspecified request rate tuned to a P99 TTFT target. Inter-token latency falls 29 to 69 percent, but the Triton baseline is slow in absolute terms (about 30 ms per token for an 8B model on an H100 on one workload), and the paragraph's mention of a closed-source engine suggests a TensorRT-LLM comparison was dropped. There is no throughput, no tail latency and no comparison with vLLM's or FlashAttention's paged kernels inside the same engine.\n\n**Weak: the feature demonstrations.** StreamingLLM compares fused with unfused kernels in the authors' own reimplementation, which shows fusion helps but not that FlashInfer beats another fused kernel. Composable formats help only between n of 4 and 32 and hurt at n of 1, a range the abstract summarises by its peak.\n\nMissing throughout: FP8 or lower-precision KV, MLA, speculative tree verification at scale (mentioned as motivation but not measured end to end), CPU planning overhead per step, JIT compile time, and long-context decode beyond a few thousand tokens. The kernel-level claims follow from the evidence; the end-to-end magnitude is specific to the baseline and should not be quoted as a general speed-up over the state of the art.",
+ "strengths": [
   {
-   "term": "Attention state",
-   "meaning": "The pair of attention output and log-sum-exp scale for a set of keys, which can be merged with other states to form the full result."
+   "point": "The right abstraction",
+   "detail": "Treating 'which KV does each query read' as a block-sparse matrix covers paging, radix trees, tree masks and importance-based sparsity with one kernel family, and separates the cache manager's job (indices) from the kernel's (arithmetic). Later sparse attention schemes that select a subset of tokens per query fit the same model."
   },
   {
-   "term": "BSR (block sparse row)",
-   "meaning": "A sparse matrix format whose non-zeros come in dense blocks, used here to describe which KV entries each query tile reads."
+   "point": "Generality that costs little",
+   "detail": "Gathering into shared memory lets page size one use tensor cores, and the measured overhead is under 1 percent in decode and about 10 percent in Hopper prefill. That largely settles the argument that paging must be slow."
+  },
+  {
+   "point": "Attention state as a first-class result",
+   "detail": "Exposing (output, log-sum-exp) and the merge operator makes split-KV, shared-prefix cascades, load balancing and cross-device composition the same mechanism. It is a small API decision with wide consequences, and engines reuse it outside the library."
+  },
+  {
+   "point": "Designed for how engines actually run",
+   "detail": "Plan once per step and reuse across layers, persistent kernels with fixed grids, and fixed workspace addresses make attention capturable in CUDA Graphs despite ragged, changing batches. Few kernel papers treat launch overhead and graph capture as design constraints."
+  },
+  {
+   "point": "Adoption proves the thesis",
+   "detail": "SGLang, vLLM and MLC-Engine all integrated it, and NVIDIA routed its own Blackwell serving kernels through it in 2025. For a library whose argument is 'stop reimplementing attention in every engine', that is the evidence that matters."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Weak end-to-end baseline",
+   "detail": "The only end-to-end comparison is with SGLang's Triton backend, at unreported request rates, with medians only. TensorRT-LLM and vLLM's own kernels are absent, and the text appears to reference a dropped closed-source comparison."
+  },
+  {
+   "point": "Determinism is per batch, not per request",
+   "detail": "The plan derives chunk sizes from the whole batch, so a request's reduction order, and hence its exact numerics, depends on what it is batched with. The 2025 work on batch-invariant inference had to add fixed-split modes to fix this."
+  },
+  {
+   "point": "Generic template oversold for new variants",
+   "detail": "The discussion says the template covers MLA, but performant MLA decode needed dedicated kernels in FlashInfer and elsewhere. Variants that change tiling, head dimensions or data layout escape the functor interface."
+  },
+  {
+   "point": "Composable formats need engine cooperation and pay off narrowly",
+   "detail": "The engine must supply prefix structure each step, and the measured gains appear only at moderate sharing, with slowdowns when there is none. Most engines adopted simpler cascade schemes instead."
+  },
+  {
+   "point": "Operational costs unmeasured",
+   "detail": "JIT compile time, cold starts, CPU planning on the critical path, worst-case workspace reservation and one CUDA Graph per bucket are all real deployment costs that the paper does not quantify."
+  },
+  {
+   "point": "NVIDIA-only and forward-only",
+   "detail": "CUDA and CUTLASS give access to TMA and warp specialisation but tie the library to one vendor, and the lack of backward passes keeps it out of training and leaves a numerics gap between RL rollouts on inference kernels and the training step."
+  }
+ ],
+ "hindsight": "**Adoption.** FlashInfer became what it set out to be: the shared attention, and increasingly general kernel, layer for open-source serving. SGLang used it as its default attention backend through 2024 and kept it as a main option after adding FlashAttention-3 and other backends; vLLM integrated it as an attention backend, used its sampling kernels, and made it the default on Blackwell GPUs in 2025. During 2025 NVIDIA contributed TensorRT-LLM attention, fused MoE and low-precision GEMM kernels to FlashInfer, effectively using it as the distribution channel for its open serving kernels. The library grew from attention into MLA decode, MoE, FP8 and FP4 GEMMs, communication and sampling.\n\n**What extended or competed with it.** FlexAttention (PyTorch 2.5, 2024) took the same functor-over-a-skeleton idea in Triton with automatic backward passes and added paged attention support. DeepSeek's FlashMLA (February 2025) and FlashInfer's own MLA kernels showed that a new attention family still needs bespoke engineering. FlashAttention-3 added paged KV and variable-length support, narrowing the kernel-level gap the paper measured, and FlashAttention-4 targeted Blackwell. POD-Attention (2024) and NanoFlow (2025) pushed overlap of prefill and decode or of attention with other operators, which FlashInfer's scheduler does not do. Sparse attention models such as DeepSeek-V3.2's token-selection attention (2025) are vector-sparse in exactly the paper's sense, which vindicates the format, though they shipped with their own kernels.\n\n**What the paper did not anticipate.**\n\n- **Batch invariance.** The 2025 push for deterministic inference, driven partly by RL post-training where inference and training numerics must match, showed that deterministic-for-a-batch is not enough; engines added batch-invariant modes with fixed split sizes, trading away some of the planner's load balance.\n- **Asynchronous engines.** Overlapping CPU scheduling with GPU execution, and speculative decoding with GPU-side acceptance, put pressure on a design that plans on the CPU from known lengths.\n- **Blackwell and low precision.** FP8 and FP4 KV and new tensor-core instructions made data layout inside a slot, not just which slots to read, the main specialisation axis, and pushed page sizes up to keep TMA usable.\n- **Kernel languages.** The field moved toward Python-embedded DSLs (CuTe DSL, Triton extensions, ThunderKittens), shrinking the gap between 'flexible' and 'fast' that justified hand-written CUDA templates.\n\nThe central claims aged well: a block-sparse view of KV is the right unifying abstraction, attention-state merging is the right reduction, and one well-maintained library beats every engine writing its own kernels. The specific end-to-end speed-ups and the breadth of the generic template were overstated.",
+ "future": "A redesign today would keep the block-sparse index model, the attention-state merge and the plan and run split, and change the following.\n\n- **Make layout inside a slot a first-class part of the format.** Describe quantisation (FP8, FP4 with block scales), head-major versus token-major storage and latent compression (MLA) alongside the sparsity pattern, so the generator can choose loaders and tiles rather than relying on hand-written variants.\n- **Offer batch-invariant scheduling as a mode, not an afterthought.** Fixed split sizes per request, independent of batch composition, with the load-balanced plan as an opt-in for throughput-first deployments.\n- **Plan on the device.** Compute the work assignment in a small GPU kernel from device-resident lengths, so asynchronous schedulers and speculative decoding do not need a host round trip, and the whole step can live in one graph.\n- **Generate from a higher-level description.** Accept FlexAttention-style Python score and mask modifications, lower them through the same block-sparse back end, and target several vendors through a portable DSL where possible, keeping hand-tuned CUDA for the hottest paths.\n- **Schedule across operators.** Co-schedule attention with prefill chunks, GEMMs and communication on the same SMs (POD-Attention, NanoFlow style), since attention balance alone leaves overlap on the table.\n- **Add backward passes** for fine-tuning and RL, so training and rollout share kernels and numerics.\n\nOpen problems: a cost model good enough to pick tiles and splits automatically across GPU generations, handling dynamic data-dependent sparsity computed inside the same step, and keeping one library fast on several vendors without forking it.",
+ "refs": [
+  "flashattention-2022",
+  "flashattention-3-2024",
+  "vllm-pagedattention-2023",
+  "sglang-2024",
+  "vattention-2025",
+  "specinfer-2024",
+  "nanoflow-2025",
+  "orca-2022",
+  "pytorch-2-faster-machine-learning-through-dynami-2024",
+  "deepseek-v3-insights-2025",
+  "sarathi-serve-2024"
+ ],
+ "terms": [
+  {
+   "term": "Block-sparse row (BSR) format",
+   "meaning": "A sparse matrix format that stores non-zero blocks of size (rows, columns) with index arrays. FlashInfer uses it to say which KV slots each tile of queries reads."
+  },
+  {
+   "term": "Vector sparsity",
+   "meaning": "Block-sparse with a column block of one, meaning individual KV tokens can be selected. Made efficient by gathering into shared memory before tensor-core math."
   },
   {
    "term": "Composable formats",
-   "meaning": "Storing one logical KV matrix as several block-sparse matrices with different block sizes, for example large blocks for a shared prefix."
+   "meaning": "Decomposing one sparsity pattern into several BSR matrices with different row block sizes, typically a shared-prefix part read once by many queries and a fine-grained unique part."
   },
   {
-   "term": "CUDAGraph",
-   "meaning": "A captured sequence of GPU launches replayed with low overhead, requiring fixed shapes and pointers."
+   "term": "Attention state",
+   "meaning": "The pair (partial output, log-sum-exp) for attention over a subset of keys. Two states for disjoint subsets merge exactly into the state for their union."
+  },
+  {
+   "term": "Attention merge operator",
+   "meaning": "The associative and commutative operation that combines attention states, used for split-KV, cascades and load-balanced reductions."
+  },
+  {
+   "term": "Operational intensity",
+   "meaning": "Arithmetic per byte moved. For attention it depends on query length, so decode attention is memory-bound regardless of batch size unless KV is shared."
+  },
+  {
+   "term": "Head-group fusion",
+   "meaning": "For GQA, mapping each KV head to a thread block and folding its group of query heads into the row dimension so one KV load serves all of them."
+  },
+  {
+   "term": "JIT attention variant",
+   "meaning": "A user-supplied set of CUDA functors (query, key, value, logits, mask, output transforms) inserted into a kernel template and compiled on first use."
+  },
+  {
+   "term": "Plan and run",
+   "meaning": "FlashInfer's inspector-executor API: a CPU plan step builds the per-step work assignment from sequence lengths, and the run step executes kernels that read it."
   },
   {
    "term": "Persistent kernel",
-   "meaning": "A kernel launched with a fixed grid whose thread blocks loop over a queue of work items."
+   "meaning": "A kernel launched with a fixed number of thread blocks that loop over a work queue, rather than one block per work item. Gives fixed launch shapes for CUDA Graphs."
+  },
+  {
+   "term": "CUDA Graph",
+   "meaning": "A captured sequence of GPU launches replayed with one call, removing per-kernel CPU overhead but freezing grid sizes and pointer arguments."
+  },
+  {
+   "term": "Stream-K",
+   "meaning": "A GEMM work-decomposition scheme that splits the reduction dimension across thread blocks for balance. FlashInfer applies the idea to the KV dimension without atomics."
+  },
+  {
+   "term": "TMA",
+   "meaning": "Hopper's tensor memory accelerator, a hardware unit for asynchronous bulk tile copies. It supports affine tiles, so FlashInfer cannot use it for arbitrary page gathers."
+  },
+  {
+   "term": "Batch invariance",
+   "meaning": "The property that a request's output does not depend on what it is batched with. FlashInfer's batch-dependent split sizes break it, which later deterministic-inference work fixed."
   }
  ],
  "questions": [
-  "Why does a page table, a radix tree and a speculative tree mask all fit into one block-sparse representation?",
-  "What does the attention state composition operator allow the scheduler to do, and why is associativity needed?",
-  "Why does FlashInfer avoid atomic aggregation even though Stream-K uses it?",
-  "How do persistent kernels and a plan/run split let variable-length batches work with CUDAGraph?",
-  "Why does decode attention need different tile sizes from prefill attention?"
+  {
+   "q": "Why is it useful to model a paged KV cache as a sparse matrix?",
+   "a": "Because the question every layout answers is which KV slots each query reads, and that is exactly a sparsity pattern. Page tables, radix trees, speculative tree masks and importance-based selection become index arrays with different block sizes, and one kernel family serves them all. The cache manager owns indices and the kernel owns arithmetic, so engines can change their memory management without new kernels. The limit is that sparsity says which slots, not how each slot is encoded, so quantised or latent KV still needs specialisation."
+  },
+  {
+   "q": "How can a page size of one token still use tensor cores, and what does it cost?",
+   "a": "The kernel gathers the needed KV rows from scattered addresses into a contiguous shared-memory tile, then runs dense tensor-core instructions on that tile. The cost sits in the load path: per-row address computation and, on Hopper, giving up TMA bulk copies for Ampere-style asynchronous copies. FlashInfer measures under 1 percent overhead in memory-bound decode and about 10 percent in compute-bound Hopper prefill. That is why page size is mostly a memory-management decision rather than a kernel-performance one."
+  },
+  {
+   "q": "What makes split-KV decoding and shared-prefix attention exact rather than approximate?",
+   "a": "Softmax attention over a union of disjoint key sets can be reconstructed from each part's output and log-sum-exp: rescale each output by its exponentiated log-sum-exp, add, and normalise. The merge is associative and commutative, so work can be split anywhere and recombined in any order. FlashAttention's online softmax, Flash-Decoding, Ring Attention and FlashInfer's cascades all rest on this. Floating-point order still matters for bitwise reproducibility, which is the batch-invariance issue."
+  },
+  {
+   "q": "Why does CUDA Graph compatibility constrain FlashInfer's scheduler, and how does it cope?",
+   "a": "A captured graph replays launches with frozen grid sizes and pointer arguments, but serving batches change lengths every step. FlashInfer launches persistent kernels with a fixed grid that read a work queue, and writes the per-step plan and partial outputs to fixed offsets in a preallocated workspace. All dynamism lives in data, not in launch parameters. The costs are worst-case workspace reservation, one graph per batch-size bucket and a CPU plan step outside the graph."
+  },
+  {
+   "q": "Is decode attention compute-bound or memory-bound, and how do GQA and MLA change it?",
+   "a": "Memory-bound: each request reads its own KV and does about one multiply-add per element, and batching more requests does not change that because KV is not shared across requests. GQA lets a group of query heads share one KV head, so with head-group fusion intensity rises by the group size. MLA goes further, with all heads attending over one shared latent, giving a very large effective group and making decode attention much closer to compute-bound. Shared prefixes help the same way, which is what composable formats target."
+  },
+  {
+   "q": "A colleague says FlashInfer's load-balanced scheduler is deterministic, so outputs are reproducible. Are they right?",
+   "a": "Only for a fixed batch. The plan uses no atomics, so the same set of sequence lengths gives the same reduction order. But the KV chunk size is derived from the whole batch's work, so the same request is split differently when batched with different requests, and floating-point reduction order changes. Under continuous batching that means run-to-run differences for identical prompts. Fixing it needs batch-invariant kernels with fixed split sizes, which SGLang and vLLM added in 2025 at some cost in balance."
+  },
+  {
+   "q": "Does FlashInfer refute vAttention?",
+   "a": "It refutes the performance half: with gathering into shared memory, paged decode is within 1 percent of contiguous, and prefill loses about 10 percent on Hopper. It does not refute the engineering half, that every kernel must understand page tables. FlashInfer's answer to that is centralisation: one library carries the burden. vAttention's approach remains attractive where you want unmodified third-party kernels, but engines in practice kept user-space paging with FlashInfer-style kernels."
+  },
+  {
+   "q": "How would you critique the paper's 29 to 69 percent end-to-end claim?",
+   "a": "There is a single baseline, SGLang's Triton backend, which was slow in absolute terms; the text hints a closed-source comparison was dropped. Request rates are tuned to a P99 TTFT target but not reported, and only medians are shown, so load equivalence and tails are unknown. There is no throughput and no comparison with vLLM's or FlashAttention's paged kernels inside the same engine. The kernel-level utilisation results are the more trustworthy evidence."
+  },
+  {
+   "q": "If you were adding a new attention variant to a serving engine today, would you use FlashInfer's JIT template or write a kernel?",
+   "a": "If the variant only changes elementwise steps, such as score modification, masking, soft-capping or a fused RoPE, I would use the template or FlexAttention, since the skeleton and scheduling are reused and correctness is easier. If it changes tiling or data layout, such as MLA's shared latent, asymmetric head dimensions or a new KV quantisation format, the generic template will be slow and a dedicated kernel is warranted. I would also budget for compile time and cold starts with JIT and ship prebuilt kernels for production."
+  }
  ],
  "related": [
   {
    "id": "flashattention-2022",
-   "why": "The IO-aware attention algorithm that FlashInfer builds on."
+   "why": "The IO-aware tiled attention algorithm FlashInfer's templates are built on; FlashInfer extends it to sparse KV and serving-shaped workloads."
   },
   {
    "id": "flashattention-3-2024",
-   "why": "The Hopper-specific kernels FlashInfer uses for sm90 GPUs."
+   "why": "Supplies the Hopper pipeline FlashInfer uses on H100, and the TMA dependence that paged gathers cannot exploit."
   },
   {
    "id": "vllm-pagedattention-2023",
-   "why": "Defines the paged KV layout that FlashInfer maps onto block-sparse format."
-  },
-  {
-   "id": "sglang-2024",
-   "why": "The radix-tree prefix cache and the main serving engine that integrates FlashInfer."
-  },
-  {
-   "id": "specinfer-2024",
-   "why": "Tree-based speculative decoding, whose tree masks FlashInfer handles as sparse attention."
+   "why": "Introduced the paged KV cache that FlashInfer expresses as a block-sparse matrix; vLLM later integrated FlashInfer as a backend."
   },
   {
    "id": "vattention-2025",
-   "why": "Argues that paged kernels cost speed and measures FlashInfer's paged prefill as slower than non-paged."
+   "why": "Argues for contiguous virtual KV and unmodified kernels; FlashInfer argues the opposite, that one library can make paged kernels fast."
+  },
+  {
+   "id": "sglang-2024",
+   "why": "Its radix-tree KV cache is one of the unified layouts, and it was FlashInfer's first major host engine and end-to-end testbed."
+  },
+  {
+   "id": "specinfer-2024",
+   "why": "Tree-based speculative verification needs tree attention masks, one of the patterns FlashInfer's block-sparse format covers."
+  },
+  {
+   "id": "nanoflow-2025",
+   "why": "Overlaps attention with other operators inside a step, a scheduling dimension FlashInfer's per-kernel load balancing does not address."
+  },
+  {
+   "id": "pytorch-2-faster-machine-learning-through-dynami-2024",
+   "why": "The PyTorch 2 compiler stack behind FlexAttention, the Triton-based counterpart to FlashInfer's JIT variant interface."
   }
  ]
 }

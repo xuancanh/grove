@@ -1,45 +1,71 @@
 {
  "id": "vllm-pagedattention-2023",
- "tldr": "vLLM manages the key/value cache of LLM requests like an operating system manages virtual memory: fixed-size blocks, a per-request block table, on-demand allocation and copy-on-write sharing. PagedAttention is the attention kernel that reads keys and values from those scattered blocks, which cuts wasted KV memory to near zero and lets the server batch 2 to 4 times more requests.",
- "why": "Batching is what makes LLM serving affordable, and batch size is limited by the KV cache. Earlier systems such as Orca and FasterTransformer stored each request's KV cache in one contiguous buffer sized for the maximum possible length, so only 20 to 38% of the reserved memory held real tokens. By borrowing paging from operating systems the paper turned memory from the limiting factor into something close to the theoretical bound, and vLLM became the reference open-source serving engine.",
+ "version": 2,
+ "tldr": "vLLM stores each request's KV cache in fixed-size blocks reached through a per-request block table, the way an operating system maps virtual pages to physical frames, and PagedAttention is the attention kernel that reads keys and values through that table. Allocating blocks on demand caps waste at one partly filled block per sequence, and reference-counted blocks let samples, beams and shared prefixes share memory with copy-on-write. The resulting larger batches give 2 to 4 times the throughput of Orca-style baselines at equal latency. Verdict: the right idea, now the industry default, evaluated in a regime (KV-starved A100s, multi-head attention, 2K contexts, synthetic arrivals) that flatters it.",
+ "why": "Paged KV memory is how practically every production LLM engine manages GPU memory today, so this paper supplies the vocabulary of modern inference infrastructure: blocks, block tables, prefix caching, preemption by recomputation. It is also a favourite in papers interviews because it maps a classic operating-systems idea onto a new resource cleanly, has numbers worth arguing about, and has a visible line of successors and critics.",
+ "context": "In 2022 and early 2023 LLM inference went from research demo to a product line at every large cloud provider, and its cost structure was harsh. Generation is autoregressive, so each request runs the whole model once per output token. One decode step for one request is a matrix-vector product that reads every weight from HBM and does almost no arithmetic per byte, so a GPU serving one request at a time mostly waits on memory. The only lever is batching: read the weights once and apply them to many requests' tokens. Throughput therefore depends on how many requests can be resident at once.\n\nTwo things capped that number. The first was scheduling. FasterTransformer behind Triton batched at the request level, so a batch ran until its longest member finished while new arrivals queued. **Orca** (OSDI 2022) fixed this with iteration-level scheduling, letting requests join and leave after every token, as cellular batching (EuroSys 2018) had done for RNNs. The second limit, which Orca's fix made sharper, was memory. Every token of every live request leaves a key and a value vector in every layer, the **KV cache**, and for 2022-era models with full multi-head attention it is large: about 800 KB per token for OPT-13B, so one 2,048-token request can claim 1.6 GB, more than a tenth of the roughly 12 GB a 40 GB A100 has for KV after 26 GB of weights.\n\nExisting engines kept each request's KV cache as one contiguous tensor, because PyTorch operators and hand-written attention kernels expect a base pointer and strides, and since output length is unknown they sized it for the maximum. Continuous batching then admits and retires requests of very different lengths every few tens of milliseconds, the textbook recipe for fragmentation. The paper measures that only 20 to 38% of the KV region held live token state. Neighbouring work did not address this. **FlashAttention** (2022) cut the memory traffic of computing attention but said nothing about where the cache lives between steps; FlexGen (2023) offloaded weights and KV to CPU and disk for offline batch throughput; training-side memory work (swapping, rematerialisation, OLLA) assumed static tensor shapes known ahead of time.\n\nThe authors, a Berkeley group around Ion Stoica and Joseph Gonzalez that was already running the Vicuna demo and Chatbot Arena on this engine, made a bet that looks obvious only in hindsight: manage the KV cache as an operating system manages process memory. Cut it into fixed-size blocks, keep a table from each request's logical blocks to physical blocks, allocate on demand, and share blocks by reference count with copy-on-write. The price is that the attention kernel follows a table instead of a pointer, which costs 20 to 26% in that one operator on their measurements. The bet is that bigger batches repay this many times over. The code was released in June 2023, three months before the SOSP paper, and that order matters when judging the evidence: much of the paper's credibility came from people already running it on their own workloads.",
  "contributions": [
-  "Quantifies how existing systems waste KV cache memory through reservation, internal fragmentation and external fragmentation.",
-  "PagedAttention: an attention kernel over KV blocks that need not be contiguous in memory.",
-  "vLLM: a block-level KV cache manager with logical-to-physical block tables, copy-on-write and a scheduler with preemption by swapping or recomputation.",
-  "Support for parallel sampling, beam search and shared prefixes through block sharing with reference counts.",
-  "2 to 4 times higher throughput than Orca and FasterTransformer at the same latency, with no change to model accuracy."
+  "A measured breakdown of KV-cache waste in contiguous-allocation serving into reservation, internal fragmentation and external fragmentation, showing only 20 to 38% of the region holds token state (Figure 2).",
+  "PagedAttention: decode-time attention computed block by block over keys and values addressed through a block table, so a sequence's cache need not be contiguous.",
+  "A KV block manager with logical-to-physical block tables, on-demand allocation, reference counts and block-granular copy-on-write, exposed to decoding algorithms through fork, append and free.",
+  "Memory sharing for parallel sampling, beam search and provider-registered shared prefixes through the same mapping layer, which also lets requests with different decoding methods share a batch.",
+  "A preemption design for running out of blocks: all-or-nothing eviction per sequence group, recovered either by swapping to CPU memory or by recomputing the cache as one prefill.",
+  "An open-source engine with tensor-parallel support through a single centralised block manager, measured at 2 to 4 times the sustainable request rate of Orca-style baselines."
  ],
  "sections": [
   {
-   "title": "1 Introduction and 2 Background",
+   "title": "Abstract and 1 Introduction",
    "page": 1,
-   "summary": "Serving cost is dominated by GPU memory, and about 30% of it holds the dynamic KV cache. The background explains the prompt and generation phases, why generation is memory-bound and why iteration-level batching helps.",
+   "summary": "The introduction builds a chain of reasoning. Generation proceeds one token at a time, so a single request cannot keep a GPU busy; batching amortises the weight reads; batch size is capped by memory for the KV cache; and that memory is badly used because existing systems store each request's cache contiguously and size it for the worst case. Figure 1 gives the memory budget of a 13B model on a 40 GB A100 and Figure 2 breaks down the waste. The fix is paging, with blocks as pages, tokens as bytes and requests as processes, which removes reservation, bounds internal fragmentation, removes external fragmentation and makes sharing possible.",
    "notes": [
     {
-     "page": 2,
-     "quote": "the way the KV cache is managed is critical in determining",
-     "kind": "key",
-     "note": "For a 13B model on a 40 GB A100, 65% of memory is weights and under 30% is KV cache. Weights are fixed, so KV cache space decides how many requests fit in a batch, and batch size decides throughput."
-    },
-    {
-     "page": 2,
-     "quote": "only 20.4% - 38.2% of the KV cache memory is used to store",
-     "kind": "result",
-     "note": "Figure 2 profiles existing systems: most of the cache is reservation, internal fragmentation or external fragmentation. vLLM reaches 96.3% useful, which is where the batch-size gain comes from."
-    },
-    {
-     "page": 3,
-     "quote": "this phase severely underutilizes GPU computation",
-     "kind": "context",
-     "note": "Generation runs matrix-vector products one token at a time and is memory-bound, so the only way to use the GPU well is to batch many requests together. That makes memory per request the real cost."
-    },
-    {
-     "page": 3,
-     "quote": "After each iteration, completed requests",
-     "kind": "context",
-     "note": "Iteration-level scheduling, the idea from Orca, removes finished requests and adds new ones after every token. vLLM takes this as given and fixes the memory side.",
+     "page": 1,
+     "quote": "makes the workload memory-bound",
+     "kind": "definition",
+     "note": "The paper uses memory-bound in two senses, and they should be kept apart. Here it means bandwidth: a decode step reads every weight to produce one token. In section 3 it means capacity: the batch cannot grow because KV memory runs out. Paging attacks only the second. Batching fixes the bandwidth problem for weights but not for attention, because each request's KV cache is private and read in full every step. Once batches are large, decode time grows with total resident KV, so throughput rises less than linearly with batch size. That is why kernel work on decode attention continued long after paging was settled.",
      "refs": [
-      "orca-2022"
+      "flashinfer-2025"
+     ]
+    },
+    {
+     "page": 2,
+     "quote": "profiling results in Fig. 2 show that only 20.4%",
+     "kind": "critique",
+     "note": "Read Figure 2's bars, not just this range. For Orca (Max) the waste is mostly internal fragmentation (57%), which is what reserving 2,048 slots for ShareGPT-length requests produces. For Orca (Oracle), which knows every output length, 37% is external fragmentation and 25% is reservation. The external part comes from a buddy allocator that the authors assume Orca uses (section 6.1), an assumption rather than a measurement; a size-class or best-fit allocator would lose less. Reservation also counts slots that will be filled later, so it is lost capacity over time, not lost bytes. The 96% for vLLM is real; the baseline waste is partly a modelling choice."
+    },
+    {
+     "page": 2,
+     "quote": "a request in contiguous memory space, as most deep learning",
+     "kind": "hindsight",
+     "note": "The root cause named here is a software convention: framework tensors and tuned kernels assume a base pointer plus strides. The paper treats that convention as fixed and moves address translation into the kernel. vAttention (ASPLOS 2025) took the opposite route: reserve a large contiguous virtual range per request and back it with physical memory on demand through CUDA's virtual memory management APIs (cuMemCreate and cuMemMap, available since CUDA 10.2), so unmodified kernels such as FlashAttention run as they are. It pays instead in page granularity and mapping latency. The paper never discusses GPU virtual memory, the first alternative an operating-systems reviewer would raise.",
+     "refs": [
+      "vattention-2025"
+     ]
+    },
+    {
+     "page": 2,
+     "quote": "one can think of blocks as pages, tokens as bytes, and",
+     "kind": "critique",
+     "note": "The analogy holds for allocation and sharing and misleads elsewhere. There is no MMU or TLB: translation is a table lookup inside the attention kernel, paid for every block on every step. There are no page faults: the scheduler must allocate the next block before each iteration, and running out is handled by preempting whole requests, not by faulting in a page. There is no locality to exploit either, since attention reads every block of a sequence each step, so the working set is the entire sequence. Functionally vLLM is closer to a block allocator with whole-job swapping, as in 1960s time-sharing systems such as CTSS, than to demand paging.",
+     "refs": [
+      "an-experimental-time-sharing-system-1962"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "2 Background",
+   "page": 3,
+   "summary": "A compact primer. Attention at each position needs the keys and values of all earlier positions, so they are cached. Serving splits into a prompt (prefill) phase that processes all prompt tokens with matrix-matrix products and uses the GPU well, and a generation (decode) phase that adds one token per step with matrix-vector products and does not. Fine-grained batching, from cellular batching and Orca's iteration-level scheduling, lets requests join and leave a running batch after every step and removes padding. The section fixes two facts the design depends on: KV state grows by one entry per step, and it depends on the whole prefix.",
+   "notes": [
+    {
+     "page": 3,
+     "quote": "KV cache of the same token appearing at different positions",
+     "kind": "key",
+     "note": "This sentence carries more weight than its placement suggests. A token's keys and values in every layer above the first depend on all the tokens before it, so a block can be reused only by a sequence with an identical prefix up to and including that block. That is why every later reuse scheme is keyed by prefix: vLLM's automatic prefix caching hashes each full block together with the hash of everything before it, and SGLang's RadixAttention keeps cached sequences in a radix tree. Reusing a cached document that appears in the middle of a prompt is not exact, which is the gap CacheBlend (EuroSys 2025) fills by recomputing a small fraction of tokens.",
+     "refs": [
+      "sglang-2024",
+      "cacheblend-2025"
      ]
     }
    ]
@@ -47,226 +73,440 @@
   {
    "title": "3 Memory Challenges in LLM Serving",
    "page": 4,
-   "summary": "Why the KV cache is hard to manage: it is large, decoding algorithms change how it can be shared, and request lengths are unknown in advance. Existing systems answer with contiguous maximum-length allocation.",
+   "summary": "The section sizes the problem. KV per token for OPT-13B is 800 KB, so one maximum-length request needs 1.6 GB and even perfect packing fits only tens of requests per GPU. Decoding methods that produce several sequences per request (parallel sampling, beam search) have shareable state that separate contiguous buffers cannot share. Output lengths are unknown, so the system must decide what to evict when memory runs out. Existing systems allocate one chunk per request sized for the maximum length, which wastes memory three ways (Figure 3), and compaction is dismissed as too expensive at this scale.",
    "notes": [
     {
      "page": 4,
      "quote": "the KV cache of a single token demands 800",
-     "kind": "definition",
-     "note": "For OPT-13B this is 2 x 5120 x 40 layers x 2 bytes, so one 2048-token request can need 1.6 GB. Only a few tens of requests fit in a GPU even with perfect packing."
+     "kind": "hindsight",
+     "note": "The arithmetic (2 x 5,120 x 40 layers x 2 bytes) assumes full multi-head attention, which few new models kept. Grouped-query attention (Ainslie et al., 2023) shares each key/value head among several query heads: Llama 3 8B stores about 128 KB per token and Llama 3 70B about 320 KB, despite the latter being five times larger than OPT-13B. DeepSeek's multi-head latent attention (2024) compresses further, to roughly 70 KB per token for the 671B-parameter V3. FP8 KV halves all of these. Per-token pressure fell three to ten times, which shrinks paging's packing gain at 2K contexts, while context windows grew from 2K to 128K and beyond, which restored it."
     },
     {
      "page": 4,
-     "quote": "they statically allocate a chunk of memory for a request based on the request’s maximum possible sequence",
-     "kind": "limitation",
-     "note": "Frameworks require contiguous tensors and output length is unknown, so systems reserve the worst case. The reservation blocks other requests even though most of it stays empty, and a buddy allocator adds external fragmentation."
+     "quote": "but the GPU memory stays at 80GB",
+     "kind": "hindsight",
+     "note": "This prediction aged half well. Capacity did grow: AMD's MI300X shipped with 192 GB in late 2023, NVIDIA's H200 with 141 GB in 2024, and Blackwell parts with 180 GB or more in 2025. But the underlying claim, that compute grows faster than memory, held, and KV demand outran supply anyway through long contexts, reasoning models that emit thousands of tokens per answer, and agent sessions with long shared histories. KV capacity is still the binding constraint in most deployments, which is why the field moved on to tiering KV into host memory, SSD and remote stores rather than treating the problem as solved.",
+     "refs": [
+      "mooncake-2025"
+     ]
     },
     {
      "page": 5,
-     "quote": "performing compaction in a performance-sensitive LLM serving system is impractical",
-     "kind": "context",
-     "note": "Compacting memory would mean moving gigabytes of KV cache on the critical path, and it would still not allow sharing between sequences."
+     "quote": "performance-sensitive LLM serving system is impractical",
+     "kind": "critique",
+     "note": "Compaction is dismissed in one sentence with no measurement, and the arithmetic is less one-sided than implied. An A100 moves about 1.5 TB/s, so compacting the whole 12 GB KV region of the 13B setup (read plus write) takes about 16 ms, comparable to one decode step, which itself cannot be shorter than the roughly 17 ms needed to stream 26 GB of weights. Incremental compaction of a few requests per step would cost much less. The stronger arguments for paging are the ones in the next sentence: compaction does nothing about reservation for unknown output lengths and cannot provide sharing. The conclusion is right; the stated reason is the weaker one."
     }
    ]
   },
   {
-   "title": "4 Method: PagedAttention and the KV cache manager",
+   "title": "4.1 to 4.3 PagedAttention, KV cache manager, decoding",
    "page": 5,
-   "summary": "The core design. Blocks play the role of pages, tokens are bytes and requests are processes. A block table maps logical blocks to physical ones, and the scheduler handles sharing, eviction and distribution.",
+   "summary": "PagedAttention rewrites attention for one query as a sum over blocks of B tokens, with the softmax normaliser taken across all blocks, so the kernel can fetch each block from wherever it lives. The KV cache manager keeps a block table per request mapping logical blocks to physical block numbers with a fill count, while a block engine on each GPU pre-allocates one large region and carves it into physical blocks, with a matching pool in CPU memory for swapping. In the walk-through (Figure 6), a 7-token prompt gets two blocks, the first decode step fills the spare slot and the second allocates a new block. Each iteration the scheduler picks the batch, allocates the blocks the step will need, and runs one forward pass over all prefill and decode tokens concatenated.",
    "notes": [
     {
-     "page": 5,
-     "quote": "PagedAttention allows storing continuous keys and values in non-contiguous memory space.",
-     "kind": "key",
-     "note": "The attention maths is rewritten blockwise: scores are computed per KV block and summed. The kernel just needs to follow a list of block addresses, so the data layout stops mattering."
+     "page": 6,
+     "quote": "and the first output token with a conventional self-attention",
+     "kind": "limitation",
+     "note": "PagedAttention as published is a decode kernel: one query token attending over paged keys. Prefill runs an ordinary contiguous attention kernel and then scatters its keys and values into blocks. That split works while every prompt is computed from scratch, and breaks as soon as part of a prompt is already cached, because the new prompt tokens must attend over paged history. Prefix caching, chunked prefill (Sarathi-Serve) and speculative decoding, which verifies several query tokens per sequence at once, all needed kernels taking many queries over paged KV. Those arrived during 2024 through FlashAttention's paged mode, FlashInfer and vLLM's own prefix-prefill kernels.",
+     "refs": [
+      "sarathi-serve-2024",
+      "flashinfer-2025",
+      "specinfer-2024"
+     ]
     },
     {
      "page": 6,
-     "quote": "Separating logical and physical KV blocks allows vLLM to dynamically grow",
-     "kind": "method",
-     "note": "A request's blocks fill left to right and a new physical block is allocated only when the last is full. Waste is bounded by one partly filled block per request, and equal-sized blocks remove external fragmentation."
-    },
-    {
-     "page": 7,
-     "quote": "vLLM implements a copy-on-write mechanism at the block granularity",
-     "kind": "method",
-     "note": "Parallel samples map their prompt blocks to the same physical blocks with a reference count. When one sample writes into a shared block, only that block is copied, exactly as fork does in an OS."
-    },
-    {
-     "page": 7,
-     "quote": "Previous LLM serving systems require frequent memory copies of the KV cache across the beam candidates.",
+     "quote": "vLLM limits all the memory wastes for a request",
      "kind": "key",
-     "note": "In beam search, candidates keep forking and dying. Block sharing with reference counts turns what was a large copy into bookkeeping, and frees blocks when their count reaches zero."
-    },
-    {
-     "page": 8,
-     "quote": "we implement an all-or-nothing eviction policy",
-     "kind": "method",
-     "note": "A sequence needs all its blocks to run, so partial eviction is useless. Sequences in one request are gang-scheduled for the same reason. Evicted blocks go to CPU memory (swap) or are dropped and rebuilt by recomputation."
-    },
-    {
-     "page": 8,
-     "quote": "Note that recomputation latency can be significantly lower than",
-     "kind": "context",
-     "note": "Recomputation has no OS equivalent. Generated tokens can be appended to the prompt, so the whole KV cache is rebuilt in a single prompt-phase pass."
-    },
-    {
-     "page": 9,
-     "quote": "GPU workers do not need",
-     "kind": "method",
-     "note": "With tensor parallelism every shard handles the same positions, so one KV manager in the scheduler serves all workers. Workers receive block tables with each step and never coordinate on memory."
+     "note": "The bound is at most B minus 1 slots per sequence, about 1.5% for an average ShareGPT request of some 500 tokens with B = 16. But on-demand allocation does not make memory free; it turns a space problem into an overcommitment problem. The scheduler admits requests without knowing how long they will run, exactly as an OS overcommits virtual memory, so it will sometimes run out of blocks mid-generation and must preempt. The cost of the design therefore moves into preemption frequency and the latency it causes, which the paper's metrics barely expose. vLLM trades a fixed, certain waste for an occasional, workload-dependent one, and that is almost always the better trade."
     }
    ]
   },
   {
-   "title": "5 Implementation",
-   "page": 9,
-   "summary": "A Python control plane with custom CUDA kernels, and a small set of operations from which every decoding algorithm is built.",
+   "title": "4.4 Application to Other Decoding Scenarios",
+   "page": 6,
+   "summary": "Because the kernel sees only lists of physical block numbers, sharing becomes bookkeeping. Parallel samples map their prompt blocks to the same physical blocks with reference counts, and the partly filled last block is copied when a sample first writes into it. Beam search behaves like a tree of forked processes: candidates share prefixes, pruned beams drop their references and blocks are freed when the count reaches zero, replacing the bulk copies earlier systems made. A provider can precompute a shared system prompt into reserved blocks that requests map into, like a shared library. Requests with different decoding methods can then run in one batch.",
+   "notes": [
+    {
+     "page": 7,
+     "quote": "write mechanism at the block granularity for the physical",
+     "kind": "key",
+     "note": "Copy-on-write here is far simpler than in an OS, and the reason is worth stating. A full block is immutable forever, because past tokens' keys and values never change. The only block that can ever be written while shared is the last, partly filled one, so each diverging sequence copies at most one block. There are no write faults, dirty bits or locks; the check is a reference-count test at append time in the Python block manager. This immutability of history is the property that makes KV caches easy to share, cache, hash and ship between machines, and nearly every later system builds on it."
+    },
+    {
+     "page": 8,
+     "quote": "achieved by reserving a set of physical blocks for a set of",
+     "kind": "hindsight",
+     "note": "Prefix sharing in the paper is manual: the provider registers known prefixes and requests map into them. Within months it became automatic. SGLang (2024) kept a radix tree of cached token sequences with LRU eviction, so any request repeating any earlier prefix gets a hit, and vLLM added automatic prefix caching keyed by chained block hashes and later enabled it by default. For chat and agent traffic, where each turn resends the whole history, that change matters more than any number in this paper. It also created a risk the paper could not foresee: a shared cache leaks timing information about other tenants' prompts, so multi-tenant engines now isolate or salt cache keys per tenant.",
+     "refs": [
+      "sglang-2024"
+     ]
+    },
+    {
+     "page": 8,
+     "quote": "its execution kernel only see a list of physical block IDs",
+     "kind": "key",
+     "note": "This narrow interface is the most durable decision in the paper. The block table is the whole contract between memory management and compute: the scheduler can implement sharing, eviction, prefix caching or cross-machine transfer without the kernel knowing, and any kernel that accepts a block table can be dropped in. That is why kernels from FlashAttention, FlashInfer and TensorRT-LLM could replace the original, and why later features such as KV offload connectors and disaggregated prefill reuse the same abstraction. Separating policy from mechanism is classic OS design, and it is the main reason vLLM's specific policies could all be replaced without replacing the architecture.",
+     "refs": [
+      "flashinfer-2025",
+      "orca-2022"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "4.5 Scheduling and Preemption",
+   "page": 8,
+   "summary": "When blocks run out, vLLM must pick victims and decide how to bring them back. Policy is first-come-first-served, with the newest requests preempted first. Eviction is all-or-nothing per sequence, and the sequences of one request (samples or beams) form a gang-scheduled sequence group because they share blocks. Recovery is either swapping blocks to a CPU pool, which can never exceed the GPU pool in size, or recomputation, which re-runs prompt plus generated tokens as one prefill. While swapped-out sequences exist, no new requests are admitted.",
+   "notes": [
+    {
+     "page": 8,
+     "quote": "all blocks of a sequence are accessed together",
+     "kind": "key",
+     "note": "This line explains where the OS analogy ends. Page replacement exists because programs touch a small working set; attention touches every block of a sequence on every step, so evicting one block of a running sequence just stalls it. Hence eviction of whole sequences, and of whole groups when samples share blocks. The consequence is that preemption is coarse and expensive: a long sequence loses all its state to free a few blocks. Later work made it finer or cheaper, for instance Llumnix (OSDI 2024), which migrates live requests between vLLM instances by copying their blocks while decoding continues, instead of evicting them.",
+     "refs": [
+      "llumnix-2024"
+     ]
+    },
+    {
+     "page": 8,
+     "quote": "stops accepting new requests until all preempted sequences",
+     "kind": "critique",
+     "note": "Two simple policies combine badly here. FCFS with newest-first preemption has no notion of priority, deadline or tenant, so one client's burst of long requests delays everyone. The admission freeze after a swap-out means every new arrival waits until the preempted work drains, so time to first token spikes for all users at exactly the moment the system is busiest. For a throughput benchmark this prevents thrashing at little cost; for a service with latency targets it is the wrong default. Fair-share scheduling (the Virtual Token Counter of Fairness in Serving LLMs, OSDI 2024), priority classes and SLO-aware admission came later.",
+     "refs": [
+      "fairness-in-serving-llms-2024"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "4.6 Distributed Execution and 5 Implementation",
+   "page": 8,
+   "summary": "With Megatron-LM-style tensor parallelism each GPU holds a subset of attention heads but processes the same token positions, so one block manager inside the central scheduler serves all workers: every worker uses the same block numbers and stores only its heads' slice. Each step the scheduler broadcasts token IDs and block tables, workers run the model and all-reduce among themselves, and sampled tokens return to the scheduler. The system is a FastAPI front end with an OpenAI-compatible API, 8.5K lines of Python for scheduling and block management, and 2K lines of C++ and CUDA for three kernels: fused reshape-and-write into blocks, block-table-aware attention adapted from FasterTransformer, and batched block copy for copy-on-write.",
    "notes": [
     {
      "page": 9,
-     "quote": "Since PagedAttention introduces memory access patterns",
-     "kind": "method",
-     "note": "Three fused kernels hide the cost of indirection: reshape and block write, block read fused with attention, and batched block copy for copy-on-write. Without fusion, many tiny copies would erase the gains."
+     "quote": "In each step, the scheduler first prepares the message with",
+     "kind": "hindsight",
+     "note": "A Python scheduler that builds block tables and broadcasts them every iteration was fine for 13B to 175B models on A100s, where a decode step takes tens of milliseconds. As GPUs got faster and popular models smaller, per-step CPU work (scheduling, metadata construction, sampling bookkeeping, detokenising) became a visible share of step time and left GPUs idle between steps. vLLM's V1 engine (2025) was largely a response: a separate engine-core process, persistent batch state updated incrementally, and scheduling overlapped with GPU execution, as SGLang had also done. The shared table also assumes sharding by head; grouped-query attention with wide tensor parallelism forces KV-head replication, and latent attention has no head dimension to split.",
+     "refs": [
+      "sglang-2024"
+     ]
     },
     {
      "page": 9,
-     "quote": "vLLM implements various decoding algorithms using three",
-     "kind": "definition",
-     "note": "fork, append and free are enough for parallel sampling, beam search and prefix sharing. The model and kernels only see lists of physical block IDs, so sharing patterns stay hidden from them."
+     "quote": "we assign a GPU warp to read each block",
+     "kind": "method",
+     "note": "The original kernel is a modified FasterTransformer decode kernel on CUDA cores: warps gather 16-token blocks and compute dot products directly, without tensor cores. For one query per sequence that is reasonable, because decode attention is bandwidth-bound. It stops being reasonable when several queries share a KV head, as with grouped-query attention, speculative verification or prefill over a cached prefix, since attention then becomes small matrix products that want tensor cores. Kernel work after the paper (vLLM's split-context kernel for long sequences, FlashInfer, FlashAttention's paged mode) mostly addressed this, and showed that page size interacts with kernel tile size.",
+     "refs": [
+      "flashinfer-2025"
+     ]
     }
    ]
   },
   {
    "title": "6 Evaluation",
-   "page": 10,
-   "summary": "OPT and LLaMA models with ShareGPT and Alpaca workloads, compared with FasterTransformer and three Orca variants that differ in how much output space they reserve.",
+   "page": 9,
+   "summary": "OPT-13B, 66B and 175B and LLaMA-13B run on Google Cloud A2 instances with A100s. Request lengths come from ShareGPT (long, high variance) and Alpaca (short), with Poisson arrivals at swept rates. Baselines are FasterTransformer behind a dynamic-batching scheduler and three variants of an Orca re-implementation that reserve for the maximum length, for the true length rounded up to a power of two, or for the exact true length. The metric is normalised latency, the mean of end-to-end latency divided by output length, plotted against request rate; the knee of each curve marks sustainable throughput. Experiments cover basic sampling, parallel sampling and beam search, a shared translation prefix, and a chatbot.",
    "notes": [
     {
      "page": 10,
-     "quote": "Orca (Oracle). We assume the system has the knowledge",
-     "kind": "method",
-     "note": "The baselines are generous: Oracle knows each output length in advance, which no real system does. Max reserves 2048 tokens per request. Beating Oracle shows that fragmentation, not only over-reservation, was the issue."
+     "quote": "not include timestamps, we generate request arrival times",
+     "kind": "critique",
+     "note": "Two workload choices limit external validity. Arrivals are Poisson, so there are no bursts, daily swings or heavy-tailed sessions, and bursts are exactly what drive preemption. The lengths come from ShareGPT and Alpaca, whose outputs were written by ChatGPT and GPT-3.5, not by OPT; reproducing them presumably means generating to a prescribed length rather than stopping at the model's own end token (the paper does not say how). That fixes the length distribution the scheduler faces. It is reasonable for a controlled comparison, but the experiment never tests the hard case: lengths that the model chooses and the system cannot predict."
+    },
+    {
+     "page": 10,
+     "quote": "available for use, we implement our own version of Orca",
+     "kind": "critique",
+     "note": "Every Orca number in the paper is the authors' model of Orca, built with contiguous reservation and an assumed buddy allocator. That has a real virtue: the three variants differ from vLLM mainly in memory management, so the comparison is close to a clean ablation, and Orca (Oracle) is a generous upper bound for any reservation scheme. But it means '2 to 4 times faster than Orca' should be read as 'paging beats contiguous reservation inside one engine', not as a contest with a deployed system. Hugging Face TGI, which had continuous batching and was public in early 2023, is absent from the comparison.",
+     "refs": [
+      "orca-2022"
+     ]
+    },
+    {
+     "page": 10,
+     "quote": "request's end-to-end latency divided by its output length",
+     "kind": "critique",
+     "note": "Normalised latency is a throughput metric dressed as a latency metric. Averaging end-to-end time per output token mixes queueing, prefill and decode, gives long outputs little weight, and reports a mean, so time to first token, per-token latency during decoding and tails are all invisible. The curves answer 'at what request rate does the queue blow up?', the right question for capacity planning and the wrong one for interactive serving. DistServe and Sarathi-Serve (both OSDI 2024) moved the field to separate TTFT and TPOT targets and to goodput, the rate of requests meeting both, and under those metrics the prefill-decode interference vLLM leaves untouched becomes visible.",
+     "refs": [
+      "distserve-2024",
+      "sarathi-serve-2024"
+     ]
     },
     {
      "page": 11,
-     "quote": "vLLM can sustain 1 . 7 × –2 . 7 ×",
+     "quote": "On the ShareGPT dataset, vLLM can sustain",
      "kind": "result",
-     "note": "On ShareGPT vLLM sustains 1.7 to 2.7 times the request rate of Orca (Oracle) and up to 22 times that of FasterTransformer at similar latency. It batches 2.2 times more requests than Oracle on OPT-13B."
+     "note": "These ranges are the honest headline: 1.7 to 2.7 times over the oracle baseline, which already knows every output length. The 22 times over FasterTransformer mostly measures iteration-level scheduling, which that baseline lacks, not paging. Figure 13 shows the mechanism directly: for OPT-13B on ShareGPT, vLLM averages 30.4 requests per batch against 13.6 for Orca (Oracle) and exactly 7 for Orca (Max), which is simply 12 GB of KV memory divided by the 1.6 GB a 2,048-token reservation needs. Throughput tracks batch size, so the gain is a capacity gain and holds only while decode is limited by KV capacity."
     },
     {
      "page": 11,
-     "quote": "One exception is Fig. 12 (f)",
-     "kind": "limitation",
-     "note": "On OPT-175B with short Alpaca sequences memory is plentiful, so the system becomes compute-bound and vLLM's lead shrinks. The paging benefit appears only when memory limits the batch."
-    },
-    {
-     "page": 11,
-     "quote": "We show 6.1% - 9.8% memory saving on parallel sampling",
+     "quote": "for OPT-175B (Table 1) allows for large GPU memory space",
      "kind": "result",
-     "note": "Sharing saves 6 to 10% on parallel sampling and 38 to 55% on beam search for Alpaca, more on ShareGPT. Gains rise with beam width because more blocks are shared."
+     "note": "Figure 12(f) is the most informative panel because it shows where the idea stops paying. With eight 80 GB GPUs the 175B setup has 264 GB for KV (60K token slots, per Table 1), and Alpaca sequences are short, so even wasteful allocation fits large batches and the system becomes compute-bound. Compare the 66B setup: four 40 GB GPUs leave 21 GB for KV, only 9.7K slots, fewer than the single-GPU 13B case, which makes that configuration unusually KV-starved and favourable to vLLM. The rule to take away: the gain scales with KV demand (concurrency times context) relative to KV capacity, and most of the paper's configurations sit at the starved end."
+    },
+    {
+     "page": 11,
+     "quote": "dataset, we saw 16.2% - 30.5% memory saving on parallel",
+     "kind": "hindsight",
+     "note": "Sharing pays mainly for beam search (44 to 66% saved on ShareGPT) and modestly for parallel sampling, because samples share only the prompt. The largest relative gain in the paper, 2.3 times over Orca (Oracle) at beam width 6, comes from a decoding method that chat serving barely uses, and vLLM later moved beam search out of its core scheduler. Parallel sampling, by contrast, returned in force: reinforcement-learning post-training methods such as GRPO (2024) sample 8 to 64 completions per prompt, and RL frameworks such as verl and OpenRLHF adopted vLLM as their rollout engine, where shared prompt blocks and fast forking matter again."
     },
     {
      "page": 12,
-     "quote": "vLLM achieves 1 . 67 × higher through-",
-     "kind": "result",
-     "note": "With a shared translation prefix, throughput is 1.67 times Orca (Oracle) for a one-shot prefix and 3.58 times for a five-shot prefix, since the long prefix is stored once."
+     "quote": "cation algorithm, the Orca baselines reserve the space for",
+     "kind": "critique",
+     "note": "The chatbot result (2 times over all three Orca variants) rests on the buddy-allocator assumption. Prompts are truncated to 1,024 tokens and outputs capped at 1,024, so a buddy allocator rounds every request up to a 2,048-token chunk however well output length is predicted, which is why the three baselines coincide. A different allocator would separate them. The setup also discards each conversation's KV cache between turns to save memory, the opposite of what production chat engines now do: keep the history's blocks in GPU or host memory and reuse them on the next turn through prefix caching, often a larger saving than better packing."
     }
    ]
   },
   {
-   "title": "7 Ablation Studies and 8 Discussion",
+   "title": "7 Ablation Studies",
    "page": 12,
-   "summary": "Measures the overhead of indirection, the effect of block size and the swap versus recompute trade-off, then discusses where paging applies and where it does not.",
+   "summary": "Three ablations. The paged attention kernel is 20 to 26% slower than FasterTransformer's contiguous kernel because of table lookups, extra branches and variable lengths, an overhead the authors argue is confined to one operator. Block size trades kernel parallelism against fragmentation and sharing: 16 to 128 works for ShareGPT, but large blocks hurt short Alpaca sequences, so 16 is the default. For preemption, swapping suffers at small block sizes because many small PCIe transfers waste bandwidth, recomputation cost does not depend on block size, and the two are comparable end to end for blocks of 16 to 64.",
    "notes": [
     {
      "page": 12,
      "quote": "this leads to 20–26% higher attention kernel latency",
-     "kind": "limitation",
-     "note": "Block table lookups and variable lengths make the attention kernel slower than FasterTransformer's. The cost applies only to attention and is far outweighed by the bigger batches."
+     "kind": "critique",
+     "note": "Look at the x-axis of Figure 18(a): the microbenchmark covers context lengths of 64, 128 and 256 tokens only. At those lengths attention is a small part of a decode step, so 'it only affects attention' is a safe argument. At 8K or 32K contexts attention dominates decode time, and a 20% kernel penalty becomes a 10 to 20% end-to-end one. The overhead did turn out small in practice, but because later kernels (FlashInfer, FlashAttention with paged KV) closed most of the gap, not because of anything this figure shows. vAttention's measurements of paged against contiguous kernels are a better source on this question.",
+     "refs": [
+      "flashinfer-2025",
+      "vattention-2025"
+     ]
     },
     {
      "page": 12,
      "quote": "we find that the block size 16 is large enough to",
-     "kind": "result",
-     "note": "Too small a block under-uses GPU parallelism, too large reintroduces internal fragmentation and reduces sharing. Sixteen tokens works for both datasets, and larger blocks hurt badly on short Alpaca sequences."
+     "kind": "hindsight",
+     "note": "Sixteen is a tuning result for one kernel on one GPU with 2K-token workloads, and it did not stay universal. Block size also sets the granularity of prefix caching: a cached prefix is reusable only up to its last full block, so a difference in the final few tokens costs a whole block of recomputation. SGLang's radix cache works at single-token granularity and FlashInfer supports a page size of one, while tensor-core kernels and KV transfer between machines prefer much larger pages (some early paged FlashAttention versions required multiples of 256 tokens). Modern engines treat block size as a per-backend parameter rather than a constant.",
+     "refs": [
+      "sglang-2024",
+      "flashinfer-2025"
+     ]
     },
     {
      "page": 13,
-     "quote": "Our results reveal that swapping incurs excessive overhead",
-     "kind": "result",
-     "note": "Small blocks mean many small PCIe transfers, so swapping is slow, while recomputation costs the same for any block size. For blocks of 16 to 64 the two perform about equally."
-    },
+     "quote": "though recomputation overhead is never higher",
+     "kind": "critique",
+     "note": "The swap-versus-recompute comparison is narrow. It is measured on OPT-13B, one A100 and ShareGPT lengths, where recomputing a prefill of a few hundred to two thousand tokens is cheap. Recomputation cost grows faster than linearly with sequence length because of attention, while swap cost grows linearly, so at long contexts the conclusion can flip. Swapping's poor showing at small blocks is also an artefact of one small transfer per block, which the authors fixed for copy-on-write with a batched kernel but not here. vLLM's V1 engine later settled on recomputation for preemption, while dedicated offload tiers (LMCache, Mooncake) took over the job swapping was meant to do.",
+     "refs": [
+      "mooncake-2025"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "8 Discussion, 9 Related Work, 10 Conclusion",
+   "page": 13,
+   "summary": "The discussion limits the claim: paging suits workloads with dynamic allocation whose performance is bound by memory capacity, and would only add indirection to training with static shapes or to compute-bound DNN serving. It lists the LLM-specific twists on virtual memory: all-or-nothing eviction, recovery by recomputation, and translation fused into kernels. Related work positions vLLM as complementary to Orca (memory rather than scheduling) and distinct from FlexGen (offline offloading), OLLA (static tensor placement) and FlashAttention (computing attention, not storing the cache).",
+   "notes": [
     {
      "page": 13,
-     "quote": "The idea of virtual memory and paging is effective for managing the KV cache",
-     "kind": "limitation",
-     "note": "The authors note paging helps only when allocation is dynamic and memory-bound. In training, with static shapes, or compute-bound non-LLM serving, indirection would only add overhead."
+     "quote": "method to recover the evicted blocks, which is not",
+     "kind": "key",
+     "note": "This is the deepest difference from OS paging, and the paper mentions it only in passing. An OS page holds the only copy of program state; a KV block is a cache of a deterministic function of the token sequence, so the tokens are the source of truth and any block can be rebuilt. That makes the whole KV hierarchy a cache rather than storage: it can be dropped, recomputed, partly reused, compressed lossily or moved between machines at only a performance cost. Prefix caching, KV offload tiers, disaggregated prefill (DistServe, Mooncake) and CacheBlend all rest on this property, and the central design question became when loading beats recomputing.",
+     "refs": [
+      "distserve-2024",
+      "mooncake-2025",
+      "cacheblend-2025"
+     ]
     }
    ]
   }
  ],
+ "evaluation": "The evaluation asks one question: at what request rate does each system's queue blow up? It answers with normalised-latency curves for four models on A100s (one 40 GB GPU for 13B, four for 66B, eight 80 GB GPUs for 175B), two length distributions from ShareGPT and Alpaca, Poisson arrivals, and one-hour traces (fifteen minutes for 175B, for cost). Baselines are FasterTransformer behind a simple batching scheduler and the authors' own Orca in three reservation variants.\n\nThe numbers to keep: 20 to 38% of KV memory useful in the baselines against 96% in vLLM (Figure 2); an average batch of 30 against 14 for Orca (Oracle) on ShareGPT (Figure 13); sustainable rate 1.7 to 2.7 times Orca (Oracle) and 2.7 to 8 times Orca (Max) on ShareGPT; memory saved by sharing of 6 to 10% for parallel sampling and 38 to 55% for beam search on Alpaca; a 20 to 26% kernel penalty. Read Figure 12 by where each curve turns upward, not by its height before the knee.\n\nWhat the evidence supports: in a KV-starved configuration with multi-head-attention models and sequences up to 2K tokens, paging roughly doubles batch size and throughput over the best possible contiguous reservation. The Oracle variant makes that hard to dispute.\n\nWhat is missing or untested:\n- **Latency as users see it.** No time to first token, no per-token decode latency, no percentiles. Preemption and the admission freeze would show up there first.\n- **Real arrivals and natural lengths.** Poisson arrivals and lengths borrowed from another model remove burstiness and the unpredictability that makes on-demand allocation risky.\n- **Preemption under load.** The paper never reports how often requests were preempted, how much work recomputation discarded, or how long admission stayed frozen.\n- **Other engines.** No comparison with Hugging Face TGI or DeepSpeed's inference stack, both public in 2023; the Orca baseline is a model built by the authors.\n- **Memory-rich or newer settings.** Only Figure 12(f) shows a non-starved case, and the gain nearly vanishes there. No grouped-query attention model, no context beyond 2K, no H100.\n- **Cost.** Throughput per GPU stands in for cost; there are no dollar or energy figures.\n\nThe threats are about generality, not correctness. The mechanism is sound, and the open-source release let thousands of users reproduce the effect on their own traffic, which is stronger evidence than the paper's figures.",
+ "strengths": [
+  {
+   "point": "Diagnosis before design",
+   "detail": "Figure 2 splits KV waste into reservation, internal fragmentation and external fragmentation for each baseline, so the reader can see which part paging removes and which part a smarter allocator could have removed. Few systems papers quantify the problem this precisely before proposing a fix."
+  },
+  {
+   "point": "One abstraction, several wins",
+   "detail": "The block table gives bounded fragmentation, sharing for samples, beams and prefixes, batching across decoding methods, and a clean unit for swapping, all from one mechanism. Because kernels see only block numbers, later policies (automatic prefix caching, offload, migration) slotted in without changing the architecture."
+  },
+  {
+   "point": "An oracle baseline that isolates the idea",
+   "detail": "Orca (Oracle) knows true output lengths, so it is the best any reservation scheme could do. Beating it by 1.7 to 2.7 times on ShareGPT attributes the gain to paging itself rather than to scheduling or kernel quality, which FasterTransformer comparisons alone could not."
+  },
+  {
+   "point": "Ablations that admit costs",
+   "detail": "The paper reports the 20 to 26% kernel penalty, the block-size sensitivity, the swap-recompute trade-off and the 175B Alpaca case where the advantage nearly disappears. That candour makes the regime of the claim easy to identify."
+  },
+  {
+   "point": "An artefact that became the standard",
+   "detail": "The code shipped months before the paper and was already serving Chatbot Arena, so the result was validated by heavy use rather than only by the authors' benchmarks. Paged KV caches were adopted by TGI, TensorRT-LLM, SGLang and LMDeploy within about a year."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Baselines are models, not systems",
+   "detail": "Orca was re-implemented with an assumed buddy allocator, and that assumption produces much of the baseline's external fragmentation and the identical chatbot curves. TGI, the most relevant public continuous-batching engine in 2023, is not compared. The headline is really paging against contiguous reservation inside one engine."
+  },
+  {
+   "point": "Latency reduced to one mean",
+   "detail": "Normalised latency hides time to first token, per-token decode latency and tails, where preemption and prefill interference hurt. DistServe and Sarathi-Serve (2024) showed that under TTFT and TPOT targets the picture changes, and the field adopted goodput instead."
+  },
+  {
+   "point": "Coarse, latency-blind preemption",
+   "detail": "FCFS with newest-first preemption, whole-group eviction and an admission freeze while anything is swapped out keep throughput up but give no priorities, fairness or deadlines. Fair-share scheduling (Fairness in Serving LLMs, 2024), live migration (Llumnix, 2024) and priority scheduling in later vLLM releases addressed this."
+  },
+  {
+   "point": "Custom kernels for every attention variant",
+   "detail": "Every kernel must understand block tables, which split the kernel ecosystem and initially left paged kernels behind the best contiguous ones. vAttention (2025) argued for GPU virtual memory instead; FlashInfer and FlashAttention's paged mode closed the performance gap from the other side."
+  },
+  {
+   "point": "Sharing is manual and single-node",
+   "detail": "Shared prefixes must be registered in advance, and the chatbot experiment discards KV between turns. Automatic prefix reuse (SGLang's RadixAttention, vLLM's automatic prefix caching) and cluster-wide KV stores (Mooncake, LMCache) are where most of the later value came from."
+  },
+  {
+   "point": "Prefill-decode interference untouched",
+   "detail": "Long prompts still run in the same iterations as decodes, stalling them. Chunked prefill (Sarathi-Serve) and disaggregation (DistServe, Splitwise) were needed to control decode latency, and both reuse paging rather than replace it."
+  },
+  {
+   "point": "Tuned to an MHA, 2K-context, A100 regime",
+   "detail": "Block size 16, the swap-recompute conclusion and the size of the gain all come from OPT-style models with large per-token KV and short sequences. Grouped-query and latent attention shrank per-token KV, long contexts changed recomputation costs, and hybrid models with sliding-window or state-space layers needed allocators with more than one block shape."
+  }
+ ],
+ "hindsight": "**Adoption.** Paging won outright. Hugging Face TGI adopted PagedAttention kernels in mid-2023, NVIDIA's TensorRT-LLM launched that October with a paged KV cache and in-flight batching, and LMDeploy and SGLang built their own versions; within a year nobody shipped a serious engine without paged KV. vLLM grew from about 10K lines into one of the largest open-source AI infrastructure projects, became a PyTorch Foundation hosted project in 2025, and rewrote its core that year as the V1 engine, with chunked prefill and prefix caching on by default and the control loop moved into a separate process to cut CPU overhead.\n\n**What extended it.** Sharing became automatic and cross-request: SGLang's RadixAttention (2024) and vLLM's hash-based automatic prefix caching turned multi-turn chat and agent histories into cache hits. The KV cache became a hierarchy spanning HBM, host memory, SSD and remote stores (LMCache, Mooncake at FAST 2025), and CacheBlend (2025) reused non-prefix chunks with partial recomputation. Disaggregated serving (DistServe and Splitwise in 2024, Mooncake, then NVIDIA Dynamo and llm-d) ships blocks between prefill and decode machines, and Llumnix migrates live requests by copying blocks. S-LoRA (2024) applied unified paging to LoRA adapter weights alongside KV, and speculative decoding benefits because rejected tokens are discarded by resetting a fill count.\n\n**What challenged it.** vAttention (ASPLOS 2025) showed that GPU virtual memory can deliver on-demand allocation with unmodified kernels, reopening the question of whether translation belongs in the kernel. FlashInfer (2025) and FlashAttention's paged mode made the indirection overhead mostly disappear, removing the paper's main cost. Grouped-query attention, multi-head latent attention and FP8 KV cut per-token KV three to ten times, shrinking the packing gain at short contexts, while hybrid models with sliding-window and state-space layers forced vLLM in 2025 to manage several kinds of state with different block shapes.\n\n**Claims that proved wrong or too narrow.** GPU memory did not stay at 80 GB. The swap-versus-recompute result was framed around block size when sequence length matters more. Beam search, the paper's best case, was moved out of vLLM's core. Normalised latency gave way to TTFT, TPOT and goodput, and FCFS gave way to priority and fairness-aware schedulers. Nearly every specific policy in the paper was replaced; the abstraction, a block table between scheduler and kernel, survived all of it, which is the real lesson.",
+ "future": "**Keep** on-demand, block-granular allocation and the block table as the only contract between scheduling and kernels. That separation is what let every later policy change land without an architectural rewrite.\n\n**Change:**\n- **Translation where it is cheapest.** Use GPU virtual memory for the private, growing part of a sequence so standard kernels work, and explicit block tables where sharing and transfer need them; vAttention and paged kernels are not mutually exclusive.\n- **A content-addressed, tiered cache.** Token-granular prefix matching across HBM, host DRAM, SSD and a cluster store, with routing that sends requests to replicas already holding their prefix, and a cost model that chooses per request between loading cached KV and recomputing it, given link bandwidth and sequence length.\n- **An allocator for heterogeneous state.** Full-attention KV, sliding-window KV, state-space recurrent state, latent KV and quantised KV in several precisions, each with its own block shape and lifetime rules.\n- **SLO-aware scheduling.** Priorities and deadlines, chunked prefill, partial preemption (offload some layers or the oldest blocks rather than a whole request) and admission based on predicted output length.\n- **Isolation.** Per-tenant cache partitioning or salted keys, since shared prefix caches leak timing information.\n\n**Open problems.** Predicting output length well enough to admit requests safely; lossy KV compression and eviction (quantisation, token dropping) with quality guarantees; KV management for million-token contexts where even one request strains a GPU; and fairness when routing by cache locality concentrates load on a few replicas.",
+ "refs": [
+  "orca-2022",
+  "flashattention-2022",
+  "distserve-2024",
+  "sarathi-serve-2024",
+  "splitwise-2024",
+  "sglang-2024",
+  "vattention-2025",
+  "flashinfer-2025",
+  "mooncake-2025",
+  "cacheblend-2025",
+  "llumnix-2024",
+  "s-lora-2024",
+  "fairness-in-serving-llms-2024",
+  "specinfer-2024",
+  "an-experimental-time-sharing-system-1962"
+ ],
  "terms": [
   {
    "term": "KV cache",
-   "meaning": "The stored key and value vectors of earlier tokens, kept so each new token does not recompute them."
+   "meaning": "The key and value vectors of every earlier token in every layer, kept so each decode step computes keys and values only for the new token. It grows by one entry per step and dominates per-request memory."
   },
   {
    "term": "KV block",
-   "meaning": "A fixed-size chunk of KV cache holding the keys and values of a set number of tokens, 16 by default."
+   "meaning": "A fixed-size unit holding keys and values for B consecutive tokens (16 by default). The unit of allocation, sharing, copying and swapping."
   },
   {
    "term": "Block table",
-   "meaning": "The per-request mapping from logical KV blocks to physical blocks, with a count of filled slots."
+   "meaning": "Per-sequence mapping from logical block index to physical block number plus a fill count. It is the only memory information the attention kernel receives."
+  },
+  {
+   "term": "Reservation",
+   "meaning": "Slots allocated for tokens not yet generated. Eventually used, but unavailable to other requests in the meantime."
+  },
+  {
+   "term": "Internal fragmentation",
+   "meaning": "Slots allocated to a request that it never fills, because it stopped before the length reserved for it. Under paging, bounded by one partial block per sequence."
+  },
+  {
+   "term": "External fragmentation",
+   "meaning": "Free memory between allocated regions that is too small or misaligned to serve a new request. Eliminated when all blocks are the same size."
   },
   {
    "term": "Copy-on-write",
-   "meaning": "Sharing a physical block among sequences using a reference count and copying it only when one of them needs to modify it."
+   "meaning": "Sharing a physical block among sequences until one of them must write into it, at which point that sequence gets a private copy. Here only the last, partly filled block is ever copied."
   },
   {
-   "term": "Preemption",
-   "meaning": "Evicting a sequence's blocks when memory runs out, then restoring it later by swapping to CPU or by recomputation."
+   "term": "Sequence group",
+   "meaning": "All sequences belonging to one request, such as parallel samples or beam candidates. They share blocks and are always preempted and resumed together."
   },
   {
-   "term": "Normalized latency",
-   "meaning": "A request's end-to-end latency divided by its number of output tokens, averaged over requests."
+   "term": "All-or-nothing eviction",
+   "meaning": "Evicting every block of a sequence or none, justified because attention reads all of a sequence's blocks on each step."
+  },
+  {
+   "term": "Recomputation",
+   "meaning": "Recovering a preempted sequence by running prompt plus already generated tokens as one prefill, instead of copying its blocks back from CPU memory."
+  },
+  {
+   "term": "Prompt and generation phases",
+   "meaning": "Prefill processes all prompt tokens in one parallel pass; decode then produces one token per step. The paper's kernel targets the second."
+  },
+  {
+   "term": "Normalised latency",
+   "meaning": "Mean over requests of end-to-end latency divided by output length, plotted against request rate. A capacity metric that hides time to first token and tails."
+  },
+  {
+   "term": "Iteration-level scheduling",
+   "meaning": "Orca's technique, also called continuous batching: requests join or leave the running batch after every decode step. A prerequisite for vLLM, not its contribution."
   }
  ],
  "questions": [
-  "Which three sources of waste does contiguous maximum-length allocation create, and which of them does paging remove entirely?",
-  "Why does vLLM use an all-or-nothing eviction policy and gang-schedule the sequences of one request?",
-  "When would you choose recomputation over swapping to CPU memory, and how does block size change that answer?",
-  "Why does the lead over Orca shrink on OPT-175B with the Alpaca trace, and what does it say about when paging helps?",
-  "How does block-level reference counting make beam search cheaper than in earlier systems?"
+  {
+   "q": "vLLM is often credited with continuous batching. Is that right, and how do the two ideas interact?",
+   "a": "No. Iteration-level scheduling is Orca's (OSDI 2022); vLLM's contribution is memory management, and its own related-work section calls the two complementary. They need each other: continuous batching without good memory management leaves the batch small because each resident request reserves its maximum length, and paging without continuous batching has little churn to exploit. Continuous batching also makes fragmentation worse, since requests of varying lengths arrive and leave every step, which is exactly the regime where fixed-size blocks pay off."
+  },
+  {
+   "q": "Why not keep contiguous KV tensors and compact them periodically, or use GPU virtual memory?",
+   "a": "Compaction is cheaper than the paper implies (about 16 ms to rewrite a 12 GB region on an A100, near one decode step), but it fixes neither reservation for unknown lengths nor sharing between sequences. GPU virtual memory, as in vAttention (2025), reserves a contiguous virtual range per request and maps physical pages on demand, so unmodified kernels work. The trade-offs are page granularity (CUDA's default 2 MB pages are coarse), the latency of mapping calls on the critical path, and more awkward fine-grained sharing. Paged block tables win on sharing flexibility; virtual memory wins on kernel reuse."
+  },
+  {
+   "q": "When does PagedAttention not help much?",
+   "a": "When KV capacity is not the binding constraint. The paper's own Figure 12(f) shows it: with 264 GB of KV for OPT-175B and short Alpaca sequences, even wasteful baselines fit large batches and the system is compute-bound. Models with grouped-query or latent attention and short contexts, low request concurrency, and workloads with static shapes such as training are similar. A latency-critical single-stream deployment may even lose slightly, because the kernel pays for indirection while batch size cannot grow."
+  },
+  {
+   "q": "A sequence must be preempted. Should you swap its KV to CPU memory or recompute it later?",
+   "a": "Compare transfer time with prefill time. Swapping moves bytes proportional to sequence length over the host link; recomputation costs a prefill whose attention part grows faster than linearly with length but runs at high GPU utilisation. On an A100 over PCIe with sequences of a few hundred tokens, recomputation was competitive, which is the paper's finding; at long contexts, or with fast host links such as NVLink-C2C on Grace Hopper, swapping or offloading to a KV tier wins. A good engine makes this a per-request cost decision and batches transfers so small blocks do not waste link bandwidth."
+  },
+  {
+   "q": "Design automatic prefix caching on top of vLLM's block manager.",
+   "a": "Key each full block by a hash of its tokens chained with the hash of the preceding block, so equal keys imply identical prefixes, which matters because KV depends on the whole prefix. On a new request, walk its blocks, map every hit into the block table with an incremented reference count, and prefill only from the first miss. Keep freed blocks with zero references in an LRU list as evictable cache rather than returning them immediately, evicting leaves first. Remaining issues: partial last blocks are not shareable, timing side channels between tenants call for per-tenant salts, and in a cluster the router should send requests to replicas holding their prefix."
+  },
+  {
+   "q": "Is the 2 to 4 times claim against Orca fair?",
+   "a": "Fair as an ablation, weaker as a system comparison. Orca was re-implemented by the authors, with an assumed buddy allocator that creates much of the baseline's external fragmentation and makes the three chatbot baselines identical. The oracle variant is a strong upper bound for reservation designs, and 1.7 to 2.7 times over it on ShareGPT is the credible number. The metric is mean normalised latency under Poisson arrivals, so it says nothing about TTFT, tails or bursty traffic, and the configurations are KV-starved by construction."
+  },
+  {
+   "q": "How many concurrent requests fit when serving Llama 3 70B in FP16 on eight 80 GB GPUs with 4K-token average contexts?",
+   "a": "Weights take about 140 GB of the 640 GB. Leaving roughly 10% for activations and runtime overhead gives about 450 GB for KV. With grouped-query attention, KV per token is 2 x 80 layers x 8 KV heads x 128 dimensions x 2 bytes, about 320 KB, so the pool holds roughly 1.4 million tokens, or about 350 requests at 4K tokens. With OPT-style multi-head attention it would be eight times fewer, which shows why GQA changed the economics this paper analysed."
+  },
+  {
+   "q": "Why is copy-on-write only ever needed for the last block, and how does paging help speculative decoding?",
+   "a": "Keys and values of past tokens never change, so full blocks are immutable and can be shared indefinitely; only the last, partly filled block can be written while shared, and each diverging sequence copies at most that one block. Speculative decoding appends several draft tokens, verifies them in one pass, and must discard the rejected ones; with paging, rollback is just reducing the fill count and freeing any now-empty trailing blocks. Tree-based speculation, as in SpecInfer, can share the common prefix across branches using the same reference counting."
+  }
  ],
  "related": [
   {
    "id": "orca-2022",
-   "why": "Supplies iteration-level scheduling, which vLLM keeps, while replacing its contiguous KV reservation."
+   "why": "Introduced iteration-level scheduling that vLLM builds on, and is the reserved-contiguous design vLLM's evaluation targets."
   },
   {
    "id": "flashattention-2022",
-   "why": "Reduces attention's memory traffic during computation, while PagedAttention reduces memory waste in storage."
-  },
-  {
-   "id": "sarathi-serve-2024",
-   "why": "Builds on vLLM-style serving and adds chunked prefills to balance throughput and latency."
-  },
-  {
-   "id": "sglang-2024",
-   "why": "Extends prefix sharing into a radix tree of cached KV so prompts can reuse earlier work."
+   "why": "IO-aware attention for computing attention fast; vLLM addresses where the cache lives between steps, and FlashAttention later added paged-KV support."
   },
   {
    "id": "vattention-2025",
-   "why": "Argues for keeping KV cache contiguous in virtual memory and relying on the GPU's paging, avoiding custom kernels."
+   "why": "Direct critique: achieves on-demand KV allocation with GPU virtual memory so unmodified kernels can be used."
+  },
+  {
+   "id": "sglang-2024",
+   "why": "Generalises vLLM's manual prefix sharing into automatic reuse through a radix tree over cached token sequences."
+  },
+  {
+   "id": "flashinfer-2025",
+   "why": "Attention kernel library for paged and block-sparse KV that removed most of PagedAttention's kernel overhead."
+  },
+  {
+   "id": "distserve-2024",
+   "why": "Separates prefill and decode onto different GPUs to fix the phase interference vLLM leaves in place, moving KV blocks between them."
+  },
+  {
+   "id": "sarathi-serve-2024",
+   "why": "Chunked prefill on top of paged KV, the simpler alternative to disaggregation for controlling decode latency."
   },
   {
    "id": "mooncake-2025",
-   "why": "Treats the KV cache as a first-class resource stored across a cluster, building on the same observation."
-  },
-  {
-   "id": "llumnix-2024",
-   "why": "Schedules and migrates requests across instances to cope with the memory pressure vLLM-style engines face."
+   "why": "Extends the KV cache into a cluster-wide tier across GPU, DRAM and SSD, built around the recomputable, shareable nature of KV blocks."
   }
  ]
 }

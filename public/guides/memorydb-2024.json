@@ -1,240 +1,269 @@
 {
  "id": "memorydb-2024",
- "tldr": "MemoryDB keeps open-source Redis as the in-memory execution engine but sends its replication stream to a multi-AZ transaction log, acknowledging a write only once the log has committed it. Replicas, leader election, snapshots and resharding are all rebuilt around that log, which gives Redis durability and strong consistency without changing its API.",
- "why": "Redis is fast and popular, but replication is asynchronous, so a failover can lose acknowledged writes and a bad election can lose a whole shard. Teams therefore used Redis only as a cache in front of a durable database and built pipelines to keep the two in sync. The paper shows how to make Redis a primary database by separating durability from the engine, in the same spirit as Aurora, while remaining wire compatible.",
+ "version": 2,
+ "tldr": "MemoryDB is AWS's Redis-compatible database that keeps the open-source Redis engine almost unchanged and moves durability, replication and leader election into an internal multi-AZ transaction log. The primary executes each command, appends its replication-stream effects to the log, and holds the reply, and any read of a key with an unpersisted change, until the log confirms the append; replicas apply only committed entries; a replica becomes primary only by a conditional append that succeeds if it has seen the whole log, and leadership is a lease renewed through the same log. Snapshots are built off-box from S3 and the log, so customer nodes never fork. Verdict: a clean and convincing application of 'the log is the database' to an engine built as a cache, honest about its price (about 3 ms per write), but evaluated on steady-state throughput rather than on the failures that justify it.",
+ "why": "'Can we use Redis as the primary database?' is a common design question, and this paper gives the most concrete answer: what Redis lacks (safe failover, durable acknowledgement, consistent reads), what it takes to add it without rewriting the engine, and what it costs. It is also a compact case study of disaggregating durability from compute, the pattern behind Aurora and many later cloud databases, and of building leader election on a log's compare-and-append rather than on peer voting.",
+ "context": "Redis (2009) became the most popular in-memory store because its data structures, Lua scripting and sub-millisecond latency let applications push logic into storage. Its durability story was built for a cache. Replication is asynchronous: the primary executes a command, applies it, and later streams it to replicas. Failover, first through Sentinel (2012) and then Redis Cluster's gossip bus (2015), promotes the replica that looks most up to date to a majority of voters, but nothing guarantees it has every acknowledged write, and an isolated primary keeps serving until a timeout. Kyle Kingsbury's Jepsen analysis of Redis in 2013 showed acknowledged writes disappearing under partition. Persistence is an RDB snapshot made by forking, or an append-only file (AOF) that can fsync on every write, which makes one node durable but not a cluster. The WAIT command (Redis 3.0) blocks the calling client until replicas acknowledge, but other clients can read the unreplicated data, and failover still ignores which replica has what. Redis Labs' RedisRaft module tried to put Raft inside Redis; Jepsen's 2020 analysis found a long list of safety bugs and the module never became a mainstream product.\n\nAWS had offered Redis as a cache through ElastiCache since 2013, and the paper says many customers used it as a primary store anyway, building pipelines that wrote data to DynamoDB first, streamed it into Redis, and ran reconciliation jobs to re-hydrate Redis when data went missing. That is two systems, two bills and a consistency problem.\n\nAWS's own history offered a template. Aurora (SIGMOD 2017) split a relational database into a compute engine and a multi-AZ storage service that consumes the redo log, so the engine no longer owns durability. DynamoDB (ATC 2022) runs Multi-Paxos per partition. Internally, AWS operates a replicated, strongly consistent transaction log service, which this paper treats as a black box.\n\nThe bet is to change where commit happens rather than how the engine works. Redis already produces a replication stream of effects at the end of each command; redirect that stream into the multi-AZ log, make the reply wait for the log, and let replicas consume only committed entries. Use the log's conditional append for leader election so safety comes from the log's consensus rather than from Redis's gossip. Keep the engine close enough to upstream that new Redis versions can be merged. MemoryDB launched in 2021, and this paper (SIGMOD 2024 industry track) describes it three years into production.",
  "contributions": [
-  "Decoupling durability from the engine: the Redis replication stream is intercepted and committed to a multi-AZ transaction log.",
-  "Linearizable writes through write-behind logging plus a tracker that holds replies, and reads of uncommitted keys, until the log acknowledges.",
-  "Leader election and leases built on the log's conditional append, so only fully caught-up replicas can win.",
-  "Off-box snapshots created by ephemeral clusters, plus snapshot scheduling and checksum verification.",
-  "Operational mechanisms: N+1 rolling upgrades with version protection, two-phase slot migration logged in the transaction log, and linearizability testing."
+  "Durability decoupled from the engine: Redis's replication stream is intercepted, chunked and appended to an internal multi-AZ transaction log, so durability no longer depends on how many replicas a shard has.",
+  "Linearizable primaries without MVCC: write-behind logging with a reply tracker that holds write acknowledgements, and reads of keys with unpersisted changes, until the log confirms the append.",
+  "Leader election on the log: conditional append so only a fully caught-up replica can become primary, and log-renewed leases with a longer replica back-off so at most one primary serves at a time, with no peer quorum.",
+  "Off-box snapshotting and verification: ephemeral hidden clusters restore the last snapshot, replay the log, write a new snapshot to S3, and verify it against running checksums embedded in the log.",
+  "Operational protocols: freshness-driven snapshot scheduling, N+1 rolling upgrades with engine-version gating of the replication stream, and slot migration whose ownership change is a two-phase commit recorded in the logs.",
+  "A validation approach combining TLA+ for the log protocol, P models for new features and Porcupine linearizability checking of generated Redis command histories."
  ],
  "sections": [
   {
-   "title": "1-2 Introduction and background",
+   "title": "1 Introduction",
    "page": 1,
-   "summary": "Customers used Redis as their main store but had to build pipelines around its data loss. The background section explains how Redis shards, replicates and fails over, and why that cannot give durability.",
+   "summary": "The introduction argues that real-time applications need both rich operations and low latency, which simple get/put stores push onto clients, and that Redis became popular because its data structures and scripts move that logic into the server. Redis's asynchronous replication and node-local persistence, however, cannot survive node loss without losing data or offer scalable strongly consistent reads. AWS customers work around this with DynamoDB-plus-Redis pipelines and reconciliation jobs. MemoryDB is pitched as the fix: Redis as an execution engine, a scale-out transaction log for persistence, with strong consistency, 99.99% availability, microsecond reads and single-digit-millisecond writes.",
    "notes": [
     {
      "page": 1,
-     "quote": "Many ElastiCache for Redis customers use Redis as their main data",
+     "quote": "solution that can tolerate the loss of nodes without data loss, or can",
+     "kind": "hindsight",
+     "note": "This is the precise gap. Redis can make one node durable (AOF with fsync on every write) and can make data available after a node fails (promote a replica), but not both at once: the promoted replica may lack writes the failed primary acknowledged. Every 'Redis as a database' design has to answer that, and there are only a few answers: synchronous replication with safe election inside Redis (RedisRaft, which never became a mainstream product after Jepsen found serious bugs in 2020), an external commit point (MemoryDB), or accepting the window, as Garnet (2025) later did with its asynchronous replicas. The second half of the sentence, scalable strongly consistent reads, MemoryDB solves only on the primary; replicas remain behind.",
+     "refs": [
+      "garnet-2025"
+     ]
+    },
+    {
+     "page": 1,
+     "quote": "Redis lack of durability, they build complex pipelines to ingest",
      "kind": "context",
-     "note": "The motivation is operational. Customers wrote pipelines that loaded data into a durable store, then into Redis, then reconciled when loss was detected. MemoryDB aims to remove that whole architecture."
-    },
+     "note": "The pattern described here, write to DynamoDB, stream changes into Redis, reconcile when Redis loses data, is a dual-write architecture with all the usual problems: two sources of truth that can diverge, ordering issues between the stream and direct writes, and a cache that is silently incomplete after failover until reconciliation runs. It is also the motivation for a business decision, since MemoryDB collapses two billed services into one. Read the paper's design choices through that lens: every guarantee must hold without asking customers to change client code, which is why the engine and the protocol are untouched.",
+     "refs": [
+      "dynamodb-2022"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "2 Background and Motivation",
+   "page": 2,
+   "summary": "Redis supports over 200 commands on about 10 data structures, atomic command groups and Lua scripts, and scales out through Redis Cluster's 16,384 slots with client-side routing and single-slot multi-key transactions. Replication is passive and logical: the primary executes a command and sends its effects to replicas, replicating the chosen element rather than the command for non-deterministic operations such as SPOP, and the effects of a script rather than the script. Failover is decided by quorum but cannot guarantee that the promoted replica has every acknowledged write; AOF can make a single node durable at the expense of availability; and WAIT blocks only the client that calls it while other clients can read unreplicated data and failover ignores it.",
+   "notes": [
     {
      "page": 2,
-     "quote": "Redis splits its flat key space into 16384 slots using CRC16",
-     "kind": "definition",
-     "note": "Slots are the unit of sharding and migration. Clients learn the slot map and talk to the owning node, and multi-key transactions are only allowed within one slot."
+     "quote": "other clients accessing the same shard to observe unacknowledged",
+     "kind": "key",
+     "note": "This sentence is why MemoryDB needs more than synchronous replication of writes. WAIT makes the writer wait for replicas, but the primary has already applied the write in memory, so any other client can read it immediately. If the primary then fails and a replica without that write is promoted, a value that some client has seen is gone, which violates linearizability even though no acknowledged write was lost from the writer's view. The fix must cover readers too: MemoryDB's reply tracker holds both the write's acknowledgement and any read that touches the changed key. Garnet's per-operation commit mode has the same gap as WAIT here.",
+     "refs": [
+      "linearizability-1990",
+      "garnet-2025"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "3 Durability and Consistency",
+   "page": 3,
+   "summary": "Following Aurora, MemoryDB separates the execution engine from durability. The primary's replication stream is intercepted, chunked into records and appended to an internal transaction log that acknowledges only after the record is durable in several AZs, which AWS rates at eleven nines. Because the log is sized by write bandwidth and nodes by working set, a shard with only a primary still gets three-AZ durability. Logging happens after execution (write-behind), matching Redis's model and handling non-determinism by logging effects. Since the primary's memory already holds the change before the log accepts it, and Redis has no MVCC to hide it, a tracker holds replies to writes and to reads of keys with unpersisted changes until the log acknowledges. Primaries are linearizable; each replica, consuming only committed entries, is sequentially consistent; reads spread across replicas are eventually consistent.",
+   "notes": [
+    {
+     "page": 3,
+     "quote": "the working-set of the database. A transaction log is sized relative to",
+     "kind": "key",
+     "note": "This is the economic argument for disaggregation and it is the most underrated point in the paper. In classic Redis, durability across AZs means paying for a full DRAM replica in each AZ, so three-AZ durability triples memory cost. Here, a log sized by write bandwidth gives three-AZ durability, and replicas become an availability and read-scaling choice instead. A primary-only shard is durable but not highly available: if it dies, nothing serves until a new node restores the snapshot from S3 and replays the log, and the paper gives no number for how long that takes. Customers choosing that configuration are trading minutes of downtime for a third of the memory bill.",
+     "refs": [
+      "aurora-2018",
+      "socrates-2019"
+     ]
     },
     {
-     "page": 2,
-     "quote": "mutating commands are first exe-",
-     "kind": "method",
-     "note": "Redis replication is passive: the primary executes a command, then sends it on. Non-deterministic commands such as SPOP are replicated as their effects, which later lets MemoryDB log effects too."
+     "page": 3,
+     "quote": "We selected write-behind logging because this aligns",
+     "kind": "critique",
+     "note": "The term borrows from Arulraj and colleagues' write-behind logging (VLDB 2016), which is about non-volatile memory, but here it simply means execute first, log effects after, as Redis replication already does. The paper skips the hard case this creates. If a log append fails, say because another node has taken leadership, the primary's memory already contains a change that must never become visible, and Redis has no way to undo it. The only safe action is to stop serving and rebuild from the snapshot and log, discarding the node's state. The paper's demotion rules imply this, but it never says so or measures how often it happens."
     },
     {
-     "page": 2,
-     "quote": "a failover will cause",
+     "page": 3,
+     "quote": "key level. If the value or data-structure in a key has been modified",
+     "kind": "key",
+     "note": "Holding replies is the trick that lets MemoryDB reuse Redis without versioning its data structures. A read of an untouched key returns committed state, so it can go out at once; a read of a key with a pending change waits until that change is durable, so no client can see a value that might be lost. Two subtleties. Read latency on hot keys becomes write latency, which shows up later in the snapshot experiment's tail. And key-level tracking must be extended to anything that exposes state without naming a key, such as SCAN, DBSIZE, keyspace notifications and pub/sub messages emitted by writes. The paper does not say how those are handled.",
+     "refs": [
+      "linearizability-1990"
+     ]
+    },
+    {
+     "page": 3,
+     "quote": "action log, therefore providing a consistent point-in-time view of",
      "kind": "limitation",
-     "note": "Because replication is asynchronous and elections do not check that the winner has all acknowledged writes, a failover can permanently lose writes, and in the worst case an empty replica can wipe the shard.",
+     "note": "Replica reads are a committed prefix of the log, so they never show data that could be lost, but they can lag, and a client that writes to the primary and reads from a replica may not see its own write. A client that switches replicas can even go backwards in time. Since the log assigns every entry a position, a cheap fix exists: return the log position with each write and let a replica read wait until it has applied that position, giving read-your-writes and monotonic reads without touching the primary. Aurora and many log-replicated systems offer exactly this kind of position-based read; the paper does not."
+    }
+   ]
+  },
+  {
+   "title": "4.1 Leader Election",
+   "page": 4,
+   "summary": "Redis Cluster elects a new primary by majority vote over its gossip bus, ranking replicas by each voter's local view, with no guarantee that the winner has all committed writes and no guarantee that an isolated old primary stops serving. MemoryDB moves election into the log. The log offers a conditional append in which each append names the entry it must follow; a replica campaigns by appending a leadership entry after the last entry it has seen, so only a fully caught-up replica can succeed and concurrent candidates cannot both win. Leadership is a shard-level lease renewed by appending to the log; replicas wait a back-off strictly longer than the lease after the last renewal before campaigning, and a primary that cannot renew stops serving at lease end. No quorum of Redis nodes is needed.",
+   "notes": [
+    {
+     "page": 4,
+     "quote": "is isolated from the rest of the cluster, it continues servicing data,",
+     "kind": "context",
+     "note": "This is the split-brain case that Jepsen demonstrated against Redis Sentinel in 2013: during a partition the minority-side primary keeps accepting writes until its timeout, a majority-side replica is promoted, and when the partition heals the old primary's writes are discarded. The paper names the two properties Redis violates, leader singularity and consistent failover, which are exactly what Raft's election restriction and leader leases provide. MemoryDB does not add consensus to Redis; it borrows it from a log service that already has it.",
      "refs": [
       "raft-2014"
      ]
     },
     {
-     "page": 2,
-     "quote": "However, this does not prevent",
-     "kind": "limitation",
-     "note": "WAIT blocks one client until replicas acknowledge, but other clients can still see writes that are not replicated, and nothing forces the promotion of a replica that has them."
-    }
-   ]
-  },
-  {
-   "title": "3 Durability and consistency",
-   "page": 3,
-   "summary": "The core design: redirect the Redis replication stream to a distributed transaction log and make its commit synchronous. Replicas read from the log, and the primary delays replies until the log acknowledges.",
-   "notes": [
-    {
-     "page": 3,
-     "quote": "we followed a similar approach",
-     "kind": "context",
-     "note": "Like Aurora, the engine is separated from the layer that owns durability. Here the log service sits under an unchanged Redis engine, which keeps full API parity.",
+     "page": 4,
+     "quote": "provides a conditional append API",
+     "kind": "key",
+     "note": "Conditional append is compare-and-swap on the log tail, and it is enough to build safe election because the log is already a consensus object. Only one append can follow a given entry, so two candidates racing produce one winner, and a candidate must name the current last entry, so it must have seen every committed write. This is the same pattern as electing a leader by conditional write in ZooKeeper or Chubby, or the sequencer-based shared logs of Corfu and Delos, applied to Redis. It also explains why the design needs no peer quorum: the quorum lives inside the log service.",
      "refs": [
-      "aurora-2018"
+      "zookeeper-2010",
+      "chubby-2006"
      ]
     },
     {
-     "page": 3,
-     "quote": "The cost of a MemoryDB node is dominated by DRAM",
+     "page": 4,
+     "quote": "rejoining the cluster after failures, are naturally fenced and cannot",
      "kind": "key",
-     "note": "Node cost follows memory size while log cost follows write bandwidth and is much smaller. Decoupling means a single-node shard still gets three-AZ durability, which coupled replication could not offer."
+     "note": "The deeper point is that conditional append fences writes as well as candidates. An old primary that has been replaced cannot commit anything, because its next append names an entry that is no longer the tail, and since replies wait for the log, no client ever receives an acknowledgement from it. Writes are therefore safe even if the old primary does not know it has lost leadership. What the lease protects is reads: a deposed primary could serve reads of untouched keys from local memory without touching the log. The lease is the classic leader-lease optimisation for local reads, not the safety mechanism for writes."
     },
     {
-     "page": 3,
-     "quote": "We selected write-behind logging because this aligns",
-     "kind": "method",
-     "note": "The primary executes a command and only then logs its effect. This matches how Redis produces replication data and handles non-deterministic commands, but means a mutation can run before it is known to be durable."
+     "page": 4,
+     "quote": "The time duration, called backoff, is ensured to be strictly greater",
+     "kind": "critique",
+     "note": "Leases assume bounded clock drift and bounded pauses. The replica's back-off must exceed the primary's lease by more than the worst-case drift between their clocks, and a primary that pauses (a long fork, a VM stall, a scheduler hiccup) between checking its lease and answering a read can serve a stale value after a new primary exists. These are the standard caveats from Gray and Cheriton (1989) and Chubby, and the paper does not say how large the margins are. The same timers set failover time: a dead primary cannot be replaced until the back-off passes, and the paper gives no number for lease length, back-off or measured failover time."
     },
     {
-     "page": 3,
-     "quote": "adds a layer of client blocking. After a client sends a mutation, the",
-     "kind": "key",
-     "note": "Since Redis has no MVCC to hide uncommitted state, a tracker holds each mutation's reply until the log acknowledges. Reads touching a key with an unpersisted change are held too. Hazards are tracked per key, so unrelated operations keep flowing."
-    },
-    {
-     "page": 3,
-     "quote": "Data access on MemoryDB primary nodes is strongly consistent.",
-     "kind": "method",
-     "note": "Primary reads are linearizable. Replica reads are opt-in with READONLY, giving sequential consistency from one replica and eventual consistency across several."
+     "page": 4,
+     "quote": "not require any cluster quorum for liveness, therefore improving",
+     "kind": "critique",
+     "note": "'No quorum' is true of the Redis nodes and misleading about the system. The quorum has moved into the transaction log service, which runs its own replicated protocol across AZs, and every MemoryDB shard now depends on that service for writes, elections and recovery. That is a good trade if the log is more available than a set of Redis nodes, which is plausible, but it couples many customers to one regional service, so a log outage affects every shard at once rather than one cluster. The paper treats the log as a black box with no published availability, latency distribution or failure history."
     }
    ]
   },
   {
-   "title": "4 Availability, recovery and resilience",
+   "title": "4.2 Recovery",
    "page": 4,
-   "summary": "Leader election uses the transaction log's conditional append instead of Redis gossip and quorum. Recovery restores a replica from an S3 snapshot plus log replay, and snapshots are produced by separate off-box clusters.",
+   "summary": "A primary's periodic heartbeats in the log extend its lease; replicas that see none within a timeout start an election. A monitoring service polls nodes and combines this external view with the nodes' gossip view before declaring failures, then restarts processes or replaces hardware, and new nodes always join as replicas. A recovering node loads the latest snapshot from S3 and replays the log after it, so restoration needs no live primary and many replicas can restore in parallel without loading healthy peers. Snapshots are made off-box: hidden, ephemeral clusters restore the latest snapshot, replay the log to a recorded position, write a new snapshot and upload it, avoiding Redis's fork on customer nodes. Snapshot frequency is driven by freshness, the distance from the latest snapshot to the log tail, which grows with write rate and data size.",
    "notes": [
     {
-     "page": 4,
-     "quote": "In essence, Redis fails to satisfy some of the",
-     "kind": "limitation",
-     "note": "The authors name two missing safety properties: leader singularity, meaning one leader at a time, and consistent failover, meaning only an up-to-date replica can win. An isolated primary keeps serving until a timeout while another is promoted."
-    },
-    {
-     "page": 4,
-     "quote": "each append request must",
+     "page": 5,
+     "quote": "Off-box clusters are ephemeral clusters that are invisible to",
      "kind": "key",
-     "note": "A conditional append names the entry it follows. Only a replica that has seen the latest write can append a leadership entry, and a contender that loses invalidates the others. Rejoining stale replicas are fenced for free."
-    },
-    {
-     "page": 4,
-     "quote": "The lease granularity is at the Shard level.",
-     "kind": "method",
-     "note": "A primary renews its lease by logging entries. Replicas wait a backoff longer than the lease before campaigning, so leases never overlap and a primary that cannot renew stops serving."
-    },
-    {
-     "page": 4,
-     "quote": "It depends only on the availability",
-     "kind": "result",
-     "note": "Liveness now needs only the log service, which was already a dependency, not a majority of cluster nodes. This improves availability over Redis cluster bus elections."
+     "note": "Off-box snapshotting is only possible because durability lives outside the node: anything that can read S3 and the log can reconstruct any prefix of the shard's history. That turns snapshotting from a risky in-place operation (fork, copy-on-write, possible swap) into a batch job on separate capacity, paid for by the provider. It also decouples snapshot load from customer instance size, which matters for small instances: the paper notes MemoryDB offers nodes with 1.37 GB, where reserving half the memory for a fork would be painful. The cost is extra reads on S3 and the log, and log retention long enough for the off-box cluster to catch up."
     },
     {
      "page": 5,
-     "quote": "data restoration becomes a process local to the restoring replicas",
-     "kind": "method",
-     "note": "A new replica loads the latest S3 snapshot and replays the log without involving any peer. Many replicas can restore in parallel and healthy nodes are not burdened."
-    },
-    {
-     "page": 5,
-     "quote": "Redis creates snapshots of in-memory",
+     "quote": "to bound the amount of transaction log to replay and make data",
      "kind": "limitation",
-     "note": "Redis snapshots fork the process and rely on copy-on-write, which amplifies memory use and CPU. Off-box clusters restore the last snapshot, replay the log to a recorded position and dump a fresher one, so customer nodes see no load."
-    },
-    {
-     "page": 5,
-     "quote": "Freshness of a snapshot can be visualized as its",
-     "kind": "method",
-     "note": "Snapshots are scheduled when they get too far from the log tail, which depends on write rate and data size. The goal is that restoration is snapshot-dominant, not log-dominant."
+     "note": "Recovery time is snapshot load time plus replay time, and replay can be much slower than loading because the log contains every historical change, including those later overwritten. Scheduling snapshots by freshness bounds replay, but the paper gives no recovery-time numbers: not for a single replica, not for a primary-only shard after failure, not as a function of data size or write rate. For a database whose selling point is durability with availability, mean time to recovery is the headline operational metric, and it is missing. A primary-only shard's availability is entirely determined by it."
     }
    ]
   },
   {
-   "title": "5 Management operations",
+   "title": "5 Management Operations",
    "page": 6,
-   "summary": "The control plane provisions clusters, scales shards, replicas and instance types, and upgrades software with rolling N+1 replacement. Resharding moves slots with data copy followed by a logged two-phase ownership transfer.",
+   "summary": "A regional multi-tenant control plane provisions EC2 instances and per-shard multi-AZ logs, encrypts data at rest with KMS envelope keys, places nodes across AZs in the customer's VPC, and runs N+1 rolling upgrades and scaling that add new nodes before removing old ones. Changing replica count or instance type creates new nodes that restore from S3 and the log, then retires old ones, primaries last with a cooperative leadership hand-over. Resharding moves slots in two phases: data movement, which streams a slot's keys and concurrent mutations from source to target primary, and ownership transfer, which blocks writes to the slot, drains them into both logs, validates the transfer and commits the ownership change through a two-phase commit recorded in the logs.",
    "notes": [
     {
-     "page": 6,
-     "quote": "MemoryDB uses a rolling N+1 upgrade process: instead of upgrad-",
-     "kind": "method",
-     "note": "Rather than upgrading in place or running a blue/green copy, new-version nodes are added first and old ones retired, so all nodes serve traffic during the change."
-    },
-    {
-     "page": 6,
-     "quote": "A collaborative leadership transfer, where the old",
-     "kind": "method",
-     "note": "When a primary is replaced, it hands over leadership to cut downtime. If the smaller target instance runs out of memory the scale operation is reverted."
-    },
-    {
      "page": 7,
-     "quote": "This mechanism is known to",
-     "kind": "limitation",
-     "note": "Redis slot ownership travels over the eventually consistent cluster bus and has failure modes that corrupt or lose data. MemoryDB still announces ownership on the bus but stores it in the log."
-    },
-    {
-     "page": 7,
-     "quote": "slot ownership is stored",
-     "kind": "key",
-     "note": "A two-phase commit between old and new owner is recorded in the transaction log, so if either fails mid-transfer the protocol resumes after recovery. Write unavailability for the slot is a few round trips."
+     "quote": "using a 2 Phase Commit (PC) protocol of durably committed mes",
+     "kind": "method",
+     "note": "Redis Cluster communicates slot ownership through gossip, which can leave two nodes believing they own a slot or neither, and the paper says this has caused corruption and data loss. MemoryDB keeps gossip for telling clients but records ownership in the logs through two-phase commit between old and new owner. Two-phase commit normally blocks if the coordinator fails mid-protocol, but here each participant's state is in a durable, replicated log and leaders are replaced through the log, so a new leader can read where the protocol stood and finish it. The write pause for the slot is a few round trips plus log latency, which the paper describes but does not measure."
     }
    ]
   },
   {
-   "title": "6 Evaluation",
+   "title": "6.1 Performance Benchmark",
    "page": 7,
-   "summary": "Benchmarks compare MemoryDB with OSS Redis on throughput, latency and snapshot overhead, measuring the cost of durability.",
+   "summary": "The steady-state benchmark compares MemoryDB with OSS Redis 7.0.7 on Graviton3 r7g instances from large to 16xlarge, driven by ten redis-benchmark clients with 100 connections each, 100-byte values, a million preloaded keys and no pipelining, with TLS disabled because Redis does not support it with I/O threads. Reads match up to xlarge and then MemoryDB reaches 500K ops/s against Redis's 330K, credited to Enhanced IO multiplexing. Writes reach about 300K ops/s on Redis against 185K on MemoryDB because every write waits for the log; with pipelining or many clients a shard sustains up to 100 MB/s. On 16xlarge, read latency is similar; write latency is about 3 ms median and 6 ms p99 against Redis's sub-millisecond median and 3 ms p99; a mixed workload is sub-millisecond at the median for both, with p99 of 4 ms against 2 ms.",
    "notes": [
     {
      "page": 7,
-     "quote": "With write-only workloads (Figure 4b), we can see that Redis",
-     "kind": "result",
-     "note": "Redis reaches near 300K ops/s on writes against 185K for MemoryDB, since every write waits for the multi-AZ log. Pipelining or larger payloads raise a shard to 100 MB/s."
+     "quote": "Since Redis does not support SSL with IO threads, we disable TLS",
+     "kind": "critique",
+     "note": "Disabling TLS for both systems is fair as a comparison but unrepresentative as a measurement. Production MemoryDB clusters normally run with in-transit encryption, and TLS adds CPU per request and per connection that falls on exactly the I/O threads being compared. The read-throughput result, which comes from connection multiplexing, would likely shrink or change shape with TLS on. A customer sizing a cluster from these numbers will overestimate what they get; the paper should have reported MemoryDB with TLS alongside."
     },
     {
      "page": 7,
-     "quote": "with 2xlarge, MemoryDB outperforms Redis achieving 500K Op/s",
-     "kind": "result",
-     "note": "On reads, MemoryDB reaches 500K ops/s on 2xlarge and above against 330K for Redis. The paper credits Enhanced IO multiplexing, so this is not a benefit of the durability design."
+     "quote": "IO Multiplexing [8] aggregates multiple client connections into a",
+     "kind": "critique",
+     "note": "The 500K against 330K read result says nothing about the paper's subject. It comes from Enhanced IO, a proprietary feature that funnels many client connections into one connection to the engine, reducing per-connection overhead in Redis's single execution thread. It would help a non-durable Redis equally. Presenting it in a section whose stated goal is to evaluate the cost of durability muddies the picture: on reads, the durability design costs nothing because reads of committed keys are not held, and that is the claim worth stating, not that MemoryDB is faster."
     },
     {
      "page": 7,
-     "quote": "For write-only (Figure 5b) workloads, Redis delivers sub-millisecond median",
+     "quote": "mum throughput close to 300K Op/s, whereas MemoryDB achieves",
      "kind": "result",
-     "note": "Write latency is about 3 ms median and 6 ms p99 on MemoryDB, against sub-millisecond median and 3 ms p99 for Redis. That gap is the price of acknowledging after the log commit."
+     "note": "Read the write-throughput gap as a latency effect, not a capacity limit. The benchmark is closed loop: 1,000 connections each wait for a reply before sending again, so throughput equals connections divided by latency. At roughly 5 ms per durable write, 1,000 connections give about 185K writes per second, which is what MemoryDB reports. Redis at 300K is CPU-bound on its single thread. The paper's own remark that pipelining or more clients reach 100 MB/s per shard confirms the engine is not the bottleneck. For capacity planning, the right question is how many outstanding writes the client can keep in flight, not the peak in Figure 4b."
     },
+    {
+     "page": 7,
+     "quote": "delivers 3 milliseconds on median and up to 6 milliseconds on",
+     "kind": "result",
+     "note": "This is the honest price of durability: about 3 ms at the median for a write committed across AZs, against well under a millisecond for asynchronous Redis. It is roughly what a cross-AZ consensus round costs in an AWS region, and it is the same order as a DynamoDB or Aurora commit, which tells you MemoryDB is not cheating. Two things are missing. Tail latency stops at p99 on a 16xlarge with no p99.9, where log service hiccups would show. And there is no breakdown of the 3 ms into log commit, tracker overhead and network, which would tell customers how much of it is fundamental."
+    }
+   ]
+  },
+  {
+   "title": "6.2 Snapshotting Evaluation",
+   "page": 9,
+   "summary": "On a deliberately memory-constrained 2-vCPU, 16 GB instance with 12 GB maxmemory and 20 million 500-byte items, under 100 reading and 20 writing clients, Redis's BGSAVE causes a 67 ms p100 spike at fork (about 12 ms per GB of memory for page-table copying), and once copy-on-write pushes the node into swap, tail latency exceeds a second and throughput falls to near zero. The paper notes that Redis users avoid this by capping data at half of DRAM or snapshotting off-peak. With off-box snapshots, MemoryDB's average latency stays around 1 ms and its maximum between 10 and 20 ms, unchanged before, during and after the snapshot.",
+   "notes": [
     {
      "page": 9,
      "quote": "This is due to the fork system call",
      "kind": "result",
-     "note": "In Redis BGSave, p100 latency spikes to 67 ms from fork, and throughput falls close to zero once swap use passes 8 per cent. Users must keep half their memory free. Off-box snapshotting showed no change in the customer workload."
+     "note": "The fork pause is real and grows with memory: about 12 ms per GB means a 100 GB node stalls for over a second just copying page tables, before any copy-on-write cost. But the swap collapse in Figure 6 depends on the setup: 12 GB of data on a 16 GB box with no reserved memory, which is the configuration operators are told to avoid. ElastiCache itself reserves a share of memory for this reason. The experiment demonstrates the failure mode convincingly; it does not show how often a well-configured Redis hits it. The fair comparison would be against Redis configured with the memory reserve AWS recommends, measuring both cost and latency.",
+     "refs": [
+      "garnet-2025"
+     ]
+    },
+    {
+     "page": 9,
+     "quote": "tail read latency would be impacted by the commit latency",
+     "kind": "key",
+     "note": "This aside confirms a property of the held-reads design that the earlier sections understate: a read of a key that was just written waits for that write's log commit. In this mixed workload, maximum latency is 10 to 20 ms, far above the read-only figures, and part of that is reads queued behind commits. For workloads with hot keys that are both written and read heavily (counters, rate limiters, leaderboards), read latency on those keys converges to write latency. That is the cost of linearizable reads without MVCC, and an application designer choosing MemoryDB for a hot counter should expect it."
     }
    ]
   },
   {
-   "title": "7-9 Validation, related work and conclusion",
+   "title": "7 Validating and Maintaining Consistency at Scale",
    "page": 10,
-   "summary": "Mixed-version upgrades are guarded by version stamps on the log. Snapshots are verified with checksums, and consistency is tested with TLA+, P and a linearizability checker.",
+   "summary": "Because the engine tracks upstream Redis, upgrades produce mixed-version clusters, and a replica on an old engine could misinterpret a command or effect introduced by a newer primary. The replication stream is therefore tagged with the engine version that produced it, and an older replica stops consuming the log rather than misapply it; off-box snapshots are taken with the oldest engine in the cluster so older nodes can still be replaced. Every snapshot is verified before use by restoring it off-box and replaying the log, comparing running checksums that the log carries. The log protocol is specified in TLA+, new features are modelled in P, and the Redis API is tested with Porcupine on generated command histories, with argument biasing for edge cases.",
    "notes": [
     {
      "page": 10,
-     "quote": "We protect the replication stream by indicating",
-     "kind": "method",
-     "note": "Each stream is stamped with the engine version that produced it. An older replica stops consuming when it sees a newer version, and snapshots use the oldest running version so failures mid-upgrade can be replaced."
+     "quote": "version than the one it is currently running, it stops consuming",
+     "kind": "hindsight",
+     "note": "This is the hidden cost of logging Redis's replication stream: the log's format is whatever the engine emits, so the log is only as stable as Redis's internal replication protocol. Stopping an older replica is the safe choice, but it removes that replica as a failover candidate during the upgrade, so availability is briefly reduced exactly while nodes are being replaced. The issue became concrete when Redis's licence changed in 2024 and AWS added a Valkey engine to MemoryDB later that year: an engine switch is an upgrade across a fork, and this version gating is what has to make it safe."
     },
     {
      "page": 10,
-     "quote": "MemoryDB verifies every",
-     "kind": "method",
-     "note": "A running checksum of the whole log is injected periodically. Each new snapshot is restored on an off-box cluster and its checksum compared to the log's, and only verified snapshots reach customers.",
+     "quote": "a running checksum of the entire transaction log and periodically",
+     "kind": "key",
+     "note": "This is the most transferable operational idea in the paper. A snapshot is only useful if it equals the log prefix it claims to represent, and bugs in serialisation, non-deterministic replay or engine upgrades can break that silently. Embedding running checksums in the log and verifying every snapshot by a rehearsal restore turns that silent corruption into a detected failure before a customer ever restores from it. It is the same philosophy as S3's ShardStore work, check the implementation against an executable specification continuously, applied to backups. Most databases verify snapshot integrity (the bytes are intact) but not semantic equivalence with the log.",
      "refs": [
-      "understanding-silent-data-corruptions-in-a-large-2023"
+      "shardstore-2021"
      ]
     },
     {
      "page": 10,
-     "quote": "We use porcupine [17], a linearizability checker, to test MemoryDB consistency.",
-     "kind": "method",
-     "note": "Formal models cover the log protocol, but the fast-moving Redis API is tested by generating commands from the engine's own specification and checking recorded histories for linearizability.",
+     "quote": "We use porcupine [17], a linearizability",
+     "kind": "critique",
+     "note": "Porcupine checks whether a recorded concurrent history is linearizable, and generating commands from Redis's own API specification gives broad coverage, which is good practice. But the paper reports no results: no history sizes, fault injection schedules, bugs found, or whether tests include partitions, lease expiry and log failures, the conditions under which the design's claims matter. TLA+ is said to cover the log's protocol, not MemoryDB's election and tracker logic, and P covers 'new features'. Compared with AWS's own published account of formal methods or the ShardStore paper, this is a description of intent rather than evidence.",
      "refs": [
-      "how-aws-uses-formal-methods-2015"
+      "how-aws-uses-formal-methods-2015",
+      "shardstore-2021"
      ]
-    },
+    }
+   ]
+  },
+  {
+   "title": "8 Related Work and 9 Conclusion",
+   "page": 10,
+   "summary": "Related work places MemoryDB among disaggregated databases (Aurora, Sinfonia, Hyder, PolarDB), log-based replication (Multi-Paxos, Raft, Kafka, DynamoDB, Aurora) and in-memory systems (RAMCloud, anti-caching, H-Store, HANA). It claims the same safety properties as Raft-style replicated logs, a single leader at a time, committed entries in every future leader, and election only of nodes that have seen all committed entries, with better liveness because consensus lives in a scale-out log service. The conclusion restates the core design: intercept Redis's replication stream, make it synchronous through the transaction log, and build leadership on that log.",
+   "notes": [
     {
      "page": 11,
-     "quote": "MemoryDB implements a similar protocol to perform consistent log-",
-     "kind": "context",
-     "note": "The safety properties match Multi-Paxos and Raft, but the consensus is delegated to a separate scale-out log service, which is how it gains liveness without needing a node majority.",
+     "quote": "MemoryDB implements a similar protocol to perform consistent log",
+     "kind": "critique",
+     "note": "The claimed safety properties are Raft's, but MemoryDB's correctness rests on three things the paper does not show: the log service's own consensus protocol (internal, unpublished), the conditional-append semantics under retries and timeouts (does a timed-out append that actually succeeded get reported correctly?), and the lease timing margins. A reader cannot verify any of them. This is common for industry papers about internal services, but it means the claim of Raft-equivalent safety is an assertion backed by AWS's reputation and its TLA+ practice, not by evidence in the paper.",
      "refs": [
       "raft-2014",
       "paxos-made-simple-2001"
@@ -243,67 +272,194 @@
    ]
   }
  ],
+ "evaluation": "The evaluation section says its goal is to measure the cost of durability, in steady-state writes and in snapshots. It does that partly, and it leaves out the experiments that would test the paper's main claims.\n\n**Setup.** Graviton3 r7g instances from large to 16xlarge, MemoryDB and OSS Redis both on engine 7.0.7, ten redis-benchmark clients in the same AZ with 100 connections each, 100-byte values, a million preloaded keys, no pipelining, TLS and authentication off. The snapshot experiments use a deliberately small 2-vCPU, 16 GB node.\n\n**Numbers that matter.**\n- Durable write latency: about 3 ms median and 6 ms p99 on 16xlarge, against Redis's sub-millisecond median and 3 ms p99. This is the real price of a cross-AZ commit and the paper's most useful number.\n- Write throughput: 185K against 300K ops/s, which in a closed-loop benchmark follows from latency rather than capacity; pipelining reaches 100 MB/s per shard.\n- Snapshot isolation: MemoryDB's latency is unchanged during off-box snapshots, while Redis's fork costs about 12 ms per GB and a memory-starved node collapses into swap.\n\n**Numbers to discount.** The read-throughput win (500K against 330K) comes from Enhanced IO connection multiplexing, unrelated to durability. The Redis snapshot collapse is shown on a configuration operators are told to avoid.\n\n**What is missing.**\n- Any failover experiment: election time, the back-off window, client-visible errors, behaviour under partition. These are the scenarios that motivate the whole design.\n- Recovery time for a node or a primary-only shard as data size and write rate vary.\n- p99.9 and longer tails, which is where a shared log service's hiccups would appear.\n- Read latency on hot keys under concurrent writes, where held reads wait for commits.\n- TLS-on numbers, which is how production runs.\n- Any characterisation of the transaction log: commit latency distribution, availability, failure history.\n- Comparison with other durable Redis-compatible options (Redis Enterprise with AOF and WAIT, RedisRaft) or with DynamoDB plus a cache, the architecture customers were replacing.\n\n**Do the claims follow?** The cost claims do: a few milliseconds per write and no snapshot interference. The consistency and availability claims (linearizable across failures, 99.99% availability, eleven nines of durability) are argued from mechanism and AWS targets, not measured, and the correctness section reports tools rather than results.",
+ "strengths": [
+  {
+   "point": "Minimal change to the engine, maximal change to guarantees",
+   "detail": "By intercepting the existing replication stream and holding replies, MemoryDB turns Redis into a linearizable, multi-AZ-durable store without MVCC or engine rewrites, and keeps the full API. That makes merging upstream versions practical, a property that paid off when AWS added a Valkey engine."
+  },
+  {
+   "point": "Election by conditional append",
+   "detail": "Building leadership on the log's compare-and-append gives consistent failover and write fencing almost for free: only a fully caught-up replica can win, two candidates cannot both win, and a deposed primary cannot commit. It replaces Redis's gossip voting, which had known safety gaps, with the log's consensus."
+  },
+  {
+   "point": "Durability decoupled from replica count",
+   "detail": "Three-AZ durability no longer requires three DRAM copies, so customers buy replicas for availability and read scaling only. The cost argument (log sized by write bandwidth, nodes by working set) is the strongest practical case for disaggregating durability."
+  },
+  {
+   "point": "Off-box snapshots with semantic verification",
+   "detail": "Snapshots are built away from customer nodes and checked against running checksums in the log by replay, removing the fork hazard and catching silent divergence between snapshot and log before any restore depends on it."
+  },
+  {
+   "point": "Honest about the write cost",
+   "detail": "The paper reports a 3 ms median and 6 ms p99 for durable writes and lower closed-loop write throughput rather than hiding them, which lets readers judge the trade directly."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "No failure experiments in a paper about failures",
+   "detail": "Election time, back-off duration, unavailability during failover, behaviour under partition and recovery time are all absent. The design's main claim, consistency and availability across failures, is argued but not measured."
+  },
+  {
+   "point": "A black-box dependency carries the safety argument",
+   "detail": "The transaction log's protocol, latency distribution, availability and failure modes are not described, yet durability, ordering, elections and recovery all depend on it. A shared regional log also couples many customers' fate in a way peer-based replication does not."
+  },
+  {
+   "point": "Commit failure on the primary is left implicit",
+   "detail": "With write-behind logging the primary's memory already holds changes the log may reject. The paper does not explain how the node discards that state, how often it happens, or what clients see, though the design only stays safe if the node stops serving and rebuilds."
+  },
+  {
+   "point": "Strong consistency only on the primary",
+   "detail": "Replica reads can be stale and non-monotonic across replicas, so read scaling and linearizability are mutually exclusive. A position-based read on replicas would fix this cheaply and is not offered in the paper."
+  },
+  {
+   "point": "Lease timing is unspecified",
+   "detail": "Lease length, back-off margin and clock-drift assumptions are not given. They decide both safety under process pauses and the minimum failover time, so readers cannot evaluate either."
+  },
+  {
+   "point": "Benchmarks blur the durability cost",
+   "detail": "The read-throughput gain comes from a proprietary multiplexing feature, TLS is off, tails stop at p99, and hot-key reads under writes are not measured, so the headline figures say little about what durability costs a real workload."
+  },
+  {
+   "point": "Single-threaded engine retained",
+   "detail": "Keeping Redis unchanged means per-shard throughput is still bounded by one execution thread, so scaling requires more shards and single-slot transactions. Garnet shows the engine itself could be several times faster per node."
+  }
+ ],
+ "hindsight": "The paper is recent, but the system launched in 2021, so a few things can be judged.\n\n**The architecture held and spread.** MemoryDB kept its design while adding features: vector search reached general availability in 2024, and when Redis moved to source-available licences in March 2024, AWS added a Valkey engine to MemoryDB that October and dropped 'for Redis' from the name. The engine swap is the strongest evidence for the paper's claim that decoupling durability lets the engine change underneath, though it also exercised the version-gating machinery the paper describes. At the end of 2024 AWS announced MemoryDB Multi-Region, which replicates across regions asynchronously with eventual consistency: strong consistency stays within a region, where the transaction log lives.\n\n**'The log is the database' kept winning.** Aurora (2017) moved the redo log into storage, Socrates (2019) made the log a separate tier, FoundationDB (2021) separated its transaction log from storage, and Aurora DSQL (announced December 2024) again puts an internal replicated journal at the centre of commit. MemoryDB is the same move applied to an engine designed as a cache, and it shows the pattern works even when the engine knows nothing about it. LazyLog (2024) and similar shared-log research make the same bet from the other direction, asking how fast such a log can be.\n\n**The other answer arrived.** Garnet (PVLDB 2025) rebuilt the RESP engine for many cores and made durability a node-local dial with asynchronous replication. Read together, the two papers bracket the design space: MemoryDB keeps a single-threaded engine and gets cluster-level durability and safe failover, Garnet gets an engine several times faster per node and leaves cluster failover as unsafe as Redis's. Neither combines both, and that combination remains the open target for a Redis-compatible database.\n\n**What did not change.** RedisRaft, the attempt to put consensus inside Redis, did not become a mainstream product after Jepsen's 2020 analysis found serious bugs, which supports MemoryDB's choice to borrow consensus from a proven external log rather than embed it. Pricing that charges for data written to the log reflects the cost model the paper describes.\n\n**What the paper understated.** Held reads mean hot keys inherit write latency; replica reads are not linearizable; and failover speed depends on lease and back-off timers the paper never states. Operators running latency-sensitive counters or rate limiters on MemoryDB need to know these, and learn them from documentation and experience rather than from the paper.",
+ "future": "**Keep** the engine-plus-external-log split, held replies for linearizable primaries, election by conditional append with lease-protected reads, off-box snapshots, and checksum-verified snapshots. Each is well argued and none depends on Redis specifically.\n\n**Change the engine.** A multi-threaded engine such as Garnet's design, or Valkey's improving I/O threading, behind the same log would raise per-shard throughput while keeping the durability model; the held-reply tracker would need to become per-key and concurrent, which is a contained change.\n\n**Offer more read choices.** Return a log position with each write and let replicas serve reads that wait for that position, giving read-your-writes and monotonic reads that scale with replicas. Offer bounded-staleness replica reads with an explicit maximum lag.\n\n**Offer more write choices.** Per-command or per-connection durability, acknowledging some writes before the log commit for workloads that accept small loss, would let one cluster serve both cache-like and database-like traffic. Adaptive batching of log appends under load would trade a little latency for throughput.\n\n**Publish the failure profile.** Election time, lease and back-off settings, unavailability during failover and under partition, and recovery time as a function of data size and write rate. A Jepsen-style external analysis would carry more weight than an internal description of tools.\n\n**Open problems** include cross-slot transactions without giving up the single-slot model's simplicity, strong consistency across regions at acceptable latency, and how to keep a log format stable when it is defined by an engine that two separate open-source communities now evolve.",
+ "refs": [
+  "aurora-2018",
+  "socrates-2019",
+  "foundationdb-2021",
+  "lazylog-2024",
+  "garnet-2025",
+  "dynamodb-2022",
+  "raft-2014",
+  "paxos-made-simple-2001",
+  "zookeeper-2010",
+  "chubby-2006",
+  "linearizability-1990",
+  "shardstore-2021",
+  "how-aws-uses-formal-methods-2015",
+  "memcache-at-facebook-2013",
+  "kafka-2011"
+ ],
  "terms": [
   {
-   "term": "Transaction log service",
-   "meaning": "An internal AWS multi-AZ log that commits entries durably and offers a conditional append."
+   "term": "Multi-AZ transaction log",
+   "meaning": "An internal AWS service that acknowledges an append only after it is durable in several availability zones and orders all appends; MemoryDB's commit point and election mechanism."
+  },
+  {
+   "term": "Passive (logical) replication",
+   "meaning": "The primary executes a command and ships its effects, not the command, to replicas, so non-deterministic commands replicate deterministically."
   },
   {
    "term": "Write-behind logging",
-   "meaning": "The engine executes a command first and logs its effects afterwards, instead of logging before executing."
+   "meaning": "In this paper, executing a command first and logging its effects afterwards, so the primary's memory holds changes before they are durable."
   },
   {
-   "term": "Tracker",
-   "meaning": "A structure in the primary that holds replies, and reads of dirty keys, until the log has acknowledged the related write."
+   "term": "Reply tracker",
+   "meaning": "The component that holds replies to writes, and to reads of keys with unpersisted changes, until the log acknowledges the relevant append."
   },
   {
    "term": "Conditional append",
-   "meaning": "A log append that succeeds only if the named previous entry is the current tail, used for leadership and fencing."
+   "meaning": "A log append that names the entry it must follow and fails if any other entry has been appended since, equivalent to compare-and-swap on the log tail."
+  },
+  {
+   "term": "Leader singularity",
+   "meaning": "At most one primary serving a shard at any time, ensured here by leases renewed through the log and a replica back-off longer than the lease."
+  },
+  {
+   "term": "Consistent failover",
+   "meaning": "Only a replica that has seen every committed entry may become primary, ensured by the conditional append's precondition."
+  },
+  {
+   "term": "Lease and back-off",
+   "meaning": "A primary's time-limited right to serve, renewed by log appends; replicas wait a longer back-off after the last renewal before campaigning."
   },
   {
    "term": "Off-box snapshot",
-   "meaning": "A snapshot created by an ephemeral cluster of shadow replicas invisible to the customer."
+   "meaning": "A snapshot produced by a hidden, ephemeral cluster that restores the previous snapshot from S3 and replays the log, never touching customer nodes."
   },
   {
-   "term": "Slot",
-   "meaning": "One of 16384 hash buckets that Redis cluster uses to assign keys to shards."
+   "term": "Snapshot freshness",
+   "meaning": "The distance from a shard's latest snapshot to the log tail, used to schedule new snapshots and bound replay time during recovery."
+  },
+  {
+   "term": "Engine-version gating",
+   "meaning": "Tagging the replication stream with the producing engine version so that older replicas stop consuming rather than misapply newer effects."
+  },
+  {
+   "term": "Porcupine",
+   "meaning": "A linearizability checker that decides whether a recorded concurrent history of operations is consistent with some sequential order respecting real time."
   }
  ],
  "questions": [
-  "Why does MemoryDB log the effects of commands after executing them, and what problem does that leave for replies and reads?",
-  "How does conditional append give both consistent failover and fencing of old replicas?",
-  "Why must a replica's backoff exceed the leader's lease duration?",
-  "Why does MemoryDB do worse than Redis on write throughput but better on read throughput, and what does each result say about durability costs?",
-  "What do off-box snapshots buy, and what do they cost?"
+  {
+   "q": "Why does MemoryDB log after executing a command rather than before?",
+   "a": "Redis already produces its replication stream at the end of each command, so logging after execution reuses that stream without engine changes. Logging effects rather than commands also handles non-determinism: SPOP's chosen element and a Lua script's writes are logged as concrete changes, so replicas apply identical results. The cost is that the primary's memory holds changes before they are durable, which forces the reply tracker to hide them and means a failed append leaves the primary with state it must discard. Write-ahead logging of commands would avoid that but would need deterministic re-execution, as Garnet's operation log does."
+  },
+  {
+   "q": "What stops a client from reading a write that is later lost?",
+   "a": "On the primary, the reply tracker holds the write's acknowledgement and also delays any read of a key with an unpersisted change until everything the read returns is durable in the log. Reads of untouched keys return committed state and go through immediately. Replicas apply only committed log entries, so they never expose uncommitted data either. This is what WAIT in plain Redis lacks: it delays only the writer, while other clients can read unreplicated data that a failover may then erase."
+  },
+  {
+   "q": "How does conditional append make leader election safe, and what is the lease for?",
+   "a": "Each append must name the entry it follows, so a candidate's leadership entry succeeds only if it has seen the whole log, and of several concurrent candidates only one can succeed. The same rule fences writes: a deposed primary's next append fails because it names a stale tail, and since replies wait for the log, it never acknowledges anything. The lease protects reads, because a deposed primary could otherwise answer reads of untouched keys from memory; it stops serving when its lease ends, and replicas wait a longer back-off before campaigning. Safety of reads depends on clock-drift margins the paper does not state."
+  },
+  {
+   "q": "Customers can run a MemoryDB shard with only a primary and still get three-AZ durability. What are they giving up?",
+   "a": "Availability. Durability comes from the log, so no acknowledged write is lost if the node dies, but nothing serves the shard until a new node loads the latest snapshot from S3 and replays the log after it, which could take minutes for a large or write-heavy shard; the paper gives no recovery numbers. They also give up read scaling. The trade is memory cost: one DRAM copy instead of two or three. It suits workloads that can tolerate minutes of downtime on rare failures but not data loss."
+  },
+  {
+   "q": "MemoryDB's write throughput is 185K ops/s against Redis's 300K. Does durability cost 40% of capacity?",
+   "a": "No. The benchmark is closed loop with 1,000 connections, each waiting for its reply, so throughput is connections divided by latency; at about 5 ms per durable write that gives roughly 185K per second. Redis at 300K is limited by its single execution thread. The paper's note that pipelining or more clients reach 100 MB/s per shard shows the engine has headroom. Durability costs latency, a few milliseconds per write, and applications recover throughput by keeping more writes in flight."
+  },
+  {
+   "q": "When would MemoryDB's held reads hurt an application, and what would you do?",
+   "a": "When a key is both written and read heavily, such as a counter, rate limiter or leaderboard entry: every read issued while a write to that key is pending waits for the log commit, so read latency on the key approaches the 3 to 6 ms write latency instead of sub-millisecond. Options are to read from a replica if stale values are acceptable, to shard the hot key into several keys and aggregate, or to batch writes so fewer are pending. If neither staleness nor extra latency is acceptable, the workload may suit an engine with MVCC better."
+  },
+  {
+   "q": "Compare MemoryDB and Garnet as answers to 'Redis as a primary database'.",
+   "a": "MemoryDB keeps Redis's single-threaded engine and moves commit and election into a multi-AZ log, giving linearizable primaries and safe failover at about 3 ms per write and one core of execution per shard. Garnet rebuilds the engine for many cores with a shared latch-free store and tunable node-local durability, giving far higher throughput per node, but replication is asynchronous and failover follows Redis Cluster's gossip, so acknowledged writes can be lost. Choose MemoryDB when loss is unacceptable and per-shard throughput is enough; Garnet when throughput matters and data can be rebuilt. Neither yet combines a multi-threaded engine with a consensus-backed commit point."
+  },
+  {
+   "q": "What experiment would you add to the paper?",
+   "a": "Failover under load. Kill or partition a primary while clients run a mixed workload, and measure time to a new primary, the length of write and read unavailability, any errors clients see, and verify with a linearizability checker that no acknowledged write is lost and no stale read is served by the old primary. Repeat with log-service latency injected and with a paused primary to test lease margins. That would test the design's central claim directly, which the steady-state benchmarks do not."
+  }
  ],
  "related": [
   {
    "id": "aurora-2018",
-   "why": "The same decoupling of engine from durable log layer, applied to a relational engine."
-  },
-  {
-   "id": "raft-2014",
-   "why": "Log-based consensus with leader election safety rules that MemoryDB reproduces over an external log."
-  },
-  {
-   "id": "paxos-made-simple-2001",
-   "why": "Replicated log consensus that underlies the log service's guarantees."
-  },
-  {
-   "id": "dynamodb-2022",
-   "why": "The durable AWS database that customers previously paired with Redis."
+   "why": "The template MemoryDB cites: separate the database engine from a multi-AZ durability layer driven by the log."
   },
   {
    "id": "garnet-2025",
-   "why": "Another Redis-compatible system, aimed at raw speed and storage tiering rather than managed durability."
+   "why": "The opposite approach to a durable Redis-compatible store: a new multi-threaded engine with tunable node-local durability and asynchronous replication."
   },
   {
-   "id": "how-aws-uses-formal-methods-2015",
-   "why": "The TLA+ and model-checking practice used for the log and new features."
+   "id": "raft-2014",
+   "why": "The safety properties MemoryDB claims, single leader and election only of up-to-date nodes, are Raft's, obtained here from an external log instead of peer voting."
   },
   {
-   "id": "linearizability-1990",
-   "why": "The correctness condition that the tracker and the Porcupine tests target."
+   "id": "socrates-2019",
+   "why": "Makes the log a separately scaled tier of a cloud database, the same disaggregation MemoryDB applies to an in-memory engine."
+  },
+  {
+   "id": "foundationdb-2021",
+   "why": "Another unbundled design whose transaction log is the durability and ordering point, separate from storage servers."
+  },
+  {
+   "id": "chubby-2006",
+   "why": "Leases with clock-drift margins and leader election through a replicated service, the mechanisms MemoryDB builds on its log."
+  },
+  {
+   "id": "shardstore-2021",
+   "why": "AWS's lightweight formal methods and conformance checking, the validation culture MemoryDB's checksummed snapshots and Porcupine tests draw on."
+  },
+  {
+   "id": "dynamodb-2022",
+   "why": "The durable store customers paired with Redis before MemoryDB, and AWS's other answer to replicated, strongly consistent key-value storage."
   }
  ]
 }

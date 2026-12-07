@@ -1,276 +1,473 @@
 {
  "id": "aurora-2018",
- "tldr": "Aurora keeps a MySQL-style query engine but replaces the storage layer with a purpose-built, multi-tenant storage service that receives only redo log records. Storage is replicated six ways across three availability zones with 4-of-6 write quorums, and the storage nodes turn the log into pages in the background. Sending only the log cuts network traffic by an order of magnitude and removes checkpointing and crash replay from the database.",
- "why": "In the cloud the bottleneck for a database is no longer disk or CPU but the network between compute and storage, and the slowest of many parallel writes sets latency. Mirrored MySQL on EBS writes the same data several ways (log, binlog, pages, double-write) in sequential synchronous steps. Aurora rethinks the split between database and storage so that replication, recovery and backup become continuous background work, which made a fast, highly durable relational database a managed service.",
+ "version": 2,
+ "tldr": "Aurora keeps a single MySQL-derived database engine for SQL, transactions, locking and caching, but replaces its storage layer with a multi-tenant service that receives only redo log records, replicates them six ways across three availability zones with a 4-of-6 write quorum, and builds data pages itself in the background. Because one writer assigns every log sequence number, durability reduces to tracking which prefix of the log a write quorum holds, so commits, reads and crash recovery need no two-phase commit or consensus round. Verdict: the architecture became the template for cloud OLTP and the quorum reasoning is excellent, but the evaluation is against a weak baseline and the paper is silent on the parts that are hard: fencing, failover and cost.",
+ "why": "Shipping redo instead of pages, with storage that materialises pages, is now how most managed relational databases are built (Socrates, PolarDB, Neon, AlloyDB), so this paper supplies the vocabulary: protection groups, AZ+1, VCL and VDL. It is a standard interview reference for durability arithmetic with quorums, for separating compute from storage, and for the question of when a single writer lets you avoid consensus. Its blind spots (one writer, engine-aware storage, I/O-priced economics) are equally useful to discuss.",
+ "context": "By 2014 AWS customers ran very large numbers of MySQL databases on RDS, each a conventional engine on network-attached EBS volumes. RDS Multi-AZ provided high availability by synchronously mirroring the block device to a standby in a second availability zone (AZ). This stacked replication on replication: EBS already mirrored each volume inside an AZ, and the database wrote every change several times anyway, as a redo log record, a binary log entry for replication and point-in-time restore, the data page itself, a second copy of the page in InnoDB's doublewrite buffer to guard against torn writes, and metadata files. Each of those writes crossed the network, often more than once and in sequence. With storage spread over a large fleet, no single disk was hot; the cost had moved to packets per second and to waiting for the slowest of several sequential network writes.\n\nThe alternatives on offer each gave something up. **Shared-nothing distributed SQL** in the style of Spanner (2012) and F1 (2013) scaled writes but required two-phase commit across shards, consensus per shard and, for most customers, changes to schemas and applications. **Shared-disk clusters** such as Oracle RAC needed a cluster-wide lock and cache-coherence protocol and expensive hardware. Research systems had started decomposing the database kernel: Deuteronomy split transactional control from data storage, Hyder ran transactions over a shared log on flash, Sinfonia and Yesquel offered transactional primitives over scale-out storage. Pat Helland's line that the truth is the log and the database is a cache of it was in the air, and log-structured storage dated back to LFS (1992).\n\nThe Aurora team made a narrower, more commercial bet. Keep the MySQL engine and its single-writer model so that applications run unchanged, and cut the engine at the point where it talks to storage: the bottom quarter of the kernel, which covers redo logging, page writing, checkpointing, crash recovery and backup. Send only redo across the network, let a purpose-built storage service apply it, and size the replication for AWS's actual failure model, in which an entire AZ can be lost while ordinary disk and node failures continue elsewhere. The single writer is what makes the rest simple: with one source of log order there is nothing to agree on except which prefix is durable.\n\nThe paper appeared at SIGMOD 2017, after the service had been generally available since July 2015 and had become one of AWS's fastest-growing products. A companion SIGMOD 2018 paper (On Avoiding Distributed Consensus for I/Os, Commits, and Membership Changes) fills in membership changes and epochs, which this one only hints at. Read this paper as an architecture overview by the people operating it, not as a complete protocol description.",
  "contributions": [
-  "A quorum design (6 copies, 3 AZs, write 4, read 3) that survives losing a whole AZ plus one node, combined with small 10 GB segments to keep repair time short",
-  "Pushing redo processing into the storage tier so the only network writes are log records and 'the log is the database'",
-  "An asynchronous consistency scheme based on LSN points (VCL, VDL, CPL) that avoids 2PC and quorum reads in normal operation",
-  "Near-instant crash recovery and cheap replicas that share one storage volume",
-  "Operational lessons from 18 months in production, including multi-tenant schemas, online DDL and zero-downtime patching"
+  "A durability argument for cloud storage that treats AZ loss as a correlated failure on top of independent background failures, leading to six copies over three AZs with write quorum 4 and read quorum 3 (AZ+1).",
+  "Small 10 GB segments grouped into protection groups, so that mean time to repair is seconds and repair, heat management and patching all use the same mechanism.",
+  "An engine whose only network writes are redo records, with the redo applicator moved into storage nodes that materialise pages lazily and treat pages as a cache of the log.",
+  "Commit, read and recovery protocols built from log-sequence bookkeeping (segment complete LSN, VCL, VDL, consistency points, LSN allocation limit) rather than two-phase commit or quorum reads.",
+  "Up to 15 read replicas sharing one storage volume, kept within milliseconds by streaming redo that they apply only to cached pages.",
+  "Production lessons on schema-per-tenant SaaS, connection spikes, frequent DDL and patching without downtime."
  ],
  "sections": [
   {
-   "title": "1 Introduction",
+   "title": "Abstract and 1 Introduction",
    "page": 1,
-   "summary": "Decoupling compute from storage moves the bottleneck to the network and makes outlier latency dominate. Synchronous stalls on cache misses and multi-phase commits make things worse. Aurora offloads logging, durable storage, recovery and backup to a storage service and keeps the rest of the kernel in the instance.",
+   "summary": "The introduction argues that decoupling compute from storage and replicating storage across nodes is how cloud services get resilience, and that once I/O is spread over a fleet the bottleneck is the network between the database and storage. Two kinds of synchronous stall matter: cache misses that may also force a dirty page flush, and commits, especially if they use multi-phase protocols that are slow and fragile under constant background failures. Aurora's answer is to push redo processing into a scale-out storage service so that only log records travel. The claimed benefits are less network traffic, fast recovery, lossless failover and self-healing storage.",
    "notes": [
     {
      "page": 1,
-     "quote": "the bottleneck moves to the network between the database tier requesting I/Os and the storage tier that performs these I/Os",
-     "kind": "key",
-     "note": "With storage spread over a large fleet no single disk is hot. What limits throughput is packets per second and the slowest of many parallel writes, so the design goal is to send less and avoid waiting on stragglers."
+     "quote": "constraint in high throughput data processing has moved from",
+     "kind": "context",
+     "note": "This is true of the configuration the authors were selling against: MySQL on EBS in 2014, where every page write, log write and mirror write crossed a network link with per-instance bandwidth and packet-rate caps. It is not a general law. On a single machine with local NVMe, the bottleneck in OLTP is more often CPU, latching and logging. Today instance networks run at 100 to 200 Gb/s and the binding constraint for disaggregated databases is as often cost per I/O and cross-AZ transfer charges as raw bandwidth. Read the thesis as a statement about disaggregated storage, which is where it holds."
     },
     {
      "page": 1,
-     "quote": "These protocols are intolerant of failure and high-scale distributed systems have a continual “background noise” of hard and soft failures",
-     "kind": "context",
-     "note": "A blocking commit protocol such as 2PC stalls whenever any participant is slow or down, which at cloud scale is always true for someone. This motivates the asynchronous scheme in section 4."
-    },
-    {
-     "page": 2,
-     "quote": "a failure in durability can be modeled as a long-lasting availability event",
-     "kind": "key",
-     "note": "A design principle: treat a permanent loss, a temporary outage and a slow node the same way, as degrees of unavailability. One mechanism, quorums plus repair, then handles all of them."
+     "quote": "Handling commits with multi-phase synchronization protocols",
+     "kind": "critique",
+     "note": "The comparison with two-phase commit is somewhat of a straw man. Two-phase commit solves atomic commitment across several independent participants, each of which can vote no. Aurora has one writer and one log, so it never had that problem; what it needs is durable replication of a log prefix, which a quorum write already provides in any primary-backup system. The real contribution is doing that replication with asynchronous, gap-tolerant bookkeeping instead of a synchronous chain of mirrors. Keep that distinction in mind when the paper later says it avoids consensus: it avoids it because there is only one proposer."
     }
    ]
   },
   {
-   "title": "2 Durability at scale",
+   "title": "Contributions and 2.1 Replication and Correlated Failures",
    "page": 2,
-   "summary": "A 2-of-3 quorum fails when an AZ outage coincides with ordinary background failures. Aurora uses six copies across three AZs and splits the volume into 10 GB segments grouped in protection groups so that repairs are fast.",
+   "summary": "The paper's three contributions are quorum design for correlated failures, offloading the lower quarter of the database to smart storage, and removing multi-phase synchronisation, crash recovery and checkpointing from distributed storage. Section 2.1 starts from Gifford's weighted voting rules (read and write quorums must intersect, and two write quorums must intersect) and argues that three copies, one per AZ, with 2-of-3 quorums are not enough: losing an AZ while an unrelated replica elsewhere is down leaves one copy that may be stale. Aurora tolerates losing an AZ plus one more node without losing data, and an AZ without losing writes, by placing two copies in each of three AZs with write quorum 4 and read quorum 3.",
    "notes": [
     {
      "page": 2,
-     "quote": "We believe 2/3 quorums are inadequate",
+     "quote": "observe that a failure in durability can be modeled as a",
      "kind": "key",
-     "note": "Failures of individual disks are independent, but an AZ failure takes out a whole third of copies at once. If another copy is already down for repair, the read quorum is lost and you cannot even tell whether the survivor is current."
-    },
-    {
-     "page": 2,
-     "quote": "a write quorum of 4/6 (Vw = 4), and a read quorum of 3/6 (Vr = 3)",
-     "kind": "method",
-     "note": "Vr plus Vw exceeds 6 and Vw exceeds 3, so quorums intersect and writes conflict-check. Losing an AZ and one more node leaves three copies, still enough to read and to rebuild a write quorum. Losing an AZ alone leaves four, enough to keep writing."
-    },
-    {
-     "page": 3,
-     "quote": "We instead focus on reducing MTTR to shrink the window of vulnerability to a double fault",
-     "kind": "method",
-     "note": "You cannot make independent failures much rarer, but you can shorten the time a second failure can hurt. A 10 GB segment re-replicates in about 10 seconds on a 10 Gbps link, so a second failure plus an AZ loss inside that window is very unlikely."
-    },
-    {
-     "page": 3,
-     "quote": "Once one has designed a system that is naturally resilient to long failures",
-     "kind": "context",
-     "note": "The same tolerance gives free operations: hot nodes are handled by marking a segment bad, and patching or upgrades proceed one AZ at a time with at most one member of a group down."
-    }
-   ]
-  },
-  {
-   "title": "3 The log is the database",
-   "page": 3,
-   "summary": "Mirrored MySQL on EBS writes log, binlog, pages, double-write buffers and metadata in sequential synchronous steps, amplified by replication. Aurora ships only redo records, and storage nodes apply them to build pages in the background. Storage-node work is mostly asynchronous, with only receiving and persisting a record on the foreground path.",
-   "notes": [
-    {
-     "page": 4,
-     "quote": "this model can be viewed as having a 4/4 write quorum",
-     "kind": "context",
-     "note": "In mirrored MySQL every step must succeed and steps are sequential, so latency adds up and any outlier or failure stalls the write. Aurora by contrast needs only 4 of 6 and writes in parallel."
-    },
-    {
-     "page": 4,
-     "quote": "No pages are ever written from the database tier, not for background writes, not for checkpointing, and not for cache eviction",
-     "kind": "key",
-     "note": "Only log records cross the network. Pages are a cache of log application, materialised by the storage service when a page's chain of changes gets long or when it is read."
-    },
-    {
-     "page": 4,
-     "quote": "as far as the engine is concerned, the log is the database",
-     "kind": "definition",
-     "note": "Page materialisation is an optimisation, not a correctness requirement. Unlike checkpointing, which is governed by total log length, Aurora rematerialises only pages with long change chains."
-    },
-    {
-     "page": 4,
-     "quote": "Aurora was able to sustain 35 times more transactions than mirrored MySQL",
-     "kind": "result",
-     "note": "Table 1: 27.4 million versus 0.78 million transactions in 30 minutes, and 0.95 versus 7.4 I/Os per transaction. That is 7.7 times fewer despite 6x write amplification, because only small log records are sent."
-    },
-    {
-     "page": 4,
-     "quote": "Nothing is required at database startup",
-     "kind": "method",
-     "note": "Because redo application is continuous and distributed across storage nodes, a page that is not current is brought up to date on first read. Crash recovery is spread across normal operation instead of being a long offline replay."
-    }
-   ]
-  },
-  {
-   "title": "4 The log marches forward",
-   "page": 5,
-   "summary": "LSNs let the system track durability with simple monotonic points. Storage nodes gossip to fill gaps, and the database advances the volume durable point as writes are acknowledged. Commits are asynchronous, reads normally go to a single complete segment, and replicas apply the same log stream. Recovery rebuilds the durable point from read quorums and truncates the tail.",
-   "notes": [
-    {
-     "page": 5,
-     "quote": "The storage service determines the highest LSN for which it can guarantee availability of all prior log records",
-     "kind": "definition",
-     "note": "That is the VCL. The database then picks the VDL: the highest consistency point (CPL) at or below VCL. In the example, data is complete to 1007 but only durable to 1000 because CPLs are 900, 1000 and 1100."
-    },
-    {
-     "page": 5,
-     "quote": "Each database-level transaction is broken up into multiple mini-transactions",
-     "kind": "method",
-     "note": "A mini-transaction is a set of log records that must be applied atomically, such as a B-tree page split. Its last record is a CPL, so storage never exposes a half-finished structural change."
-    },
-    {
-     "page": 5,
-     "quote": "The database allocates a unique ordered LSN for each log record subject to a constraint",
-     "kind": "method",
-     "note": "No LSN may exceed the current VDL plus the LSN Allocation Limit of 10 million. This back-pressure stops the writer running far ahead of storage, and also bounds how far recovery must truncate."
-    },
-    {
-     "page": 6,
-     "quote": "Worker threads do not pause for commits, they simply pull other pending requests and continue processing",
-     "kind": "method",
-     "note": "A commit is parked with its commit LSN and acknowledged once the VDL passes it. No thread blocks, and no 2PC is needed because there is a single writer allocating LSNs from one ordered domain."
-    },
-    {
-     "page": 6,
-     "quote": "it enforces a similar guarantee: a page in the buffer cache must always be of the latest version",
-     "kind": "method",
-     "note": "A page is evicted only if its page LSN is at or above the VDL. A later miss can then ask for the page as of the current VDL and know it gets the latest durable version from any complete segment, with no quorum read."
-    },
-    {
-     "page": 6,
-     "quote": "read replicas add no additional costs in terms of consumed storage or disk write operations",
-     "kind": "result",
-     "note": "Up to 15 replicas mount the same volume and receive the log stream, applying only records already below the VDL to pages in their cache. Replica lag is typically 20 ms or less."
-    },
-    {
-     "page": 6,
-     "quote": "an Aurora database can recover very quickly (generally under 10 seconds)",
-     "kind": "result",
-     "note": "Recovery contacts a read quorum per protection group to recompute the VDL, then truncates records above it. The truncation range is versioned by epoch so an interrupted recovery is safe. Undo of in-flight transactions runs after the database is online."
-    }
-   ]
-  },
-  {
-   "title": "5 Putting it all together and 6 Performance results",
-   "page": 7,
-   "summary": "The engine is a MySQL/InnoDB fork that batches redo records by protection group and tags consistency points. RDS provides the control plane, with DynamoDB and SWF for storage metadata and workflows. Benchmarks show large gains over MySQL on writes, connection scaling and replica lag, and customers report lower and steadier latencies.",
-   "notes": [
-    {
-     "page": 7,
-     "quote": "Note that concurrency control is implemented entirely in the database engine without impacting the storage service",
-     "kind": "key",
-     "note": "Isolation levels are the same as MySQL's because storage presents what looks like a local disk. This is a deliberate boundary: storage knows logs and pages, not transactions."
-    },
-    {
-     "page": 8,
-     "quote": "Aurora can be up to 67x faster than MySQL with a database size of 100GB",
-     "kind": "result",
-     "note": "Table 2, write-only SysBench: 101,000 against 1,500 writes per second. At 1 TB with an out-of-cache workload the gap is still 34x. MySQL slows as the working set grows because of page writes and checkpointing, which Aurora does not do."
-    },
-    {
-     "page": 8,
-     "quote": "the throughput in MySQL peaks at around 500 connections and then drops sharply",
-     "kind": "result",
-     "note": "Table 3: Aurora rises from 40,000 to 110,000 writes per second as connections go from 50 to 5000, while MySQL falls to 13,000 after peaking. Lack of synchronous stalls on the commit path lets many connections stay busy."
-    },
-    {
-     "page": 8,
-     "quote": "the replica lag in Aurora grows from 2.62 milliseconds to 5.38 milliseconds",
-     "kind": "result",
-     "note": "At 10,000 writes per second, MySQL replica lag reaches 300 seconds. Aurora's lag is tiny because replicas receive the same log stream and share storage instead of replaying a binlog."
-    }
-   ]
-  },
-  {
-   "title": "7 Lessons learned and 8 Related work",
-   "page": 9,
-   "summary": "Customers consolidate SaaS tenants into many tables per instance, need high connection counts, run frequent schema migrations and cannot accept even brief patch downtime. Aurora responds with per-page schema versioning for online DDL and zero-downtime patching. Related work compares with Deuteronomy, Spanner and log-structured systems.",
-   "notes": [
-    {
-     "page": 10,
-     "quote": "Production instances of over 150,000 tables for small database are quite common",
-     "kind": "context",
-     "note": "SaaS customers use a schema per tenant rather than a shared multi-tenant table, which stresses metadata caches and demands pay-for-use storage and low jitter between tenants."
-    },
-    {
-     "page": 10,
-     "quote": "versions schemas on a per-page basis and decodes individual pages on demand using their schema history",
-     "kind": "method",
-     "note": "Online DDL without a full table copy: each page records its schema version and is upgraded lazily when modified."
-    },
-    {
-     "page": 10,
-     "quote": "by making a simplifying assumption that at any time there is only a single writer generating log updates",
-     "kind": "limitation",
-     "note": "Aurora's simple LSN scheme and full isolation levels depend on one writer. Scaling writes beyond one instance, or across regions, was left to later work. Spanner takes the opposite path, with distributed writes at the price of 2PC and TrueTime.",
+     "note": "This principle, borrowed from The Tail at Scale, drives the whole design. If a slow node, an unreachable node and a dead node look the same to the writer, namely a missing acknowledgement, then one quorum mechanism handles all three and the writer never waits on a timeout to classify a failure. The limit is that quorums mask absence, not wrongness. A storage software bug that applies redo incorrectly, or corrupts a page on every replica, is a correlated durability failure that no quorum detects; Aurora relies on checksums and scrubbing (step 8 in section 3.3) for that, and the paper gives no data on how often it happens.",
      "refs": [
-      "spanner-2012"
+      "the-tail-at-scale-2013"
      ]
     },
     {
-     "page": 10,
-     "quote": "Aurora decouples storage at a level lower than that of Deuteronomy, Hyder, Sinfonia, and Yesquel",
+     "page": 2,
+     "quote": "We believe 2/3 quorums are inadequate.",
+     "kind": "key",
+     "note": "Work the arithmetic, because interviewers will ask. With three copies, one per AZ, a write quorum of 2 and a read quorum of 2, losing AZ C while a copy in AZ A is being repaired leaves one copy in B, and that copy may be the one that missed the last write. Six copies, two per AZ, are the minimum symmetric layout that survives AZ+1 with a read quorum. Five copies split 2-2-1 would need write and read quorums of 3, and losing an AZ with two copies plus one more node leaves two, which is not enough. The price is six copies of every byte, which is why the 2018 follow-up made half of them log-only."
+    },
+    {
+     "page": 2,
+     "quote": "by replicating each data item 6 ways across",
+     "kind": "hindsight",
+     "note": "Two consequences are easy to miss. First, latency: a write needs four acknowledgements but only two copies are in the writer's AZ, so every commit waits for at least two cross-AZ round trips in parallel, and the latency is the fourth fastest of six, which absorbs two slow nodes. Second, cost: six full copies of pages is expensive. The SIGMOD 2018 paper describes splitting each protection group into three full segments holding pages and three tail segments holding only redo, with quorum rules that require a full segment where pages are needed. That keeps AZ+1 durability for the log while roughly halving page storage."
+    }
+   ]
+  },
+  {
+   "title": "2.2 Segmented Storage and 2.3 Operational Advantages of Resilience",
+   "page": 2,
+   "summary": "Durability depends on the chance of a second failure during the repair window, so Aurora attacks repair time rather than failure rate. A volume is split into 10 GB segments, each replicated six ways as a protection group; volumes grow up to 64 TB by adding groups, on EC2 hosts with local SSDs. Repairing a segment takes seconds, so losing quorum needs two independent failures in the same short window plus an AZ failure. The same tolerance lets operators treat hot disks, OS patching and software deployment as planned failures: mark a segment bad and let repair move it.",
+   "notes": [
+    {
+     "page": 3,
+     "quote": "A 10GB segment can be repaired in 10",
+     "kind": "critique",
+     "note": "This is link arithmetic (80 gigabits over a 10 Gb/s link is 8 seconds), not a measured repair time. Real mean time to repair also includes failure detection, the decision to re-replicate rather than wait for a transient fault to clear, and copying while the source serves foreground traffic, all of which can dominate. The more important point, which the paper leaves implicit, is parallelism: a failed node holds many segments from many volumes, and each is rebuilt by a different set of peers at once, so node repair time does not grow with node size. That is the same trick GFS and RAMCloud used for fast recovery."
+    },
+    {
+     "page": 3,
+     "quote": "At our observed failure rates, that's sufficiently unlikely",
+     "kind": "critique",
+     "note": "The durability claim rests on numbers the paper never gives: failure rates per node and disk, correlation between them, detection delay, or a target such as a number of nines per volume per year. The model also assumes failures inside different AZs are independent, which ignores the most dangerous correlated failure in a software-defined storage service, a bad deployment or bug in the storage software itself. The section 2.3 practice of deploying one AZ at a time limits that, but only if the bug shows up quickly. Compare Backblaze-style published failure data, or S3's published durability design target."
+    },
+    {
+     "page": 3,
+     "quote": "one of the segments on a hot disk or node as bad, and the quorum",
+     "kind": "critique",
+     "note": "Using failure handling for heat management and patching is elegant: one well-exercised path instead of several rarely used ones, and repair code that runs constantly is code that works. The cost is that every planned operation spends failure budget. While one member of a protection group is being moved or patched, the group runs on five copies, and an AZ outage at that moment leaves three: data is safe but writes stop. The paper bounds this by patching one AZ at a time and one member per group, but does not quantify how much of the time groups spend degraded. Safe membership change during such moves is the subject of the 2018 paper."
+    }
+   ]
+  },
+  {
+   "title": "3.1 The Burden of Amplified Writes",
+   "page": 3,
+   "summary": "Running an unmodified engine on six-way replicated storage would multiply its already numerous writes. The section walks through mirrored MySQL on EBS across two AZs: redo log, binary log archived to S3, data pages, doublewrite copies and metadata files are written to EBS, mirrored within the AZ, then synchronously mirrored to a standby and mirrored again. Steps are sequential, so latency adds up and jitter is set by the slowest participant, making it in effect a 4-of-4 write quorum. Much of what is written is the same information in different forms.",
+   "notes": [
+    {
+     "page": 3,
+     "quote": "and its alternatives can reduce network cost, they still suffer from",
      "kind": "context",
-     "note": "Those systems separate the transaction component from data access methods. Aurora keeps query processing, transactions and the buffer cache together and splits off only logging, storage and recovery."
+     "note": "Chain replication sends each write once per hop rather than fanning out from the client, which cuts the writer's outbound bandwidth, and gives simple strongly consistent reads from the tail. But latency is the sum of the hops and one slow node stalls the chain until reconfiguration. A quorum write fans out in parallel and completes on the fourth fastest of six, which is exactly the outlier tolerance Aurora wants, at the cost of six outbound copies from the writer. Aurora pays that outbound cost and recovers it by sending small redo records instead of 16 KB pages.",
+     "refs": [
+      "chain-replication-2004",
+      "craq-2009"
+     ]
+    },
+    {
+     "page": 4,
+     "quote": "viewed as having a 4/4 write quorum, and is vulnerable to failures",
+     "kind": "critique",
+     "note": "The baseline is AWS's own RDS Multi-AZ configuration, so it is a fair picture of what customers ran, but not of the best MySQL high-availability design available. Synchronous block mirroring under a database that also writes a binary log and doublewrite pages is about the most write-amplified option there is. Semi-synchronous binlog replication, Galera, MySQL Group Replication (2016) or simply turning off the doublewrite buffer on storage with atomic page writes would all have narrowed the gap. The design argument holds, but the size of the improvements in sections 3.2 and 6 is partly a measure of this baseline."
+    }
+   ]
+  },
+  {
+   "title": "3.2 Offloading Redo Processing to Storage",
+   "page": 4,
+   "summary": "In Aurora the engine never writes a page: not to checkpoint, not in the background, not on eviction. The redo applicator runs in storage, which keeps pages materialised in the background so reads rarely replay long chains, and only pages with long modification chains need work, unlike checkpoints, whose cost scales with the whole log. The primary sends redo, batched per protection group, to six storage nodes and to the read replicas, and waits for four acknowledgements. A SysBench write-only test against mirrored MySQL shows 35 times the transactions with 7.7 times fewer I/Os per transaction. Crash recovery becomes part of normal reads.",
+   "notes": [
+    {
+     "page": 4,
+     "quote": "In Aurora, the only writes that cross the network are redo log",
+     "kind": "key",
+     "note": "This single rule removes several mechanisms at once: no doublewrite buffer, because storage builds pages from the log and a torn page can be rebuilt; no checkpoint flushes; no dirty-page write on eviction. The cost is coupling. Storage nodes must understand InnoDB's page format and redo record semantics to apply them, so the storage service is engine-specific (Aurora maintains it for MySQL and PostgreSQL), and a bug in redo application is now a bug in the storage tier, replicated to every copy. Socrates and Neon make the same cut but put page servers in a separate tier from the log, so the two can be sized and fixed independently.",
+     "refs": [
+      "socrates-2019"
+     ]
+    },
+    {
+     "page": 4,
+     "quote": "simply a cache of log applications",
+     "kind": "context",
+     "note": "This is the idea the paper is remembered for, and it has a long pedigree: LFS made the log the only on-disk structure in 1992, Hyder and Tango built databases and data structures on shared logs, Kreps's essay on the log (2013) and Helland's 'Immutability Changes Everything' (2015) both describe a database as a materialised view of a log. Aurora's contribution is making it work under an unmodified relational engine with per-page rather than global materialisation. The cost moves to reads: a cache miss on a page with unapplied records makes the storage node apply them before replying, a foreground cost the paper does not measure.",
+     "refs": [
+      "the-design-and-implementation-of-a-log-structure-1992",
+      "kafka-2011"
+     ]
+    },
+    {
+     "page": 4,
+     "quote": "Aurora was able to sustain 35 times more",
+     "kind": "result",
+     "note": "Read Table 1 carefully. Aurora's 0.95 I/Os per transaction, despite six-way replication, is only possible because each network write carries log records from many transactions, so the figure mixes batching (a form of group commit) with the architectural change, and the paper never defines precisely what one I/O is. The 35 times throughput figure mostly reflects the baseline's synchronous cross-AZ block mirroring, which makes every commit wait on several sequential round trips. The paper notes that MySQL's count excludes EBS's internal mirroring, which flatters MySQL, but it does not give latency, CPU or bytes on the wire for either system."
+    },
+    {
+     "page": 4,
+     "quote": "Nothing is required at database startup.",
+     "kind": "critique",
+     "note": "Section 4.3 contradicts this sentence. On restart the engine must contact a read quorum for every protection group, recompute the durable point, write truncation ranges, and run undo for in-flight transactions in the background. That is far cheaper than an ARIES redo pass, which is the real claim, and the 'under 10 seconds' figure in 4.3 is plausible. But the engine also restarts with a cold buffer cache, so the first minutes after a crash pay storage reads, and pages with long unapplied chains pay redo application on first access. Aurora later kept the page cache in a separate process so it survives an engine restart, which says the cold cache mattered.",
+     "refs": [
+      "aries-1992"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "3.3 Storage Service Design Points",
+   "page": 4,
+   "summary": "The storage node minimises foreground latency by doing almost everything in the background: receive and queue, persist and acknowledge, then sort, find gaps, gossip with peers to fill them, coalesce records into pages, stage to S3, collect garbage and scrub checksums. Background work is scheduled against foreground load and throttled if a backlog builds, and because segments are spread widely, a throttled node looks like one slow member of a 4-of-6 quorum.",
+   "notes": [
+    {
+     "page": 4,
+     "quote": "negative correlation with foreground processing",
+     "kind": "critique",
+     "note": "This is a scheduling policy, not a property of the design, and it holds only while there is slack. Under sustained heavy writes, coalescing and garbage collection cannot be deferred for ever: chains lengthen, reads on cold pages get slower, and disks fill. The paper's answer is to throttle foreground writes on that node, which a 4-of-6 quorum hides if only one or two members are affected. If load is uniform across a protection group, or a hot protection group lives on busy nodes, throttling reaches the writer through the LSN allocation limit. The interesting failure mode, how the system behaves at sustained saturation, is not evaluated."
+    }
+   ]
+  },
+  {
+   "title": "4.1 Solution sketch: Asynchronous Processing",
+   "page": 5,
+   "summary": "Because the database is an ordered stream of LSN-numbered records, durability can be tracked as points that advance as acknowledgements arrive, with storage nodes gossiping to fill gaps. Transaction-level recovery stays in the engine; storage recovery only ensures a uniform view. The Volume Complete LSN (VCL) is the highest point below which all records are available; the engine tags the last record of each mini-transaction as a consistency point (CPL), and the Volume Durable LSN (VDL) is the highest CPL at or below VCL. Recovery truncates everything above VDL.",
+   "notes": [
+    {
+     "page": 5,
+     "quote": "This lets us simplify a consensus protocol for maintaining state by",
+     "kind": "critique",
+     "note": "Consensus is avoided on the data path because one writer is the only proposer, but it does not vanish; it moves. Someone must decide which instance is the writer, and that is the RDS control plane, backed by DynamoDB, which section 5 mentions in passing. Storage must also reject writes from an old writer that does not know it has been replaced, and membership must change safely when a segment is moved. This paper describes neither. The SIGMOD 2018 follow-up adds volume epochs to fence stale writers and membership epochs with quorum sets for reconfiguration. Without those, the protocol here is unsafe under failover."
+    },
+    {
+     "page": 5,
+     "quote": "have the complete data up to LSN 1007, the database may have",
+     "kind": "definition",
+     "note": "Why not truncate at the complete point? Because InnoDB groups physical changes into mini-transactions, for example a B-tree page split that touches several pages, which must be applied entirely or not at all. Undo in InnoDB is logical, at the level of rows, and assumes pages are structurally consistent. Truncating in the middle of a split would leave a broken tree that undo cannot repair. So the durable point is the last complete mini-transaction boundary, not the last complete record. Commits are acknowledged only once VDL passes the commit record, so the gap between VCL and VDL never contains acknowledged work."
+    }
+   ]
+  },
+  {
+   "title": "4.2 Normal Operation: writes, commits, reads, replicas",
+   "page": 5,
+   "summary": "The writer allocates LSNs but never more than 10 million above the current VDL, which throttles it when storage falls behind. Each segment tracks its own complete point (SCL) using per-group backlinks and uses it for gossip. Commits are recorded with their LSN and acknowledged by a separate thread once VDL passes them, so worker threads never block on durability. A page may leave the buffer cache only once its changes are durable, and a cache miss reads from a single segment known to be complete up to the read point, so normal reads need no quorum. A per-group minimum read point lets storage garbage-collect old versions. Up to 15 replicas share the volume, apply streamed redo only to cached pages, and respect VDL and mini-transaction atomicity.",
+   "notes": [
+    {
+     "page": 5,
+     "quote": "LSN Allocation Limit (LAL) (currently set to 10 million)",
+     "kind": "key",
+     "note": "This constant does two jobs. It is back-pressure: if storage cannot keep up, the writer stops allocating LSNs. And it bounds recovery: after a crash the engine knows no record can exist more than this far above the durable point, so it can write a truncation range that covers every possibly-in-flight record without asking anyone. Note that VDL is volume-wide. A single slow protection group holds VDL back, which delays commit acknowledgement for every transaction on the volume, including ones that touched only healthy groups. One hot or degraded group can therefore stall the whole database, a head-of-line effect the paper does not discuss."
+    },
+    {
+     "page": 6,
+     "quote": "guarantee is implemented by evicting a page from the cache only",
+     "kind": "critique",
+     "note": "The rule replaces flushing dirty pages before eviction: since storage rebuilds pages from the log, the engine only needs to be sure every change to the page is durable before it forgets the page. The condition as printed is reversed. It should allow eviction when the page LSN is at or below VDL, not at or above it; otherwise the guarantees listed next do not follow. The consequence the paper skips is that recently modified pages are pinned in cache until VDL catches up, so when storage lags, cache pressure rises at the same time as commit latency, and eviction of hot pages can stall."
+    },
+    {
+     "page": 6,
+     "quote": "This value is called the Protection Group Min Read Point LSN",
+     "kind": "critique",
+     "note": "Garbage collection in storage is bounded by the oldest read point on any instance, including every replica. A long-running analytical query on one replica therefore prevents storage from discarding old page versions for every protection group it might touch, which grows storage and slows reads that must skip versions. This is the MySQL purge-lag and PostgreSQL xmin-horizon problem, now spread across instances that share a volume. Aurora operators know it well: long queries on readers cause storage growth and history-list growth on the writer. It is the price of replicas that share storage instead of keeping their own copies."
+    }
+   ]
+  },
+  {
+   "title": "4.3 Recovery and 5 Putting It All Together",
+   "page": 6,
+   "summary": "Traditional ARIES recovery replays redo from the last checkpoint before opening; Aurora runs the same redo applicator continuously in storage, so restart only needs to re-establish runtime state. The engine reads a quorum from each protection group, computes the new VDL, writes an epoch-versioned truncation range up to a bound set by the allocation limit, opens, and runs undo in the background. Section 5 describes the engine as a fork of InnoDB that shards each mini-transaction's redo by protection group, keeps MySQL's isolation levels, supports snapshot isolation on read-only replicas, and relies on the RDS control plane, DynamoDB and the Simple Workflow Service for health, failover, metadata and long-running repair.",
+   "notes": [
+    {
+     "page": 7,
+     "quote": "RDS includes an agent on the database instance",
+     "kind": "critique",
+     "note": "Failure detection and the decision to promote a replica live here, in one paragraph, though they determine what users experience in an outage. Crash recovery in under 10 seconds is not failover time: promoting a replica also involves detection, fencing the old writer, the new writer recomputing VDL from quorum reads, and clients reconnecting through DNS, which in practice took tens of seconds in the early years. The paper gives no failover measurements, no data on false failovers, and no description of how the control plane avoids two writers. These are the questions a production reviewer would ask first."
+    }
+   ]
+  },
+  {
+   "title": "6 Performance Results",
+   "page": 7,
+   "summary": "Benchmarks compare Aurora with MySQL 5.6 and 5.7 on r3 instances (up to r3.8xlarge, 32 vCPUs, 244 GB, 170 GB buffer cache), MySQL on EBS with 30K provisioned IOPS. Aurora scales roughly linearly with instance size to 121,000 writes and 600,000 reads per second, stays far ahead on write-only SysBench as data grows to 1 TB, keeps scaling to 5,000 connections, holds replica lag to a few milliseconds and sustains several times MySQL's tpmC on a Percona TPC-C variant. Customer migrations report lower average response time, P95 latency close to P50, and replica lag under 20 ms.",
+   "notes": [
+    {
+     "page": 8,
+     "quote": "which is 5x that of MySQL 5.7 which tops",
+     "kind": "critique",
+     "note": "The MySQL figures in this sentence are swapped (it should read about 125,000 reads and 20,000 writes per second), a sign of how lightly the evaluation was edited. More important, the data set is 1 GB, which fits in cache, so this experiment measures the engine's CPU and concurrency scaling, not storage. Aurora's linear scaling with instance size therefore reflects the engine changes mentioned in section 1 (lock and latch contention fixes made worthwhile once I/O stalls were gone), and the paper does not say which ones. The MySQL configuration (log flush policy, binlog sync, doublewrite) is not given either."
+    },
+    {
+     "page": 8,
+     "quote": "up to 67x faster than MySQL with a database size of 100GB",
+     "kind": "critique",
+     "note": "MySQL managing 1,500 writes per second on a volume provisioned for 30,000 IOPS means each logical write cost on the order of twenty I/Os or stalled on latency, which says the baseline was dominated by synchronous log flushes, doublewrite and binlog writes on network storage. That is the problem Aurora solves, so the comparison is honest about the motivation but tells you little about Aurora against a tuned MySQL or a different disaggregated design. Aurora's own drop from 101,000 to 41,000 writes per second at 1 TB is the more informative number: out-of-cache reads, served by storage nodes applying redo, cost real throughput."
+    },
+    {
+     "page": 8,
+     "quote": "the replica lag in MySQL grows from under a second to",
+     "kind": "result",
+     "note": "This compares two different things. A MySQL replica re-executes the binary log, in MySQL 5.6 largely on one thread, and maintains its own full copy of the data; at 10,000 writes per second it cannot keep up, hence 300 seconds. An Aurora replica does no storage writes at all: it applies redo only to pages already in its cache and discards the rest. Millisecond lag is real and valuable to users, as the customer case shows, but it comes from sharing storage, not from a faster replication protocol. It also does not give read-your-writes across instances, since a replica can still be behind the writer."
+    },
+    {
+     "page": 8,
+     "quote": "Table 5 shows that Aurora can sustain between",
+     "kind": "result",
+     "note": "Look at Aurora's own column in Table 5 rather than the ratios. At 100 warehouses, going from 500 to 5,000 connections drops Aurora from about 74,000 to 42,000 tpmC; at 1,000 warehouses it falls from about 71,000 to 30,000. Hot-row contention in TPC-C is an engine problem (lock waits, latch contention) that disaggregated storage does not touch, and the advantage over MySQL 5.7 shrinks to about 2.3 times in the hardest configuration. The table also shows MySQL 5.6 and 5.7 behaving erratically across configurations, which suggests untuned baselines."
+    }
+   ]
+  },
+  {
+   "title": "7 Lessons Learned",
+   "page": 9,
+   "summary": "Customers running SaaS products consolidate tenants as separate schemas, giving instances with over 150,000 tables, which stresses metadata caches and needs pay-as-you-go storage and isolation between tenants. Traffic spikes need many concurrent connections. Frameworks such as Rails generate frequent schema migrations, which MySQL implements by copying tables, so Aurora versions schemas per page and upgrades pages lazily. Customers resist even 30 seconds of planned downtime, so zero-downtime patching saves session state at a moment with no active transactions, swaps the engine and restores state.",
+   "notes": [
+    {
+     "page": 10,
+     "quote": "versions schemas on a per-page basis and",
+     "kind": "hindsight",
+     "note": "Per-page schema versions with lazy upgrade is the right idea and became mainstream: MySQL 8.0 added instant ADD COLUMN in 2018 by keeping row-format versions and decoding old rows on read, and later releases extended it to dropping columns. The general pattern, never rewrite data eagerly when metadata can describe how to read the old form, also shows up in lakehouse table formats' schema evolution. The paper gives no detail on limits, such as which DDL operations qualify, what happens when many versions accumulate, or how replicas learn schema versions."
+    },
+    {
+     "page": 10,
+     "quote": "ZDP works by looking for an instant",
+     "kind": "limitation",
+     "note": "Zero-downtime patching depends on finding a moment with no active transactions. On a busy system with long-running transactions, or with idle sessions holding open transactions (common with connection pools and ORMs), that moment may not come, and AWS's documentation lists conditions, such as long-running transactions, under which the patch cannot preserve connections. Sessions with temporary tables or certain locks also cannot be preserved. The later answer to engine upgrades is different: blue/green deployments (2022) that switch traffic between two clusters, which accepts a brief switchover instead of hot-swapping the engine underneath live sessions."
+    }
+   ]
+  },
+  {
+   "title": "8 Related Work and 9 Conclusion",
+   "page": 10,
+   "summary": "Related work positions Aurora as decoupling at a lower level than Deuteronomy, Hyder, Sinfonia or Yesquel: everything above logging and storage stays in the engine. It cites partition impossibility results and the CAP theorem as motivation, notes that highly available transactions cannot offer serializability or snapshot isolation, and explains that Aurora offers them anyway by assuming a single writer. It contrasts Spanner's two-phase commit and locking, surveys concurrency control and log-structured storage, and compares recovery with Hekaton, VoltDB, Graefe's per-page chains and Deuteronomy. The conclusion restates the network as the fundamental constraint.",
+   "notes": [
+    {
+     "page": 10,
+     "quote": "isolation levels by making a simplifying assumption that at any",
+     "kind": "hindsight",
+     "note": "This sentence names the design's real boundary. One writer per volume caps write throughput at one instance and makes cross-region writes go to one region. AWS has spent the following years working around it: an Aurora multi-master mode (2019) for MySQL 5.6 that never carried forward, Global Database replicating storage asynchronously across regions, Limitless Database (2024) sharding transactions across many Aurora writers, and Aurora DSQL (announced December 2024) with a distributed, optimistic design that drops the single writer altogether. Alibaba's PolarDB-MP (2024) adds multiple primaries over shared storage through RDMA shared memory.",
+     "refs": [
+      "polardb-mp-2024"
+     ]
     }
    ]
   }
  ],
+ "evaluation": "The evaluation has three parts: a network I/O comparison against mirrored MySQL (Table 1), standard benchmarks against MySQL 5.6 and 5.7 (SysBench and a Percona TPC-C variant on r3 instances, MySQL on EBS with 30K provisioned IOPS), and customer anecdotes after migration.\n\nThe numbers worth keeping:\n- **Network I/O**: 0.95 I/Os per transaction against 7.4, with 35 times the transactions over 30 minutes, despite six-way replication.\n- **Scale-up**: 121,000 writes and 600,000 reads per second on r3.8xlarge with a 1 GB data set, doubling with each instance size.\n- **Data size**: write-only throughput of 107,000 per second at 1 GB falling to 41,000 at 1 TB, against MySQL's 8,400 falling to 1,200.\n- **Replica lag**: 2.6 to 5.4 ms as writes rise from 1,000 to 10,000 per second, against MySQL's seconds to 300 seconds.\n- **TPC-C**: 2.3 to 16.3 times MySQL 5.7.\n\nWhat the evidence supports: on AWS in 2015, for MySQL users on EBS, the redo-only architecture removed most of the network write cost and the synchronous stalls, and allowed engine-level concurrency work to pay off. Replicas sharing storage really do have millisecond lag.\n\nWhat it does not support, or does not test:\n- **A fair baseline.** Every comparison is against stock MySQL on network storage with synchronous mirroring, the most write-amplified configuration available, with configuration details missing. There is no tuned MySQL, no MySQL on local NVMe, no PostgreSQL, no other disaggregated design, and no shared-nothing system.\n- **Latency.** Commit latency is never reported, nor its distribution, though a 4-of-6 cross-AZ quorum sets a floor on it. The customer graphs show averages and percentiles without methodology.\n- **Failure behaviour.** Nothing on throughput or latency during a storage node failure, an AZ outage, segment repair, or writer failover, though these are the paper's main claims.\n- **Durability.** No failure-rate data behind the AZ+1 argument.\n- **Saturation.** No experiment where storage background work falls behind, where the allocation limit throttles the writer, or where a long replica query holds back garbage collection.\n- **Cost.** Six copies and per-I/O pricing (Aurora charged per million I/O requests until the I/O-Optimized option in 2023) are absent; throughput per dollar would have told a different story for write-heavy workloads.\n\nThreats to validity include the 1 GB data set used for scaling claims, the swapped figures in section 6.1.1 and mislabelled percentiles in 6.2.2, and anecdotes chosen by the vendor. The architecture's advantages are real, but the size of the reported gains says as much about the baseline as about Aurora.",
+ "strengths": [
+  {
+   "point": "Durability reasoning from the failure model",
+   "detail": "The AZ+1 argument starts from how failures actually correlate in a cloud region and derives the replication factor and quorum sizes from it, rather than defaulting to three replicas. It is a model for how to justify a replication design, and the arithmetic is easy to check."
+  },
+  {
+   "point": "Repair time as the durability lever",
+   "detail": "Small segments and parallel repair shrink the window for a double fault, which is cheaper than making nodes fail less often. The same mechanism handles hot spots, patching and deployment, so the repair path is exercised constantly."
+  },
+  {
+   "point": "The right cut in the kernel",
+   "detail": "Moving only logging, page materialisation, recovery and backup into storage keeps the engine and its SQL semantics intact, so MySQL applications ran unchanged. Shipping redo instead of pages removed torn-page protection, checkpoints and most network writes at once."
+  },
+  {
+   "point": "Coordination by log bookkeeping",
+   "detail": "VCL, VDL, consistency points and the allocation limit turn durability into monotone counters that advance as acknowledgements arrive, with gaps filled by gossip. Workers never block on commits, normal reads need one segment, and recovery is bounded by a constant."
+  },
+  {
+   "point": "Replicas without copies",
+   "detail": "Up to 15 readers share one volume and apply redo only to cached pages, so adding a replica costs no storage and lag stays in milliseconds. The customer data shows this changed how applications could use replicas."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "One writer",
+   "detail": "All the protocol simplifications rest on a single instance assigning LSNs, which caps write throughput at one machine and pins writes to one region. The multi-master mode of 2019 was dropped, and AWS later built Limitless Database and DSQL to get around it."
+  },
+  {
+   "point": "Fencing and failover left out",
+   "detail": "The paper does not explain how storage rejects writes from a stale writer, how membership changes stay safe, or how fast failover is. The 2018 paper supplies epochs and quorum sets, but this paper on its own does not describe a safe protocol."
+  },
+  {
+   "point": "Engine-aware storage",
+   "detail": "Storage nodes must apply engine-specific redo to engine-specific pages, so the storage tier is coupled to InnoDB (and later PostgreSQL) formats and a redo-apply bug is replicated to every copy. Socrates and Neon separate the log tier from page servers partly to loosen this coupling."
+  },
+  {
+   "point": "Weak, under-specified evaluation",
+   "detail": "Baselines are untuned MySQL on network storage with synchronous mirroring, configurations are not given, and latency, failure behaviour and cost are not measured. Some reported numbers are garbled."
+  },
+  {
+   "point": "Cost of six copies and per-I/O pricing",
+   "detail": "Six-way replication of pages and redo is expensive, and Aurora's original per-I/O charge made write-heavy workloads costly in ways the throughput story hides. AWS added full and tail segments (2018) and an I/O-Optimized price option (2023)."
+  },
+  {
+   "point": "Volume-wide coupling points",
+   "detail": "VDL is volume-wide and garbage collection is bounded by the oldest read point on any instance, so one slow protection group delays all commits and one long replica query grows storage for everyone. The paper does not discuss either effect."
+  }
+ ],
+ "hindsight": "**Adoption.** The architecture won. Microsoft's Socrates (SIGMOD 2019, Azure SQL Hyperscale), Alibaba's PolarDB (with PolarFS, 2018), Huawei's Taurus (SIGMOD 2020), Neon for PostgreSQL (from 2021) and Google's AlloyDB (2022) all ship log, not pages, from a single writer to storage that builds pages. Within AWS the idea spread beyond relational databases: MemoryDB (SIGMOD 2024) puts a durable multi-AZ transaction log under Redis. Aurora itself added PostgreSQL compatibility (2017), Global Database with storage-level cross-region replication (2018), fast copy-on-write clones, Backtrack, parallel query pushed into storage, Serverless v1 and v2 (2022) and zero-ETL replication into Redshift.\n\n**What changed in the design.** The SIGMOD 2018 companion paper filled the gaps this one left: volume epochs to fence stale writers, membership epochs and quorum sets that let a protection group move from one membership to another through reversible steps, and full versus tail segments to cut storage cost. Successors split responsibilities further. Socrates separates a low-latency log landing zone, page servers with local caches and durable snapshots in blob storage, so durability and availability can be sized independently. Neon replicates the log with Paxos among safekeepers and serves pages from page servers backed by object storage, which makes branching and scale-to-zero cheap. These designs judged that Aurora's storage nodes do too many jobs at once.\n\n**What the paper did not anticipate.** Customers wanted more than one writer and more than one region. Aurora's multi-master mode (2019) for MySQL 5.6 was not carried forward, Limitless Database (generally available 2024) shards above Aurora with distributed transactions, and Aurora DSQL (announced December 2024) abandons the single writer for a distributed optimistic design with synchronised clocks. Alibaba's PolarDB-MP (2024) takes another route, multiple primaries coordinated through RDMA shared memory over shared storage. Each is evidence that the single-writer assumption, which made this paper's protocols simple, was the limit customers eventually hit.\n\n**Economics.** The paper says nothing about price, but pricing shaped how Aurora was used. Per-I/O charges made heavy write workloads expensive, and AWS introduced I/O-Optimized storage in 2023 to offer flat pricing. Serverless v2's fine-grained scaling and scale-to-zero competitors such as Neon moved the debate from throughput to cost per idle database.\n\n**What held.** The quorum design, small segments and redo-only writes have not been revised in substance, and 'the log is the database' became standard vocabulary. The claim that the network is the constraint aged less well as networks got faster; the constraint today is as often money.",
+ "future": "Starting today, keep the core: a single ordering point per database where that is enough, redo-only writes, small segments with parallel repair, and durability arithmetic derived from the provider's failure domains.\n\nWhat to change:\n- **Split the storage roles.** Put the log on a small, low-latency replicated tier (as Socrates's landing zone and Neon's safekeepers do), serve pages from stateless page servers with local NVMe caches, and keep long-term pages in object storage. This decouples write latency from page storage cost and makes branching, clones and scale-to-zero cheap.\n- **Engine-neutral page service where possible.** Keep redo apply behind a narrow interface so that one storage fleet can serve several engines and redo-apply bugs can be tested in isolation, for example with deterministic simulation.\n- **Specify the control plane.** Make writer election and fencing part of the design, with epochs checked by storage on every write, and measure failover end to end.\n- **Price by what it costs.** Charge for bytes stored and compute, not for I/O counts, which modern NVMe and 100 Gb/s networks make a poor proxy.\n- **A path to more writers.** Either shard above the engine with a distributed transaction layer, as Limitless does, or coordinate several writers through a shared ordering service or shared memory, as DSQL and PolarDB-MP do. Decide this up front rather than retrofitting.\n\nOpen problems remain: multi-writer OLTP over shared storage without a cache-coherence bottleneck, cross-region strong consistency at single-region latency, and keeping storage background work bounded under sustained saturation.",
+ "refs": [
+  "spanner-2012",
+  "f1-2013",
+  "the-design-and-implementation-of-a-log-structure-1992",
+  "socrates-2019",
+  "memorydb-2024",
+  "polardb-mp-2024",
+  "aries-1992",
+  "the-tail-at-scale-2013",
+  "chain-replication-2004"
+ ],
  "terms": [
   {
+   "term": "Availability Zone (AZ)",
+   "meaning": "A group of datacentres in a region isolated from others for power, networking and deployments; Aurora treats an AZ outage as one correlated failure."
+  },
+  {
+   "term": "AZ+1",
+   "meaning": "The design target: survive the loss of a whole AZ plus one more node without losing data, and the loss of an AZ without losing write availability."
+  },
+  {
+   "term": "Segment",
+   "meaning": "A 10 GB piece of a volume, the unit of replication, failure and repair."
+  },
+  {
    "term": "Protection group (PG)",
-   "meaning": "Six 10 GB segments, two in each of three AZs, that hold one slice of the volume."
+   "meaning": "Six replicas of one segment, two in each of three AZs, with write quorum 4 and read quorum 3; a volume is a concatenation of protection groups."
   },
   {
-   "term": "LSN",
-   "meaning": "Log sequence number, a monotonically increasing id for each redo record."
+   "term": "Mini-transaction (MTR)",
+   "meaning": "InnoDB's unit of physically atomic change, such as a B-tree split touching several pages; its last redo record is marked as a consistency point."
   },
   {
-   "term": "VCL / VDL",
-   "meaning": "Volume Complete LSN is the highest LSN with all earlier records present. Volume Durable LSN is the highest consistency point at or below it."
+   "term": "Consistency point LSN (CPL)",
+   "meaning": "An LSN at which the log may be truncated without leaving a mini-transaction half applied."
   },
   {
-   "term": "CPL",
-   "meaning": "Consistency Point LSN: the last record of a mini-transaction, a legal place to truncate the log."
+   "term": "Segment complete LSN (SCL)",
+   "meaning": "The highest LSN below which a segment holds every record for its protection group, computed from per-group backlinks and used for gossip and for choosing which segment can serve a read."
   },
   {
-   "term": "Mini-transaction",
-   "meaning": "A group of log records that must be applied atomically, such as a B-tree split."
+   "term": "Volume complete LSN (VCL)",
+   "meaning": "The highest LSN below which every record is durable on a write quorum of its protection group."
   },
   {
-   "term": "Quorum 4/6 and 3/6",
-   "meaning": "Write quorum of four of six copies and read quorum of three, chosen to survive an AZ loss plus one node."
+   "term": "Volume durable LSN (VDL)",
+   "meaning": "The highest CPL at or below VCL; commits are acknowledged once VDL passes their commit record, and recovery truncates everything above it."
+  },
+  {
+   "term": "LSN allocation limit (LAL)",
+   "meaning": "The maximum distance (10 million) the writer may allocate LSNs beyond VDL; it applies back-pressure and bounds what recovery must truncate."
+  },
+  {
+   "term": "PGMRPL",
+   "meaning": "Protection group minimum read point LSN: the oldest read point any instance may still request, below which storage may coalesce and garbage-collect log records."
+  },
+  {
+   "term": "Read point",
+   "meaning": "The VDL at the moment a read is issued; any segment whose SCL is at or above it can serve the page consistently."
   }
  ],
  "questions": [
-  "Why is a 2-of-3 quorum across three AZs not enough, and how does 4-of-6 change which failures can be survived for reads and for writes?",
-  "How does segmenting the volume into 10 GB pieces improve durability even though it does not change the quorum rule?",
-  "What does it mean that 'the log is the database', and how does that remove checkpointing and redo replay at startup?",
-  "Explain VCL, CPL and VDL with the 1007 versus 1000 example. Why can a database be complete to one LSN but durable only to a lower one?",
-  "Why does Aurora not need a read quorum or 2PC in normal operation, and which assumption makes that possible?"
+  {
+   "q": "Why six copies with a 4-of-6 write quorum and 3-of-6 read quorum, rather than three copies with majorities?",
+   "a": "The target is surviving an AZ outage while an unrelated replica elsewhere is already down. With three copies, one per AZ, that leaves a single copy which may have missed the latest write, so there is no read quorum to recover from. With two copies per AZ, losing an AZ leaves four, enough to keep writing, and losing one more leaves three, enough to read and rebuild. Six is the smallest symmetric layout over three AZs that works; the cost is six copies, which the 2018 paper reduces with log-only tail segments."
+  },
+  {
+   "q": "How does Aurora commit without two-phase commit or a consensus round per transaction?",
+   "a": "There is one writer, so it alone assigns LSNs and there is nothing to agree on except which prefix of its log is durable. Each record is durable once four of six replicas in its protection group hold it; the writer tracks the complete point per volume (VCL) and the last mini-transaction boundary at or below it (VDL), and acknowledges a commit when VDL passes the commit record. Two-phase commit would be needed only with several independent participants. Consensus still exists, but in the control plane that chooses the writer and in epoch-based fencing."
+  },
+  {
+   "q": "What is the difference between VCL and VDL, and why does it matter?",
+   "a": "VCL is the highest LSN with no gaps below it on write quorums. VDL is the highest consistency point at or below VCL, that is, the end of the last complete mini-transaction. Recovery truncates at VDL because stopping in the middle of a mini-transaction, such as a B-tree split, would leave pages structurally inconsistent, and InnoDB's logical undo cannot fix that. Commits are acknowledged against VDL, so nothing acknowledged is ever truncated."
+  },
+  {
+   "q": "What breaks if an old writer keeps sending redo after a replica has been promoted?",
+   "a": "Without fencing, two writers could allocate overlapping LSNs and storage could accept both, corrupting the volume. This paper does not explain the defence. The 2018 paper adds volume epochs: the new writer increments the epoch in a write quorum of every protection group during recovery, and storage rejects writes with an older epoch. Because any write needs a quorum that intersects the one that recorded the new epoch, a stale writer cannot complete a write."
+  },
+  {
+   "q": "Is the 67x speed-up over MySQL a fair measure of the architecture?",
+   "a": "Not really. The baseline is stock MySQL on EBS with synchronous mirroring, which writes redo, binlog, pages and doublewrite copies over the network, and its configuration is not given; 1,500 writes per second on 30,000 provisioned IOPS suggests it was latency-bound. A fair test would include tuned MySQL with group commit, MySQL on local NVMe, PostgreSQL, and another disaggregated system, and report latency and cost. The architecture's advantage is real, but its size depends on the baseline."
+  },
+  {
+   "q": "Aurora replicas lag by milliseconds while MySQL replicas lag by minutes. Why, and what is the catch?",
+   "a": "MySQL replicas replay the binary log, largely single-threaded in 5.6, and maintain their own full copy, so under heavy writes they fall behind. Aurora replicas share the writer's storage volume and apply streamed redo only to pages already in their cache, discarding the rest, so there is little work to do. The catches are that replicas are still asynchronous (no read-your-writes across instances), and a long query on a replica holds back garbage collection for the shared volume through the minimum read point."
+  },
+  {
+   "q": "Compare Aurora with Socrates. Which would you choose for a new cloud database and why?",
+   "a": "Both ship redo from a single writer and let storage build pages. Aurora's storage nodes do everything: durable log, page materialisation, repair and backup, with six copies. Socrates separates a small, fast log landing zone for durability from page servers with local caches and from snapshots in blob storage, so each can be scaled and priced separately and the database size does not drive the cost of durability. For a new design the Socrates or Neon split is more flexible and cheaper at scale; Aurora's integrated design has fewer moving parts and lower operational coupling between services."
+  },
+  {
+   "q": "Where are the volume-wide bottlenecks in Aurora's design?",
+   "a": "VDL is computed across the whole volume, so one slow protection group delays commit acknowledgements for every transaction, even those that touched healthy groups. The LSN allocation limit then throttles the writer if that group stays behind. Garbage collection in storage is bounded by the oldest read point on any instance, so one long query on any replica grows storage for all. And all writes funnel through one instance. Each is a price of the single, totally ordered log that makes the protocols simple."
+  },
+  {
+   "q": "Why did AWS build Aurora DSQL instead of extending Aurora to multiple writers?",
+   "a": "Aurora's protocols depend on one writer assigning a total order of LSNs; with several writers you need either a shared ordering service or a way to coordinate conflicting changes to the same pages, which brings back the cache-coherence and locking costs of shared-disk clusters. Aurora's multi-master attempt for MySQL 5.6 showed the conflicts and limits of that route. Customers asking for active-active writes across regions need distributed transactions with synchronised time, which is a different architecture, so DSQL drops the single writer and uses optimistic concurrency at commit."
+  }
  ],
  "related": [
   {
    "id": "socrates-2019",
-   "why": "Microsoft's cloud SQL Server design that separates log and page services further, a direct architectural counterpart."
+   "why": "Microsoft's response to the same problem: also ships the log from one writer, but splits log durability, page serving and long-term storage into separately scaled tiers."
+  },
+  {
+   "id": "polardb-mp-2024",
+   "why": "Extends the shared-storage design to several writers by coordinating them through RDMA shared memory, attacking Aurora's single-writer limit."
   },
   {
    "id": "spanner-2012",
-   "why": "Distributed writes with 2PC and TrueTime, versus Aurora's single-writer log with quorum storage."
+   "why": "The shared-nothing alternative: scales writes with consensus per shard and two-phase commit, which Aurora avoids by keeping one writer."
   },
   {
-   "id": "dynamo-2007",
-   "why": "The source of the quorum vote model (N, R, W) Aurora tightens for correlated AZ failures."
+   "id": "aries-1992",
+   "why": "The recovery method Aurora's continuous storage-side redo replaces; Aurora keeps ARIES-style logical undo in the engine."
   },
   {
-   "id": "cockroachdb-2020",
-   "why": "A multi-writer, shared-nothing alternative to Aurora's shared-storage single writer."
+   "id": "chain-replication-2004",
+   "why": "Cited as the alternative to quorum writes; it saves writer bandwidth but adds hop latency and is sensitive to one slow node."
   },
   {
-   "id": "dynamodb-2022",
-   "why": "Another AWS service built on replicated log and storage ideas with partitioned control planes."
+   "id": "the-design-and-implementation-of-a-log-structure-1992",
+   "why": "The origin of treating the log as the primary on-disk structure, which Aurora applies to a relational engine's storage tier."
+  },
+  {
+   "id": "the-tail-at-scale-2013",
+   "why": "Cited for treating slowness, unavailability and loss uniformly; Aurora's quorum writes are its outlier-tolerance technique applied to storage."
+  },
+  {
+   "id": "memorydb-2024",
+   "why": "A later AWS system that applies the same idea, a durable multi-AZ log as the source of truth with the engine as a cache, to Redis."
   }
  ]
 }

@@ -1,262 +1,423 @@
 {
  "id": "achelous-2023",
- "tldr": "Achelous is Alibaba Cloud's virtual network platform, reworked so that one VPC can hold over 1.5 million instances. The central idea is that the controller programs only the gateway, and each host's vSwitch learns the routes it needs on demand and keeps them in a small cache.",
- "why": "Pushing every route to every host works at a few thousand VMs but fails when a single VPC has a million instances that appear and vanish within minutes. Earlier systems such as Andromeda scaled to around 100,000 instances per VPC. Achelous shows how to split work between controller, gateway and vSwitch so that table size, convergence time, noisy neighbours and live migration all stay manageable at that scale.",
+ "version": 2,
+ "tldr": "Achelous 2.1 is Alibaba Cloud's network virtualisation stack (controller, per-host vSwitch, gateways), reworked for VPCs of 1.5 million instances. Its central change is to stop pushing every VM-to-host mapping to every vSwitch: the controller programs only gateways, and each vSwitch forwards unknown destinations through a gateway while pulling the mapping into a small per-destination cache that it revalidates every 100 ms or so. Around that sit a two-resource credit scheme (bandwidth and vSwitch CPU) for burst isolation, ECMP done at the source vSwitch for scaled-out middleboxes, and live migration that redirects traffic and copies session state. Verdict: a credible production report with a sound core idea, evaluated against Alibaba's own older design, with the miss path, consistency model and gateway load left unmeasured.",
+ "why": "Every large cloud has to decide whether host data planes get forwarding state pushed to them or pull it on demand, and Achelous is the most detailed public account of the pull side at million-instance scale. It pairs naturally with Google's Andromeda in interviews: two hyperscalers reached similar architectures with different control loops, which makes for a good discussion of push versus pull, caching and consistency, and where scale problems move when you fix them.",
+ "context": "A VPC overlay gives each tenant a private address space on shared hardware. Every host runs a virtual switch that encapsulates a VM's packets, typically in VXLAN, and sends them to the physical host where the destination VM lives. To do that the vSwitch needs a mapping from virtual IP to physical host, plus routing, ACL and QoS state. The open question since the early 2010s has been how that mapping reaches the vSwitch.\n\nThe pre-programmed model, described in VMware's NVP paper (NSDI 2014) and used by Alibaba's Achelous 2.0, has a central controller push every relevant mapping to every host. It gives the fastest data path because every lookup is local, but host memory grows with the VPC and every change fans out to every host that might talk to the changed VM, so total work grows roughly with VMs times hosts. The gateway model sends traffic through central gateways that hold all mappings, which is simple but makes gateways a bandwidth and latency bottleneck for east-west traffic, which is over three quarters of Alibaba's total. Google's Andromeda (NSDI 2018) combined them with Hoverboard: new flows go through gateways by default and the controller, watching flow statistics, programs direct routes for the flows that turn out to carry significant traffic. Zeta (NSDI 2022) took a similar gateway-plus-offload approach. Azure's VFP (NSDI 2017) and Accelerated Networking (NSDI 2018) dealt mostly with the host data plane and how to offload it to an FPGA.\n\nThe pull alternative is older than all of these. VL2 (SIGCOMM 2009) had host agents query a directory service for location mappings and cache the answers, and LISP standardised a map-cache with map-resolvers for the internet in 2013. The underlying trade is classic caching: pull installs only the state that is used, at the price of a miss path and a staleness window.\n\nAlibaba's pressure was scale and churn. After the Taobao e-commerce business moved into the cloud, one VPC grew from tens of thousands of instances in 2018 to 1.5 million in 2022, an order of magnitude above Andromeda's reported 100,000 and AWS's published per-VPC quota of 256,000. Peaks could launch 20,000 containers that lived for minutes, and the control plane saw over 100 million change requests a day. Pushing each change to every host that might need it could not converge in the one second that serverless and autoscaling customers expected. At the same time middleboxes (load balancers, NAT, firewalls) were moving from dedicated appliances into VMs, where they competed with neighbours for vSwitch CPU as well as bandwidth.\n\nThe authors' bet is that the right answer is co-design across controller, gateway and vSwitch rather than optimising any one component: let gateways be the source of truth and the miss path, let vSwitches pull and cache by destination IP, and keep the controller off the per-change critical path.",
  "contributions": [
-  "Active Learning Mechanism: vSwitches pull Dst IP to next hop entries from the gateway over a small protocol (RSP), so the controller programs only the gateway and convergence stays near 1.3 s at a million VMs.",
-  "A per-VM elastic credit algorithm that tracks both bandwidth and vSwitch CPU, letting a VM burst on idle capacity without breaking isolation for its neighbours.",
-  "Distributed ECMP using bonding vNICs, so middlebox services scale out without a central load balancer or ECMP node becoming the bottleneck.",
-  "Link and device health checks plus a three-step live migration scheme (traffic redirect, session reset, session sync) that keeps stateful flows alive with the guest unaware."
+  "An Active Learning Mechanism: the controller programs only gateways; vSwitches replace the full VM-to-host and routing tables with a Forwarding Cache keyed by destination IP, filled on demand through the in-house Route Synchronization Protocol and revalidated periodically.",
+  "Production evidence that this pull model converges in about 1.3 s for a VPC of a million VMs, against 28.5 s for pre-programming, with per-vSwitch caches averaging 1,900 entries and learning traffic under 4 percent.",
+  "An elastic credit algorithm that meters both bandwidth or packet rate and the vSwitch CPU cycles spent on each VM, letting VMs burst into idle capacity while clamping the top consumers under contention.",
+  "Distributed ECMP: middlebox services expose bonding vNICs sharing one IP, and each source vSwitch load-balances across them, removing central load balancers from the path.",
+  "Health checking of VM-vSwitch and vSwitch-vSwitch links and vSwitch resources, feeding live migration that combines traffic redirection, TCP session reset and session-state synchronisation."
  ],
  "sections": [
   {
-   "title": "1 Introduction and 2 Background",
+   "title": "Abstract and 1 Introduction",
    "page": 1,
-   "summary": "The paper names three problems: sub-second reconfiguration for millions of short-lived instances, elastic networking for middleboxes moved into VMs, and reliable failure detection and migration. It then describes Achelous 1.0 and 2.0 and the fast path and slow path in the vSwitch.",
+   "summary": "The introduction sets out three production challenges: sub-second network readiness for millions of instances with heavy churn, elastic but isolated capacity for middleboxes moved into VMs, and failure detection and failover that tenants do not notice. It positions Achelous against academic work on fast data planes and against Andromeda and AWS limits, and previews the three designs (on-demand learning, credits plus distributed ECMP, health checks plus migration) with headline numbers: 1.33 s configuration for 1.5 million VMs, 0.3 s scale-out, failover around 100 ms.",
    "notes": [
     {
      "page": 1,
-     "quote": "During traffic peaks, we may need to initiate an additional 20,000 container instances",
-     "kind": "context",
-     "note": "This is the workload that breaks the usual design. Containers that live for a few minutes make the routing table churn constantly, so any scheme that waits for the controller to fan out updates to every host falls behind.",
-     "refs": [
-      "andromeda-2018"
-     ]
+     "quote": "99% updating can be completed within 1 second",
+     "kind": "critique",
+     "note": "The abstract's numbers need checking against the body. The 25 times programming speedup becomes 21.36 times in section 7.1, and neither \"99 percent of updates within one second\" nor \"99.99 percent of applications do not stall\" is defined or measured anywhere in the evaluation: no distribution of update latencies, no definition of a stall, no population of applications. Programming time itself is never defined (until the first packet flows directly, or until every vSwitch has the entry?). Treat these as operational claims from the authors, not results."
     },
     {
-     "page": 2,
-     "quote": "Migrating them to the cloud offers elasticity and enterprise cost optimization advantages",
+     "page": 1,
+     "quote": "AI training [38, 52], and digital office",
+     "kind": "hindsight",
+     "note": "AI training is cited as a growth driver for the VPC, but the industry's answer within a year was to take it off the VPC overlay. Alibaba's own HPN paper (SIGCOMM 2024) describes a dedicated RDMA fabric for LLM training, and other hyperscalers did the same, because per-packet vSwitch processing and VXLAN encapsulation cannot carry 400 Gbps collectives at line rate with the required tail latency. Achelous's design targets general-purpose, connection-heavy cloud traffic; it is not the network AI clusters ended up on."
+    },
+    {
+     "page": 1,
+     "quote": "during traffic peaks, we may need to initiate an additional 20,000",
+     "kind": "key",
+     "note": "This sentence explains why push fails here more than the instance count does. With containers living a few minutes, a push model spends most of its work installing mappings on hosts that will never send a packet to those containers before they die. A pull model installs a mapping only when traffic needs it, so its cost tracks communication rather than churn. The same arithmetic makes the convergence target hard: 100 million changes a day is over 1,000 a second on average, each potentially fanned out to every host in a VPC under push."
+    },
+    {
+     "page": 1,
+     "quote": "up to 256,000 instances per VPC according to the latest report",
      "kind": "context",
-     "note": "Load balancers, NAT and firewalls used to be dedicated boxes with their own isolation. As VMs sharing a host with ordinary tenants, they now compete for vSwitch CPU and bandwidth, which is why a plain bandwidth cap is not enough."
+     "note": "The comparison is weaker than it looks. AWS's figure is a published product quota, not a reported architectural limit, and AWS has described in public talks a VPC mapping service that host network cards query and cache, which is the same pull pattern Achelous adopts. Andromeda's 100,000 was the size it reported in 2018, not a ceiling. The claim that Alibaba's scale exceeds what existing technology can accommodate is plausible for its largest tenant, but other providers' internals are not public enough to support it."
+    }
+   ]
+  },
+  {
+   "title": "2 Background and Motivation (2.2 evolution, 2.3 datapath, 2.4 challenges)",
+   "page": 2,
+   "summary": "Achelous 1.0 predated VXLAN and ran on Linux netfilter; 2.0 moved to DPDK and hardware offload and, to keep east-west traffic off gateways, had the controller push all east-west rules to every vSwitch. The 2.0 datapath has a slow path of tables (ACL, QoS, VXLAN routing table, VM-host table) and an exact-match fast path of sessions created on the first packet, with a 7 to 8 times speed gap. The three challenges are then quantified: multi-gigabyte tables and 100 million changes a day, idle capacity alongside daily bursts and CPU contention, and slow manual failure diagnosis.",
+   "notes": [
+    {
+     "page": 3,
+     "quote": "the controller issues all the east-west rules to the vSwitches",
+     "kind": "key",
+     "note": "This is the decision 2.1 reverses, and it was a reasonable one at smaller scale. Pushing all east-west rules gives every packet a local lookup and keeps gateways out of the data path for the 75 percent of traffic that is VM to VM. The cost is state on every host proportional to the VPC and update fan-out proportional to the hosts. Both are invisible at a few thousand VMs and dominant at a million. The paper's contribution is to move the line between pushed and pulled state, not to discover the trade-off."
     },
     {
      "page": 3,
-     "quote": "the fast path exhibiting a performance advantage of 7-8 times over the slow path",
-     "kind": "method",
-     "note": "The vSwitch sends the first packet of a flow through the full table pipeline, then installs an exact-match five-tuple session for later packets. Because the two paths differ so much in cost, a VM opening many short connections can eat most of the vSwitch CPU even at low bandwidth.",
-     "refs": [
-      "snap-2019"
-     ]
+     "quote": "connections may monopolize up to 90% of vSwitch CPU resources,",
+     "kind": "key",
+     "note": "This is the observation behind the CPU dimension of the credit algorithm. In a flow-cached vSwitch the first packet of every connection takes the slow path, seven or eight times more expensive than the fast path, so a VM opening many short connections consumes vSwitch CPU far out of proportion to its bandwidth. Bandwidth limits alone cannot isolate tenants. Open vSwitch, VFP and Andromeda all face the same asymmetry, and it is also an attack surface: connection floods and tuple-space-explosion attacks target the slow path, not the link."
     },
     {
      "page": 4,
-     "quote": "the control plane receives more than 100 million network change requests per day",
-     "kind": "key",
-     "note": "The number that frames challenge one. With full routing tables on every host (the VHT and VRT) each change has to reach many vSwitches, so the controller becomes the bottleneck and memory on each host grows with the VPC size."
-    }
-   ]
-  },
-  {
-   "title": "3 Design Overview and 4 Hyperscale Network Programming",
-   "page": 4,
-   "summary": "Achelous 2.1 changes how routes reach hosts. The gateway holds the full forwarding state, the controller programs only the gateway, and each vSwitch keeps a small forwarding cache that it fills and refreshes through a request and reply protocol.",
-   "notes": [
-    {
-     "page": 5,
-     "quote": "we can shift the frequently changed table to the powerful gateway",
-     "kind": "key",
-     "note": "The insight is to split state by how often it changes. ACL and QoS rules are stable, so they stay on the host. The VM to host mapping changes constantly, so it moves to the gateway, which is built to take that load."
-    },
-    {
-     "page": 5,
-     "quote": "the vSwitch utilizes the compact \"Dst IP -> Next Hop\" mappings learned from gateways",
-     "kind": "method",
-     "note": "Entries are keyed by destination IP, not by five-tuple, so many flows between the same pair of VMs share one entry. The paper also points out that this removes the exposure to tuple space explosion attacks on flow classifiers."
-    },
-    {
-     "page": 5,
-     "quote": "If cache misses, packets will be upcalled to the gateway",
-     "kind": "method",
-     "note": "A miss does not drop the packet. It goes via the gateway, which forwards it, and meanwhile the vSwitch asks for the real route. The first packets pay a detour, later ones go direct.",
-     "refs": [
-      "maglev-2016"
-     ]
-    },
-    {
-     "page": 6,
-     "quote": "the vSwitch proactively sends RSP requests",
-     "kind": "method",
-     "note": "A management thread scans the cache every 50 ms and revalidates any entry older than about 100 ms. This polling is what keeps cached routes fresh after a migration or deletion without the controller pushing anything to hosts. Requests are batched, so RSP stays below 4 percent of traffic."
-    }
-   ]
-  },
-  {
-   "title": "5 Elastic Network Capacity",
-   "page": 6,
-   "summary": "Scale-up inside a host uses a credit scheme over two resources, rate and vSwitch CPU. Scale-out across hosts uses ECMP tables on every source vSwitch, fed by bonding vNICs that share one IP.",
-   "notes": [
-    {
-     "page": 6,
-     "quote": "the CPU cycle used by the vSwitch to transfer traffic for the VM",
-     "kind": "definition",
-     "note": "This is the second metric beside BPS and PPS. A tenant sending tiny packets or many short connections stays under its bandwidth limit but costs the vSwitch a lot, so limiting only bandwidth cannot protect the neighbours."
-    },
-    {
-     "page": 6,
-     "quote": "the VM can use the idle resources of the host to handle short-term burst traffic",
-     "kind": "method",
-     "note": "A VM below its base rate earns credit up to a cap. Above base it spends credit, and it is clamped to a maximum rate. When the host total passes a threshold, the heaviest users are pushed down to a guaranteed floor. The cap on credit is what stops a long burst or DDoS from taking the host."
-    },
-    {
-     "page": 7,
-     "quote": "The distributed ECMP mechanism eliminates potential bottlenecks",
-     "kind": "key",
-     "note": "Each source vSwitch holds its own ECMP table of middlebox hosts, so no central gateway or load balancer sits in the data path. A central management node only does health checks and prunes dead next hops, which keeps telemetry load off the middlebox VMs."
-    },
-    {
-     "page": 7,
-     "quote": "the LB architecture does not support individual security groups for different",
+     "quote": "gigabytes of memory for efficient packet forwarding",
      "kind": "context",
-     "note": "A shared load balancer node forces tenants to change proxy configuration as it scales, and gives them one security group. Bonding vNICs keep a per-tenant security group and need no tenant change when capacity grows."
+     "note": "The scale numbers are given without breakdowns. Multiple gigabytes per host for VM-host and routing tables implies either large entries or a host carrying tables for many large VPCs at once, but the paper does not say which, and on SmartNIC or CIPU memory the constraint is far tighter than on host DRAM. The 100 million changes a day is a fleet-wide figure; what matters for convergence is the change rate per VPC and how many hosts each change must reach. Readers should take these as order-of-magnitude motivation."
+    },
+    {
+     "page": 4,
+     "quote": "the average throughput of over 98% of VMs is below 10 Gbps",
+     "kind": "critique",
+     "note": "This statistic does not show what it is used to motivate. An average below 10 Gbps says nothing about idle capacity unless you know each VM's provisioned rate, and the argument for credits rests on the ratio of peak to average demand, which Figure 4a does not report. Figure 4b, the count of hosts with data-plane CPU above 90 percent, is normalised and has no absolute scale. The case for elasticity is intuitive and matches the burstable-instance designs every cloud sells, but the evidence here is thin."
     }
    ]
   },
   {
-   "title": "6 Network Risk Awareness and Live Migration",
+   "title": "3 Design Overview and 4 Hyperscale Network Programming (Active Learning Mechanism)",
+   "page": 4,
+   "summary": "Frequently changing state (VM-host mappings, VXLAN routes) moves to gateways; rarely changing state (ACLs, QoS) stays on the vSwitch and is still pushed. Each vSwitch replaces its VM-host and routing tables with a Forwarding Cache from destination IP to next hop. A packet that misses the cache is sent through the gateway, and the vSwitch may also send a batched RSP request to learn the mapping, after which later packets go direct. A management thread scans the cache every 50 ms and revalidates entries older than about 100 ms with the gateway; RSP packets average about 200 bytes and use under 4 percent of bandwidth.",
+   "notes": [
+    {
+     "page": 5,
+     "quote": "such as ACL and QoS, change less frequently",
+     "kind": "critique",
+     "note": "Splitting state by its rate of change is the right principle, but the claim that ACLs are stable needs a caveat. Cloud security groups commonly reference other groups (allow traffic from members of group X), and those rules expand into IP sets that change every time an instance in the referenced group is created or destroyed, which is exactly the churn the design is fleeing. The paper does not say how referenced-group rules are represented or updated on the vSwitch. If they are expanded and pushed, part of the fan-out problem remains on the push side."
+    },
+    {
+     "page": 5,
+     "quote": "We can reduce the flow table entries of different port",
+     "kind": "critique",
+     "note": "The 65,535 times saving compares the Forwarding Cache with a five-tuple flow table, but the structure the cache replaces is the VM-host table, which was already keyed by IP. The flow table is the fast-path session cache, and it still exists in 2.1. The real saving is that the vSwitch stores only destinations its VMs actually talk to rather than every VM in the VPC, which the measured 1,900-entry average captures. The tuple-space-explosion point is fair for the slow-path lookup but does not protect the fast path's per-flow sessions."
+    },
+    {
+     "page": 5,
+     "quote": "will be upcalled to the gateway",
+     "kind": "key",
+     "note": "This is what makes pull safe for latency: a cache miss does not wait for the answer, it forwards the packet through the gateway, which holds every mapping. OpenFlow's reactive model, where a miss sent the packet to the controller and stalled the flow, failed in practice for exactly that reason. The cost moves to the gateways, which must carry all miss traffic, all flows the vSwitch chooses not to learn, and all RSP queries, during bursts when 20,000 new containers start talking at once. When to learn is decided on flow duration and throughput by an unspecified policy, and no gateway load numbers are given."
+    },
+    {
+     "page": 5,
+     "quote": "To ensure the timeliness of existing",
+     "kind": "critique",
+     "note": "The consistency model is periodic revalidation, not invalidation. An entry can point at a VM's old host for roughly 100 to 150 ms after a change, and the design relies on the old host redirecting or dropping those packets. Revalidating every entry about ten times a second also means RSP traffic scales with cache size rather than with change rate: a vSwitch with the p99 cache of 16,300 entries issues on the order of 160,000 lookups a second to gateways. Batching keeps the bandwidth under 4 percent, but a push-based invalidation for changed entries would cut both staleness and load."
+    }
+   ]
+  },
+  {
+   "title": "5.1 Scale-up within Host: elastic credit algorithm",
+   "page": 6,
+   "summary": "Each VM has a base rate, a maximum rate and a credit balance in two dimensions: bits or packets per second, and vSwitch CPU cycles spent on its traffic. Below base, credits accumulate up to a cap; above base, the VM spends credits, scaled by a rate factor between 0 and 1, up to its maximum. When total demand on the host exceeds a threshold fraction of capacity, the top-k consumers are clamped to a lower rate. Parameters are tuned empirically, and the authors argue the scheme beats token buckets with borrowing because it bounds consumption and needs no exchange between buckets.",
+   "notes": [
+    {
+     "page": 6,
+     "quote": "only monitoring bandwidth can not meet the elasticity requirements",
+     "kind": "context",
+     "note": "Treating vSwitch CPU as a resource to allocate per tenant is the important idea in this section, and it is not new. Google's PicNIC (SIGCOMM 2019) built CPU-aware admission and isolation for Andromeda's virtual NICs, and multi-resource fairness has been studied since DRF (NSDI 2011) and HUG (NSDI 2016, which the paper cites). The related-work section dismisses PicNIC in one line for lacking unified management, without saying what that means. The contribution here is a simple production mechanism, not a new allocation principle."
+    },
+    {
+     "page": 6,
+     "quote": "outperforms the token bucket method with stolen functionality",
+     "kind": "critique",
+     "note": "A credit balance that fills at the base rate when idle and is capped at a maximum is a token bucket with depth equal to that cap, the same mechanism behind burstable instances and EBS burst balances. The claimed advantages (bounded consumption, no communication between buckets, resistance to long-term hogging) are asserted, not measured, and there is no experiment against a token bucket. The consumption factor C below 1 means a burst drains credit more slowly than it uses resource, which lets a VM exceed its long-run average, an odd property the paper does not discuss."
+    }
+   ]
+  },
+  {
+   "title": "5.2 Scale-out Among Hosts: distributed ECMP",
+   "page": 6,
+   "summary": "A middlebox service exposes bonding vNICs that share one primary IP and security group but sit on many middlebox VMs, possibly in another VPC. The controller installs ECMP entries for that IP in the source VM's vSwitch, which spreads flows across the middlebox VMs, so there is no central load balancer or ECMP router in the path. New middlebox VMs are added by creating bonding vNICs and adding entries. A centralised management node probes the middlebox vSwitches and tells source vSwitches to remove failed entries.",
+   "notes": [
+    {
+     "page": 7,
+     "quote": "share a single Primary IP address",
+     "kind": "critique",
+     "note": "Pushing load balancing to the source host is a well-established pattern (Azure's Ananta did it for its load balancer in 2013), and the paper omits the hard part: flow affinity. Middleboxes such as NAT and stateful firewalls must see every packet of a flow. If the ECMP choice is a hash modulo the number of backends, adding a middlebox VM remaps most existing flows to backends without their state. The fast-path session table probably pins established flows, and consistent hashing as in Maglev would limit disruption on removal, but neither is described, and the 0.3 s scale-out figure says nothing about broken connections."
+    },
+    {
+     "page": 7,
+     "quote": "we leverage a centralized management node for health checks",
+     "kind": "limitation",
+     "note": "The data path is distributed but failure handling is not: one management node probes middlebox vSwitches, keeps global state and tells every source vSwitch to drop failed entries. Detection interval, update propagation time and the management node's own failure handling are not given. It probes vSwitches, not middlebox applications, so a middlebox VM whose process has hung behind a healthy vSwitch keeps receiving traffic. This is a common gray-failure pattern, and it suggests end-to-end probes from the source side would be a better signal."
+    }
+   ]
+  },
+  {
+   "title": "6 Network Risk Awareness and Transparent VM Live Migration",
    "page": 7,
-   "summary": "Health checks probe the VM to vSwitch and vSwitch to vSwitch links and watch device CPU, memory and NIC drops. When a risk appears, the VM is moved with a migration scheme designed to keep both stateless and stateful flows alive.",
+   "summary": "vSwitches probe their VMs with ARP and probe other vSwitches using a controller-supplied checklist every 30 seconds, and report their own CPU, memory and NIC drop statistics; the controller decides when to intervene, typically by live-migrating VMs. Migration is built up in stages: Traffic Redirect has the old vSwitch forward packets to the new host until peers relearn the mapping; Session Reset sends TCP resets so applications reconnect immediately; Session Sync copies the necessary session state (connection tracking, NAT, security-group sessions) to the new vSwitch so stateful flows continue without application involvement.",
    "notes": [
     {
      "page": 8,
      "quote": "we set the health check frequency to 30",
-     "kind": "method",
-     "note": "Probes are ARP requests in a special format sent only to a link health monitor, at a deliberately low rate. The trade-off is detection speed against intrusion into the data plane, and the paper picks low overhead."
+     "kind": "critique",
+     "note": "A 30-second probe interval makes this a risk-awareness system, not fast failure detection: a failed link or VM can go unnoticed for half a minute, far longer than the 100 ms migration figures suggest end to end. ARP replies show only that the guest kernel's network stack answers, not that the application works, and latency thresholds on sparse probes miss the partial, intermittent failures that dominate in large clouds. Pingmesh (SIGCOMM 2015) and later systems probe much more densely; the paper does not report detection latency or false-positive rates."
     },
     {
      "page": 8,
-     "quote": "Traditional live migration mechanisms[12], however, do not consider the stateful traffic continuity",
-     "kind": "limitation",
-     "note": "Ordinary live migration moves memory and CPU state but leaves network sessions behind. The new host has no connection state or ACL session, so TCP and NAT flows break even when the VM itself moved cleanly."
-    },
-    {
-     "page": 8,
-     "quote": "The SS scheme ensures stateful flow continu-",
+     "quote": "necessary sessions on-demand and keeps connection states during",
      "kind": "key",
-     "note": "Table 1 builds up the properties step by step. Traffic Redirect cuts downtime, Session Reset recovers stateful flows but needs the client to reconnect, and Session Sync copies the needed sessions to the target vSwitch so the application never notices."
+     "note": "Session Sync addresses a problem guest-memory migration cannot: the vSwitch, not the VM, holds per-flow state that decides whether packets pass. Security groups are stateful, so return traffic is admitted because a session exists; NAT needs its translation entry. Migrating the VM without that state makes the new vSwitch drop established flows, as Figure 18 shows. Copying session state is the same idea as conntrack synchronisation between firewall pairs. What is unspecified is the ordering: packets that arrive at the new vSwitch before the relevant session has been copied."
     }
    ]
   },
   {
-   "title": "7 Evaluation",
+   "title": "7 Evaluation (7.1 ALM, 7.2 elasticity, 7.3 health check and migration)",
    "page": 8,
-   "summary": "Measurements come from five production regions. ALM cuts programming time and table memory sharply, the credit algorithm reduces contention, and live migration downtime falls to hundreds of milliseconds.",
+   "summary": "Data come from five production regions of hundreds to tens of millions of instances. Programming time with ALM stays between 1.03 s and 1.33 s from 10 to a million VMs while the pre-programmed gateway model grows from 2.6 s to 28.5 s; learning traffic is 0.1 to 3.4 percent and Forwarding Cache sizes average 1,900 entries. A two-VM experiment shows bursting and CPU-based clamping, and fleet data show 86 percent fewer hosts with contention after rollout. Distributed ECMP scales middleboxes in 0.3 s. Health checks found 234 anomalies in two months. Traffic Redirect cuts migration downtime to 400 ms, Session Reset to about 1 s of application disruption, Session Sync to about 100 ms.",
    "notes": [
     {
      "page": 8,
-     "quote": "the average programming time is 1 . 334s under in VPC with 10 6 VMs",
+     "quote": "while the baseline programmed-gateway model is 28 . 5s",
      "kind": "result",
-     "note": "The baseline pre-programmed gateway model takes 28.5 s at the same scale, about 21 times slower. More telling is the slope: ALM grows from 1.03 s to 1.33 s as the VPC grows from 10 to a million VMs, while the baseline grows 10.9 times."
+     "note": "Read Figure 10 with the baseline in mind: it is Alibaba's own pre-programming design, not Andromeda's Hoverboard, Zeta or any other on-demand scheme, so the 21 times speedup largely measures not pushing state to every host, which nobody disputes. The flat ALM curve is informative: about 1 s at ten VMs and 1.33 s at a million means the time is dominated by a fixed controller and gateway pipeline, not by fan-out. That floor, not learning, is what limits the one-second target, and the paper does not break it down."
     },
     {
      "page": 9,
-     "quote": "ALM saves more than 95% memory usage",
-     "kind": "result",
-     "note": "A vSwitch holds about 1,900 cache entries on average, with a peak of 3,700 for a 1.5 million VM VPC, instead of a table growing with the VM count squared. Only 4 percent or less of traffic is RSP."
+     "quote": "The peak of the FC storage for a VPC with 1.5 million VMs is",
+     "kind": "critique",
+     "note": "The text gives the peak as 3,700 entries while Figure 12 shows a maximum of 37.7k, with p99 at 16.3k, so one of them is a typo and the figure is more believable. The comparison with O(N squared) mixes units: per vSwitch the pre-programmed table is O(N), about 1.5 million entries, and even the worst cache is about 2.5 percent of that, consistent with the 95 percent saving claimed. The heavy tail matters: shuffle-heavy analytics or all-to-all communication would push some hosts' caches toward the full table plus constant revalidation traffic."
     },
     {
      "page": 9,
-     "quote": "the average number of hosts suffering resources (CPU/Bandwidth) contention has decreased by 86%",
+     "quote": "Mbps. There are three stages",
      "kind": "result",
-     "note": "Measured in production after the elastic credit mechanism was deployed. The controlled test shows the shape: one VM bursts to about 1500 Mbps and is then pulled back to its 1000 Mbps base while its neighbour keeps its CPU share."
+     "note": "The elasticity evidence is a two-VM microbenchmark: one VM bursts to about 1,500 Mbps before falling to its 1,000 Mbps base, and a small-packet flood in the other is clamped on CPU so its neighbour keeps 40 percent of vSwitch CPU. It shows the mechanism works, not how it behaves with dozens of tenants, adversarial patterns or parameter mistuning. The fleet result, 86 percent fewer hosts suffering contention after deployment, is normalised and uncontrolled for other changes over the 90 days, so it is suggestive rather than causal."
+    },
+    {
+     "page": 9,
+     "quote": "Achelous detected anomaly cases during the recent",
+     "kind": "critique",
+     "note": "Table 2 counts 234 detections in two months but gives no denominator (how many failures occurred), no false-positive rate, and no lead time over tenant reports, which is the claim the section makes. Ninety of the cases are VM or container misconfigurations, which are configuration problems rather than failures a probe should catch. For a fleet of this size 234 events is a small number, which suggests either a narrow definition of anomaly or many missed events. A reader cannot tell whether health checking works well or just works."
     },
     {
      "page": 10,
      "quote": "the downtime of TR is 400ms, which is 22.5",
      "kind": "result",
-     "note": "Traffic Redirect cuts ICMP downtime by 22.5 times and TCP by 32.5 times against no redirect. Session Sync adds only about 100 ms and avoids a blocked connection when the target vSwitch lacks the ACL session."
+     "note": "The speedups imply the no-redirect baseline loses about 9 s of ICMP and 13 s of TCP connectivity, the time for peers to relearn the new location through the control plane, so the 22.5 times is relative to a weak baseline. In absolute terms 400 ms is several times the stop-and-copy pauses Xen's pre-copy migration reported in 2005, and the paper's own 100 ms failover figure applies to Session Sync on top of redirect. These are single measurements with no distribution across migrations, VM sizes or load."
     }
    ]
   },
   {
-   "title": "8 Experiences and 9 Related Work",
+   "title": "8 Experiences, 9 Related Work and 10 Conclusion",
    "page": 10,
-   "summary": "The authors argue that hardware offload does not remove the need for control and data plane co-design, and that keeping service logic separate from the acceleration path makes new features quick to ship. Related work covers Open vSwitch, Andromeda and Zeta.",
+   "summary": "The experience section argues that the designs work unchanged with hardware offload, where hardware acts as an accelerated cache in front of software service logic, and that nothing depends on Alibaba-specific hardware, so smaller clouds can adopt them. Lessons are that cross-component co-design beats optimising one component and that iteration speed matters as much as performance, hence the separation of service logic from acceleration paths. Related work contrasts ALM with the pre-programmed model of NVP and with the flow-granularity gateway offload of Andromeda and Zeta.",
    "notes": [
     {
      "page": 10,
-     "quote": "Co-design is a trend for cloud network.",
-     "kind": "key",
-     "note": "The lesson is that fast convergence at this size needed gateway, controller and vSwitch to change together. Tuning one component in isolation could not have delivered it."
+     "quote": "hardware plays the role of the accelerated cache",
+     "kind": "hindsight",
+     "note": "Hardware as a cache in front of software policy is the consensus design across clouds, not a peculiarity of Achelous. Azure's Accelerated Networking (NSDI 2018) put an exact-match flow table in an FPGA with VFP in software as the slow path, and AWS Nitro and Google's offload work follow similar splits. Alibaba's own later papers on its CIPU-based vSwitch offload (Triton, SIGCOMM 2024) continue the pattern. The open engineering problem is the one Achelous's 7 to 8 times slow-path gap hints at: connection-heavy workloads that miss the hardware cache constantly."
     },
     {
      "page": 10,
-     "quote": "we adopt the design of decoupling service logic from acceleration paths",
-     "kind": "method",
-     "note": "The same service logic runs behind a software fast path, a SmartNIC or an SoC. That is why the paper claims the ideas do not depend on Alibaba hardware."
+     "quote": "designs are implemented based on Alibaba",
+     "kind": "critique",
+     "note": "The portability claim understates a dependency. The pull model moves the hard scaling problem onto gateways, which must hold every mapping for every VPC, carry miss traffic, and answer revalidation queries from every vSwitch, and Alibaba's gateways are Sailfish, built on Tofino programmable switches with dedicated engineering behind them (SIGCOMM 2021). A smaller provider adopting ALM needs gateways with that capacity and availability. The paper gives no gateway load, latency or failure data, so it is impossible to size them from this text."
     },
     {
      "page": 11,
-     "quote": "Andromeda [14] and Zeta [54] combined the advantages of the gateway model",
+     "quote": "Andromeda [14] and Zeta [54] combined the advantages of the",
      "kind": "context",
-     "note": "These systems also mix gateways with on-demand programming but at flow granularity and with a central node deciding what to offload. Achelous argues this makes the gateway a heavy hitter and adds decision overhead.",
-     "refs": [
-      "andromeda-2018"
-     ]
+     "note": "The difference from Andromeda's Hoverboard is real but narrower than it sounds. Both send the long tail of flows through gateways and give heavy flows a direct path. In Hoverboard the controller watches flow statistics and decides which flows to offload; in Achelous each vSwitch decides locally and pulls a destination mapping from the gateway. Local decisions react faster and spread the work, and per-destination entries share state across flows. Central decisions keep a global view and avoid staleness. The paper asserts that flow granularity overloads gateways and the controller but offers no measurement of either system."
     }
    ]
   }
+ ],
+ "evaluation": "**What was measured.** Production data from five Alibaba Cloud regions, plus small controlled experiments. For ALM: programming time against VPC size (Figure 10), learning traffic as a share of total (Figure 11) and the distribution of Forwarding Cache sizes (Figure 12). For elasticity: a two-VM burst experiment (Figures 13 and 14) and a normalised 90-day count of hosts with contention (Figure 15). For distributed ECMP: a 0.3 s scale-out figure and the share of middleboxes now virtualised (80 percent). For reliability: a table of 234 detected anomalies and three migration experiments (Figures 16 to 18).\n\n**How to read the key numbers.** The ALM curve is flat (1.03 s to 1.33 s from 10 to a million VMs) while the pre-programmed baseline grows to 28.5 s, so the speedup is about 21 times at a million VMs, not the 25 times in the abstract. The flat curve also reveals a fixed one-second floor that the paper does not explain. Cache sizes average 1,900 entries but have a long tail to 37.7k; the text's 3,700 peak is inconsistent with the figure. Migration downtime of 400 ms with redirect and about 100 ms with session sync are single measurements against a baseline that waits seconds for the control plane.\n\n**What is missing.**\n- A baseline other than Alibaba's previous design: Hoverboard-style controller offload, or pull with push invalidation.\n- The miss path: first-packet latency through the gateway, gateway CPU and bandwidth during bursts of container creation, and behaviour when gateways are slow or partially failed, which degrades both misses and revalidation at once.\n- The consistency model: how stale a cached entry may be, how often stale entries were used, and what misdelivered packets cost.\n- For credits: a comparison with token buckets, multi-tenant experiments, and sensitivity to the hand-tuned parameters.\n- For ECMP: connection breakage when backends are added or removed.\n- For health checks: detection latency, false positives and missed failures.\n- Definitions for the abstract's 99 percent and 99.99 percent claims.\n\n**Do the claims follow?** The core claim, that pulling destination mappings on demand converges far faster and uses far less memory than pushing everything, follows from the data and from first principles. The reliability and elasticity claims are supported by mechanisms that clearly work in production but by evidence too thin to compare them with alternatives. As with most industry experience papers, the strongest evidence is that the system has run Alibaba's largest VPCs for years.",
+ "strengths": [
+  {
+   "point": "Right diagnosis of the scaling problem",
+   "detail": "The paper identifies that churn, not size, breaks push-based programming: short-lived containers make most pushed state wasted work. Moving fast-changing state to gateways while keeping slow-changing policy on hosts is a clean principle, and the flat convergence curve in Figure 10 supports it."
+  },
+  {
+   "point": "Miss path that never blocks",
+   "detail": "Forwarding unknown destinations through the gateway while learning in the background avoids the stalled first packets that sank reactive OpenFlow designs. Keying the cache by destination IP lets all flows to a peer share one entry, which keeps caches to about 1,900 entries on average."
+  },
+  {
+   "point": "CPU as an isolation dimension",
+   "detail": "Metering vSwitch CPU per VM, not just bandwidth, addresses the real noisy-neighbour mechanism in flow-cached software switches, where short connections cost far more than their bytes. The two-VM experiment shows a small-packet flood clamped without hurting the neighbour."
+  },
+  {
+   "point": "Migration that respects host-side state",
+   "detail": "The staged redirect, reset and session-sync design recognises that connection tracking, NAT and stateful security-group sessions live in the vSwitch, not the VM, and Figure 18 shows the concrete failure (an ACL blocking a migrated flow) that copying session state fixes."
+  },
+  {
+   "point": "Production scale and duration",
+   "detail": "The data come from real regions up to tens of millions of instances and a design that has run for years, including VPCs of 1.5 million instances, which few public papers can match."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Self-referential baseline",
+   "detail": "Every headline comparison is against Alibaba's own earlier design: pre-programmed gateways, no-redirect migration, pre-credit contention. There is no comparison with Andromeda-style controller offload or with pull plus push invalidation, so the paper cannot show its particular choices are better than the alternatives it criticises."
+  },
+  {
+   "point": "Gateways left unmeasured",
+   "detail": "The design concentrates mappings, miss traffic and revalidation queries on gateways, yet gives no gateway load, latency, capacity or failure data. A gateway slowdown would hit cache misses and freshness checks simultaneously; that blast radius is never discussed."
+  },
+  {
+   "point": "Consistency by polling",
+   "detail": "Entries are revalidated every 100 ms or so rather than invalidated on change, so stale forwarding is normal for a short window and RSP traffic grows with cache size rather than change rate. Correctness then depends on old hosts redirecting packets, which only migration paths implement."
+  },
+  {
+   "point": "Loose numbers and undefined claims",
+   "detail": "25 times in the abstract versus 21.36 in the text, a 3,700-entry peak versus 37.7k in the figure, and availability claims (99 percent of updates within a second, 99.99 percent without stalls) with no method. Several key figures are normalised without absolute scales."
+  },
+  {
+   "point": "Thin evidence for credits and ECMP",
+   "detail": "Credits are shown on two VMs with hand-tuned parameters and an unexamined consumption factor; their claimed advantages over token buckets are untested. Distributed ECMP's handling of flow affinity when backends change, the central issue for stateful middleboxes, is not described."
+  },
+  {
+   "point": "Slow, shallow health checks",
+   "detail": "Thirty-second ARP and vSwitch probes catch hard failures late and gray failures rarely; the anomaly table lacks denominators, lead times and false-positive rates, so it does not show the risk-awareness claim works."
+  }
+ ],
+ "hindsight": "**What it confirmed.** By 2023 several hyperscalers had converged on the same shape: hosts should not hold the whole network's state, the long tail of destinations should be served from a central tier, and hot paths should be cached locally. Andromeda's Hoverboard (2018) reached it with controller-driven offload, Zeta (NSDI 2022) with a gateway cluster plus offload, AWS with a mapping service its Nitro cards query, and Achelous with vSwitch-driven pull. The idea itself goes back to VL2's directory service (2009) and LISP's map-cache. Achelous is the most explicit public description of pull at million-instance scale, and that is its lasting value.\n\n**Hardware offload.** The paper's position that hardware should act as a cache in front of software service logic matches what happened. Azure's FPGA-based Accelerated Networking (2018) had already shown the pattern; Alibaba's CIPU and its later vSwitch offload work (Triton, SIGCOMM 2024) and the general move to DPUs and IPUs continued it. The persistent difficulty is the one Achelous's slow-path numbers expose: workloads with high connection rates that keep missing the hardware cache, which pushes vendors to make connection setup itself faster in hardware.\n\n**Where traffic went instead.** The fastest-growing traffic in 2024 to 2026, AI training, largely left the VPC overlay. Alibaba's HPN (SIGCOMM 2024) and comparable fabrics at Meta and others run RDMA on dedicated networks because overlay encapsulation and per-flow vSwitch processing cannot sustain 400 Gbps collectives with tight tails. VPC virtualisation remains the substrate for general compute, serverless and middleboxes, but it is no longer the network for every workload the introduction lists.\n\n**What remains unanswered.** No follow-up has published the data the paper omits: gateway load under creation bursts, the frequency and cost of stale cache entries, or behaviour during gateway degradation. Whether pull's failure modes (a central tier that every miss and revalidation depends on) are better or worse than push's (slow convergence and memory pressure everywhere) in practice is still argued from first principles rather than measured. Multi-resource isolation in software data planes also remains a live topic, with PicNIC-style CPU accounting and credit schemes like this one both in use and neither clearly dominant.",
+ "future": "Keep the pull model and destination-IP caching: they scale with communication rather than churn, and forwarding misses through gateways keeps first packets fast. Keep pushing slow-changing policy, and keep session state transferable between vSwitches.\n\nAdd push invalidation. The gateway knows which vSwitches asked for each mapping, so it can send a short invalidation when a mapping changes, letting revalidation intervals stretch to seconds and cutting both staleness and RSP traffic. Pair it with versioned mappings so a vSwitch can tell a stale reply from a fresh one. Make gateways a measured, sharded service with explicit capacity planning for creation bursts and a graceful degradation mode in which vSwitches keep serving cached entries if revalidation fails.\n\nOn isolation, express per-VM limits as a vector over bandwidth, packet rate, new connections per second and slow-path CPU, enforce them in the SmartNIC where possible, and evaluate against token buckets and PicNIC-style schemes with many tenants. For distributed ECMP, use consistent hashing with session pinning and report connection breakage during scale events. For health checking, probe end to end from source vSwitches to middlebox applications at sub-second intervals for critical paths, and report detection latency and false positives.\n\nOpen problems: a formal consistency model for cached virtual network state, multi-resource fairness in hardware-offloaded data planes, and how VPC overlays should interoperate with the dedicated RDMA fabrics that now carry AI traffic.",
+ "refs": [
+  "andromeda-2018",
+  "vl2-2009",
+  "maglev-2016",
+  "snap-2019",
+  "drf-2011",
+  "gray-failure-2017",
+  "xen-and-the-art-of-virtualization-2003",
+  "openflow-2008"
  ],
  "terms": [
   {
    "term": "VPC",
-   "meaning": "Virtual Private Cloud, a tenant's isolated virtual network that may contain VMs, bare metal and containers."
+   "meaning": "Virtual Private Cloud: a tenant's isolated virtual network over shared physical hosts, here holding up to 1.5 million instances."
   },
   {
    "term": "vSwitch",
-   "meaning": "The per-host software (or offloaded) switch that forwards VM traffic and applies ACL and QoS."
+   "meaning": "The per-host software (or offloaded) switch that encapsulates and forwards VM traffic and enforces ACL, QoS and session state."
   },
   {
    "term": "Gateway",
-   "meaning": "A higher-level forwarding node that connects domains and, in Achelous, also holds the full forwarding rules."
+   "meaning": "A higher-level forwarding tier (Alibaba's Sailfish) that connects domains, holds the full set of forwarding rules in 2.1 and carries traffic for cache misses."
+  },
+  {
+   "term": "VHT and VRT",
+   "meaning": "The VM-host mapping table and VXLAN routing table that 2.0 pushed to every vSwitch and 2.1 replaces with the Forwarding Cache."
+  },
+  {
+   "term": "Pre-programmed model",
+   "meaning": "The controller pushes every mapping a host might need to every host in advance, as in NVP and Achelous 2.0."
+  },
+  {
+   "term": "Active Learning Mechanism (ALM)",
+   "meaning": "Achelous 2.1's pull model: vSwitches learn destination mappings from gateways on demand and keep them in a cache."
   },
   {
    "term": "Forwarding Cache (FC)",
-   "meaning": "A small Dst IP to next hop table on the vSwitch, filled on demand from the gateway."
+   "meaning": "A small per-vSwitch table from destination IP to next hop, shared by all flows to that destination and revalidated periodically."
   },
   {
-   "term": "RSP",
-   "meaning": "Route Synchronization Protocol, the request and reply packets a vSwitch uses to learn and refresh routes from the gateway."
+   "term": "Route Synchronization Protocol (RSP)",
+   "meaning": "Alibaba's in-house request and reply protocol, batched in roughly 200-byte packets, by which vSwitches learn and revalidate mappings from gateways."
+  },
+  {
+   "term": "Fast path and slow path",
+   "meaning": "The exact-match session cache that handles most packets versus the table pipeline that handles each flow's first packet, about 7 to 8 times slower."
+  },
+  {
+   "term": "Tuple space explosion",
+   "meaning": "A denial-of-service attack that inflates the number of masks a software classifier must search, slowing every lookup."
+  },
+  {
+   "term": "Elastic credit",
+   "meaning": "Per-VM balances in bandwidth and vSwitch CPU that accrue below a base rate and are spent to burst above it, with top consumers clamped under contention."
   },
   {
    "term": "Bonding vNIC",
-   "meaning": "A virtual NIC that lets a middlebox VM share one primary IP with others, forming the next hops of a distributed ECMP group."
+   "meaning": "One of several virtual NICs on different middlebox VMs that share a primary IP, used as ECMP next hops by the source vSwitch."
   },
   {
-   "term": "Session Sync",
-   "meaning": "Copying the needed flow sessions to the target host during live migration so stateful connections keep working."
+   "term": "Distributed ECMP",
+   "meaning": "Equal-cost multipath load balancing performed in each source vSwitch rather than in a central router or load balancer."
+  },
+  {
+   "term": "Traffic Redirect, Session Reset, Session Sync",
+   "meaning": "The three migration stages: the old vSwitch forwards packets to the new host; TCP resets trigger fast reconnection; session state is copied so flows continue untouched."
   }
  ],
  "questions": [
-  "Why does Achelous cache routes by destination IP rather than by five-tuple, and what two benefits does the paper claim?",
-  "What happens to a packet when the forwarding cache misses, and how does the vSwitch eventually get the route?",
-  "Why is limiting only bandwidth not enough to isolate VMs on one host, and how does the credit algorithm use CPU as well?",
-  "Compare Traffic Redirect, Session Reset and Session Sync: which problem does each one solve and what does it still leave open?",
-  "What trade-off does the health check frequency of 30 seconds reflect?"
+  {
+   "q": "Push or pull for virtual network mappings: how do you decide?",
+   "a": "Push gives every lookup a local answer and simple reasoning about consistency, but host memory scales with the network and every change fans out to every host that might need it. Pull installs only state that is used and scales with communication rather than churn, at the cost of a miss path and a staleness window. With 1.5 million instances and containers that live minutes, most pushed state is never used, so pull wins. At small scale or with low churn, push is simpler and avoids depending on a central tier."
+  },
+  {
+   "q": "What happens to the first packet of a new flow in Achelous 2.1, and why does that matter?",
+   "a": "If the destination is not in the Forwarding Cache, the packet is sent through the gateway, which knows every mapping, so it is delivered without waiting. In parallel the vSwitch may send an RSP request, and once the reply arrives later packets go direct. This avoids the stall of reactive OpenFlow designs, where the first packet waited for the controller. The price is that gateways must carry all miss traffic and unlearned flows, which the paper does not measure."
+  },
+  {
+   "q": "How stale can a Forwarding Cache entry be, and how would you tighten it?",
+   "a": "Entries are revalidated when older than about 100 ms, checked every 50 ms, so after a VM moves a peer may send to the old host for up to roughly 150 ms; the old host must redirect or drop. Revalidating everything also makes query load proportional to cache size. Adding gateway-to-vSwitch invalidation for changed entries, with versioned mappings, would bound staleness by propagation delay and let the periodic check become a slow safety net."
+  },
+  {
+   "q": "Compare Achelous's ALM with Andromeda's Hoverboard.",
+   "a": "Both route the long tail of traffic through gateways and give active traffic direct paths. Hoverboard's controller watches flow statistics and programs offloads per flow; Achelous's vSwitches decide locally and pull per-destination mappings from gateways. Local pull reacts faster and spreads decision work, and destination granularity shares entries across flows; central push keeps a global view and avoids cache staleness. The paper argues Hoverboard overloads gateways and the controller but compares only with its own older design."
+  },
+  {
+   "q": "Why does Achelous meter vSwitch CPU as well as bandwidth?",
+   "a": "In a flow-cached vSwitch each new connection's first packet takes a slow path several times more expensive than the fast path, so a VM opening many short connections or sending small packets can consume most of the vSwitch's CPU without using much bandwidth. A bandwidth cap alone cannot stop it from starving neighbours. Credits in both dimensions let a VM burst while clamping the heaviest consumers under contention, the same insight as Google's PicNIC."
+  },
+  {
+   "q": "Is the elastic credit algorithm really different from a token bucket?",
+   "a": "Mostly not: a balance that accrues at the base rate when idle, up to a cap, and is spent to exceed the base is a token bucket with depth equal to the cap. The additions are the second resource dimension, the top-k clamp under host contention and a consumption factor below one. The claimed advantages over token buckets are not measured, and the consumption factor lets a VM exceed its average, which needs justification."
+  },
+  {
+   "q": "What could go wrong with distributed ECMP for stateful middleboxes?",
+   "a": "Flow affinity. NAT and firewalls must see every packet of a flow, so when backends are added or removed, a hash-modulo choice remaps many existing flows to backends without their state. Session pinning in the fast path and consistent hashing as in Maglev limit this, but the paper describes neither. Failure handling also depends on a central management node probing vSwitches, so a hung middlebox process behind a healthy vSwitch may keep receiving traffic."
+  },
+  {
+   "q": "Why is Session Sync needed if the VM's memory is already migrated?",
+   "a": "Because important per-flow state lives in the vSwitch, not the guest: connection tracking for stateful security groups, NAT translations, session entries. Without it the new vSwitch drops packets of established flows, for example return traffic its ACL would only admit as part of a known session. Copying that state lets flows continue without the application reconnecting. Session Reset avoids the copy but requires applications that reconnect."
+  },
+  {
+   "q": "Where would this design break?",
+   "a": "All-to-all traffic such as shuffles or collectives makes every host's cache approach the full table, with revalidation traffic to match. Gateway degradation hits both the miss path and freshness checks at once. Bursts of container creation concentrate miss traffic on gateways exactly when they are busiest. High connection-rate workloads stress the slow path regardless of caching."
+  },
+  {
+   "q": "What is the weakest part of the evaluation and how would you fix it?",
+   "a": "The baselines are Alibaba's own earlier designs, and the gateway is unmeasured. I would compare against Hoverboard-style offload and pull with invalidation on the same workloads, and report gateway CPU and bandwidth, first-packet latency, and stale-entry rates during container bursts and gateway faults. I would also define the availability claims and give distributions rather than single numbers for migration downtime."
+  }
  ],
  "related": [
   {
    "id": "andromeda-2018",
-   "why": "Google's cloud network virtualization with a gateway and on-demand offload, the main system Achelous compares itself against."
-  },
-  {
-   "id": "snap-2019",
-   "why": "Another host networking design that splits a flexible software path from acceleration, with fast upgrades as a goal."
-  },
-  {
-   "id": "maglev-2016",
-   "why": "A software network load balancer, the kind of middlebox Achelous lets tenants run as scalable VMs."
-  },
-  {
-   "id": "b4-2013",
-   "why": "Google's SDN WAN, cited as part of the control plane tradition Achelous builds on."
+   "why": "Google's network virtualisation stack, whose Hoverboard gateway-plus-offload design is the closest competitor and the paper's main point of contrast."
   },
   {
    "id": "vl2-2009",
-   "why": "An early virtualized data centre network whose directory-based address mapping is the ancestor of the VM to host tables here."
+   "why": "An early pull design: host agents query a directory for location mappings and cache them, the pattern ALM applies inside a VPC."
+  },
+  {
+   "id": "maglev-2016",
+   "why": "Consistent hashing for connection-preserving load balancing, the piece distributed ECMP needs and does not describe."
+  },
+  {
+   "id": "snap-2019",
+   "why": "Google's host networking system, a different answer to building fast, evolvable software data planes on hosts."
+  },
+  {
+   "id": "drf-2011",
+   "why": "Multi-resource fairness theory behind allocating bandwidth and vSwitch CPU together."
+  },
+  {
+   "id": "gray-failure-2017",
+   "why": "Explains why coarse 30-second reachability probes miss the partial failures that dominate in large clouds."
   },
   {
    "id": "openflow-2008",
-   "why": "Introduced the separation of controller and switch that the Achelous controller, gateway and vSwitch split extends."
+   "why": "Reactive OpenFlow stalled first packets on controller lookups, the failure ALM avoids by forwarding misses through gateways."
+  },
+  {
+   "id": "xen-and-the-art-of-virtualization-2003",
+   "why": "The hypervisor lineage whose pre-copy live migration Achelous extends with network-side state transfer."
   }
  ]
 }

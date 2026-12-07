@@ -1,309 +1,457 @@
 {
  "id": "garnet-2025",
- "tldr": "Garnet is a Redis-protocol cache-store from Microsoft Research built on a new storage engine, Tsavorite, that exposes only five operations (Read, Upsert, Modify, Delete, Scan) and lets the whole Redis command set sit above it as callbacks. Shared-nothing network sessions run directly against a shared latch-free store, with epoch-protected state machines driving checkpoints, resizing and migration without blocking threads.",
- "why": "Redis became the standard cache-store, and many teams now use it as a database, but its single-threaded engine, fork-based checkpoints, in-memory-only storage and slow resharding limit it. Multi-threaded clones such as KeyDB and Dragonfly scale a little but pay in locks or request routing between shards. Garnet shows that rethinking the stack from a database angle, while keeping the wire protocol, gives large throughput and latency gains and tiered storage plus tunable durability.",
+ "version": 2,
+ "tldr": "Garnet is a Redis-protocol server from Microsoft Research built on Tsavorite, a descendant of the FASTER key-value engine. Each client session runs end to end on the thread that received its packet, every session works on one shared latch-free hash index over a log that spans memory and disk, and the hundreds of RESP commands are written as callbacks over five storage operations. Durability comes from non-blocking checkpoints plus an optional deterministic operation log, and cluster mode follows Redis Cluster with faster server-to-server migration. Verdict: the single-node architecture convincingly beats both Redis's single thread and per-core sharding, but the 'database' claims are thinner than the headline, because replication is asynchronous and the evaluation measures peak pipelined throughput and checkpoint speed rather than commit latency, failover or data larger than memory.",
+ "why": "Redis-compatible servers sit in almost every backend, and many teams now use them as the primary store. Garnet is the clearest published argument for how such a server should use a many-core machine, and it is the counterpart to MemoryDB: one rebuilds the engine for speed and makes durability optional, the other keeps the engine and makes durability mandatory. For interviews it is a good source on thread-per-session against shard-per-core, epoch protection, hybrid logs, and the gap between node durability and cluster durability.",
+ "context": "Redis began in 2009 as a single-threaded event loop around an in-memory hash table. Over fifteen years its command set grew past 250 commands over strings, lists, hashes, sorted sets, streams, bitmaps and HyperLogLog sketches, with per-key expiry, MULTI/EXEC transactions and Lua scripts. Redis 6 (2020) added I/O threads for socket reads, writes and parsing, but command execution stayed on one thread, so a node's throughput was roughly one core's worth. Scale came from **Redis Cluster** (16,384 hash slots, gossip for configuration, clients routing by slot) and from running many single-threaded shards per machine, which is what Redis Enterprise does behind a proxy. Persistence was an RDB snapshot made by forking the process, or an append-only file.\n\nTwo multi-threaded alternatives existed when Garnet was built. **KeyDB** (2019) forked Redis and put a spinlock around the store, so threads mostly queue on the lock. **Dragonfly** (2022) went shared-nothing: each thread owns a shard of Dash hash tables, and a request arriving on one thread is forwarded to the owning thread, with a lightweight locking scheme for multi-key operations and forkless snapshots. Research on key-value stores, meanwhile, had mostly studied get and put over byte strings: Masstree (2012), MICA (2014), FASTER (2018) and others. None handled heap-allocated values such as sorted sets, nor the wire-protocol, expiry and scripting surface that developers actually depend on.\n\nThe authors are the FASTER group at Microsoft Research. FASTER (SIGMOD 2018) introduced the HybridLog, a record log whose newest region is updated in place in memory and whose older regions are read-only and flushed to disk, under a latch-free hash index and epoch protection. Concurrent Prefix Recovery (SIGMOD 2019) gave it consistent checkpoints without stopping threads, and Shadowfax (VLDB 2021) made it remote and distributed. Garnet puts a RESP front end on this lineage. It was open-sourced under the MIT licence in March 2024, the same month Redis changed its licence and the Valkey fork began, and this paper (PVLDB volume 19, 2025) is its archival description.\n\nThe paper makes three bets. First, share the store, not the cores: instead of partitioning keys across threads, which forces every pipelined batch to be split, forwarded and reassembled in order, let the thread that receives a packet run every command in it against one concurrent store, and let cache coherence move the data. Second, separate the command set from the storage engine by a narrow interface, so that contributors can add commands without understanding latch-free code. Third, treat durability as a dial, from pure cache to commit-before-acknowledge, because Microsoft's own services kept starting with a cache and ending up storing primary state in it.",
  "contributions": [
-  "Tsavorite: a latch-free hash index over a hybrid-log record log with a dual string and object store, spanning memory and tiered devices.",
-  "A narrow-waist RUMDS interface with callbacks, which maps hundreds of RESP commands and keeps new commands independent of storage internals.",
-  "A thread-switch-free design of shared-nothing sessions over a shared-everything store, tested against four alternatives.",
-  "Non-blocking checkpoints and a deterministic operation log for tunable durability, plus a streaming snapshot for replication.",
-  "Epoch-protected state machines as a general control-plane tool for resize, checkpoint, flush and key migration."
+  "A thread-per-session network and query layer in which one thread does TLS, parsing and execution for a whole packet of commands against a single shared store, with no thread switch except for disk I/O.",
+  "Tsavorite, a dual store (inline strings, pointer-to-heap objects) where each store is a latch-free hash index over a log spanning memory and tiered devices, behind a five-operation callback interface (Read, Upsert, Modify, Delete, Scan) onto which hundreds of RESP commands map.",
+  "Epoch-protected state machines, driven by a background task, as one control-plane mechanism for index resizing, checkpoints, page eviction, and slot and key migration.",
+  "Non-blocking checkpoints that are consistent across both stores and assign each two-phase-locked transaction its version after lock acquisition, plus a deterministic operation log with commit policies from none to per operation.",
+  "A Redis Cluster-compatible mode with server-to-server, batch-at-a-time slot migration, log-shipping asynchronous replication and a diskless streaming snapshot for full synchronisation.",
+  "An evaluation against Valkey 8.1, KeyDB 6.3.4 and Dragonfly 1.29 on 72-vCPU Azure VMs, including a design study that swaps Garnet's architecture for the alternatives on the same code base."
  ],
  "sections": [
   {
-   "title": "1 Introduction and requirements",
+   "title": "1 Introduction and 1.1 Requirements",
    "page": 1,
-   "summary": "Cache-stores such as Redis have a rich command set and are widely used as databases. The paper lists four requirements and shows why existing designs miss them.",
+   "summary": "The introduction defines a cache-store as a remote server with a wire protocol and a rich command set, distinct from the get/put stores most research studies. It argues from Microsoft's own services that caches added for cost and latency accrete state the database never held (rate limiters in sorted sets, leaderboards, queues, locks), so users come to expect database properties. Four requirements follow: larger-than-memory but memory-optimised storage, bare-metal throughput and tail latency across cores and nodes, complex types with an extensible command set, and tunable durability. Table 1 then scores existing RESP servers against these requirements, with Garnet winning every row.",
    "notes": [
     {
      "page": 1,
-     "quote": "A survey found that over 70% of Redis users treated it as their database",
+     "quote": "found that over 70% of Redis users treated it as their database",
+     "kind": "critique",
+     "note": "The citation is a 2016 Redis Labs customer survey, a vendor polling its own users, and 'treated it as their database' covers anything from a session store that can be rebuilt to genuine system-of-record data. The direction of the claim is right: teams do keep primary state in Redis, which is why AWS built MemoryDB and why the paper cites it. But the number carries a lot of the motivation for durability, and the paper never asks what guarantee those users actually need. If most of them need 'survive a restart', node-local durability is enough; if they need 'survive losing a machine', Garnet's asynchronous replication does not deliver it.",
+     "refs": [
+      "memorydb-2024"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "1.2 Today's Cache-Store Architectures and 1.3 A New Design",
+   "page": 2,
+   "summary": "The paper sorts existing servers into four shapes: a single work queue in front of a single-threaded store (Redis, Valkey), a multi-threaded network layer with a lock around the store (KeyDB), one queue per core each owning a key partition (Redis Enterprise, Dragonfly), and several single-threaded processes on one machine with clients routing between them. It argues that per-core partitioning pays to inspect every packet, split its batch by owner, and collate replies in order, and suffers under skew, while multi-process designs multiply connections and push routing to clients. Garnet's answer is four pieces: Tsavorite with its narrow interface, a thread-switch-free network layer, tunable durability built on checkpoints and an operation log, and a cluster design built on epoch-protected state machines.",
+   "notes": [
+    {
+     "page": 2,
+     "quote": "cost of examining incoming packets, breaking batches by routing",
      "kind": "context",
-     "note": "This is the motivation. If users treat the cache as the database, it needs durability, size beyond memory and scalable performance, not only speed.",
+     "note": "This is the core of the argument against shard-per-core, and it is specific to pipelined protocols. A RESP client often sends dozens of commands in one packet; under partitioning they belong to different owners, so the receiving thread must split them, hand each to another core's queue, wait, and reorder the replies because RESP is strictly FIFO per connection. MICA (2014) avoided this by steering requests to the owning core in the NIC, and Seastar-style systems such as ScyllaDB accept the hop because their operations are heavier. The counter-argument the paper does not engage is that shared-nothing avoids cache-line contention on hot keys and scales across NUMA sockets without coherence traffic.",
+     "refs": [
+      "the-multikernel-2009"
+     ]
+    },
+    {
+     "page": 2,
+     "quote": "Features of the leading RESP cache-stores are compared in Table 1",
+     "kind": "critique",
+     "note": "Read Table 1 as a marketing summary, not a result. The 108x throughput row is Figure 5a at 128 sessions against single-threaded Valkey, and the 257x checkpoint row compares a raw page dump with Valkey's compressed, portable RDB file. Rows are chosen and defined by the authors: 'Decoupled Storage' is a feature only Garnet is designed to have, and the kernel-bypass tick for Garnet rests on a DPDK prototype that section 8.4 says is not in the open-source release. Nothing in the table covers cluster durability or failover safety, the dimensions where Garnet is weakest and where MemoryDB is strongest.",
+     "refs": [
+      "memorydb-2024"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "2 Background on RESP and 3 Garnet System Architecture",
+   "page": 3,
+   "summary": "RESP is a simple prefix-typed text protocol with strictly FIFO replies per connection, and its values range from byte strings to remote heap structures such as lists and sorted sets, with a few cross-key commands like RPOPLPUSH. Garnet's network layer hands each received buffer to the thread that received it, which decrypts, parses with a parser tuned for the common commands, and calls into its own Tsavorite session for each command. All randomness and time are captured as inputs, so every storage call is deterministic and can be logged. Concurrency is confined inside Tsavorite: the layers above are shared-nothing per session, the store below is shared-everything. Rare global changes run as phases of an epoch-protected state machine (EPSM) driven by a background task.",
+   "notes": [
+    {
+     "page": 3,
+     "quote": "Network buffers in a session are processed by the thread that",
+     "kind": "key",
+     "note": "This sentence is the architecture. A session's commands never cross threads, so registers and L1/L2 hold the session's parse state and output buffer, and there is no queue between network and storage. Two consequences matter. A slow command such as KEYS or a long Lua script stalls only its own session, not the whole server as in Redis. But FIFO replies mean that if one command in a pipelined batch misses to disk, every later reply in that session waits behind it, so larger-than-memory operation turns into head-of-line blocking per connection. The paper also relies on the .NET thread pool or the kernel-bypass library to choose threads, and says nothing about core pinning or NUMA placement."
+    },
+    {
+     "page": 3,
+     "quote": "random numbers for commands such as SPOP that remove a",
+     "kind": "method",
+     "note": "Capturing non-determinism before execution is what makes the operation log replayable: SPOP's random choice and SETEX's clock reading travel in the input, so a replica or a recovering node computes the same result. MemoryDB solves the same problem the other way, by logging the effects Redis emits after execution. Garnet's choice gives a compact log of operations, but it ties correctness to the replaying code behaving identically. A bug fix in a command's callback, or a change in how a sorted set breaks ties, can make a secondary on a different build diverge silently. MemoryDB had to add engine-version tags to its stream for a milder form of this problem; the paper does not discuss upgrades.",
      "refs": [
       "memorydb-2024"
      ]
     },
     {
-     "page": 1,
-     "quote": "Given the increasing cost of memory and scalable IOPS of modern storage,",
-     "kind": "definition",
-     "note": "Larger-than-memory but memory-optimised (LTM-MO) means data may spill to storage, yet the common case where the working set fits in memory must stay as fast as a pure in-memory system."
-    },
-    {
-     "page": 2,
-     "quote": "The simplest server architecture for a cache-store is a single-",
-     "kind": "context",
-     "note": "The survey of architectures matters because the paper later tests each: single queue (Redis), global lock (KeyDB), one queue per core (Dragonfly, Redis Enterprise) and many processes. Each loses to batching, routing or lock costs."
-    },
-    {
-     "page": 2,
-     "quote": "However, this design leads to a quadratic",
-     "kind": "limitation",
-     "note": "Running one process per core pushes routing to clients, multiplies connections and breaks batching across shards."
-    }
-   ]
-  },
-  {
-   "title": "3 Architecture, parsing and EPSM",
-   "page": 3,
-   "summary": "Network threads decrypt, parse and call straight into the storage engine, so a batch of commands runs on one thread without a switch. Rare control-plane actions use an epoch-protected state machine.",
-   "notes": [
-    {
-     "page": 3,
-     "quote": "Garnet sessions are strictly FIFO:",
-     "kind": "method",
-     "note": "The thread that receives a packet performs TLS, parsing and the storage call. Registers and L1 and L2 caches stay hot for session state and no handoff queue exists."
-    },
-    {
-     "page": 3,
-     "quote": "command and its parameters as opaque input. All non-determinism",
-     "kind": "method",
-     "note": "Random numbers and timestamps are captured as inputs to the storage call. This is what later makes the operation log replayable and deterministic."
-    },
-    {
      "page": 4,
      "quote": "We introduce an epoch-protected state machine",
      "kind": "key",
-     "note": "An EPSM moves through phases by bumping a global epoch. Threads enter an epoch, read the phase and can assume it is stable until they leave, and actions run only once all threads have moved on. It replaces locks for hash resize, checkpoints, page eviction and key migration."
-    },
-    {
-     "page": 4,
-     "quote": "However, this can increase the latency for unlucky",
-     "kind": "method",
-     "note": "In classic epoch schemes application threads help run actions on refresh. Garnet has a background task drive them, so no user request pays for control-plane work."
+     "note": "Epoch protection is old (Kung and Lehman 1980, and Silo and the Bw-Tree in the 2010s); the contribution here is using it as a general phase machine for every rare global change. Each operation enters the current epoch and reads the phase, so the fast path costs a thread-local write and no locks. The price is that a phase change waits for the slowest thread to leave the old epoch. A session thread stuck in a long script, or descheduled by the OS, delays a checkpoint, an index resize or a migration step for everyone. Moving the actions to a background task, as the next paragraph says, removes the latency for unlucky user threads but not this dependency on stragglers.",
+     "refs": [
+      "silo-2013",
+      "the-bw-tree-2013"
+     ]
     }
    ]
   },
   {
-   "title": "4 The Tsavorite storage layer",
+   "title": "4 The Tsavorite Storage Layer",
    "page": 4,
-   "summary": "Two stores, one for strings and one for heap objects, each have a latch-free hash index over a record log spanning memory and disk tiers. The RUMDS interface turns commands into callbacks.",
+   "summary": "Tsavorite keeps two stores, one for strings (including bitmaps and HyperLogLog) with keys and values inline in log records, and one for objects whose records hold pointers to heap structures serialised only when pages leave memory. Each store is a latch-free hash index of cache-line buckets pointing into a record log that is a circular buffer of pages in memory continuing onto tiered devices. The RUMDS interface (Read, Upsert, Modify, Delete, Scan) splits each operation into a front end and application callbacks; Modify alone covers creation, in-place update and copy-update, so INCRBY, SETNX, SETXX and LPUSH differ only in callbacks. Structure changes are latch-free (fetch-and-add to allocate, compare-and-swap to link) but record access takes shared or exclusive bucket locks. Multi-key transactions take bucket locks in sorted order after parsing the key set, with an optimistic WATCH table on top. Freed slots are reused through free lists (revivification), and a read cache keeps disk-resident hot records in memory.",
    "notes": [
     {
      "page": 4,
-     "quote": "This dual-store architecture al-",
-     "kind": "method",
-     "note": "Strings are stored inline in the log, while objects such as sorted sets are pointers to heap structures that are serialised only when pages go to disk. Each store is optimised for its value type."
+     "quote": "dedicated to storing heap objects",
+     "kind": "critique",
+     "note": "The dual store is pragmatic, but it has costs the paper does not discuss. Commands whose type is unknown up front (DEL, EXISTS, TYPE, EXPIRE) may have to probe both indexes, and a checkpoint must coordinate two stores, which section 5.1 has to solve explicitly. Heap objects live on the managed .NET heap, so a large object store brings garbage collection back into the latency picture that the inline string store avoids. And an object is serialised as a whole when its page is evicted, so a 10-million-member sorted set on disk must be read and rebuilt in full to touch one member. Larger-than-memory, for objects, works at object granularity only."
     },
     {
      "page": 4,
-     "quote": "Tsavorite exposes five basic operations:",
+     "quote": "Tsavorite exposes five basic operations",
      "kind": "key",
-     "note": "A narrow-waist interface means developers add commands by writing callbacks, such as how to initialise, update in place or copy-update a value, without touching latch-free code. More than 100 commands were contributed by open-source developers."
-    },
-    {
-     "page": 5,
-     "quote": "Modify. The Modify interface also accepts a key and an input",
-     "kind": "method",
-     "note": "Modify is an atomic read-modify-write built from callbacks, with in-place and copy variants. If INCRBY grows a number beyond its slot, it falls to CopyUpdater at the log tail."
+     "note": "This is the idea most likely to outlast the benchmarks. In Redis each command is C code that manipulates the dictionary and its own structures directly, so concurrency, persistence and tiering would have to be retrofitted command by command. Here the engine owns concurrency, logging, tiering and epoch safety once, and a command is a set of callbacks: how to create a value, update it in place, or copy it forward when it no longer fits. That is why outside contributors could add over 100 commands. The limit is that RUMDS is single-key: multi-key commands and scripts sit on the separate transaction layer, and the interface has no range operation, which the paper rightly says RESP does not need."
     },
     {
      "page": 6,
-     "quote": "Tsavorite indexes the tiered record log using a",
+     "quote": "circular buffer are marked read-only and are eventually flushed to",
      "kind": "method",
-     "note": "Buckets are 64-byte cache lines with seven entries, each holding a tag and a 48-bit log address. This gives one cache line per lookup and a hash chain through the log for collisions."
+     "note": "This is FASTER's HybridLog. The tail of the log is a mutable region where updates happen in place under a lock; behind it is a read-only region whose pages can be flushed safely; behind that, disk. An update to a record in the read-only region copies it to the tail, which is how the log grows. The design gives in-place speed for hot keys and a stable prefix for checkpoints, with no LSM-style compaction for data that stays hot. The tuning knob is the size of the mutable fraction: if the write-hot set exceeds it, every update becomes a copy, memory churns and revivification and compaction work harder. The paper reports no sensitivity to this setting.",
+     "refs": [
+      "the-design-and-implementation-of-a-log-structure-1992"
+     ]
     },
     {
      "page": 6,
-     "quote": "Tsavorite uses latch-free structure modifications,",
-     "kind": "method",
-     "note": "A new record is allocated by fetch-and-add on the log tail and linked in with a compare-and-swap. Record contents still use bucket-level shared or exclusive locks, so only structural changes are latch-free."
-    }
-   ]
-  },
-  {
-   "title": "4.6-4.7 Transactions and memory",
-   "page": 6,
-   "summary": "Transactions combine two-phase locking with optimistic watches. Memory is reclaimed by revivification and a read cache supports hot records.",
-   "notes": [
+     "quote": "structure modifications are latch-free in Tsavorite; application-level",
+     "kind": "critique",
+     "note": "'Latch-free' in the abstract needs this qualifier. Reads run the Reader callback under a shared bucket lock, so every GET writes to the bucket's lock word. Under a skewed read workload on a 72-vCPU machine, that cache line bounces between cores, which is the same coherence cost that shared-nothing designs avoid by construction. The paper's skew experiment (Figure 6) is 100% SET at Zipf 0.9, and the GET experiments are uniform, so the hot-key read case, the most common production pathology for caches, is not measured. Optimistic reads with version validation, as in Masstree or Silo, would avoid the write; the paper does not explain why it chose locks.",
+     "refs": [
+      "cache-craftiness-for-fast-multicore-key-value-st-2012",
+      "silo-2013"
+     ]
+    },
     {
      "page": 6,
-     "quote": "Garnet’s concurrency control for transactions is a hybrid model",
-     "kind": "method",
-     "note": "Locks are taken in sorted bucket order to avoid deadlock, and WATCH uses a small table of version numbers. This is cheap for workloads dominated by single-key operations with rare conflicts."
-    },
-    {
-     "page": 7,
-     "quote": "Revivification aims to make such space available for reuse by future",
-     "kind": "method",
-     "note": "Deleted or expired in-memory records go onto binned free lists after epoch protection confirms nobody can still read them. This fights the space amplification of a log-structured design."
-    },
-    {
-     "page": 7,
-     "quote": "Garnet uses a read cache",
-     "kind": "method",
-     "note": "A second in-memory log between the index and the main log keeps read-hot records for data that has moved to disk."
+     "quote": "We then acquire hash bucket-level shared/exclusive locks for the",
+     "kind": "critique",
+     "note": "Ordered two-phase locking needs the whole key set before execution, which Garnet gets by parsing the queued MULTI commands. That works for MULTI/EXEC and for Lua scripts that declare their keys, but Redis in standalone mode lets scripts compute keys at run time, and such scripts either fail or must lock coarsely here. Locks are held for the whole script, so a slow script blocks every key that shares a bucket with its keys. The WATCH table on the next page hashes keys into a small version array, so unrelated writes that collide cause spurious aborts. These are sensible choices for the stated workload of rare conflicts, but none of them is measured."
     }
    ]
   },
   {
    "title": "5 Durability",
    "page": 7,
-   "summary": "Redis snapshots by forking. Garnet takes consistent snapshots without blocking by moving all threads from version v to v plus 1, and logs deterministic operations for recovery and replication.",
+   "summary": "Garnet offers a spectrum from no durability to commit-before-acknowledge. Checkpoints avoid Redis's fork by adapting Concurrent Prefix Recovery: a state machine shifts the database from version v to v+1 while threads keep running, v+1 threads may not update unflushed v records in place, and v records are flushed. Two extensions are new: one state machine drives both stores so the snapshot is consistent across them, and each transaction chooses its version only after it holds its locks, so no transaction has to be drained at the switch. Between checkpoints a deterministic operation log (DOL) records RUMDS-level operations with captured non-determinism and a version tag, committed per operation, periodically or in the background with group commit, optionally acknowledged when a fast tier such as local SSD has the data while a slower tier catches up.",
    "notes": [
     {
      "page": 7,
-     "quote": "This is expensive since updates during the",
-     "kind": "limitation",
-     "note": "Fork plus copy-on-write can double memory in the worst case, and a multi-threaded server would have to stop every thread for the fork."
+     "quote": "checkpoint of the store. Redis uses a process fork mechanism for",
+     "kind": "context",
+     "note": "Fork-based snapshots are Redis's best-known operational hazard. Copy-on-write duplicates every page the parent modifies while the child serialises, so a write-heavy node can need up to twice its memory, and the fork itself copies page tables, a pause that grows with resident memory. MemoryDB's paper measured this on a memory-constrained node: tens of milliseconds at fork, then latency over a second once swapping started. Dragonfly and Garnet both avoid fork; MemoryDB moves snapshotting to a separate cluster entirely. Garnet adds a point: a multi-threaded server cannot fork consistently at all without stopping every thread first.",
+     "refs": [
+      "memorydb-2024"
+     ]
     },
     {
      "page": 7,
-     "quote": "Garnet uses a non-blocking checkpoint mechanism called snap-",
-     "kind": "method",
-     "note": "Concurrent prefix recovery moves threads to a new version. Threads in the new version may not update unflushed old-version records in place, so the flushed pages form a consistent prefix."
-    },
-    {
-     "page": 7,
-     "quote": "We make the observation that because Garnet uses pessimistic locking,",
+     "quote": "that because Garnet uses pessimistic locking",
      "kind": "key",
-     "note": "A transaction picks its version after its locks are acquired. No old and new version transaction can touch the same key, so there is no need to drain transactions at the version switch."
-    },
-    {
-     "page": 7,
-     "quote": "Instead of logging the user’s RESP commands,",
-     "kind": "method",
-     "note": "The deterministic operation log records Tsavorite-level operations with timestamps and random values captured, plus a version so recovery can skip operations already in a checkpoint."
+     "note": "The subtle step is why choosing a transaction's version after it has its locks gives a consistent cut. Under two-phase locking, conflicting transactions are ordered by who gets the locks first, and the global version only increases. If T2 conflicts with T1, T2 acquires its locks after T1 releases them, so T2's version is never lower than T1's. A v+1 transaction therefore never precedes a v transaction it conflicts with, and the set of v transactions is closed under conflict order. This removes the drain pause that a naive version switch needs. It depends on locking: an optimistic scheme that validates at commit would need a different rule."
     },
     {
      "page": 8,
-     "quote": "For example, we may commit to SSD",
-     "kind": "method",
-     "note": "A tiered log device writes to all tiers but acknowledges when a chosen tier finishes, for example local SSD at 100 microseconds while cloud storage takes 5 ms. This is how durability is tunable between cache and database."
+     "quote": "to either return immediately or wait for the DOL to commit first",
+     "kind": "critique",
+     "note": "Waiting for commit protects the writer's acknowledgement, but nothing in the paper stops another session from reading the new value before it is durable: the update is already in the shared store. If the node crashes, a value that a client has seen can vanish. MemoryDB treats this as the central problem and holds replies to reads of keys with unpersisted changes. Without that, per-operation commit gives durability of acknowledged writes, not linearizable durable reads. The paper also never measures the cost of per-operation commit: the number a database user needs is the median and p99 latency of a durable SET, and it is absent.",
+     "refs": [
+      "memorydb-2024",
+      "linearizability-1990"
+     ]
+    },
+    {
+     "page": 8,
+     "quote": "but acknowledge the write as soon as the SSD completes",
+     "kind": "limitation",
+     "note": "The tiered commit is a sensible dial, but be clear about what it buys on a cloud VM. Local NVMe on Azure and AWS instances is usually ephemeral: if the VM is moved or the host fails, the disk goes with it. Acknowledging at the SSD tier means acknowledged writes survive a process crash or reboot, not host loss, and the paper's own phrase, that a fresh start on a new node survives only partially, admits exactly this. Durability that survives losing a machine requires the slow tier, or a replica, to be in the commit path, and neither is in this configuration."
     }
    ]
   },
   {
-   "title": "6 Cluster design",
+   "title": "6 Garnet Cluster Design",
    "page": 8,
-   "summary": "Garnet keeps Redis's 16384 hash-slot model but migrates slots server to server, using an EPSM per batch of keys, and replicates by streaming the operation log.",
+   "summary": "Cluster mode follows the Redis Cluster specification: 16,384 slots by CRC16, primaries owning slots, read-only secondaries, configuration spread by gossip and redirects for keys a node does not own. Slot migration is server to server rather than through the client: keys move in small batches tracked by a Bloom filter, each batch passing through an epoch-protected state machine in which writes are delayed while it is sent and both reads and writes while it is deleted at the source. Replication is asynchronous: the primary streams its DOL to secondaries, which keep an identical log for future promotion and replay it, skipping entries covered by their checkpoint. A new secondary needing a full copy gets a streaming snapshot that scans the log without touching disk.",
    "notes": [
     {
      "page": 8,
-     "quote": "Redis relies on the client for HashSlot migration,",
-     "kind": "limitation",
-     "note": "Client-driven migration sends all data through clients. Garnet transfers directly between servers, which is much of its 94 times faster scale-out."
+     "quote": "the propagation of configuration changes via a gossip protocol",
+     "kind": "critique",
+     "note": "Garnet inherits Redis Cluster's control plane, and with it Redis Cluster's safety gaps. Who is primary is decided by gossip, operator commands and configuration epochs, not by a consensus protocol tied to log position. Nothing guarantees that a promoted secondary has every acknowledged write, or that an isolated old primary has stopped accepting writes before a new one starts. MemoryDB's paper lists exactly these two properties, leader singularity and consistent failover, as what Redis lacks and what its log-based leases supply. Garnet's paper does not mention them, and there is no failover experiment.",
+     "refs": [
+      "memorydb-2024",
+      "raft-2014"
+     ]
     },
     {
      "page": 8,
-     "quote": "Using slot-level locks would severely impact throughput and",
+     "quote": "the Bloom filter do not affect correctness because they only result in",
      "kind": "method",
-     "note": "A key-set tracks a small batch of keys with a Bloom filter. Writes to those keys are delayed during transfer and both reads and writes during deletion, but other keys run unhindered. Bloom false positives only cause rare extra delays."
+     "note": "Batching migration by key-set is what keeps the slot available: only keys in the batch currently being moved see delays, and reads continue while the batch is in flight because the source copy is still authoritative. The Bloom filter lets every operation check cheaply whether its key is in the moving batch; a false positive only delays an unrelated key briefly, never misroutes it. The slot-level state still forbids creating new keys during migration, so a write-heavy slot that inserts new keys stalls for the whole move. The paper reports total migration time but not the latency seen by keys caught in a MIGRATING or DELETING batch."
     },
     {
-     "page": 9,
-     "quote": "Since each DOL",
-     "kind": "method",
-     "note": "A secondary stores a copy of the primary's operation log and replays it, using record versions to skip anything covered by the recovered checkpoint. Each operation is applied exactly once."
-    },
+     "page": 8,
+     "quote": "Garnet cluster supports an asynchronous replication protocol that",
+     "kind": "critique",
+     "note": "This line decides what 'durable database' means for Garnet in production. With asynchronous log shipping, a primary can acknowledge a write, even after committing it to its local DOL, and crash before any secondary receives it. If a secondary is then promoted, that write is gone, the same failure mode that pushed AWS customers to MemoryDB. Durability is per node; availability comes from secondaries; the two are not combined. Synchronous or quorum shipping of the DOL would be a modest change to the protocol, since secondaries already keep an identical log, but it would put a network round trip in the commit path, which the paper avoids discussing.",
+     "refs": [
+      "memorydb-2024"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "7 Implementation Details",
+   "page": 9,
+   "summary": "Garnet is written in C#, chosen for a rich data-structure library, developer familiarity and portability across Intel, AMD and ARM on Linux, Windows and macOS, while still allowing pointer code, SIMD and allocation-free hot paths. It supports most RESP commands, and extensions can be registered at run time as custom string commands, new object types, stored procedures with or without transactions, Lua scripts, and modules that package these.",
+   "notes": [
     {
      "page": 9,
-     "quote": "We introduce a new checkpoint variant called a streaming",
-     "kind": "method",
-     "note": "A full sync scans the immutable region, then the mutable region at the version switch, streaming live records with no disk interaction at the primary."
+     "quote": "Garnet was implemented in C# after a careful analysis",
+     "kind": "critique",
+     "note": "The language choice is defensible and the results show managed code is no barrier to throughput, but the paper is silent on garbage collection, which is the obvious risk for tail latency. Inline strings avoid the GC by living in unmanaged log pages, but object-store values are ordinary heap objects, and a server holding millions of sorted sets or hashes gives the collector a large, pointer-rich heap to trace. All the latency experiments use tiny keyspaces or string values, so the case where GC would show up, a large object store under steady mutation, is never run. A p99.9 latency series with a realistic object population would settle the question."
     }
    ]
   },
   {
    "title": "8 Evaluation",
    "page": 9,
-   "summary": "Benchmarks on 72-vCPU Azure VMs compare Garnet to Valkey, KeyDB and Dragonfly on throughput, latency, design alternatives, checkpointing, migration and replication.",
+   "summary": "Experiments run on Azure F72s v2 VMs (72 vCPUs, 144 GB) with accelerated networking, one client machine and one or more servers, against Valkey 8.1, Valkey with intra-node sharding, KeyDB 6.3.4 and Dragonfly 1.29, on a RESP version of YCSB-A with 256 million keys. memtier shows at least 20x Valkey's throughput; the authors then switch to their own Resp.bench because memtier saturates. GET throughput scales to 108x Valkey and 10x Dragonfly, Garnet fills a 30 Gbit/s link at 64-byte values with batches of 1,024, and it leads on Zipfian SET, sorted-set and HyperLogLog updates and on p99.9 latency. The design study pits Garnet's architecture against a locked store, one and 64 worker queues and 64 processes. A 256-million-key checkpoint takes 1.06 s at the NVMe array's limit; slot migration is 94x faster than Valkey; replication holds up with four secondaries attaching under load.",
    "notes": [
     {
      "page": 10,
-     "quote": "We see that Garnet achieves at least 20",
-     "kind": "result",
-     "note": "On a memtier run with 6400 clients, Garnet gets at least 20 times Valkey's throughput and 3 times lower P99 latency. Dragonfly, the closest, is 6 times slower and 1.3 times worse at P99."
+     "quote": "We found that memtier_benchmark causes the client to become",
+     "kind": "critique",
+     "note": "Replacing a standard tool with your own because the standard one saturates is reasonable, but it changes what the numbers mean. Resp.bench replays a cache of pre-generated commands, so the client does almost no work per request, and the rest of the paper measures servers in a regime no real application produces. It also means one client VM drives every competitor, and the paper never shows that the client is not the bottleneck for the slower systems either. The competitors' configurations are not reported: whether Valkey 8.1 ran with I/O threads enabled, or how many proactor threads Dragonfly used, affects every multiple in the evaluation."
     },
     {
      "page": 10,
-     "quote": "As a remote cache-store, Garnet saturates the client-server network",
+     "quote": "with a 64 byte payload size, when using a batch size of 1024",
      "kind": "result",
-     "note": "With large batches Garnet fills a 30 Gbit/s link at 64-byte payloads, so the network and not the server is the limit. This is why the paper says its server is near hardware bounds."
+     "note": "Saturating 30 Gbit/s at 64-byte values is a strong result: once the server can fill the NIC, further server work is invisible, and the paper is right that remote cache-stores are network-bound at the limit. But a batch of 1,024 commands per round trip is a bulk-loading pattern. Most application code issues one command, or a handful, per round trip, where per-request costs such as syscalls, wake-ups and TLS records dominate. Figure 5b shows Garnet still ahead at small batches, but on a log scale the gap there is much smaller than the headline multiples suggest. Interview answers should quote the low-batch numbers, not the peak."
+    },
+    {
+     "page": 10,
+     "quote": "Our latency experiments were performed on an empty database",
+     "kind": "critique",
+     "note": "The latency figures use 1,024 keys, so the whole data set sits in the last-level cache, the hash index is trivially small, and nothing touches disk or evicts. That isolates the networking and parsing path, which is useful, but it is not the latency a cache-store delivers with a realistic working set, where index and record accesses miss cache and occasionally go to storage. It also puts 20% writes on 1,024 keys across 128 sessions, which makes bucket-lock contention heavier than in most deployments. The PING experiment in Figure 9 measures only the network stack. None of these shows tail latency under memory pressure, during a checkpoint, or while a slot migrates."
     },
     {
      "page": 11,
-     "quote": "Garnet’s chosen architecture",
+     "quote": "because the request splitting and routing overheads are pushed to",
      "kind": "result",
-     "note": "In the design study Garnet reaches 47 Mops/s against 1.3 for a locked store, 4.4 and 9 for worker queues and 17 for sixty-four processes with client routing. It supports the case for shared-nothing sessions over a shared store."
+     "note": "Figure 10 is the most informative experiment in the paper, because it holds the code constant and varies only the architecture: 47 Mops/s for Garnet, 1.3 for a locked store, 4.4 and 9 for one and 64 worker queues, 17.1 for 64 processes with client routing. It supports the paper's thesis directly. Two caveats. It runs at batch 1,024, which maximises the cost of splitting batches and so favours Garnet's design over partitioning. And the skew result that would answer the coherence objection is described as 'not shown', with a leftover name (Garnet-CQ64) suggesting it came from an earlier draft. Show the skewed run and the batch-1 run, and this figure would carry the paper."
     },
     {
      "page": 11,
-     "quote": "Garnet, using the io_uring [1] library and 8 IO completion threads",
-     "kind": "result",
-     "note": "A checkpoint of 256 million keys takes 1.06 s, saturating about 32.5 GB/s of SSD bandwidth. Dragonfly takes 4.64 s, Valkey 273 s and KeyDB 482 s."
+     "quote": "the same data, and KeyDB was even slower, taking 481",
+     "kind": "critique",
+     "note": "The checkpoint comparison is not like for like. Valkey and KeyDB write an RDB file: a compact, compressed, versioned format produced by a single forked child, meant to be portable across versions and machines. Garnet writes its log pages and index with eight io_uring completion threads to a RAID-0 of eight NVMe drives. Garnet saturating 32.5 GB/s is impressive engineering, and the absence of fork is a real advantage, but the 257x figure in Table 1 mostly measures parallel raw I/O against single-threaded serialisation. The useful missing numbers are recovery time from that checkpoint plus the DOL, and the latency impact on foreground traffic while the checkpoint runs."
     },
     {
      "page": 11,
-     "quote": "Garnet outperforms Valkey by 94",
-     "kind": "result",
-     "note": "Server-to-server slot migration is 94 times faster than Valkey's and 4 to 8 times faster than Dragonfly's."
+     "quote": "This is largely because Valkey requires",
+     "kind": "hindsight",
+     "note": "The 94x migration advantage comes mostly from Redis Cluster's design, in which a client tool such as redis-cli drives MIGRATE key by key, rather than from anything deep in Garnet. That gap was closing as the paper appeared: Valkey 9.0 (October 2025) added atomic slot migration performed between servers. Against Dragonfly, which also migrates server to server, Garnet's lead is 4 to 8x, a more honest measure of what the batched key-set protocol and its state machine buy. Expect later comparisons against Valkey 9 to show a much smaller multiple."
+    }
+   ]
+  },
+  {
+   "title": "9 Related Work",
+   "page": 12,
+   "summary": "The related work positions Tsavorite against FASTER (too narrow an interface, no multi-key transactions, read cache, revivification, streaming or cross-store checkpoints), range-indexed engines such as RocksDB, LeanStore and the Bw-Tree (paying for ordering RESP does not need), and pure caches such as Kangaroo and CacheLib (which may drop data). Among cache-stores it cites Shadowfax and FaRM as string-only remote stores, and ScyllaDB and Seastar as shared-nothing designs with measured overheads. On durability it argues that fuzzy checkpoints need a write-ahead log that would hurt scalability, which led to adapting CPR.",
+   "notes": [
+    {
+     "page": 12,
+     "quote": "One could take a fuzzy checkpoint",
+     "kind": "context",
+     "note": "This is the classic alternative: copy pages while updates continue, then use a write-ahead log to repair the inconsistency at recovery, as main-memory databases since Hagmann (1986) and ARIES-style systems do. The paper's objection is that the log would be mandatory and would hurt scalability, whereas a CPR checkpoint is consistent on its own, so a cache that needs only a warm restart can skip the log entirely. That is the real reason durability can be a dial here: each step up (checkpoint only, background DOL, per-operation DOL) adds cost only for users who ask for it. A fuzzy design would make every user pay for the log.",
+     "refs": [
+      "aries-1992",
+      "distributed-snapshots-1985"
+     ]
     }
    ]
   }
  ],
- "terms": [
+ "evaluation": "The evaluation is broad and mostly well executed for single-node throughput, with real competitors at current versions on identical hardware. It is much weaker on the claims that make Garnet more than a fast cache.\n\n**What was measured.** One client VM and one or more server VMs, each an Azure F72s v2 with 72 vCPUs and 144 GB, on accelerated TCP. Workloads are YCSB-A translated to RESP with 256 million small keys, plus sorted-set and HyperLogLog microbenchmarks. Throughput is reported in millions of operations per second on log axes, latency as p99 or p99.9.\n\n**Numbers that matter.** The design study (Figure 10) is the strongest evidence because it holds the code fixed: shared-nothing sessions over a shared store reach 47 Mops/s against 9 for 64 worker queues and 17.1 for 64 processes. The Dragonfly comparisons (6x on memtier, 10x on GET at 128 sessions, 1.8 to 3.5x on sorted sets, 4 to 8x on migration) are the fair external ones, since Dragonfly is also multi-threaded and forkless. The network-saturation result shows the server is not the bottleneck at peak.\n\n**Numbers to discount.** Multiples against single-threaded Valkey (20x, 108x) mostly measure one core against 72. Deep pipelining (batches up to 1,024) hides per-request overheads that dominate real applications. The checkpoint multiple compares raw parallel page writes with RDB serialisation. The migration multiple largely measures Redis Cluster's client-driven MIGRATE.\n\n**What is missing.**\n- Commit latency and throughput with per-operation DOL commit, the cost a database user would pay.\n- Recovery time from checkpoint plus log replay.\n- Any failover experiment: promotion time, lost writes, client errors during a partition.\n- Any data set larger than memory, despite larger-than-memory being the first requirement.\n- Hot-key reads under skew, where shared bucket locks would show coherence costs.\n- Garbage-collection effects with a large object store.\n- Competitor configurations (Valkey I/O threads, Dragonfly thread count, replication backlog size).\n\n**Threats to validity.** The benchmark tool is the authors' own and pre-generates commands. Several figures are qualitative time series without summary numbers. The kernel-bypass result uses a prototype that is not released. Nothing contradicts the main architectural claim, and the design study supports it well; the durability and cluster claims are asserted from mechanism rather than measured.",
+ "strengths": [
   {
-   "term": "RESP",
-   "meaning": "The Redis Serialization Protocol: a simple text-prefixed wire protocol that many cache-stores share."
+   "point": "An architecture argument backed by a controlled comparison",
+   "detail": "The design study reimplements the competing architectures (global lock, worker queues, multiple processes) inside Garnet's own code, so the 5x to 35x gaps cannot be explained by language, parser or allocator differences. Few systems papers isolate their central design choice this cleanly."
   },
   {
+   "point": "A narrow storage interface under a wide command set",
+   "detail": "RUMDS turns hundreds of commands into callbacks on five operations, so concurrency, logging, tiering and epoch safety are written once. The evidence is social as well as technical: outside contributors added over 100 commands without touching the engine, something Redis's design makes hard."
+  },
+  {
+   "point": "One control-plane mechanism for many rare operations",
+   "detail": "Index resizing, checkpoints, page eviction, slot migration and key-set migration are all phases of epoch-protected state machines driven by a background task. The fast path pays only an epoch enter and exit, and each new global operation is a state diagram rather than new locking code."
+  },
+  {
+   "point": "Checkpoints without fork or pause",
+   "detail": "Extending CPR across two stores and assigning transaction versions after lock acquisition gives transactionally consistent snapshots with no drain and no memory doubling. The 1.06 s checkpoint of 256 million keys at disk bandwidth shows the mechanism costs little beyond the I/O itself."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Asynchronous replication undercuts the database claim",
+   "detail": "Per-operation DOL commit makes one node durable, but secondaries receive the log asynchronously and promotion follows Redis Cluster's gossip, so a failover can lose acknowledged writes and nothing prevents two primaries during a partition. MemoryDB shows what closing this gap requires: a commit point outside the node and leases tied to log position."
+  },
+  {
+   "point": "Readers can see writes that are not yet durable",
+   "detail": "Waiting for the DOL delays only the writer's reply; other sessions read the in-memory value at once. A crash can then erase a value clients have already observed. MemoryDB's key-level hold on reads is the missing piece if Garnet is to offer linearizable durable reads."
+  },
+  {
+   "point": "Headline multiples rest on favourable regimes",
+   "detail": "The biggest numbers compare 72 cores with one, use pipelines of up to 1,024 commands, and come from the authors' pre-generated-command client. Applications issuing one command per round trip will see far smaller gains, and the paper gives no clear numbers for that regime."
+  },
+  {
+   "point": "Larger-than-memory is claimed, not shown",
+   "detail": "Tiered storage, the read cache, compaction and object serialisation are described, but every experiment fits in RAM. Head-of-line blocking from disk misses inside a FIFO session and whole-object deserialisation for large collections are the likely problems, and neither is examined."
+  },
+  {
+   "point": "Hot-key reads take a shared lock",
+   "detail": "Record reads hold a shared bucket lock, so a skewed GET workload makes cores contend for one cache line. The only skew experiment is write-only, and the skewed design-study run is 'not shown'. Optimistic read validation, standard in Masstree and Silo, would avoid the write."
+  },
+  {
+   "point": "Recovery and commit costs are unmeasured",
+   "detail": "There is no number for durable-write latency, recovery time from checkpoint plus log, or foreground latency during a checkpoint. These are what an operator choosing a durability setting needs, and the paper gives only checkpoint duration."
+  }
+ ],
+ "hindsight": "The paper appeared in late 2025, a year and a half after Garnet's open-source release in March 2024, so hindsight is short. A few things are already clear.\n\n**The single-node architecture argument has held up.** Garnet's design study agrees with a decade of research on multicore key-value stores, from Masstree (2012) through Silo (2013) to FASTER (2018): on one socket, a latch-free shared index that lets cache coherence move data beats forwarding requests between partitioned cores for point operations, especially with pipelined batches. The Redis family moved in the same direction without abandoning its single execution thread. Valkey 8.0 (September 2024) rebuilt I/O threading so the main thread offloads reads, parsing and writes, and Redis 8 (2025) did similar work. Both narrow the gap at low pipeline depth while keeping the simplicity of single-threaded execution. Dragonfly continues with shared-nothing, so the debate remains live, and NUMA-scale and hot-key-read results that might favour partitioning are still unpublished on either side.\n\n**The licensing turmoil mattered as much as the engineering.** Redis moved to source-available licences in March 2024, Valkey forked under the Linux Foundation within weeks, and the cloud providers moved their managed services to Valkey during 2024. Redis 8 added an AGPL option in 2025. Garnet, MIT-licensed and wire-compatible, arrived in the middle of this, which helped its visibility, but the market consolidated around Valkey as the open default, and Garnet's adoption outside Microsoft remains modest as far as public evidence shows.\n\n**Cluster features were a moving target.** The 94x migration result compared against Redis Cluster's client-driven migration; Valkey 9.0 (October 2025) added atomic server-side slot migration, so that comparison will not survive a rerun.\n\n**The database question split into two answers.** MemoryDB (SIGMOD 2024) kept Redis's engine and moved durability and leader election into a multi-AZ log, paying a few milliseconds per write for linearizability across failures. Garnet rebuilt the engine and made durability a node-local dial with asynchronous replicas. Neither paper engages the other's strength: MemoryDB does not try to scale a node across cores, and Garnet does not try to make cluster failover safe. Read together, they show that 'Redis as a database' requires both a fast multi-threaded engine and a commit point outside the node, and no published system yet has both.\n\n**Claims that look narrow now.** 'Latch-free' applies to structure changes only. 'Tunable durability' is tunable per node, not per cluster. And the evaluation's regime, deep pipelines and in-memory data, is the one where architecture differences look largest.",
+ "future": "**Keep** thread-per-session over a shared latch-free store, the RUMDS callback interface, epoch-protected state machines for control operations, and CPR-style checkpoints. Each is well argued and, apart from checkpoints, independent of the durability question.\n\n**Change the replication story.** Ship the DOL synchronously to a quorum of secondaries, or commit it to an external replicated log as MemoryDB does, and tie primaryship to log position with leases, so that per-operation commit means durable across machine loss. Hold replies to reads of keys with uncommitted changes, so durable mode is also linearizable. Specify the failover protocol in TLA+ or P and test it with a linearizability checker such as Porcupine, as AWS did.\n\n**Fix the read path for skew.** Replace shared bucket locks on reads with optimistic version validation, and publish hot-key read results.\n\n**Make larger-than-memory real.** Store large collections as paged structures so one member of a big sorted set can be read without deserialising the whole object, and let a session process later commands while an earlier one waits on disk, reordering replies internally to keep RESP's FIFO contract.\n\n**Evaluate the regimes users run.** Batch sizes of 1 to 16, realistic client counts, data larger than RAM, durable-write latency, recovery time, and failover under load.\n\n**Hardware.** CXL-attached memory fits a log that already distinguishes a hot mutable region from colder pages, and could make the read-only region a cheaper tier. Kernel bypass should move from prototype to release, perhaps through io_uring networking rather than DPDK, to keep deployment simple.\n\n**Open problems** remain the same as for the whole Redis family: cross-slot transactions in cluster mode, and safe online upgrades when replicas replay operations through code that may have changed.",
+ "refs": [
+  "memorydb-2024",
+  "memcache-at-facebook-2013",
+  "cache-craftiness-for-fast-multicore-key-value-st-2012",
+  "silo-2013",
+  "the-bw-tree-2013",
+  "the-multikernel-2009",
+  "aries-1992",
+  "distributed-snapshots-1985",
+  "the-design-and-implementation-of-a-log-structure-1992",
+  "raft-2014",
+  "linearizability-1990",
+  "leanstore-2018",
+  "erpc-2019"
+ ],
+ "terms": [
+  {
    "term": "Cache-store",
-   "meaning": "A remote server with a rich command set, used as a cache and often as a database."
+   "meaning": "The paper's name for a remote server with a wire protocol and a rich command set over typed values, as opposed to an embedded get/put library or a pure cache that may drop data."
+  },
+  {
+   "term": "RESP",
+   "meaning": "The Redis Serialization Protocol: prefix-typed messages with strictly FIFO replies per connection, which is what makes pipelined batches and their ordering constraints central to server design."
+  },
+  {
+   "term": "Tsavorite",
+   "meaning": "Garnet's storage engine, derived from FASTER: two stores, each a latch-free hash index over a record log spanning memory and tiered devices."
   },
   {
    "term": "RUMDS",
-   "meaning": "Tsavorite's five operations: Read, Upsert, Modify, Delete, Scan, each implemented through application callbacks."
+   "meaning": "Read, Upsert, Modify, Delete, Scan: the five-operation interface onto which every RESP data command is mapped by registering callbacks."
+  },
+  {
+   "term": "HybridLog (mutable and read-only regions)",
+   "meaning": "FASTER's record log design: records near the tail are updated in place in memory, older pages are read-only and flushed, and updates to read-only records are copied to the tail."
   },
   {
    "term": "EPSM",
-   "meaning": "Epoch-protected state machine: a way to run rare control-plane phases with concurrent threads and no locks."
+   "meaning": "Epoch-protected state machine: a global phase machine in which threads see a stable phase for the duration of an operation and phases advance only when all threads have left the old epoch."
+  },
+  {
+   "term": "CPR",
+   "meaning": "Concurrent Prefix Recovery (SIGMOD 2019): a checkpoint protocol that shifts the database from version v to v+1 without stopping threads and flushes a consistent v snapshot."
   },
   {
    "term": "DOL",
-   "meaning": "Deterministic operation log: a log of Tsavorite operations with their non-deterministic inputs captured."
+   "meaning": "Deterministic operation log: a log of RUMDS-level operations with randomness and time captured as inputs and a version tag, used both for local recovery and for replication."
   },
   {
    "term": "Revivification",
-   "meaning": "Reusing in-memory slots of deleted or expired records through free lists after epoch protection."
+   "meaning": "Reuse of in-memory record slots freed by deletes and expirations through size-binned free lists, protected by epochs, to limit log growth."
+  },
+  {
+   "term": "Key-set",
+   "meaning": "A small batch of keys migrated together, tracked by a Bloom filter and moved through QUEUED, MIGRATING, DELETING and MIGRATED phases."
+  },
+  {
+   "term": "Streaming snapshot",
+   "meaning": "A full-sync method that scans the record log and streams a point-in-time copy to a new secondary without writing a checkpoint to disk."
+  },
+  {
+   "term": "LTM-MO",
+   "meaning": "Larger-than-memory but memory-optimised: data may exceed RAM, yet the common case of a working set in memory must run as fast as a pure in-memory store."
+  },
+  {
+   "term": "Valkey-S / Garnet-S",
+   "meaning": "An 'intra-node cluster': many single-threaded server processes on one machine with clients routing by slot, the multi-process alternative to a multi-threaded server."
   }
  ],
  "questions": [
-  "Why does Garnet run network and query processing on the same thread against a shared-everything store, and what do the alternatives in the design study lose?",
-  "How does a narrow-waist interface let hundreds of commands sit on top of one latch-free engine?",
-  "Why can transactions be assigned a checkpoint version after their locks are held?",
-  "What makes a checkpoint non-blocking compared to Redis's fork, and what does it need from the log?",
-  "How does key-set migration avoid slot-level locks, and what does it cost on Bloom filter false positives?"
+  {
+   "q": "Garnet runs each session on one thread over a shared store; Dragonfly partitions keys across threads. When would partitioning win?",
+   "a": "Partitioning wins when coherence traffic dominates: hot keys written or read under locks by many cores, multi-socket machines where cross-NUMA cache-line transfers are expensive, and operations heavy enough that a forwarding hop is cheap by comparison. Garnet's design wins with pipelined batches that span many partitions, because splitting, forwarding and reordering replies costs more than sharing data through the cache, and under skew that would overload one partition's owner. The design study shows 47 against 9 Mops/s for 64 worker queues, but at batch 1,024 and uniform keys, which favours Garnet. The honest answer is that the paper has not measured the hot-key read case or a two-socket machine."
+  },
+  {
+   "q": "With per-operation DOL commit enabled, is Garnet a database?",
+   "a": "On one node, mostly: an acknowledged write survives a process crash, provided the commit tier survives, and local NVMe on cloud VMs often does not survive host loss. Even then, other sessions can read a write before it commits, so a crash can erase observed data. In cluster mode the answer is no: replication is asynchronous and promotion follows Redis Cluster's gossip, so failover can lose acknowledged writes and a partitioned primary can keep accepting them. Making it a database needs a commit point outside the node, held replies for reads of uncommitted keys, and leader leases tied to log position, as MemoryDB does."
+  },
+  {
+   "q": "How does Garnet take a transactionally consistent checkpoint without draining in-flight transactions?",
+   "a": "It uses a CPR-style version shift: the system moves from v to v+1 while threads keep running, v+1 operations may not update unflushed v records in place, and v records are flushed. Transactions use ordered two-phase locking, so each one picks its version after acquiring its locks. Because conflicting transactions are ordered by lock acquisition and the global version only increases, a transaction that conflicts with an earlier one never gets a lower version, so the v set is closed under conflict order. This removes the pause that draining would cause; it depends on locking and would need rethinking under optimistic concurrency."
+  },
+  {
+   "q": "Garnet logs operations with captured non-determinism; MemoryDB logs Redis's post-execution effects. Compare.",
+   "a": "Garnet's log is compact and uniform, one format at the RUMDS layer, and replay re-executes the operation with the same random choices and timestamps. The cost is that replay depends on identical callback code, so a behaviour change in a command between versions can make replicas diverge without any error. MemoryDB logs what Redis already replicates, the effects of commands, so non-determinism is resolved on the primary and replicas apply results, but it still needed version tags to stop old replicas from misreading new effect types. Effect logging is safer across upgrades; operation logging is cheaper and lets Garnet log below the protocol layer."
+  },
+  {
+   "q": "A GET in Garnet hits a key whose record is on disk. What happens to that session and to others?",
+   "a": "The session's thread issues an asynchronous read and the operation completes when the I/O returns; other sessions on other threads are unaffected because there is no global queue. But RESP replies are strictly FIFO per connection, so every later command in that session's pipeline waits for the disk read, giving head-of-line blocking within the session. Negative lookups can also cost I/O, because the index holds only tags and the chain must be followed into disk-resident records to compare keys. None of this is measured, since all experiments fit in memory."
+  },
+  {
+   "q": "Which result in the paper would you trust least, and what would you run instead?",
+   "a": "The 100x-class multiples against single-threaded Valkey at batch sizes up to 1,024 using the authors' own pre-generated-command client: they compare 72 cores with one in a regime few applications reach. I would rerun GET and mixed workloads at batch 1 to 16 with Valkey 8 or 9 I/O threads enabled, Dragonfly with documented thread counts and Valkey-S, report p50 and p99.9 with numbers, and add a skewed read workload. I would trust the design study and the Dragonfly comparisons most, and add durable-write latency and a failover test."
+  },
+  {
+   "q": "You need a sliding-window rate limiter for a search service on a Garnet cluster. How do you build it and what could go wrong?",
+   "a": "Use one sorted set per client with timestamps as scores: ZREMRANGEBYSCORE to drop old entries, ZADD the new one, ZCARD to count, and EXPIRE to clean up idle keys, inside MULTI/EXEC or a script so the check and insert are atomic. In cluster mode all keys for one decision must share a slot, so use hash tags if you combine per-user and global limits. Garnet captures the server timestamp in the operation input, so replicas replay identically. Risks are a hot client key causing bucket-lock contention, and an asynchronous failover losing recent entries, which briefly lets a client exceed its limit; for rate limiting that is usually acceptable."
+  }
  ],
  "related": [
   {
    "id": "memorydb-2024",
-   "why": "Another Redis-compatible database, solving durability by outsourcing it to a log service rather than by a new engine."
+   "why": "The opposite answer to making Redis a database: keep the engine and move durability and leader election into a multi-AZ log, where Garnet rebuilds the engine and leaves replication asynchronous."
   },
   {
    "id": "cache-craftiness-for-fast-multicore-key-value-st-2012",
-   "why": "A multicore key-value store design that also tunes for cache lines and concurrency."
+   "why": "Masstree established that a shared, optimistically concurrent index can scale point operations across cores, the same bet Garnet makes against partitioning."
   },
   {
-   "id": "leanstore-2018",
-   "why": "A related memory-optimised storage engine that spills to disk, cited among embedded stores."
+   "id": "silo-2013",
+   "why": "Uses epochs for group commit and reclamation in a multicore in-memory database; its optimistic reads are the alternative to Garnet's shared bucket locks."
   },
   {
    "id": "the-bw-tree-2013",
-   "why": "Latch-free index design for range queries, which Garnet argues it does not need to pay for."
+   "why": "Microsoft Research's latch-free, epoch-protected index, part of the same lineage of techniques that FASTER and Tsavorite build on."
   },
   {
-   "id": "the-lsm-tree-1996",
-   "why": "The log-structured storage idea behind the record log, with Tsavorite adding in-place updates."
+   "id": "memcache-at-facebook-2013",
+   "why": "The earlier generation of cache-at-scale engineering, built on a simple get/set server, which shows the operational problems a rich cache-store inherits."
+  },
+  {
+   "id": "aries-1992",
+   "why": "The fuzzy-checkpoint-plus-write-ahead-log design that Garnet deliberately avoids in favour of consistent CPR checkpoints with an optional operation log."
+  },
+  {
+   "id": "the-multikernel-2009",
+   "why": "The classic argument for message passing between cores instead of shared memory, the philosophy behind the shard-per-core designs Garnet argues against."
   },
   {
    "id": "erpc-2019",
-   "why": "The kernel-bypass RPC used for the network latency prototype."
-  },
-  {
-   "id": "space-time-trade-offs-in-hash-coding-with-allowa-1970",
-   "why": "Bloom filters, used here for key-set tracking during migration."
+   "why": "The kernel-bypass RPC library Garnet's DPDK prototype uses for its 4 to 5x tail-latency reduction."
   }
  ]
 }

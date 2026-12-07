@@ -1,306 +1,438 @@
 {
  "id": "tigon-2025",
- "tldr": "Tigon is an in-memory distributed database for a small CXL pod, where 8 to 16 hosts share one CXL memory module. Hosts keep their own partitions in local DRAM and move only the tuples that are being used across hosts into shared CXL memory, where ordinary latches and locks synchronise them. That removes cross-host messages and two-phase commit.",
- "why": "Shared-nothing databases pay for messages and 2PC on every multi-partition transaction, and RDMA-based shared memory still costs microseconds per access. CXL 3.x lets hosts load and store shared memory directly, but it is slower and narrower than local DRAM and only a few hundred megabytes of it can be hardware cache-coherent. Tigon shows how to get the benefit without putting the whole database there. It is the first database designed and measured for this hardware.",
+ "version": 2,
+ "tldr": "Tigon is an in-memory transactional database for a CXL pod, a group of up to 16 hosts that share one CXL memory device. Data is partitioned in each host's DRAM, and only tuples that other hosts need are moved into shared CXL memory, where an 8-byte lock-and-latch record per tuple sits in the small hardware-coherent region and the tuple body sits in the large non-coherent region under a software coherence protocol tied to the database's latches. Because every tuple a transaction touches is then reachable from the host running it, that host locks, updates and logs everything itself and commits without two-phase commit. Verdict: a careful, well-reasoned design whose headline gains rest on emulated hardware that does not yet exist, and that shrink to almost nothing under the authors' own estimate of real coherence costs.",
+ "why": "CXL is the first memory interconnect in decades that could make cross-host shared memory cheap, and this paper is the most complete attempt to say what a distributed database should do with it. Its lasting lesson is independent of CXL: split state by how much synchronisation it needs, pay for hardware coherence only for locks and latches, and keep bulk data under cheaper software rules. It is also a good case study in reading an evaluation built on emulation.",
+ "context": "Partitioned, shared-nothing OLTP databases (H-Store, VoltDB, Calvin, Spanner-style systems) run single-partition transactions at memory speed, and fall off a cliff when transactions span partitions: each remote read or write is a message, and commit needs two-phase commit, so cross-partition work costs several network round trips while locks are held. A decade of research attacked this from two sides. One side reduced the number of distributed transactions (better partitioning, Calvin's deterministic ordering, Aria, Lotus) or the cost of commit (Sundial's logical leases, early lock release). The other side moved to **RDMA**: FaRM (2014, 2015), DrTM (2015), FaSST (2016) and NAM-DB (2017) used one-sided reads and atomics to touch remote memory without the remote CPU, and recent designs like Motor (OSDI 2024) put all data in disaggregated memory servers so every transaction is effectively local to a shared pool. RDMA still costs one to several microseconds per access, its atomics are slow and not coherent with CPU caches, so every lock and latch acquisition on shared data is a network operation.\n\n**CXL** (Compute Express Link) changes the hardware. CXL 1.1 and 2.0 devices, shipping since 2023 with Intel Sapphire Rapids and AMD Genoa, attach extra DRAM over PCIe 5 links that the CPU reaches with ordinary loads and stores at roughly 200 to 400 ns. CXL 3.0 (2022) and later specify memory shared by several hosts with cache coherence across them, implemented by back-invalidation from a snoop filter in the device. A **CXL pod** is a handful of hosts wired to one multi-headed device without a switch. In such a pod, a lock on shared data is a CPU atomic instruction, not a network message.\n\nThe catch is that the hardware is worse than local DRAM in every dimension except sharing: higher latency, a fraction of the bandwidth, and, because snoop filters covering hundreds of gigabytes would be too large, cross-host coherence for only tens to hundreds of megabytes. The devices that exist in 2025 (SK hynix's Niagara 2.0 for eight hosts, a Microsoft prototype for two) offer no inter-host coherence at all.\n\nThe UT Austin group had sketched a database architecture for pods (Pasha) and here builds it. Their bet is that the data actually shared between hosts at any moment is small, so it can live in CXL memory while everything else stays in fast local DRAM, and that the coherence budget can be stretched by giving it only to synchronisation metadata. If that holds, multi-partition transactions become shared-memory transactions and 2PC disappears. The open question the paper cannot settle is whether the hardware it assumes will ship with the performance it emulates.",
  "contributions": [
-  "The first distributed in-memory database that synchronises cross-host accesses with atomic operations on CXL memory.",
-  "The Cross-host Active Tuples (CAT) idea: only the small set of tuples touched by concurrent cross-host transactions lives in CXL memory.",
-  "A software cache coherence protocol tied to the database's own tuple latches, so most CXL memory needs no hardware coherence.",
-  "Concurrency control and logging changes (2PL with NO_WAIT, next-key locking, epoch-based logging) that remove the need for 2PC.",
-  "An evaluation on an emulated 8-host pod showing up to 2.5 times the throughput of optimised shared-nothing systems and up to 18.5 times that of an RDMA database."
+  "The observation that cross-host active tuples (data concurrently touched by transactions on different hosts) are a small set, and a design that keeps only that set in shared CXL memory while partitions stay in local DRAM.",
+  "A data layout that separates synchronisation metadata (an 8-byte record with latch, 2PL lock, next-key flag, dirty bit, CLOCK bit, host bitmap and pointer) in the hardware-coherent region from tuple data in the non-coherent region.",
+  "A software coherence protocol at tuple granularity that piggybacks on the database's own latches, using a per-host bitmap to decide when a host may use cached loads and when it must flush and refetch.",
+  "Strict 2PL with NO_WAIT and an adapted next-key locking scheme that works when the shared CXL index holds only a subset of a partition's keys, avoiding phantoms.",
+  "Commit without 2PC: the executing host locks and logs every tuple change itself using SiloR-style epoch group commit, and index changes are not logged because indexes are rebuilt at recovery.",
+  "An emulated eight-host pod evaluation showing up to 2.5 times the throughput of shared-nothing baselines that themselves use CXL as transport, at high multi-partition rates, and an analysis of coherence budget and coherence cost."
  ],
  "sections": [
   {
    "title": "1 Introduction",
    "page": 2,
-   "summary": "Network-based synchronisation is expensive, and RDMA reduces but does not remove that cost. CXL pods offer shared memory with much lower latency, but with two limits: higher latency and lower bandwidth than DRAM, and very little hardware cache-coherent memory. Tigon's key observation is that the tuples shared across hosts at any moment are few.",
+   "summary": "The introduction argues that both established routes to distributed transactions synchronise over a network: shared-nothing systems pay messages and 2PC for multi-partition transactions, and RDMA shared-memory systems pay microsecond round trips for each remote access. CXL memory lets hosts synchronise through loads, stores and atomics instead, but it is slower and narrower than DRAM and only a small part of it will be coherent across hosts. The key insight is that the set of tuples concurrently used by transactions on different hosts is small, illustrated with TPC-C arithmetic, so it can be kept in CXL memory while the rest stays local. Two challenges follow: stretching the small coherent region, and preserving transaction semantics while data moves between DRAM and CXL.",
    "notes": [
     {
      "page": 2,
-     "quote": "Multi-partition transactions are costly due to numerous message",
+     "quote": "access through RDMA networks is one to two orders",
      "kind": "context",
-     "note": "In shared-nothing designs each cross-partition transaction needs messages during execution and a two-round 2PC at commit. That is the cost Tigon targets.",
-     "refs": [
-      "calvin-2012",
-      "spanner-2012"
-     ]
+     "note": "Latency is only half of the RDMA problem. FaRM and DrTM showed that one-sided reads at a few microseconds support millions of transactions per second, so raw access cost is not fatal. The deeper issue is synchronisation: RDMA atomics are executed by the NIC, are slow under contention, and are not coherent with CPU atomics on the same memory, so lock-heavy protocols either route all locking through the network or need careful ownership rules. CXL's pitch is that a lock in shared memory is just a compare-and-swap instruction, which is why Tigon keeps 2PL rather than the OCC designs most RDMA systems chose."
+    },
+    {
+     "page": 2,
+     "quote": "and 2) only a small part of the physical CXL",
+     "kind": "key",
+     "note": "This constraint drives the whole design. Inter-host coherence in CXL 3.x works by back-invalidation: the device tracks which hosts may cache each line in a snoop filter and invalidates them on writes. Covering the full device would need filter capacity proportional to everything every host can cache, so vendors will cover a small window. A database that simply placed shared tables in coherent CXL memory would run out of it immediately, which forces the split between a tiny hardware-coherent region for synchronisation and a large region where coherence is the software's problem."
     },
     {
      "page": 3,
-     "quote": "the size of the set of tuples that will be concurrently read",
-     "kind": "key",
-     "note": "The central insight. With about one active transaction per core and a few dozen tuples each, TPC-C needs at most about 7 MB for 1,000 cores. A small shared structure is enough, so CXL's weak latency and bandwidth do not limit the whole system."
+     "quote": "or written by running transactions from different hosts is small",
+     "kind": "critique",
+     "note": "The arithmetic here counts tuples in flight: 39 tuples per TPC-C transaction times 1,000 cores gives about 7 MB. But Tigon does not evict a tuple when the transaction ends; it stays in CXL memory until the CLOCK policy pushes it back under memory pressure. So the resident set is everything recently shared, not everything currently shared. In Section 4.2 the TPC-C run moves the whole CUSTOMER and STOCK tables, 3.1 million tuples, using 176 MB of coherent memory and 1.6 GB of CXL memory, roughly 400 times the motivating estimate. The design still works, but the true budget question is metadata bytes per recently shared tuple, not in-flight tuples."
     },
     {
      "page": 3,
-     "quote": "A key design principle for Tigon is to separate data by synchronization requirements",
-     "kind": "key",
-     "note": "Indexes, latches and lock words need cross-host atomics, so they go in the small hardware-coherent region. Tuple bodies go in the large software-coherent region."
+     "quote": "adopt a single-host concurrency control protocol to ensure",
+     "kind": "context",
+     "note": "Turning a distributed transaction into a shared-memory one is an old idea in new hardware. IBM's Parallel Sysplex coupling facility (1994) gave DB2 for z/OS a shared hardware structure for global locks and cross-invalidation of cached pages across mainframes, and Oracle RAC's cache fusion and DB2 pureScale do the same over networks. These are shared-data designs with a global lock manager, and Tigon's split of lock state into coherent memory and data into a separately managed area mirrors the coupling facility closely. What is new is doing it at tuple granularity with CPU atomics, and keeping partition ownership so unshared data never pays."
     }
    ]
   },
   {
-   "title": "2 CXL pod background and challenges",
+   "title": "2 CXL Pod Background and Challenges",
    "page": 4,
-   "summary": "A CXL pod is 8 to 16 machines wired directly to one multi-headed CXL memory device. It sits between a shared-memory multiprocessor and a distributed system. The paper explains why hardware coherence over the whole device is impractical and states a fail-stop failure model.",
+   "summary": "The section defines CXL Type-3 memory devices and the versions that matter: 1.1 for single-host expansion, 3.x for multi-host sharing with coherence. Measured CXL memory is two to three times slower than local DRAM and has a fraction of its bandwidth. A pod is 8 to 16 hosts attached to one multi-headed device without a switch, positioned between a shared-memory multiprocessor and a distributed system. The paper explains why coherent capacity will be small (snoop filter area and tag size) and admits that the only pod-capable devices available have no inter-host coherence. The failure model is fail-stop with logs on local SSDs, and any failure restarts the whole pod.",
    "notes": [
     {
      "page": 4,
-     "quote": "A CXL pod is an intermediate organization between a",
-     "kind": "definition",
-     "note": "Hosts have their own coherent DRAM plus a link to shared CXL memory. A switchless multi-headed device keeps latency down but caps pod size."
+     "quote": "There is a long debate in",
+     "kind": "context",
+     "note": "The debate referenced here has a long software history too. Distributed shared memory systems such as Ivy (1986), Munin and TreadMarks (1994) tried to give clusters a shared address space with software coherence at page granularity and mostly failed on false sharing and coherence traffic, while hardware ccNUMA machines like SGI Origin scaled to hundreds of processors at great cost. The lesson both left behind is that coherence should be tied to the program's synchronisation rather than to every access, which is exactly where Tigon puts it. The pod is attractive because it is small: 16 hosts avoids most of the scaling pain those systems hit."
     },
     {
      "page": 4,
-     "quote": "Why inter-host hardware cache coherence is limited.",
-     "kind": "limitation",
-     "note": "Coherence needs a snoop filter that tracks every cacheable line for every host, which is too big for the device's fixed area budget. The limit is economic, not theoretical, so vendors will expose only dozens to hundreds of MB.",
-     "refs": [
-      "empowering-azure-storage-with-rdma-2023"
-     ]
+     "quote": "Neither supports hardware cache coherence, but their",
+     "kind": "hindsight",
+     "note": "This sentence is the paper's largest caveat, and it still holds over a year later: as far as public information shows, no multi-host CXL device with inter-host hardware coherence had reached general availability by late 2026, while non-coherent multi-headed devices and single-host expanders have. Microsoft's Octopus study (2025) argues for exactly this kind of small, switchless pod, but without coherence. So the variant the paper defers to future work, a design for non-coherent pods, is the one that could be deployed. It would need lock words implemented with device-side atomics or messages, which removes part of the advantage over the CXL-transport baselines."
     },
     {
      "page": 5,
-     "quote": "We assume a fail-stop model, and achieve",
+     "quote": "A failure of any component causes a failure of (and subsequent",
      "kind": "limitation",
-     "note": "Any component failure takes down and recovers the whole system. Partial failure of shared memory is not handled."
+     "note": "Fail-stop with whole-pod recovery is a strong simplification. In a real pod a host can crash while holding an HWcc latch or 2PL lock in shared memory, leaving other hosts blocked on a lock nobody will release, which is the partial-failure problem CXL-SHM (SOSP 2023) addresses. One memory device is a single point of failure for all hosts, and logs live only on each host's local SSD with no replication, so losing one disk loses committed data. Compared with Motor, which replicates across memory servers, Tigon is offering weaker durability and availability, and the throughput comparison does not price that in."
     }
    ]
   },
   {
-   "title": "3.1 to 3.2 Overview, data organisation and software cache coherence",
+   "title": "3.1 Tigon Overview",
    "page": 5,
-   "summary": "Each host owns a partition in DRAM. A host that wants a remote tuple asks the owner to move it into CXL memory, where it is split into a small hardware-coherent record and a software-coherent row. Eviction back to DRAM uses a CLOCK policy. Coherence for the big region is a per-host bitmap protected by the tuple latch.",
+   "summary": "Following the Pasha architecture, each host owns a partition in local DRAM and accesses it without coordination. When a transaction needs a tuple owned elsewhere, it asks the owner to move the tuple into CXL memory, where any host can lock and access it. Messages between hosts travel through ring buffers in CXL memory. 2PC is avoided because the executing host can perform every tuple change itself once remote tuples are in CXL memory, and because index changes on other hosts need not be logged: indexes are rebuilt from tuples at recovery. A worked example shows a transaction reading a local tuple, triggering a move of a remote one, locking and writing it, and causing a conflicting transaction on the other host to abort under NO_WAIT.",
    "notes": [
     {
      "page": 5,
-     "quote": "Avoiding two-phase commit (2PC)",
-     "kind": "key",
-     "note": "A single host can run and log every change in a transaction because remote tuples are brought into shared memory. Index changes on other hosts need no log since indexes can be rebuilt during recovery."
-    },
+     "quote": "modifying indexes of other hosts, indexes can be reconstructed",
+     "kind": "critique",
+     "note": "This is the trick that makes local commit sound, and it has two costs the paper does not discuss. Recovery must rebuild every index from the recovered tuples, so recovery time scales with database size, acceptable for a few gigabytes and painful for terabytes. More importantly, the log record for a tuple is written by whichever host ran the transaction, so a partition's history is scattered across every host's SSD. No host can recover alone, and losing any one host's log loses committed updates to other hosts' partitions. Whole-pod recovery is therefore forced by the logging design, not just chosen for simplicity."
+    }
+   ]
+  },
+  {
+   "title": "3.2 Data Organization & SW Cache Coherence",
+   "page": 5,
+   "summary": "A local row carries a latch, 2PL state, a shortcut pointer to its CXL copy, a validity flag, an epoch-version for logging and the tuple. When moved, a tuple becomes an 8-byte HWcc record in coherent memory plus an SWcc row in non-coherent memory. Each host keeps a local B+ tree; a CXL index in coherent memory covers moved tuples of each partition, and owners bypass it through the shortcut pointer. The owner moves tuples back to DRAM under a CLOCK policy when coherent usage passes a threshold. Software coherence uses a 16-bit host bitmap in the HWcc record: a host may use cached loads only while its bit is set; otherwise it flushes its cached lines, refetches and sets the bit, and a writer clears everyone else's bits.",
+   "notes": [
     {
      "page": 6,
      "quote": "Each HWcc record occupies 8 bytes and contains",
      "kind": "method",
-     "note": "The 8-byte record packs a latch, 2PL lock bits, flags, a CLOCK bit, a 16-bit coherence bitmap and a 36-bit pointer to the tuple row. Keeping it tiny is what lets about 50 MB of coherent memory index gigabytes of data."
+     "note": "Packing all synchronisation state into one 64-bit word is what makes cross-host operations cheap: latch, lock and bitmap changes are single compare-and-swap instructions on coherent memory. Read the budget numbers later with care, though. TPC-C's 3.1 million moved tuples use 176 MB of coherent memory and YCSB's 2.4 million use 112 MB, about 47 to 56 bytes per tuple rather than 8. The difference is the CXL index, a B+ tree that also has to live in coherent memory because every host traverses it. Index nodes, not lock records, dominate the scarce resource, which matters if real devices offer tens rather than hundreds of megabytes."
     },
     {
      "page": 7,
-     "quote": "To reduce overhead and minimize the HWcc memory usage,",
-     "kind": "method",
-     "note": "LRU needs a linked list updated on every access, which costs coherent memory and contention. CLOCK needs one bit per tuple and a scan cursor owned by the owner host."
+     "quote": "Tying coherence to synchronization",
+     "kind": "context",
+     "note": "This is entry consistency, the model Bershad's Midway system proposed in 1993: shared data is bound to a lock, and coherence actions happen only when the lock is acquired. It works because the database already takes a latch before every tuple access, so the bitmap check adds almost nothing and coherence is per tuple rather than per cache line. The cost is fragility: any access path that touches an SWcc row without the latch, such as a future scan optimisation or a debugging read, silently reads stale data. The paper acknowledges that the scheme is database-specific; it is also unforgiving of mistakes."
     },
     {
      "page": 7,
-     "quote": "The SWcc-bitmap uses a bit for each host",
-     "kind": "method",
-     "note": "A set bit means that host's cached copy is valid and it may use fast cacheable loads. A writer clears everyone else's bit, so they flush and reload. Coherence is at tuple granularity and rides on the latch the database takes anyway."
+     "quote": "A host that updates an SWcc row will",
+     "kind": "critique",
+     "note": "The description covers the reader side carefully but leaves the writer side implicit. Clearing other hosts' bits is not enough: on non-coherent memory the writer's new tuple sits in its own CPU cache, so it must write those lines back (for example with clwb or clflushopt and a fence) before releasing the latch, or a reader that flushes and refetches will still read the old value from the device. Stale lines on other hosts are not invalidated either; they stay cached until that host next takes the latch and sees its bit cleared. Both are correct if implemented as described, but neither can be tested on the evaluation platform, where the hardware keeps everything coherent anyway."
     }
    ]
   },
   {
-   "title": "3.3 Transaction execution",
+   "title": "3.3 Transaction Execution",
    "page": 7,
-   "summary": "Transactions run on one worker using epoch-based group commit as in SiloR. Reads and writes go through the local index if the tuple is local, or through the CXL index, asking the owner to move it first. Inserts use an is-valid flag so a remote host can prepare an entry that stays hidden until the insert completes.",
+   "summary": "Transactions run on a worker thread of one host and use epoch-based group commit. Algorithm 1 shows the access path: local tuples are found through the local index and, if moved, through the shortcut pointer under both the local latch and the HWcc latch; remote tuples are found through the CXL index, and if absent the worker asks the owner to move them and retries. Range queries on remote partitions ask the owner to move the whole range. Remote inserts are split: the owner creates an invalid placeholder, indexes it and moves it, then the requesting worker fills it under a write lock. Deletes set the validity flag, with epoch-based reclamation freeing memory later.",
    "notes": [
     {
-     "page": 7,
-     "quote": "the transaction worker will ask a remote",
-     "kind": "method",
-     "note": "A remote access is a data-movement request, not a remote execution. After the tuple is in CXL memory, later transactions on any host reach it without messages, which is why messages mostly vanish after warm-up.",
+     "page": 8,
+     "quote": "asks the corresponding remote host to move all tuples in that",
+     "kind": "limitation",
+     "note": "Range queries on remote data are where the design is weakest. A scan over another host's partition forces every tuple in the range into CXL memory, consuming coherent memory for the index entries and records of tuples that may be read once. TPC-C's scans are short and mostly local, and YCSB has none in this evaluation, so this path is barely exercised. A workload with large cross-partition scans would push the coherent region into eviction quickly, and the paper's results on coherence budget would not apply."
+    }
+   ]
+  },
+  {
+   "title": "3.4 Concurrency Control",
+   "page": 8,
+   "summary": "Two levels of concurrency are handled. For the shared structures, only the owner inserts or removes HWcc records, and it publishes them in the CXL index only once they are valid; the owner's local latch protects the shortcut pointer during moves; non-owners cache record pointers within a transaction and detect stale ones through the validity flag, with epoch-based reclamation preventing reuse. For transactions, Tigon uses strong strict 2PL with NO_WAIT deadlock prevention, and adapts next-key locking with a has-next-key flag so a worker can tell whether the next key in the CXL index is also the next key in the owner's local index, or whether that key must be moved first.",
+   "notes": [
+    {
+     "page": 9,
+     "quote": "conventional concurrency control protocols, 2PL and next-key",
+     "kind": "critique",
+     "note": "Single-version 2PL is a defensible first choice, but it costs Tigon on exactly the workloads CXL sharing would otherwise favour. Read-only transactions take read locks and abort under NO_WAIT when they meet a writer, with no snapshot to fall back on. Sundial+ is 37% faster than Tigon with no multi-partition transactions partly because it reads optimistically. Every modern production OLTP engine is MVCC; bringing versions into this design means deciding where version chains live, since putting them in CXL memory multiplies bandwidth and capacity costs and keeping them local breaks the clean ownership model."
+    },
+    {
+     "page": 9,
+     "quote": "augmented with the has-next-key flag indicating whether",
+     "kind": "key",
+     "note": "This is the subtle part of the concurrency design and deserves credit. Next-key locking needs the true successor of a key, but the CXL index holds only the subset of a partition that has been moved, so its successor may be wrong. One bit per entry records whether the CXL successor is also the local successor; if not, the worker asks the owner to move the real next key before locking it. Most research prototypes, including the original Sundial and DS2PL, ignore phantoms entirely. Tigon pays 10 to 12% throughput for serializability that includes range predicates, and the paper is honest about that cost."
+    }
+   ]
+  },
+  {
+   "title": "3.5 Logging and Recovery",
+   "page": 9,
+   "summary": "Logging follows SiloR: epoch-based group commit and parallel value logging. A global epoch in coherent memory advances every 10 ms; each tuple records the epoch and a version within it. Workers generate value log records at commit and hand them to logger threads that flush to the local SSD, each advancing a per-logger epoch in coherent memory once everything below it is durable. An epoch is committed when it is below every logger's epoch across the pod. Recovery collects committed log records from all hosts and replays them in parallel, applying a record only if its epoch-version is newer than what has been applied to that tuple.",
+   "notes": [
+    {
+     "page": 10,
+     "quote": "regarded as committed if e is less than e l of all logger threads.",
+     "kind": "key",
+     "note": "Read this line as the replacement for 2PC. There is no per-transaction vote, but durability is a pod-wide barrier: a transaction is acknowledged only when every logger on every host has flushed past its epoch. So one slow SSD, or one host stalled by a hypervisor, delays commit acknowledgement for the whole pod, and a host failure before its flush can invalidate epochs others believed complete. That is a reasonable trade for throughput, and SiloR showed it works on one machine, but it is coordination nonetheless, moved from the message path to a shared epoch counter.",
      "refs": [
-      "calvin-2012"
+      "silo-2013"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "3.6 Implementation",
+   "page": 10,
+   "summary": "Tigon adds about 5,000 lines of C++ to the Lotus codebase. Indexes use an existing B+ tree with optimistic lock coupling, extended for next-key locking. CXL data structures use offset pointers so they are position-independent across hosts, and a modified mimalloc allocates from the CXL NUMA node. Inter-host messages use lock-free multi-producer, single-consumer ring buffers with head and tail in coherent memory and entries in non-coherent memory. An input thread on each host dispatches move requests to workers. Epoch-based reclamation is extended with per-worker epochs in coherent memory.",
+   "notes": [
+    {
+     "page": 10,
+     "quote": "The worker thread will process data movement",
+     "kind": "critique",
+     "note": "Data moves are synchronous requests served by the owner's transaction workers, which handle them only while waiting on their own move requests or between transactions. So the latency of moving a tuple depends on what the owner's workers happen to be doing: a long transaction on the owner delays every remote transaction waiting for one of its tuples. Under the evaluation's warmed-up steady state almost no moves happen, so this is invisible, but the 10 MB coherence experiment, where moves are continuous and throughput collapses although bandwidth use is about 1%, is consistent with move latency being the bottleneck."
+    }
+   ]
+  },
+  {
+   "title": "4.1 Experimental Setup",
+   "page": 10,
+   "summary": "The pod is emulated: one machine with a Xeon Platinum 8568Y+, 512 GB DRAM and a 128 GB CXL 1.1 memory device (259 ns against 159 ns latency, 31.8 GB/s against 238.3 GB/s) runs eight VMs with five vCPUs and 10 GB each, all sharing the device. Inter-VM coherence is the CPU's own. The coherent region is capped at 200 MB by the allocator. Baselines are Sundial and DS2PL, improved by the authors with CXL transport, a reclaimed I/O thread, logging and next-key locking for DS2PL, and Motor on four separate machines with 25 Gbps NICs. Workloads are TPC-C with 24 warehouses (2.2 GB) and a YCSB variant with 2.4 million tuples, each run for 30 s after 30 s warm-up.",
+   "notes": [
+    {
+     "page": 10,
+     "quote": "We run 8 virtual machines (VMs) on this machine, each with",
+     "kind": "critique",
+     "note": "The whole pod is 40 vCPUs on one socket of one server, so the obvious missing baseline is a single-node in-memory engine using those same 40 cores with ordinary shared memory. Silo reported about 700,000 TPC-C transactions per second on 32 cores in 2013, and SiloR about 550,000 with logging, comparable to Tigon's 460,000 to 528,000 here, with no multi-partition penalty at all. The pod's case rests on needing more than one host's cores or memory, yet the evaluation never exceeds what one host provides. The emulated CXL device is also a single-host CXL 1.1 part with a 1.6 times latency penalty, lower than the two to three times of the cited prototypes, and a real multi-headed device will be slower still.",
+     "refs": [
+      "silo-2013"
      ]
     },
-    {
-     "page": 8,
-     "quote": "The is-valid flag prevents other transaction",
-     "kind": "method",
-     "note": "For a remote insert, the owner creates the row and index entry in an invalid state, and the worker fills it in and flips the flag, so nobody sees a half-built tuple."
-    }
-   ]
-  },
-  {
-   "title": "3.4 Concurrency control",
-   "page": 8,
-   "summary": "Tigon must keep the shared structures safe while tuples move, and also give serializable transactions. The first uses the local latch, the CXL index and shortcut pointers. The second uses strong strict 2PL with NO_WAIT plus next-key locking against phantoms.",
-   "notes": [
-    {
-     "page": 8,
-     "quote": "Tigon solves this challenge by reusing the database latch for",
-     "kind": "method",
-     "note": "A shortcut pointer lets the owner skip the CXL index, but it must never go stale. Both tuple access and data movement take the same local latch, so the pointer is either correct or null."
-    },
-    {
-     "page": 9,
-     "quote": "Tigon prevents dead-",
-     "kind": "method",
-     "note": "A denied lock request aborts the transaction instead of waiting. Earlier work finds NO_WAIT scales better than deadlock detection for in-memory databases, and aborted transactions are simply retried."
-    },
-    {
-     "page": 9,
-     "quote": "we choose to support",
-     "kind": "limitation",
-     "note": "OCC and MVCC are left out even though they could be faster for read-heavy loads. Making them work with data movement and CXL is declared future work."
-    },
-    {
-     "page": 9,
-     "quote": "Each tuple in the CXL index",
-     "kind": "method",
-     "note": "The CXL index holds only some tuples, so the next key in it may not be the true next key. A has-next-key flag records when it is, otherwise the worker asks the owner to move the missing key in, which closes the phantom gap."
-    }
-   ]
-  },
-  {
-   "title": "3.5 to 3.6 Logging, recovery and implementation",
-   "page": 9,
-   "summary": "Logging adapts SiloR's epoch-based parallel value logging to 2PL, so a single host can log and commit its own transactions without 2PC. Transactions in an epoch commit once every logger has flushed past that epoch. Recovery replays committed epochs in parallel, keeping the highest epoch-version per tuple.",
-   "notes": [
-    {
-     "page": 9,
-     "quote": "Our logging protocol is adapted from SiloR",
-     "kind": "method",
-     "note": "Only tuple writes are logged, by the host that ran the transaction. The global epoch lives in coherent CXL memory and advances every 10 ms, slowly enough not to become a bottleneck."
-    },
-    {
-     "page": 10,
-     "quote": "Transactions in an epoch e are",
-     "kind": "method",
-     "note": "A transaction commits when its epoch is below every logger's local epoch. This is group commit, trading latency for throughput."
-    },
-    {
-     "page": 10,
-     "quote": "We implement Tigon in C++ by building on the Lotus",
-     "kind": "context",
-     "note": "About 5,000 lines were added to Lotus's roughly 18,000. The CXL transport is a lock-free multi-producer ring buffer, with only head and tail in coherent memory."
-    }
-   ]
-  },
-  {
-   "title": "4 Evaluation",
-   "page": 10,
-   "summary": "No hardware has cross-host CXL coherence yet, so the pod is emulated with 8 VMs on one machine sharing a CXL 1.1 device, with a 200 MB coherent budget. Tigon is compared with improved versions of Sundial and DS2PL and with the RDMA database Motor, on TPC-C and a YCSB variant.",
-   "notes": [
     {
      "page": 11,
-     "quote": "to also pass messages over CXL memory",
-     "kind": "method",
-     "note": "The baselines are upgraded to use CXL ring buffers for messages and an I/O thread repurposed as a worker. This makes the comparison fair, since Tigon's gain should come from avoiding messages, not from a faster transport."
+     "quote": "24 warehouses (2.2 GB total), where each warehouse is a",
+     "kind": "result",
+     "note": "The configuration is the best case for partitioned execution: one warehouse per worker thread, so single-partition transactions never conflict, and the whole database is about 2 GB. At this size every table that gets shared fits comfortably in the coherent and non-coherent budgets, so the eviction path is idle. TPC-C's default cross-warehouse rates are 10% of NewOrder and 15% of Payment, and the paper sweeps up to 60% and 90%, which is far above what TPC-C models but useful as a stress axis. The interesting question, how Tigon behaves when shared data greatly exceeds the coherent region, is studied only by shrinking the region, not by growing the data."
+    }
+   ]
+  },
+  {
+   "title": "4.2 End-to-End Performance",
+   "page": 11,
+   "summary": "Moving baseline messages from the network to CXL memory doubles their throughput at 60/90, and reclaiming the I/O thread brings the total to about four times, so all comparisons use these improved baselines. With no multi-partition transactions the improved Sundial and DS2PL beat Tigon by 37% and 8.5%; next-key locking costs Tigon 10 to 12% throughout. At 60/90 Tigon is 75% faster than Sundial+ and 2.5 times DS2PL+, because it sends no messages during execution while they send 3.3 and 4.1 per transaction. Against Motor Tigon is 15.9 to 18.5 times faster, with Motor network-bound. On YCSB Tigon wins by 2.0 to 2.3 times at 100% multi-partition transactions, and scales 5.7 times on TPC-C and 3.5 times on YCSB from one to eight hosts.",
+   "notes": [
+    {
+     "page": 12,
+     "quote": "DS2PL+ are 37% and 8.5% faster than Tigon, respectively.",
+     "kind": "result",
+     "note": "This is the most informative number in the section. At TPC-C's standard 10/15 mix, the paper notes that a Tigon variant without phantom protection beats Sundial+ by only 5.8%, so Tigon as built is slightly slower than an OCC shared-nothing engine on the benchmark's real mix. The advantage appears only as cross-partition transactions become a large share of the work, reaching 75% at 60/90. That is still a fair result, since the point is robustness to bad partitionability, but the honest summary is that Tigon trades a little single-partition speed for much flatter behaviour as cross-partition traffic grows."
     },
     {
      "page": 12,
-     "quote": "As the percentage of multi-partition transactions increases",
-     "kind": "result",
-     "note": "At 60% remote NewOrder and 90% remote Payment, Tigon beats Sundial+ by 75% and DS2PL+ by 2.5 times. At zero multi-partition work, Sundial+ is 37% faster, partly because it skips phantom protection, which costs Tigon 10 to 12%."
-    },
-    {
-     "page": 12,
-     "quote": "Compared with Motor, Tigon achieves",
-     "kind": "result",
-     "note": "Motor, which replicates over RDMA memory servers, is 15.9 to 18.5 times slower on TPC-C, limited by one-sided RDMA latency and 25 Gbps links."
+     "quote": "performance of Motor, approximately 30K/s, is constrained",
+     "kind": "critique",
+     "note": "The 15.9 to 18.5 times gap over Motor should not be quoted. Motor ran on different machines with 25 Gbps NICs that the authors say limited it to a third of its published throughput, and it provides synchronous in-memory replication with median latency in the hundreds of microseconds, while Tigon logs to one local SSD per host with group commit and median latency above 20 ms. These are different points in the durability and latency space. Against Motor's own published 100,000 per second the gap is about five times, and a like-for-like comparison would need both on comparable hardware with the same durability."
     },
     {
      "page": 13,
-     "quote": "Tigon scales efficiently,",
-     "kind": "result",
-     "note": "From 1 to 8 hosts, TPC-C throughput grows 5.7 times against 2.4 and 2.1 times for the baselines. The authors cannot test beyond 8 hosts and name atomics over CXL and the fixed coherent region as possible limits.",
-     "refs": [
-      "polardb-mp-2024"
-     ]
-    },
-    {
-     "page": 13,
-     "quote": "It is encouraging that even with as little as 50 MB of",
-     "kind": "result",
-     "note": "With 50 MB of coherent memory Tigon is only 5.8% slower than with unlimited. Below that, tuples churn in and out of CXL and latency, not bandwidth, becomes the limit."
-    },
-    {
-     "page": 13,
-     "quote": "If we conservatively estimate",
+     "quote": "We are unable to empirically determine the scalability limit",
      "kind": "limitation",
-     "note": "Emulation uses on-chip coherence, which is faster than real inter-host back-invalidation. If that is 4 times slower, Tigon loses 41% but still beats Sundial+ by 2.8% and Motor by 9.6 times."
+     "note": "Scaling from one to eight hosts means scaling from five to 40 vCPUs on one machine, so the curve says little about how a pod scales. The bottlenecks the authors list (contended atomics on CXL memory, inter-host coherence traffic, the fixed coherent region) are exactly the ones the emulation cannot exhibit, because on-chip coherence among 40 cores is far cheaper than back-invalidation across hosts through a device. A real pod with 16 hosts of 100-plus cores each would have hundreds of times more concurrent transactions competing for the same coherent records."
+    }
+   ]
+  },
+  {
+   "title": "4.3 Impact of Limited HWcc Memory",
+   "page": 13,
+   "summary": "Varying the coherent budget from 10 to 200 MB, TPC-C loses only 5.8% at 50 MB, and suffers at 10 MB because 16,000 tuples per second move in and out, although that uses about 1% of device bandwidth. YCSB, where every tuple can be shared, needs about 100 MB for full speed. The section then estimates the effect of real inter-host coherence, which the emulation cannot provide: 14.5% of TPC-C 60/90 accesses need an inter-host invalidation, and if each cost four times a local one Tigon would lose 41.4% of its throughput.",
+   "notes": [
+    {
+     "page": 13,
+     "quote": "even with as little as 50 MB of",
+     "kind": "result",
+     "note": "The budget curve is encouraging but depends on workload shape. TPC-C's sharing is concentrated in two tables with a stable working set, so a modest region holds it. YCSB at Zipf 0.7 spreads sharing over the whole table and needs twice the budget. Both data sets are about 2 GB; a production database of hundreds of gigabytes with a broad cross-host working set would need proportionally more coherent memory, mostly for the CXL index. The 10 MB result also shows that when the region is too small, the cost is move latency through owners, not bandwidth, which points back at the synchronous move protocol."
+    },
+    {
+     "page": 13,
+     "quote": "they would reduce performance by 41.4%",
+     "kind": "critique",
+     "note": "This estimate deserves more attention than the headline. With a four-times penalty per inter-host invalidation, which the authors call conservative but cannot ground in hardware data, Tigon's lead over Sundial+ at 60/90 falls from 75% to 2.8%, and over DS2PL+ to 45%. The baselines would lose less, because their CXL transport uses only ring-buffer metadata in coherent memory. So on plausible real hardware the main claim narrows to beating 2PL shared-nothing designs under heavy cross-partition load. The figure also ignores slower atomics on device memory, which could cut further."
+    }
+   ]
+  },
+  {
+   "title": "4.4 to 4.6 Software Coherence, Logging and Optimisations",
+   "page": 13,
+   "summary": "Ablations compare software coherence with three alternatives: coherent memory only, non-temporal access to non-coherent memory, and single-reader sharing. Coherent-only collapses on YCSB at high sharing (4.3 times slower) because of constant movement; non-temporal access is only 5 to 20% slower than Tigon; single-reader suffers only where data is read-shared. Group commit at 10 ms epochs costs 6% throughput against no logging and gives about 23 ms median and 55 ms p99 latency on TPC-C without multi-partition transactions. CLOCK beats LRU by needing less coherent metadata, shortcut pointers add 8 to 24%, and serving clean tuples from local DRAM adds up to 60% on read-only YCSB.",
+   "notes": [
+    {
+     "page": 14,
+     "quote": "The small performance win is",
+     "kind": "result",
+     "note": "This ablation quietly reframes the software coherence contribution. Using cached loads instead of bypassing the cache entirely buys only 4.5 to 5.1% on TPC-C and 11 to 20% on YCSB, because the dirty-bit optimisation already lets owners read clean tuples from local DRAM. The big win from the SWcc region is capacity: TPC-C can share 8.2 times more data than coherent memory alone allows. That matters for deployment, because a non-coherent device with non-temporal access to tuple data, plus a small coherent region or another way to do latches, might capture most of Tigon's benefit."
     },
     {
      "page": 14,
-     "quote": "Tigon uses epoch-based group commit",
-     "kind": "result",
-     "note": "A 10 ms epoch costs 2.8% throughput against 50 ms on TPC-C and halves median latency, while p99 is poor at 1 ms (345 ms) because tiny flushes waste storage bandwidth."
-    },
-    {
-     "page": 15,
-     "quote": "Implementing LRU requires more CXL memory and more",
-     "kind": "result",
-     "note": "LRU needs 33% more coherent memory than CLOCK and is 2.4 times slower under a 100 MB budget, or 17% slower unbounded because of list contention."
+     "quote": "while its p50 latency drops by 48%",
+     "kind": "critique",
+     "note": "Throughput-first group commit is standard in research OLTP engines, but the latency numbers are worth reading. Median commit latency is 22.6 ms at a 10 ms epoch and p99 jumps to 345 ms at a 1 ms epoch, presumably because 4 MB log batches cannot fill and flush that often inside VMs that see 380 MB/s of disk bandwidth. These measurements use no multi-partition transactions, so the latency effect of moves, owner queueing and pod-wide epoch barriers is not reported. For many applications a 20 ms median commit is acceptable; for others it erases the microsecond-scale advantage of synchronising through memory."
     }
    ]
   },
   {
-   "title": "5 Related work and 6 Conclusion",
+   "title": "5 Related Work",
    "page": 15,
-   "summary": "Tigon differs from CXL memory tiering, which moves pages transparently, and from CXL pooling work, by explicitly placing data between coherence regions. It also differs from partitioned and RDMA-based distributed databases by using shared memory rather than messages.",
-   "notes": [
-    {
-     "page": 15,
-     "quote": "describes a database architecture for CXL pods, but Tigon is the",
-     "kind": "context",
-     "note": "Pasha proposed the pod architecture, and Tigon is its first implemented and measured system. The conclusion lists the three innovations: software coherence, CAT-based concurrency control and 2PC-free logging."
-    }
-   ]
+   "summary": "Related work separates CXL tiering systems that transparently move pages between local and CXL memory (TPP and others), CXL pooling and sharing work (cost studies, partial-failure handling such as CXL-SHM, message passing over CXL), database papers that use CXL for capacity or shuffles, and the Pasha architecture Tigon implements. On the transaction side it lists shared-nothing optimisations that reduce multi-partition transactions or 2PC cost, and RDMA systems from partitioned designs to disaggregated-memory designs like Motor. The positioning is that Tigon is the first to build and evaluate a transactional database for a pod with explicit placement of data in coherent and non-coherent CXL regions.",
+   "notes": []
   }
+ ],
+ "evaluation": "Everything runs on **emulated** hardware: eight VMs with five vCPUs and 10 GB DRAM each on one Xeon Platinum 8568Y+ server, sharing a single-host CXL 1.1 memory device (259 ns, 31.8 GB/s, against 159 ns and 238 GB/s for local DRAM). Inter-host coherence is played by the CPU's own on-chip coherence, and the 200 MB coherent region is an allocator limit on memory that is in fact fully coherent. Workloads are TPC-C with 24 warehouses (2.2 GB) and a YCSB variant with 2.4 million tuples (2.2 GB), each measured for 30 s after warm-up.\n\nThe numbers to remember: at TPC-C's 60/90 cross-warehouse stress setting Tigon is 1.75 times the authors' improved Sundial and 2.5 times improved DS2PL; at 0/0 it is 37% and 8.5% slower than them; at the standard 10/15 mix it is roughly level. On YCSB with every transaction cross-partition it is 2.0 to 2.3 times Sundial+. TPC-C needs only about 50 MB of coherent memory, YCSB about 100 MB. Group commit gives 20 to 50 ms median latency.\n\nThree threats dominate.\n\n- **Emulated coherence.** Real back-invalidation across hosts will be slower than on-chip coherence. The authors' own estimate, at four times a local invalidation, removes 41.4% of throughput and leaves Tigon 2.8% ahead of Sundial+. The emulation also cannot test the correctness of the software coherence protocol, since stale reads cannot occur on coherent hardware.\n- **Scale and baselines.** The pod has fewer cores than one modern server, the data fits in a few gigabytes, and no single-node engine on the same 40 cores is measured, though Silo-class engines report similar TPC-C throughput on one machine. The Motor comparison uses different hardware, a bandwidth-limited network and a different durability model, so its 18.5 times figure says little.\n- **Static steady state.** In both headline runs the shared tables are moved during warm-up and nothing moves back, so dynamic placement, owner-side queueing and eviction are exercised only in the reduced-budget experiment.\n\nCredit is due for the improved baselines: the authors made Sundial and DS2PL four times faster by giving them CXL transport and a reclaimed thread, which is the opposite of strawmanning, and they report next-key locking costs and the coherence-penalty estimate openly. The claims that follow are: on this emulation, synchronising through shared memory makes throughput far less sensitive to cross-partition traffic than message passing does, and coherent memory needs are modest for TPC-C. Whether that survives real hardware is not something this evaluation can show.",
+ "strengths": [
+  {
+   "point": "Separates state by synchronisation need",
+   "detail": "Putting only latches, locks and index nodes in the scarce coherent region and tuple data in the large non-coherent region is the paper's most transferable idea. The 8-byte record makes every cross-host synchronisation a single atomic instruction, and software coherence stretches shareable capacity 8.2 times on TPC-C."
+  },
+  {
+   "point": "Removes 2PC without giving up serializability",
+   "detail": "Because the executing host can lock and log every tuple, commit is local apart from the epoch barrier, and the 60/90 results show messages per transaction drop from three or four to none during execution. Next-key locking is adapted carefully to a partial shared index, so phantoms are handled, which many comparable prototypes skip."
+  },
+  {
+   "point": "Fair, strengthened baselines",
+   "detail": "The authors upgraded Sundial and DS2PL with CXL transport, an extra worker thread, durable logging and phantom protection, making them about four times faster at high cross-partition rates before comparing. This isolates the benefit of shared-memory synchronisation from that of a faster transport."
+  },
+  {
+   "point": "Candid about hardware uncertainty",
+   "detail": "The paper states that no device with inter-host coherence exists, varies the coherent budget instead of assuming one, measures inter-host invalidations, and publishes an estimate that nearly erases its headline advantage. Readers get the information needed to discount the results."
+  },
+  {
+   "point": "Graceful behaviour as partitioning worsens",
+   "detail": "Throughput falls slowly as cross-partition traffic grows, while message-passing baselines fall steeply, and scaling from one to eight hosts is much flatter for Tigon. For applications whose data cannot be partitioned cleanly, that robustness matters more than peak single-partition speed."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Built for hardware that does not exist",
+   "detail": "The design requires a multi-host CXL device with some inter-host hardware coherence; the shipping pod devices have none, and designing for them is left to future work. The deployable variant of the idea is therefore the one the paper does not build or evaluate."
+  },
+  {
+   "point": "Emulation hides both cost and correctness",
+   "detail": "On-chip coherence is faster than back-invalidation across hosts, and the authors' four-times estimate reduces the gain over Sundial+ to 2.8%. Because the emulated memory is in fact coherent, missing flushes or write-backs in the software coherence protocol would never show up as wrong results."
+  },
+  {
+   "point": "No single-machine baseline",
+   "detail": "The entire pod is 40 vCPUs and about 2 GB of data, less than one modern server, and single-node engines such as Silo and SiloR report similar TPC-C throughput with durable logging. Without that baseline the evaluation cannot show when a pod beats a bigger box."
+  },
+  {
+   "point": "Weak availability and durability",
+   "detail": "One memory device is a shared point of failure, any host failure restarts the pod, logs are unreplicated on local SSDs, and a host dying with a lock held in CXL memory blocks others. Partial-failure handling of the kind CXL-SHM proposes would be needed for production."
+  },
+  {
+   "point": "Logs and recovery coupled across hosts",
+   "detail": "Each host logs every tuple its transactions change, wherever the tuple lives, so a partition's history is spread over all SSDs and no host can recover alone. Commit waits for every logger in the pod, so one slow disk delays everyone, and indexes must be rebuilt in full at recovery."
+  },
+  {
+   "point": "Single-version 2PL with long latency",
+   "detail": "Read-only work takes locks and aborts under NO_WAIT, which costs Tigon against OCC-based Sundial+ on low-contention mixes. Group commit adds 20 ms or more of median latency, and latency under cross-partition load is not reported."
+  },
+  {
+   "point": "Dynamic placement barely tested",
+   "detail": "Headline runs move shared tables during warm-up and never evict, so owner-served moves, CLOCK eviction and remote range scans are exercised only in the shrunken-budget experiment, where throughput falls sharply. Workloads with shifting or broad sharing could look very different."
+  }
+ ],
+ "hindsight": "Tigon appeared at OSDI in July 2025, so judgement is necessarily provisional, and it hinges on hardware. As of late 2026 multi-host CXL devices with inter-host hardware coherence have not, as far as public information shows, reached general availability; deployed CXL is mostly single-host memory expansion on Intel Granite Rapids and AMD Turin servers, with some pooling. Microsoft's Octopus study (2025) argues for small pods built from multi-headed devices without switches, which supports the pod topology Tigon assumes, but Octopus devices do not provide inter-host coherence either. If coherent sharing arrives, it will likely be small, exactly as the paper assumes; if it does not, the non-coherent design the paper defers becomes the main event.\n\nThe idea likely to outlive the specific system is the split of state by synchronisation intensity. It already appears elsewhere: **PolarDB-MP** (SIGMOD 2024) coordinates several primaries over shared storage with a separate RDMA tier for global locks and buffer state, and IBM's coupling facility did the same for DB2 decades earlier. Alibaba has also described using CXL-attached memory for PolarDB's shared buffer pool, which is the capacity-sharing half of Tigon's design without the cross-host locking. Microsoft's **Pond** (ASPLOS 2023) and Meta's **TPP** (ASPLOS 2023) show the industrial focus has been on CXL as cheaper capacity rather than as a synchronisation fabric.\n\nThe evaluation's weak points are the ones later work will press on. Real pods will add a switchless but still slower multi-headed device, a back-invalidation cost that is not yet measured, and partial failures that the fail-stop model ignores; CXL-SHM (SOSP 2023) already showed that reference counting and recovery across hosts sharing memory are hard. The comparison that matters for buyers, a pod against one larger server or against a well-partitioned shared-nothing cluster with replication, is still missing.\n\nTwo claims look too strong already. The 7 MB working-set argument understates what must actually reside in coherent memory, as the paper's own 176 MB TPC-C figure shows, mostly because of index nodes. And \"without 2PC\" is true at the message level but replaced by a pod-wide durability barrier and pod-wide recovery, which are coordination costs of a different kind.",
+ "future": "A redesign would start from the hardware that exists and treat coherence as optional.\n\n- **Assume no inter-host coherence.** Implement latches and lock words with device-side atomics or a small lock service, keep tuple data under the software protocol (which already works on non-coherent memory if writers flush), and measure on real multi-headed devices such as Niagara-class hardware rather than emulation.\n- **Add MVCC with local version chains.** Keep only the newest committed version in CXL memory and older versions in the writer's DRAM, so read-only transactions get snapshots without locks and long reads do not block writers.\n- **Fix durability and availability.** Replicate logs across pods or to a remote log service, partition logs by owner (or ship records to the owner's logger) so a host can recover its partition alone, and adopt lease-based lock recovery so a crashed host's locks in shared memory can be reclaimed.\n- **Shrink coherent metadata.** Use a hash index or learned index for the CXL directory, or partition the directory by owner with read-mostly replicas, since index nodes dominate the coherent budget.\n- **Make moves asynchronous.** Dedicated move threads, prefetching of likely-shared tuples from access history, and batch moves for range scans would cut owner-queueing latency.\n- **Hybrid fabric.** Use CXL within a pod and RDMA or ordinary networking between pods, with partitioning that keeps most cross-partition traffic inside a pod.\n\nOpen problems: the real cost of back-invalidation under contention, partial-failure semantics for shared-memory databases, and a convincing argument for when a pod beats one larger machine.",
+ "refs": [
+  "silo-2013",
+  "polardb-mp-2024",
+  "calvin-2012",
+  "tpp-transparent-page-placement-for-cxl-enabled-t-2023",
+  "legoos-a-disseminated-distributed-os-for-hardwar-2018",
+  "aurora-2018",
+  "socrates-2019",
+  "spanner-2012"
  ],
  "terms": [
   {
+   "term": "CXL (Compute Express Link)",
+   "meaning": "A cache-coherent interconnect over PCIe 5 and 6 that lets CPUs reach device-attached memory with ordinary loads and stores. Version 3.x adds memory shared across hosts with optional inter-host coherence."
+  },
+  {
    "term": "CXL pod",
-   "meaning": "A small group of hosts, typically 8 to 16, directly attached to one shared multi-headed CXL memory module."
+   "meaning": "A small group of hosts, 8 to 16 here, attached directly to one multi-headed CXL memory device without a switch, so they share a region of physical memory."
   },
   {
-   "term": "CAT (Cross-host Active Tuples)",
-   "meaning": "The set of tuples being read or written concurrently by transactions on different hosts, kept in CXL memory."
+   "term": "Multi-headed device (MHD)",
+   "meaning": "A CXL memory device with several host ports, letting multiple hosts attach to the same memory without a switch and its added latency."
   },
   {
-   "term": "HWcc and SWcc",
-   "meaning": "Hardware cache-coherent CXL memory, small and used for latches and indexes, versus software cache-coherent memory, large and used for tuple data."
+   "term": "Back-invalidation",
+   "meaning": "The CXL 3.x mechanism for inter-host coherence: a snoop filter on the device tracks which hosts may cache each line and invalidates them on conflicting accesses. Its cost limits the coherent region's size."
+  },
+  {
+   "term": "HWcc region",
+   "meaning": "The small part of CXL memory kept coherent across hosts by hardware. Tigon puts 8-byte per-tuple synchronisation records, the CXL index and epoch counters there."
+  },
+  {
+   "term": "SWcc region",
+   "meaning": "The large non-coherent part of CXL memory where Tigon stores tuple data, relying on its own protocol of flushes and per-host bitmaps for correctness."
+  },
+  {
+   "term": "Cross-host active tuples (CAT)",
+   "meaning": "The set of tuples concurrently accessed by transactions running on different hosts; the only data Tigon moves into CXL memory."
+  },
+  {
+   "term": "Shortcut pointer",
+   "meaning": "A pointer in the owner's local row to the tuple's HWcc record, letting the owner reach a moved tuple without searching the CXL index; kept correct by the owner's local latch."
+  },
+  {
+   "term": "Entry consistency",
+   "meaning": "A memory model from the Midway DSM (1993) in which shared data is bound to a lock and made coherent when the lock is acquired. Tigon's software coherence follows this idea with database latches."
   },
   {
    "term": "NO_WAIT",
-   "meaning": "A deadlock-avoidance rule: if a lock cannot be taken at once, abort and retry."
+   "meaning": "A deadlock-prevention policy for 2PL: a transaction that cannot get a lock aborts immediately instead of waiting. Simple and scalable in memory, but wasteful under high contention."
   },
   {
    "term": "Next-key locking",
-   "meaning": "Locking a key and the key after it so range scans cannot miss inserts, which prevents phantoms."
+   "meaning": "Locking the key after a scanned or inserted key in an ordered index, so concurrent inserts cannot create phantoms in a locked range."
   },
   {
    "term": "Epoch-based group commit",
-   "meaning": "Transactions are grouped into short time epochs and committed together once their logs for that epoch are flushed."
+   "meaning": "From Silo and SiloR: time is divided into epochs, transactions are stamped with the current epoch, and an epoch commits once every logger has persisted all its records."
   }
  ],
  "questions": [
-  "Why does Tigon not simply put the whole database in CXL memory, and what observation about concurrent transactions makes that unnecessary?",
-  "How does tying software cache coherence to the tuple latch reduce overhead, and what does it cost in generality?",
-  "Why can Tigon avoid two-phase commit, and why does it not need to log index changes?",
-  "What is each baseline upgrade (CXL transport, repurposed I/O thread) meant to rule out, and why does that make the headline numbers more credible?",
-  "Which results depend on the emulation, and how does the paper bound the error from real inter-host coherence being slower?"
+  {
+   "q": "Why does Tigon move only cross-host active tuples into CXL memory instead of putting the whole database there?",
+   "a": "CXL memory is about 1.6 to 3 times slower than local DRAM with a fraction of its bandwidth, and only a small part is coherent across hosts. Keeping everything there would slow every access, including the majority that are single-host, and exhaust the coherent region. Moving only shared tuples means unshared data runs at DRAM speed and the CXL penalty is paid only where sharing would otherwise cost network messages. The paper's own numbers show the resident shared set is larger than the motivating estimate, mostly because of index nodes."
+  },
+  {
+   "q": "How does Tigon avoid two-phase commit, and what coordination remains?",
+   "a": "Once remote tuples are in CXL memory, the host running a transaction can lock, update and log all of them itself, and index changes on other hosts are not logged because indexes are rebuilt at recovery. So no per-transaction prepare or vote is needed. What remains is a pod-wide epoch barrier: a transaction commits when every logger on every host has flushed past its epoch, and recovery needs every host's logs because a partition's updates are spread across them. Coordination moved from messages to shared counters and joint recovery."
+  },
+  {
+   "q": "Explain Tigon's software coherence protocol and what must be true for it to be correct.",
+   "a": "Each moved tuple has a 16-bit host bitmap in its coherent record. Under the tuple's latch, a reader whose bit is set uses cached loads; otherwise it flushes its cached lines for the tuple, reads from the device and sets its bit. A writer clears every other host's bit. Correctness requires that every access takes the latch and that writers write back their dirty lines to the device before releasing it. It is entry consistency in the Midway sense, and the emulation cannot test it because the underlying memory is coherent."
+  },
+  {
+   "q": "What is the strongest objection to the evaluation?",
+   "a": "That the hardware is emulated in ways that favour Tigon. Inter-host coherence is on-chip coherence, so contended atomics and invalidations are far cheaper than they will be, and the authors' four-times estimate shrinks the lead over improved Sundial from 75% to 2.8%. The whole pod is 40 vCPUs on one machine with about 2 GB of data, and no single-node engine on the same cores is measured, although Silo-class systems report comparable TPC-C throughput. The Motor comparison mixes hardware and durability models."
+  },
+  {
+   "q": "How does a CXL pod change the shared-nothing versus shared-data debate?",
+   "a": "It makes shared data cheap within a small group of hosts: a lock becomes a CPU atomic instead of a network message, so multi-partition transactions stop paying 2PC. But the shared region is slow, narrow and partly incoherent, and the pod is a single failure domain of at most 16 hosts. So the question shifts from whether to share to what to share: keep ownership and partitioning for locality, share only hot cross-host state, and still use shared-nothing replication between pods for scale and fault tolerance."
+  },
+  {
+   "q": "Why might a production deployment prefer MVCC over Tigon's 2PL, and what makes it hard here?",
+   "a": "MVCC gives read-only transactions lock-free snapshots, avoids NO_WAIT aborts between readers and writers, and is what production OLTP engines use. In Tigon, versions would need a home: in CXL memory they multiply capacity and bandwidth demands on a slow tier and complicate the coherent index, while in the writer's DRAM they break the rule that any host can reach a shared tuple's state directly. A plausible design keeps the newest version in CXL and older ones local, with garbage collection tied to the epoch."
+  },
+  {
+   "q": "What happens if a host crashes while holding a latch or lock in CXL memory?",
+   "a": "Under the paper's fail-stop model the whole pod stops and recovers from logs, so the question never arises. In a real deployment other hosts would block or keep aborting on a lock no live process will release, and they cannot tell a slow host from a dead one without a failure detector. Fixes include leases on lock words with owner identifiers so survivors can reclaim them, or a recovery protocol in the style of CXL-SHM. Either adds cost the evaluation does not measure."
+  },
+  {
+   "q": "Compare Tigon with PolarDB-MP.",
+   "a": "Both coordinate several writers through shared memory instead of 2PC, and both separate global lock state from bulk data. PolarDB-MP works at page granularity over shared storage with an RDMA memory tier for buffer pool and locks, and is deployed in production with replication and failover. Tigon works at tuple granularity over CXL with CPU atomics, keeps data partitioned in local DRAM until it is shared, and assumes fail-stop. Tigon's synchronisation is potentially an order of magnitude faster; PolarDB-MP's operational model is far more complete."
+  }
  ],
  "related": [
   {
-   "id": "calvin-2012",
-   "why": "Another way to avoid 2PC for multi-partition transactions, by ordering them deterministically instead of sharing memory."
-  },
-  {
-   "id": "spanner-2012",
-   "why": "A shared-nothing system whose cross-partition 2PC cost is what Tigon avoids."
-  },
-  {
    "id": "polardb-mp-2024",
-   "why": "Related shared-memory and RDMA approaches to scaling out transactions in a production database."
+   "why": "Multi-primary database over shared storage with an RDMA shared-memory tier for locks and buffers; the closest production analogue to Tigon's shared synchronisation design."
   },
   {
-   "id": "empowering-azure-storage-with-rdma-2023",
-   "why": "Shows the RDMA side of low-latency datacentre interconnects that CXL competes with."
+   "id": "silo-2013",
+   "why": "Single-node in-memory OLTP whose epoch-based commit and SiloR logging Tigon adopts, and a natural single-machine baseline the evaluation omits."
   },
   {
-   "id": "aries-1992",
-   "why": "The classic logging and recovery model whose redo ideas Tigon's value logging simplifies."
+   "id": "calvin-2012",
+   "why": "Attacks the same multi-partition 2PC cost by deterministic ordering instead of shared memory."
+  },
+  {
+   "id": "tpp-transparent-page-placement-for-cxl-enabled-t-2023",
+   "why": "Transparent OS-level page placement for CXL tiered memory, the approach Tigon rejects in favour of explicit database-controlled placement."
+  },
+  {
+   "id": "legoos-a-disseminated-distributed-os-for-hardwar-2018",
+   "why": "Earlier vision of disaggregated memory over a network, showing the costs Tigon hopes CXL removes."
+  },
+  {
+   "id": "aurora-2018",
+   "why": "The single-writer shared-storage design whose write-scaling limit Tigon and PolarDB-MP both try to lift."
   }
  ]
 }

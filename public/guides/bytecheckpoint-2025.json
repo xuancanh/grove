@@ -1,263 +1,455 @@
 {
  "id": "bytecheckpoint-2025",
- "tldr": "ByteCheckpoint is ByteDance's checkpointing system for large foundation model training. It stores each tensor shard with its position in the full tensor, so a checkpoint saved under one parallelism layout can be loaded under another with no offline conversion job.",
- "why": "Checkpoints are used for failure recovery, evaluation and hand-offs between pre-training and post-training, and each of these often uses a different GPU count and parallelism layout. Existing systems either assumed the layout never changed or needed offline scripts that wasted GPU time and were tied to one framework and storage backend. ByteDance wanted one system that works across Megatron-LM, FSDP, DDP and veScale, over HDFS, NAS and disk, and still saves in under a second of training stall.",
+ "version": 2,
+ "tldr": "ByteCheckpoint is ByteDance's checkpointing system for large-model training: it stores every tensor shard with metadata describing where it sits in the global tensor, so a checkpoint saved under one parallel layout can be loaded into any other without an offline conversion job. Per-framework planners feed one execution engine that pipelines device copies, serialisation and uploads, balances writes across data-parallel replicas and reads each shard once per replica group, and a rebuilt HDFS keeps up at 9,000 GPUs. The insight that matters is that resharding, not saving, is the common case: tens of thousands of loads in six months changed layout. Verdict: solid, necessary engineering on an idea JAX tooling already had, with gains measured against older open-source baselines and an ETTR model that exaggerates them.",
+ "why": "Anyone who runs large training jobs reshards checkpoints constantly: after removing bad nodes, between pre-training and fine-tuning, for evaluation on a few GPUs, and now every step in RL post-training. The paper is the best published account of what a production checkpoint system must handle beyond fast saves, including data-loader state, metadata scaling, storage bottlenecks and control-plane communication at thousands of ranks, and it is part of the ByteDance line from MegaScale to ByteRobust.",
+ "context": "Checkpointing research before 2024 was mostly about speed and frequency. **CheckFreq** (FAST 2021) split a checkpoint into a quick in-memory snapshot and a background persist and tuned the interval online; **Check-N-Run** (NSDI 2022) used differential and quantised checkpoints for recommendation models; **GEMINI** (SOSP 2023) kept checkpoints in peer CPU memory so they could be taken every iteration; **MegaScale** (NSDI 2024) described ByteDance's own two-stage save to host memory and then HDFS. All of them assume that the job restores into the same parallel configuration that saved it, so a checkpoint is a set of per-rank files that only the same set of ranks can read.\n\nIn ByteDance's production that assumption rarely held. A pre-training job loses machines and resumes on fewer, gets a different GPU quota, or changes its context length and with it its parallelism. Each pre-trained checkpoint is handed to supervised fine-tuning, reward modelling and RL on far fewer GPUs. Automatic evaluation pulls intermediate checkpoints onto a handful of GPUs. The paper counts 1,870, 13,080 and 19,844 such layout changes in six months for these three cases. The common practice was an offline script per model family and parallelism combination (the largest was over 3,000 lines), run as a separate job that downloaded, converted and re-uploaded the checkpoint, taking 10 to 30 minutes before the real job could start.\n\nThe open-source alternatives were partial. PyTorch **Distributed Checkpoint** (DCP) separated metadata from data and could reshard on load, but in 2023 supported FSDP well and other parallelism poorly, and for FSDP's flattened parameters it all-gathered shards synchronously during every save. Megatron's distributed checkpointing (MCP) extended DCP's ideas to Megatron with Zarr storage. DeepSpeed's Universal Checkpointing (2024) converted offline. Google's JAX stack had long had the right abstraction: T5X and Orbax wrote globally indexed arrays through TensorStore, so a checkpoint could be read into any mesh, but that did not help PyTorch users.\n\nByteDance also ran several frameworks at once, Megatron-LM for large language models, FSDP for video and speech, DDP for small encoders, and its own veScale, plus several storage backends. The bet was to define one parallelism-agnostic representation (built on DCP's model of fully qualified names, global shapes and shard offsets), write a thin planner per framework and a single engine behind them, and then do the unglamorous work that makes it fast at 9,000 GPUs: asynchronous pipelines, write balancing, read deduplication, a faster HDFS, and a control plane that does not use NCCL.",
  "contributions": [
-  "A parallelism-agnostic checkpoint format: a global metadata file maps each tensor's name and offsets to bytes in storage, which makes load-time resharding possible.",
-  "A planner, engine and storage layering that supports several frameworks and backends with the same workflow.",
-  "Save and load optimisations: worst-fit workload balancing, removing duplicate reads, plan caching, and fully asynchronous pipelines.",
-  "Irregular tensor decomposition, which avoids the all-gather that PyTorch DCP needs for ZeRO-sharded optimiser states.",
-  "Scaling lessons and monitoring tools from runs up to 8,960 GPUs, including gRPC tree communication and HDFS rewrites."
+  "A parallelism-agnostic checkpoint format: per-shard metadata (name, n-dimensional offsets and lengths, byte location) consolidated in one global file, with irregular ZeRO shards decomposed into several regular pieces instead of being all-gathered.",
+  "Resharding of data-loader state by separating replicated state, saved once, from per-worker state such as token buffers and read offsets, which can be copied, split or merged when the data-parallel degree changes.",
+  "A planner and engine architecture that supports Megatron-LM, FSDP, DDP and veScale against memory, disk, NAS and HDFS backends with the same save and load workflow.",
+  "I/O optimisations: worst-fit balancing of replicated shards across data-parallel ranks, load deduplication with all-to-all redistribution over the GPU network, fully pipelined save and load with pinned ping-pong buffers, and cached plans and metadata.",
+  "Scaling lessons from production at up to 8,960 GPUs: a C++ HDFS behind a stateless NameNode proxy, parallel metadata concatenation, moving planning and barriers from NCCL to a gRPC tree, and per-rank monitoring that exposes straggling phases.",
+  "An evaluation against DCP and MCP showing sub-second stalls and multi-fold faster saves, loads and reshards, plus production figures for a 405B model on 8,960 GPUs."
  ],
  "sections": [
   {
-   "title": "1-2 Introduction and motivation",
+   "title": "1 Introduction",
    "page": 2,
-   "summary": "Foundation model development moves through pre-training, continual training, post-training and evaluation, and the GPU layout changes between them. The paper counts how often resharding occurs on ByteDance's platform and lists three requirements: load-time resharding, framework and backend generality, and fast scalable I/O.",
+   "summary": "The introduction argues that checkpointing in foundation-model development serves three consumers, failure recovery, cross-stage transfer and evaluation, and that all three need checkpoints moved between parallel layouts. It adds two practical requirements: one workflow across several training frameworks and storage backends, and I/O fast and scalable enough for thousands of GPUs. Existing research systems assume fixed parallelism, and the open-source resharding systems are tied to one framework and do not scale.",
    "notes": [
     {
-     "page": 4,
-     "quote": "we collected the number of times of checkpoint resharding",
+     "page": 3,
+     "quote": "Existing checkpointing systems [14, 19, 35, 66] assume consistent parallelism",
      "kind": "context",
-     "note": "Over six months there were 1,870 resharding events on resume, 13,080 at stage transitions and 19,844 for evaluation. Resharding is routine rather than rare, so it deserves to be a first-class operation."
-    },
-    {
-     "page": 4,
-     "quote": "the previous common practice is to develop offline",
-     "kind": "limitation",
-     "note": "Offline scripts need a separate job that downloads, reshards and uploads, taking 593 to 1,870 seconds on average before the real job can start. The resharded copy is also tied to one layout and costs more storage.",
+     "note": "True of the PyTorch research line (CheckFreq, Check-N-Run, GEMINI, JIT checkpointing), but not of the field. Google's T5X and Orbax had saved globally indexed arrays through TensorStore since about 2021, so JAX users could restore into any device mesh, and Tenplex (SOSP 2024) proposed a general tensor-collection representation for the same purpose. ByteCheckpoint's novelty is not the idea of parallelism-agnostic checkpoints but making it work across PyTorch's fragmented frameworks, with data-loader state, at production scale. Read the contribution as engineering depth rather than a new abstraction.",
      "refs": [
-      "rsc-reliability-2025"
-     ]
-    },
-    {
-     "page": 5,
-     "quote": "its rapid completion allows more intermediate checkpoints to be stored",
-     "kind": "key",
-     "note": "Even asynchronous checkpointing matters when it is fast: a checkpoint that finishes sooner means the latest saved state is newer when a failure hits, which improves ETTR. Saving a 175B model on 4096 GPUs took about 200 seconds."
-    },
-    {
-     "page": 5,
-     "quote": "Sub-optimal and risky",
-     "kind": "context",
-     "note": "Small-scale tests hide problems such as HDFS NameNode overload and collective-communication timeouts. This explains why the system is built and measured at thousands of GPUs.",
-     "refs": [
-      "megascale-2024"
+      "gemini-2023"
      ]
     }
    ]
   },
   {
-   "title": "3.1-3.2 Architecture and checkpoint representation",
+   "title": "2 Background and Motivation",
+   "page": 3,
+   "summary": "The section describes the development pipeline (pre-training, continual and long-context training, SFT, reward modelling, PPO or DPO, with automatic evaluation throughout) and what a checkpoint contains: sharded parameters and optimizer state on GPUs, and CPU state such as the data loader, RNG and scheduler. It then quantifies how often layouts change and what offline resharding costs, lists the frameworks in use, and argues that end-to-end save time matters even with asynchronous checkpointing, because a checkpoint protects nothing until it is durable. It closes with scaling hazards: NameNode overload and collective barriers that time out at large scale.",
+   "notes": [
+    {
+     "page": 4,
+     "quote": "Our dataloader module incorporates a token buffer",
+     "kind": "critique",
+     "note": "This design choice later becomes the system's worst bottleneck. The loader packs variable-length samples online into fixed-length sequences, so samples read but not yet emitted sit in a per-worker buffer that must be saved for an exact resume. In video training the paper reports buffers up to 20 GB, and full-state resharding of the 70B model takes 401 seconds against 62 for GPU state alone. A deterministic pipeline, where packing is precomputed or derived from a seed and a sample index as in Megatron's indexed datasets, reduces loader state to a few integers. The checkpoint system is paying for a data-loader design."
+    },
+    {
+     "page": 4,
+     "quote": "1,870 instances of checkpoint resharding during pre-training",
+     "kind": "result",
+     "note": "These counts carry the paper's argument, and the arithmetic shows where the value lies. With Table 1's average offline costs (1,870 s, 650 s and 593 s per case), six months of offline resharding adds up to roughly 3.5, 8.5 and 11.8 million seconds of waiting, about 6,600 hours in all, most of it for evaluation and stage transitions rather than failure recovery. So the system's biggest payoff is in the development pipeline around training, not in ETTR during pre-training, which is where the evaluation section puts its emphasis."
+    },
+    {
+     "page": 4,
+     "quote": "is to develop offline",
+     "kind": "context",
+     "note": "Offline resharding scripts are where checkpoint formats go to rot. Each new parallel strategy (sequence parallelism, virtual pipeline stages, expert parallelism) and each model change (GQA, MLA) alters how tensors are split, so every script must be updated for every combination; Appendix A cites a 3,193-line script. The resulting converted checkpoints are tied to one layout, so storage fills with copies. Moving resharding into the load path turns an N-by-M script problem into N planners that each describe their own sharding."
+    },
+    {
+     "page": 5,
+     "quote": "trained on 4096 GPUs, to HDFS can be 200 seconds",
+     "kind": "key",
+     "note": "This is why end-to-end save time still matters when saves are asynchronous. A checkpoint protects nothing until it is durable, so with a 200-second persist the newest recoverable state is always at least 200 seconds old, and a failure during the persist falls back to the previous checkpoint. Young's approximation puts the best interval near the square root of twice the checkpoint cost times the mean time between failures; shrinking both stall and persist time lets the interval shrink, which is the real lever on lost work. Figure 3 makes the same point visually."
+    },
+    {
+     "page": 5,
+     "quote": "massive read/write requests for checkpoint files from the training",
+     "kind": "context",
+     "note": "Checkpointing is a synchronised burst against shared storage: thousands of ranks create, write and close files within the same second. Metadata servers, not disks, fail first, as HDFS's single NameNode design (2010) predicts and as Meta's Tectonic and DeepSeek's 3FS were built to avoid. Section 5 confirms it: the eventual fixes are a NameNode proxy, parallel metadata concatenation and fewer SDK safety checks, all metadata-path work. Anyone designing checkpoint storage should size it by metadata operations per second during the burst, not by aggregate bandwidth.",
+     "refs": [
+      "the-hadoop-distributed-file-system-2010",
+      "tectonic-2021",
+      "fire-flyer-ai-hpc-2024"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "3 System Design",
    "page": 6,
-   "summary": "A single save and load API sits on a planner per framework, a common execution engine and a storage layer per backend. The checkpoint stores tensor data in per-rank files and all tensor metadata in one global file.",
+   "summary": "The architecture has four layers: a two-call API (save and load), a planner per framework that turns its sharding specification into shard metadata and plans, an engine that executes plans, and a storage layer per backend. Every tensor shard is described by its fully qualified name with n-dimensional offsets and lengths (ShardMeta), runtime properties (BasicMeta) and its byte range in a file (ByteMeta), all in one global metadata file. Irregular shards from flattened ZeRO optimizer state are decomposed into several regular pieces. On load, each rank intersects the shards it needs with the saved ones, a coordinator gathers and optimises the local plans, scatters final plans, and ranks execute them before an asynchronous barrier.",
    "notes": [
     {
      "page": 6,
-     "quote": "The checkpoint representation remains inde-",
-     "kind": "key",
-     "note": "Decoupling is the central design rule: nothing in the stored format depends on the parallelism used when saving, and framework and storage specifics live in separate layers."
-    },
-    {
-     "page": 7,
-     "quote": "ShardMeta for a tensor shard is an",
-     "kind": "definition",
-     "note": "A shard is identified by tensor name plus offsets and lengths in the original global shape. Any new layout can compute which saved pieces overlap with the shard it needs.",
-     "refs": [
-      "zero-2020"
-     ]
-    },
-    {
-     "page": 7,
-     "quote": "sharded states are saved in in-",
+     "quote": "We implement a tailored planner for each training framework",
      "kind": "method",
-     "note": "Dataloader state is split into replicated parts, saved once by rank 0, and per-worker parts such as token buffers, saved as separate files. This lets them be merged or split when the data-parallel size changes."
+     "note": "The planner is the only framework-specific code: it translates Megatron's ShardedTensor or FSDP's DTensor into the common shard description. Everything downstream, I/O pipelining, deduplication, storage, is shared. This is the same narrow-waist structure as a compiler's intermediate representation, and its value grows with the number of frameworks and backends. The cost is that every planner must describe sharding exactly, including unusual layouts such as fused QKV projections or interleaved expert weights, and a subtle mistake produces a checkpoint that loads without error but scrambles parameters."
+    },
+    {
+     "page": 6,
+     "quote": "Our design conforms to the Distributed Tensor and Checkpoint",
+     "kind": "hindsight",
+     "note": "ByteCheckpoint adopts DCP's representation and section 6 says it is built on a specific DCP commit, about 20,000 lines of Python on top. That matters for reading the evaluation, whose FSDP baseline is DCP itself at an older commit. It also explains the system's longevity: because the format matches PyTorch's DTensor model, it stays compatible as PyTorch moves to DTensor everywhere, and improvements upstream (asynchronous save, FSDP2) narrow the gap the paper reports."
+    },
+    {
+     "page": 7,
+     "quote": "sharded states are saved in in- dividual files",
+     "kind": "method",
+     "note": "Splitting loader state into replicated and per-worker parts makes it reshardable, but the semantics deserve a closer look. When the data-parallel degree changes, buffers are split or merged so that no sample is dropped or repeated; the resumed run is then a valid continuation, not the run that would have happened had it started at the new degree, since each worker's future stream differs. That is the right guarantee for production, and Appendix E's identical sample-length curves test only the same-layout case. Exact reproducibility across a layout change is impossible anyway, because reduction orders change."
     },
     {
      "page": 7,
      "quote": "We define irregular tensors",
-     "kind": "method",
-     "note": "ZeRO flattens and splits optimiser states, producing slices that do not fit an n-dimensional offset. DCP all-gathers them first, which costs communication and synchronisation. ByteCheckpoint decomposes each slice into several regular pieces, accepting slightly bigger metadata to avoid communication.",
+     "kind": "key",
+     "note": "This is the paper's most specific technical idea. ZeRO and FSDP1 flatten all of a group's parameters into one buffer and cut it into equal pieces, so a rank's slice of a weight matrix can start mid-row and end mid-row, which no single offset-and-length pair describes. DCP's fix was to all-gather every shard before saving, paying communication and GPU-CPU synchronisation on the critical path. Decomposing the slice into at most a few rectangles (a partial row, whole rows, a partial row) costs only metadata. Table 7 shows the saving: 0.2 seconds instead of 4 to 6.",
      "refs": [
+      "zero-2020",
       "pytorch-fsdp-2023"
      ]
+    },
+    {
+     "page": 7,
+     "quote": "All tensor metadata are consolidated",
+     "kind": "critique",
+     "note": "One global metadata file makes loading simple: every rank reads it and computes its own overlaps. Its size grows with the number of shards, which at 8,960 ranks with decomposed irregular shards is millions of entries, and every rank reads the whole file at load time, a synchronised read of the same object that object stores and HDFS DataNodes handle badly. The paper does not report metadata file size or its read cost. Plan caching hides the save-side cost; load, which happens after every failure, does not benefit."
+    },
+    {
+     "page": 8,
+     "quote": "The coordinator planner, typically residing in rank 0",
+     "kind": "critique",
+     "note": "Planning is centralised: rank 0 gathers every local plan, deduplicates and balances them, and scatters the results. That is simple and gives a global view for load balancing, but it puts a single process on the critical path of every first save and every load, and section 5.2 shows it breaking at scale, first with NCCL running out of memory and then with gRPC overloading the coordinator, before a hierarchy fixed it. A design that let each data-parallel group plan locally with a deterministic rule (for example, shard i is written by replica i mod DP) would avoid most of the coordination."
     }
    ]
   },
   {
-   "title": "3.3 Resharding workflow",
+   "title": "4 Performance Optimization",
    "page": 8,
-   "summary": "On load, each rank reads the global metadata, finds which saved shards overlap its new shard, and builds a local plan. A coordinator gathers, deduplicates and scatters plans, then the engine runs the I/O.",
-   "notes": [
-    {
-     "page": 8,
-     "quote": "each rank queries the TensorShardToBasicByteMap within",
-     "kind": "method",
-     "note": "Resharding is just an overlap query on shard coordinates. Because every shard's byte range is recorded, a rank reads only the bytes it needs rather than whole files."
-    },
-    {
-     "page": 8,
-     "quote": "token buffers should be copied to the destination workers for",
-     "kind": "method",
-     "note": "When only TP changes, token buffers are copied unchanged so resumption is bit-exact. When DP changes they are split or merged so no cached data is dropped and none is trained twice."
-    }
-   ]
-  },
-  {
-   "title": "4 Performance optimisation",
-   "page": 8,
-   "summary": "Planning balances save work across data-parallel replicas, removes duplicate loads, caches plans, and runs saving and loading as asynchronous pipelines. I/O is tuned per backend, and dataloader state is prefetched.",
+   "summary": "Four optimisations make saving and loading fast. Saving assigns each replicated shard to the data-parallel rank with the least work so far, rather than making the first replica write everything. Loading reads each shard once per data-parallel group and redistributes it with all-to-all over the GPU network while other reads continue. Plans and metadata are cached after the first checkpoint of a session. The engine pipelines device-to-host copy, serialisation and upload (and the reverse for load) using a pinned memory pool and ping-pong buffers. HDFS reads use multiple threads on byte ranges and writes split files into sub-files concatenated at the metadata level, and data-loader state is collected one step early.",
    "notes": [
     {
      "page": 9,
-     "quote": "this approach leads to workload imbalance, potentially causing",
+     "quote": "utilizing a Worst-Fit algorithm",
      "kind": "method",
-     "note": "Other systems make the first DP group save everything, turning those ranks into stragglers. A worst-fit assignment gives each shard to the rank with the least bytes so far, which matters more as DP size grows."
+     "note": "Replicated state is the trap in data-parallel checkpointing: every replica holds the same model weights, so a naive rule (replica 0 writes everything) makes one group of ranks write the whole model while the others idle, and the slowest writer sets the end-to-end time. Greedy assignment to the least-loaded rank is the classic longest-processing-time heuristic and gets within a small factor of optimal. The gain grows with data-parallel degree, which is why the paper's speedup rises from 2.21 times at 2,400 GPUs to 8.87 times at 4,800, and why the baseline gets slower as it scales."
     },
     {
      "page": 9,
-     "quote": "A crucial obser-",
+     "quote": "idle inter-GPU bandwidth can be utilized to",
      "kind": "method",
-     "note": "On load, replicas used to read the same tensors repeatedly. Now each reads a distinct share and the rest arrive over idle inter-GPU links with all-to-all, trading storage reads for network bandwidth."
+     "note": "On load, every data-parallel replica needs the same weights, so reading them once per replica multiplies storage traffic by the data-parallel degree. Reading each shard once per group and fanning it out over NVLink and the backend network shifts that load from storage, the scarce resource, to the GPU fabric, which is otherwise idle before training starts. The same pattern appears in model-serving cold starts and in GEMINI's peer recovery. Its limit is the slowest reader in each group, which is why the pipeline overlaps reads with redistribution.",
+     "refs": [
+      "gemini-2023"
+     ]
     },
     {
      "page": 9,
-     "quote": "planning the saving",
+     "quote": "transforming the planning into a one-time cost",
+     "kind": "critique",
+     "note": "One-time per training session, and every restart after a failure is a new session. At 8,960 GPUs the first plan takes 62 seconds, and Table 9 shows 17 seconds of first-plan time for model state alone at 4,800 GPUs, so the first checkpoint after each recovery is far slower than the sub-second averages in the headline tables. Averaging stalls over many saves hides this. For a job that fails every few hours, the first-save penalty is a recurring cost, and persisting the plan alongside the checkpoint (valid as long as the layout is unchanged) would remove it."
+    },
+    {
+     "page": 9,
+     "quote": "combined with a Ping-Pong buffering mechanism",
+     "kind": "key",
+     "note": "The training stall is only the device-to-host copy; everything after it runs in the background. That is CheckFreq's snapshot-then-persist split and MegaScale's two-stage save, made efficient with pre-registered pinned memory so the copy runs at full PCIe speed. Two buffers let one checkpoint persist while the next snapshot is taken, so checkpoints closer together than the persist time do not block. The price is host memory equal to twice each rank's share of the state, small per host here but significant for models whose optimizer state is large relative to host RAM.",
+     "refs": [
+      "megascale-2024"
+     ]
+    },
+    {
+     "page": 9,
+     "quote": "single-file read speed has improved from 400 MB/s",
      "kind": "result",
-     "note": "Planning alone took 62 seconds for a 405B model on 8,960 GPUs. Since plans stay constant within a run, caching them makes this a one-time cost."
+     "note": "Multi-threaded ranged reads raise single-file throughput from 400 MB/s to 2 to 3 GB/s on a host with a 200 Gbps NIC, about 10% of line rate. The append-only write path needs a workaround: split into fixed-size sub-files written in parallel and concatenated in the NameNode. Both show the paper's real dependency: much of the gain comes from adapting to one storage system's quirks. On a POSIX parallel file system or an object store with multipart upload, the same ideas apply but the numbers would be different."
     },
     {
-     "page": 9,
-     "quote": "we split the target file into several sub-files of fixed size",
-     "kind": "method",
-     "note": "HDFS writes are append-only, so one file cannot be written in parallel. Writing sub-files concurrently and concatenating them in metadata gives about 3 GB/s uploads, and multi-threaded reads raised single-file reads from 400 MB/s to 2 to 3 GB/s."
+     "page": 10,
+     "quote": "the state collection process typically takes around 8 seconds",
+     "kind": "critique",
+     "note": "Prefetching loader state during the step before a checkpoint removes the 8-second pause, but the paper does not explain how it stays exact. Loader workers keep prefetching batches after they snapshot their state, so the snapshot must be reconciled with whatever the training step actually consumed between the snapshot and the checkpoint step. If that bookkeeping is wrong the resumed run skips or repeats a batch, which no loss curve would reveal. The bit-identical sample-length curve in Appendix E is reassuring for the same-layout case but does not describe the mechanism."
     }
    ]
   },
   {
-   "title": "5 Checkpointing at scale",
+   "title": "5 Checkpointing at Scale",
    "page": 10,
-   "summary": "ByteDance rewrote HDFS in C++, added a stateless NameNode proxy, and used hot and cold storage tiers. Collective communication moved from NCCL to gRPC and then to a tree. Monitoring tools show per-rank phase timings.",
+   "summary": "Scaling work outside the checkpoint library: HDFS was rewritten in C++ and federated behind NNProxy, reaching hundreds of petabytes, 10 TB/s and about 100,000 metadata operations per second, and checkpoints move from SSD to HDD after evaluation tasks have read them. Planning and integrity barriers moved off NCCL, which built peer connections lazily and ran out of GPU memory at 8,960 GPUs, first to gRPC and then to a hierarchical tree following the host and parallelism topology. A monitoring layer records per-rank, per-phase timings and storage-side latencies to find stragglers.",
    "notes": [
     {
      "page": 10,
-     "quote": "NNProxy functions as a stateless",
-     "kind": "method",
-     "note": "Thousands of ranks writing checkpoints overwhelm a single NameNode's metadata queries. A stateless proxy lets NameNodes be federated and adds caching and rate limiting. The tuned HDFS handles about 100,000 metadata QPS."
+     "quote": "We have rewritten all HDFS components",
+     "kind": "critique",
+     "note": "A full C++ rewrite of HDFS, a stateless NameNode proxy, federation and hot-cold tiering are a storage platform, not a checkpoint optimisation, and they are a large share of why the system is fast. A reader with stock HDFS, a parallel file system or cloud object storage cannot reproduce the numbers, and the evaluation does not separate library gains from storage gains. The comparison with Meta's Tectonic and DeepSeek's 3FS, both purpose-built for this load, suggests the lesson: checkpoint performance at scale is mostly a storage-system problem.",
+     "refs": [
+      "tectonic-2021",
+      "fire-flyer-ai-hpc-2024"
+     ]
     },
     {
      "page": 10,
      "quote": "NCCL requires a long time to lazily build communication",
-     "kind": "limitation",
-     "note": "At 8,960 GPUs NCCL's lazy channel setup was slow, hung, or ran out of GPU memory during planning, none of which showed up in small tests. Moving planning to gRPC removed GPU memory use, and a tree topology removed the coordinator bottleneck."
-    },
-    {
-     "page": 11,
-     "quote": "The visualization high-",
-     "kind": "result",
-     "note": "A heat map of phase time per rank in the parallel topology exposes stragglers quickly. Here ranks that save dataloader state are slowest, which later drove a fix."
+     "kind": "key",
+     "note": "A lesson that applies well beyond checkpointing: do not run control-plane coordination over the data-plane collective library. NCCL is built for large tensors among ranks that already have connections; a gather or scatter to rank 0 forces it to set up peer connections and GPU buffers to thousands of ranks, which is slow and costs GPU memory the model needs. Metadata exchange belongs on CPU-side RPC. The step from a gRPC star to a tree is the usual next lesson, since one coordinator cannot hold thousands of connections. ByteRobust's control plane follows the same principle.",
+     "refs": [
+      "byterobust-2025"
+     ]
     }
    ]
   },
   {
    "title": "6 Evaluation",
    "page": 11,
-   "summary": "ByteCheckpoint is compared with PyTorch DCP and Megatron's MCP on a 4B video model and a 70B language model, then on 405B training at 8,960 GPUs. Results cover stalls, save and load time, resharding, correctness and production issues.",
+   "summary": "Two workloads: a 4B video diffusion transformer under FSDP with ZeRO-2 on 32 to 128 A100s, and a 70B GPT-style model under Megatron-LM on 2,400 to 4,800 H800s, both saving every 100 steps over 500 steps to HDFS. Against DCP and MCP, both patched to write to HDFS, stalls fall 12 to 162 times to under a second, saves are 2.2 to 10 times faster, loads 1.4 to 8.8 times and reshards 1.2 to 6.7 times, and modelled ETTR rises 1.16 to 1.29 times. Microbenchmarks attribute gains to the asynchronous pipeline, write balancing and irregular-shard decomposition. Loss curves show correct resumption, and in production a 405B model on 8,960 GPUs saw 0.59-second stalls, 51-second saves and 129-second loads.",
    "notes": [
     {
+     "page": 11,
+     "quote": "upon DCP [58] (commit hash: 80c07df), a state-of-the-art",
+     "kind": "critique",
+     "note": "The FSDP baseline is DCP at a different commit, and the system under test is DCP plus 20,000 lines. Comparisons against one's own ancestor are informative about what the additions buy, but the baselines are moving targets: by mid-2024 DCP had asynchronous save, and FSDP2's per-parameter sharding removed the irregular-shard all-gather that produces the 30 to 161 times stall reductions. Those factors mostly measure a 2023 DCP-on-FSDP1 design that upstream PyTorch has since replaced, not a gap that remains."
+    },
+    {
      "page": 12,
-     "quote": "ByteCheckpoint significantly reduces checkpoint stalls during runtime, with",
-     "kind": "result",
-     "note": "Training stall falls by 13x to 161x, to well under a second, with end-to-end saves about 6x faster on average. The FSDP gain is largest because DCP's all-gather for irregular tensors scales poorly."
+     "quote": "of failures within each checkpointing interval (100 steps)",
+     "kind": "critique",
+     "note": "The ETTR figures assume one failure in every 100-step interval, following GEMINI's method. That yields ETTRs of 29% to 49%, absurd for production, where large jobs report 90% or more. With realistic failure rates of one every few hours, a 50-second save and a 2-minute load are a small fraction of wall time and the ETTR differences between systems shrink to a point or two. The 1.16 to 1.29 times improvements are therefore a sensitivity measure under an extreme failure rate, not an expected production gain.",
+     "refs": [
+      "gemini-2023",
+      "rsc-reliability-2025"
+     ]
+    },
+    {
+     "page": 12,
+     "quote": "we implement the logic to enable HDFS access for",
+     "kind": "critique",
+     "note": "Neither baseline supported HDFS, so the authors wrote that path for them with the same thread counts and chunk sizes. That is a reasonable effort at fairness, but it means the baselines run on a storage integration they were not designed or tuned for, on a file system the authors rewrote, while ByteCheckpoint gets its multi-threaded ranged reads and sub-file writes. Some of the load and save gap is probably integration quality rather than design. Running both on a backend the baselines support natively, such as a shared POSIX file system, would have been a useful control."
     },
     {
      "page": 13,
-     "quote": "However, we observe that including CPU states, primarily dat-",
+     "quote": "the token buffer, which can grow as large as 20GB",
      "kind": "limitation",
-     "note": "Dataloader state, with token buffers up to 20 GB in text-to-video training, makes resharding slower and creates stragglers. The authors leave a more efficient dataloader to future work."
+     "note": "The most revealing rows of Table 4 are the ones without speedup factors. Including data-loader state, the 70B reshard at 2,400 GPUs takes 401 seconds against 62 for GPU state, and modelled ETTR drops to 28.8%, below the MCP baseline that does not save loader state at all. The cause is that only ranks with zero tensor and pipeline index hold loader state, so a few ranks carry gigabytes while thousands wait. The authors candidly leave a better data loader to future work; it is the obvious next bottleneck."
     },
     {
      "page": 13,
-     "quote": "ByteCheckpoint incurs an average blocking time of just 0.20s",
-     "kind": "result",
-     "note": "Irregular tensor decomposition is 20 to 30 times faster than all-gather plus device-to-host copy, and does not grow with scale."
+     "quote": "the normalized loss before and after resuming are exactly the same",
+     "kind": "critique",
+     "note": "Loss curves are weak evidence of resharding correctness. A transposed or mis-ordered shard in a layer that matters little, or an optimizer moment loaded into the wrong tensor, can produce a loss curve that recovers quickly and looks continuous while the model quietly differs. The strong tests are elementwise equality of every tensor after a save-reshard-gather round trip, and the paper mentions unit tests only in passing. The bit-identical resume in Figure 14 covers the same-layout case, which is the easy one."
     },
     {
-     "page": 14,
-     "quote": "Dataloader stragglers .",
+     "page": 13,
+     "quote": "consistently maintained average checkpoint stalls under 600ms",
      "kind": "result",
-     "note": "Uploading many small dataloader files one by one took 73% of save time in the 7B vision model. A process pool for concurrent uploads fixed it, showing the value of the monitoring tools."
+     "note": "Table 8 gives the production scale: a 405B model on 8,960 GPUs with 0.59-second stalls, 51-second saves and 129-second loads. With bf16 weights and fp32 master weights and Adam moments, the state is about 5.7 TB, so the save averages roughly 110 GB/s, about 1% of the HDFS cluster's quoted bandwidth and around 100 MB/s per host. Save time at this scale is set by coordination, metadata and stragglers rather than raw bandwidth. Load is the slower operation, and it is on the recovery critical path, which the headline save numbers do not show."
+    }
+   ]
+  },
+  {
+   "title": "Appendices A to F",
+   "page": 19,
+   "summary": "The appendices show examples of offline resharding scripts, describe the asynchronous integrity barrier, give the ETTR formula (wasted time is save plus load plus half an interval, assuming one failure per interval), break down save time by phase, add DP and hybrid resharding correctness curves, and survey related work on checkpoint frameworks, optimisations, formats, storage and elastic training.",
+   "notes": [
+    {
+     "page": 19,
+     "quote": "this behavior results in stalls of about 20 seconds",
+     "kind": "method",
+     "note": "A checkpoint written by thousands of ranks is valid only if every rank finished, so something must commit it atomically. A blocking barrier at 10,000 GPUs costs 20 seconds per save; running the check asynchronously over the gRPC tree removes the stall. The appendix does not say how readers learn which checkpoints are committed, presumably through a completion marker written after the barrier, nor what happens to a partial checkpoint when a rank dies mid-upload. Those details decide whether recovery ever loads a torn checkpoint, the failure mode that matters most."
     },
     {
-     "page": 14,
-     "quote": "reduced the maximum metadata overhead of HDFS write",
-     "kind": "result",
-     "note": "NameNode concatenation ran serially and the SDK did redundant directory checks. Fixing both cut metadata cost per file from 3 s to 150 ms."
+     "page": 21,
+     "quote": "Tenplex [64] introduces",
+     "kind": "hindsight",
+     "note": "The related-work survey places ByteCheckpoint between format work (DCP, Zarr, TensorStore, Safetensors) and elastic training systems (Varuna, Bamboo, Oobleck, Tenplex). The two converged after 2024: elastic and fault-tolerant training needs to change layout on the fly, and a parallelism-agnostic state representation is what makes that cheap. ByteRobust (SOSP 2025) went further and moved recovery checkpoints into peer memory, keeping persistent ByteCheckpoint-style saves for evaluation and stage transitions, which is the division of labour GEMINI had argued for.",
+     "refs": [
+      "oobleck-2023",
+      "byterobust-2025",
+      "gemini-2023"
+     ]
     }
    ]
   }
  ],
+ "evaluation": "The evaluation measures four quantities per system: **stall** (training blocked by a save), **end-to-end save** time to a committed checkpoint, **load** time into the same layout, and **reshard** time into a different one, plus a modelled ETTR. Workloads are a 4B video DiT under FSDP ZeRO-2 on 32 and 128 A100s and a 70B GPT-style model under Megatron-LM on 2,400 and 4,800 H800s with InfiniBand, saving to HDFS every 100 steps.\n\nThe stall reductions (to 0.36 to 0.54 s) are real and come from two sources. For Megatron, MCP's stall of about 4.7 s falls because only the device-to-host copy blocks. For FSDP, DCP's 16 to 61 s stalls come from all-gathering flattened shards on the critical path, which decomposition removes; that is where the 161.50 times figure comes from. Save speedups grow with data-parallel degree because of write balancing, and the baseline's save time rises from 29 s to 76 s as it scales, which is the clearest single result. Load gains are smaller (1.41 times at 2,400 GPUs), and load is what sits on the recovery path.\n\nThreats to validity: the baselines are older commits adapted by the authors to an HDFS they rewrote; FSDP2 and asynchronous DCP have since closed much of the FSDP gap. **ETTR is modelled**, assuming one failure per 100-step interval, which produces ETTRs of 29% to 49% and inflates the importance of save and load times relative to a production failure rate. The headline ratios cover GPU state only; with data-loader state the 70B reshard takes 401 s and modelled ETTR falls below the baseline's. Averages hide the first save of each session, which pays a planning cost of up to 62 s at 8,960 GPUs. Correctness is shown through loss curves rather than tensor equality.\n\nMissing: tail and per-rank variation (the monitoring section shows it exists), metadata file size and load-time metadata cost, interference of background uploads with training (CPU, PCIe and frontend NIC contention), recovery-time breakdowns from real failures, and any measurement on storage the authors did not modify. The production table (405B, 8,960 GPUs, 0.59 s stall, 51 s save, 129 s load) is the most convincing evidence that the design scales, and the six-month resharding counts are the most convincing evidence that it is needed.",
+ "strengths": [
+  {
+   "point": "Reframes the problem with data",
+   "detail": "The six-month counts of resharding events (about 35,000 across recovery, stage transitions and evaluation) and the cost of offline conversion show that layout changes are routine. Few checkpointing papers justify their scope this directly, and the numbers change what a checkpoint system should optimise."
+  },
+  {
+   "point": "Covers the whole training state",
+   "detail": "Data-loader state, RNG and scheduler state are handled alongside tensors, with explicit rules for splitting and merging token buffers. Most checkpoint papers stop at model and optimizer tensors, which makes exact resumption impossible in practice."
+  },
+  {
+   "point": "Clean narrow waist",
+   "detail": "Per-framework planners and per-backend storage drivers around one engine let four frameworks and four backends share every optimisation. The representation follows PyTorch's DTensor model, so it stays compatible as upstream evolves."
+  },
+  {
+   "point": "Production lessons at real scale",
+   "detail": "The failures of NCCL-based planning, centralised gRPC, blocking barriers and serial NameNode concatenation at around 9,000 GPUs are reported with fixes. These are the problems that appear only at scale and are rarely written down."
+  },
+  {
+   "point": "Simple, effective I/O techniques",
+   "detail": "Write balancing, once-per-group reads with all-to-all fan-out, and pinned ping-pong pipelines are each easy to explain and verify, and the microbenchmarks attribute gains to them individually."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "ETTR model exaggerates benefit",
+   "detail": "Assuming a failure in every 100-step interval gives ETTRs below 50% and makes save and load times look decisive. With realistic failure rates the end-to-end gain is a point or two of ETTR; the stall and resharding savings are the real value."
+  },
+  {
+   "point": "Baselines are older and adapted",
+   "detail": "DCP and MCP were taken at 2023 to 2024 commits and given an HDFS path written by the authors. Upstream added asynchronous saving and FSDP2's regular sharding soon after, which removes the source of the largest reported factors."
+  },
+  {
+   "point": "Storage gains are not separable",
+   "detail": "The C++ HDFS rewrite, NameNode proxy and tiering are part of the system as deployed, and the evaluation does not split library effects from storage effects. Readers on other storage cannot tell what they would gain."
+  },
+  {
+   "point": "Data-loader state is the bottleneck",
+   "detail": "Token buffers up to 20 GB, held by few ranks, make full-state resharding six times slower than GPU-state resharding. The fix belongs in the data pipeline (deterministic packing and sample indices), which the paper defers."
+  },
+  {
+   "point": "Recovery path is under-measured",
+   "detail": "Load is slower than save and improves least, the first save after each restart pays a planning cost of up to a minute, and the global metadata file is read by every rank on load. None of these appear in the averaged headline numbers."
+  },
+  {
+   "point": "Correctness evidence is indirect",
+   "detail": "Loss-curve continuity cannot detect many resharding mistakes, and commit semantics for asynchronously checked, multi-file checkpoints are only sketched. For a system whose job is to move every parameter correctly, tensor-level round-trip checks should be central."
+  }
+ ],
+ "hindsight": "**Load-time resharding became the norm.** By 2025 every major PyTorch training stack stored checkpoints in a parallelism-agnostic form and resharded on load: PyTorch DCP (used by torchtitan) with asynchronous save, Megatron-Core's distributed checkpointing with fully parallel save and load, and DeepSpeed's Universal Checkpointing. The JAX side had done this for years through Orbax and TensorStore. ByteCheckpoint's frequency data is the best public argument for why, and its planner and engine split is the shape most of these converged on.\n\n**Irregular shards largely went away upstream.** FSDP2 (2024) shards each parameter separately as a DTensor along its first dimension, so shards are always regular and the all-gather that DCP needed for FSDP1 disappears. Decomposition remains useful for Megatron's distributed optimizer and for any flat-buffer design, but the largest factor in the paper's table measures a design PyTorch has moved away from.\n\n**Recovery moved to memory.** The checkpoint tier the paper optimises, remote persistent storage, stopped being the main recovery path at ByteDance and elsewhere. ByteRobust (SOSP 2025) keeps recovery checkpoints in peer host memory across parallel groups and uses persistent saves for durability, evaluation and stage transitions; NVIDIA's resiliency extensions added node-local and replicated in-memory checkpoints to Megatron in 2024 and 2025. That is the tiering GEMINI argued for in 2023. ByteCheckpoint still matters as the persistent tier and the resharding engine.\n\n**Resharding moved onto the hot path.** RL post-training made weight resharding a per-iteration operation: frameworks such as ByteDance's verl (HybridFlow) and OpenRLHF move weights from a Megatron or FSDP training layout to a vLLM or SGLang inference layout every step, in GPU memory rather than through storage. The same shard-metadata abstraction applies, but the time budget is seconds per step rather than minutes per restart.\n\n**Storage got purpose-built.** DeepSeek open-sourced its 3FS file system in 2025, Meta relies on Tectonic, and ByteDance rebuilt HDFS. The common lesson, which the paper's scaling section supports, is that checkpoint bursts are a metadata problem first and a bandwidth problem second.\n\n**What looks too narrow now** is the data-loader design and the evaluation's failure model. Deterministic, index-based data pipelines make loader state trivial, and realistic failure rates make stalls and resharding, not save bandwidth, the quantities to optimise.",
+ "future": "**Keep** the representation (global shard metadata keyed by name and offsets), the planner and engine split, write balancing and once-per-group reads, pinned asynchronous pipelines, and a control plane on CPU RPC organised as a tree. These are now standard and correct.\n\n**Change** the tiering. Make peer or node-local memory the default recovery tier with replication across failure domains, and persist to shared storage asynchronously and less often, so that recovery reads from memory and storage serves durability, evaluation and stage transitions. Persist the save plan with the checkpoint so restarts do not replan. Make data-loader state small by design: precomputed packing, a seed and a global sample index, with each worker's position derivable from the step number, so loader resharding becomes arithmetic. Shard the metadata file by tensor name or stage so ranks read only what they need. Add tensor-level round-trip verification and an explicit commit protocol as first-class features.\n\n**Measure** recovery on real failure traces: time from failure to resumed training, broken into detection, scheduling, load and warm-up, with measured ETTR rather than a modelled one.\n\n**Open problems.** Resharding for RL, where training and inference layouts differ and weights move every step, needs the same abstraction with GPU-to-GPU transfers measured in seconds; checkpoints for MoE models with hundreds of experts multiply shard counts; and checkpoint compression (lower-precision optimizer state, deltas between consecutive checkpoints) remains largely unexplored for LLMs despite Check-N-Run's results for recommendation models.",
+ "refs": [
+  "gemini-2023",
+  "megascale-2024",
+  "byterobust-2025",
+  "zero-2020",
+  "pytorch-fsdp-2023",
+  "oobleck-2023",
+  "tectonic-2021",
+  "fire-flyer-ai-hpc-2024",
+  "the-hadoop-distributed-file-system-2010",
+  "rsc-reliability-2025",
+  "llama-3-infrastructure-2024",
+  "megatron-lm-at-scale-2021"
+ ],
  "terms": [
   {
    "term": "Checkpoint resharding",
-   "meaning": "Converting a distributed checkpoint saved with one parallelism layout so it loads into a different one."
+   "meaning": "Loading a distributed checkpoint into a parallel layout (TP, DP, PP, ZeRO degree or GPU count) different from the one that saved it, which requires mapping saved shards onto new ones."
   },
   {
    "term": "Load-time (online) resharding",
-   "meaning": "Resharding while loading by reading only the needed bytes, instead of running a separate conversion job first."
+   "meaning": "Resharding performed inside the load call by reading the needed byte ranges, instead of running a separate offline conversion job that writes a new checkpoint."
+  },
+  {
+   "term": "Fully qualified name (FQN)",
+   "meaning": "The unique dotted name of a parameter or optimizer tensor in the model, used as the key that links saved shards to tensors in any layout."
   },
   {
    "term": "ShardMeta",
-   "meaning": "The tuple of tensor name, offsets and lengths that locates a shard inside the full tensor, independent of parallelism."
+   "meaning": "A shard's position in its global tensor: the FQN plus offsets and lengths along each original dimension."
+  },
+  {
+   "term": "BasicMeta and ByteMeta",
+   "meaning": "Per-shard runtime properties (stride, device, gradient flag) and the shard's file name, byte offset and size, stored with ShardMeta in the global metadata file."
   },
   {
    "term": "Irregular tensor",
-   "meaning": "A flattened and split optimiser-state slice that cannot be described as a rectangular block of the original tensor."
+   "meaning": "A shard of a flattened, concatenated ZeRO or FSDP1 buffer whose elements do not form a rectangle in the original tensor's shape, so one offset-and-length tuple cannot describe it."
+  },
+  {
+   "term": "Replicated and sharded loader state",
+   "meaning": "Data-loader state identical across workers (dataset paths, sampling ratios), saved once, versus per-worker state (token buffers, read offsets), saved per worker and split or merged on reshard."
+  },
+  {
+   "term": "Token buffer",
+   "meaning": "Samples read but not yet packed into a full context-length sequence; it must be checkpointed for exact resumption and can reach gigabytes for video."
   },
   {
    "term": "Checkpoint stall",
-   "meaning": "Time training is blocked while a checkpoint is being taken."
+   "meaning": "Time training is blocked by a save; here only the device-to-host copy into pinned memory, with serialisation and upload in the background."
+  },
+  {
+   "term": "ETTR",
+   "meaning": "Effective training time ratio: productive training time over wall-clock time. In this paper it is computed from a model assuming one failure per checkpoint interval, not measured."
   },
   {
    "term": "Worst-fit balancing",
-   "meaning": "Assigning each shard to the rank with the least assigned bytes so far, to even out save work."
+   "meaning": "Assigning each replicated shard to the data-parallel rank with the smallest accumulated write load, so no replica group writes the whole model."
+  },
+  {
+   "term": "NNProxy",
+   "meaning": "ByteDance's stateless RPC proxy in front of federated HDFS NameNodes, adding caching and rate limiting to raise metadata throughput."
+  },
+  {
+   "term": "DCP and MCP",
+   "meaning": "PyTorch Distributed Checkpoint and Megatron's distributed checkpointing, the open-source baselines; ByteCheckpoint is itself built on a DCP commit."
   }
  ],
  "questions": [
-  "Why does storing tensor name, offsets and lengths make a checkpoint independent of parallelism?",
-  "What does DCP do about irregular tensors, and why does decomposition beat it?",
-  "How does faster checkpointing improve ETTR even when saving is already asynchronous?",
-  "Why did NCCL fail for planning at 8,960 GPUs, and what replaced it?",
-  "How do dataloader states complicate resharding, and what trade-off remains?"
+  {
+   "q": "Why is checkpoint resharding the common case rather than an edge case?",
+   "a": "Layouts change whenever the GPU count changes (removing bad machines, quota changes), when context length or optimisations change the best parallelism, at every stage transition from pre-training to SFT and RL on fewer GPUs, and whenever evaluation loads a checkpoint onto a few GPUs. ByteDance counts about 35,000 such loads in six months, against far fewer same-layout restores. Offline conversion jobs cost 10 to 30 minutes each and multiply stored copies. So the format, not just the save path, has to be layout-independent."
+  },
+  {
+   "q": "What is an irregular shard and how would you checkpoint it?",
+   "a": "ZeRO and FSDP1 flatten a group's parameters into one buffer and split it evenly, so a rank's slice of a matrix can begin and end mid-row and is not a rectangle in the original shape. One option is to all-gather into whole tensors before saving, which costs communication and GPU-CPU synchronisation on every save. ByteCheckpoint instead splits the slice into a few rectangles, each with its own offsets, which costs only metadata. The cleaner fix is to avoid flat buffers, as FSDP2 does by sharding each parameter along its first dimension."
+  },
+  {
+   "q": "Saves are asynchronous and stall for half a second. Why does end-to-end save time still matter?",
+   "a": "A checkpoint protects nothing until it is durable, so the last recoverable state lags by the persist time, and a failure during the persist falls back one more interval. The persist time also bounds how frequently you can checkpoint without queueing saves. Lost work per failure is roughly half the interval plus the persist time, so shrinking persist time lets you shorten the interval. With in-memory peer checkpoints, the durable-enough copy exists in seconds, which is why recovery tiers moved to memory."
+  },
+  {
+   "q": "Critique the ETTR numbers in the evaluation.",
+   "a": "They are modelled with one failure per 100-step interval, which gives ETTRs of 29% to 49%, while production jobs report over 90%. Under that extreme rate, save and load time dominate wasted time, so the improvement looks like 16% to 29%. At realistic rates of one failure every few hours, the same save and load differences change ETTR by a point or two. The fair claim is that stalls and offline resharding disappear; the ETTR figure overstates the end-to-end effect."
+  },
+  {
+   "q": "How would you design data-loader state so it is cheap to checkpoint and reshard?",
+   "a": "Make the data order a pure function of a seed and a global sample index: precompute packing into fixed-length sequences, or pack deterministically from a shuffled index, so each worker's position follows from the step number and its rank. Then loader state is a few integers, and changing the data-parallel degree only changes how indices are assigned. Online packing with large per-worker buffers, as here, forces gigabytes of state onto a few ranks, which the paper shows dominates full-state reshard time."
+  },
+  {
+   "q": "Why did planning break when it ran over NCCL, and what is the general lesson?",
+   "a": "Gather and scatter to a coordinator require NCCL to build peer connections and allocate GPU buffers for every rank, which at 8,960 GPUs was slow and caused out-of-memory errors. Moving to gRPC removed GPU memory use but overloaded a single coordinator, so they built a tree following hosts and parallel groups. The lesson is to keep control-plane traffic, small messages to many peers, off the collective library built for large tensors among a few peers, and to make coordination hierarchical before scale forces it."
+  },
+  {
+   "q": "Where would you put checkpoints in a 10,000-GPU training system today?",
+   "a": "Three tiers. A snapshot into pinned host memory for the stall (under a second), replicated to peer hosts in other failure domains within seconds, which is the recovery copy, as in GEMINI and ByteRobust. Then an asynchronous persist to shared storage every tens of minutes for durability against correlated failures, evaluation and stage transitions, in a parallelism-agnostic format so any consumer can reshard on load. Size the storage for the metadata burst, not just bandwidth, and keep loader state small enough to replicate with the rest."
+  },
+  {
+   "q": "How would you verify that a resharding system is correct?",
+   "a": "Round-trip tests: save under layout A, load under layout B, gather every tensor and optimizer moment to full form, and compare elementwise with a gather from the original, across all combinations of TP, PP, DP and ZeRO degree and unusual layouts such as fused QKV or interleaved experts. Check that loader state yields exactly the same set of future samples with no gaps or repeats. Loss curves are a smoke test only, since many wrong mappings recover quickly. Also test torn checkpoints: kill a rank mid-save and confirm the loader refuses the incomplete checkpoint."
+  }
  ],
  "related": [
   {
-   "id": "rsc-reliability-2025",
-   "why": "Shows that cheap checkpoints are the main lever for ETTR at large scale."
+   "id": "gemini-2023",
+   "why": "In-memory peer checkpoints for fast recovery; ByteCheckpoint borrows its ETTR method and covers the persistent tier GEMINI leaves aside."
   },
   {
    "id": "megascale-2024",
-   "why": "ByteDance's training stack that ByteCheckpoint is deployed in."
+   "why": "Same ByteDance fleet; its two-stage save to host memory then HDFS is the predecessor that ByteCheckpoint generalises."
   },
   {
    "id": "byterobust-2025",
-   "why": "ByteDance's fault tolerance system that relies on fast checkpoints and resharding."
+   "why": "The successor system that moves recovery checkpoints into peer memory and keeps ByteCheckpoint-style persistent saves for other uses."
   },
   {
    "id": "pytorch-fsdp-2023",
-   "why": "Source of the DTensor and sharding concepts, and of the DCP baseline."
+   "why": "The framework whose flattened parameters create irregular shards; FSDP2 later removed them by sharding parameters individually."
   },
   {
    "id": "zero-2020",
-   "why": "ZeRO sharding is what produces irregular tensors."
-  },
-  {
-   "id": "megatron-lm-at-scale-2021",
-   "why": "The 3D parallelism whose layouts must be resharded between."
+   "why": "Introduced the partitioned optimizer state whose flattened layout makes checkpoint shards irregular."
   },
   {
    "id": "oobleck-2023",
-   "why": "Another approach to continuing training when the set of GPUs changes."
+   "why": "Elastic recovery by reconfiguring pipelines, a use case that needs fast layout changes of the kind ByteCheckpoint's representation enables."
+  },
+  {
+   "id": "tectonic-2021",
+   "why": "Meta's file system that stores Llama 3 checkpoints, an alternative answer to the storage-metadata bottleneck ByteDance solved by rebuilding HDFS."
+  },
+  {
+   "id": "fire-flyer-ai-hpc-2024",
+   "why": "DeepSeek's cluster with the 3FS file system, built in part for checkpoint bursts at scale."
   }
  ]
 }

@@ -1,361 +1,483 @@
 {
  "id": "memcache-at-facebook-2013",
- "tldr": "Facebook turned the single-machine memcached hash table into a regional, multi-datacentre cache by putting the smarts in stateless clients and a few small mechanisms: leases, gutter pools, delete-based invalidation from the database commit log and remote markers. The core bet is that a cache can tolerate bounded staleness, so consistency is a tuned parameter rather than a guarantee.",
- "why": "A read-heavy social network could not send every page view to MySQL, and a page needed hundreds of key lookups. Plain memcached gave a fast hash table but no coordination, no answer to stale sets, thundering herds or cross-region lag. The paper is the best public account of what it takes to run a look-aside cache at a billion requests per second, and it set the vocabulary (leases, gutter, mcrouter) that later cache designs reuse.",
+ "version": 2,
+ "tldr": "Facebook turned memcached, a single-server in-memory hash table, into a cache tier serving over a billion requests per second over sharded MySQL, by keeping the servers simple and putting the intelligence in clients, proxies and invalidation pipelines. The one idea that makes it work is a demand-filled look-aside cache with delete-on-write, made safe by leases that reject stale sets and throttle thundering herds, and by invalidations read from the database's commit log so they travel in order with the data. The paper is organised by scale: a cluster, a region of clusters, and several regions with one master. Verdict: the patterns became the industry's default caching playbook, but the paper accepts eventual consistency without ever measuring how stale users' reads actually are.",
+ "why": "Almost every system design interview that involves a cache leads back to this paper: delete versus update on write, stale sets, thundering herds, hot keys, cache failure cascading into the database, cross-region read-your-writes. It is also the clearest account of why a cache at scale is load-bearing infrastructure rather than an optimisation, and of how much consistency engineering a 'simple' cache needs.",
+ "context": "By 2008 to 2012 Facebook's web tier was a large fleet of PHP servers assembling each page from hundreds or thousands of small items: profile fields, friend lists, post fragments, counts, privacy decisions. The data lived in thousands of MySQL shards, plus HDFS and backend services. Reads exceeded writes by an order of magnitude or more, and a single page could fan out to hundreds of cache servers. A 2012 SIGMETRICS study by Atikoglu and colleagues, several of them co-authors here, had already characterised this workload: tiny values, heavy skew, high churn in some key families.\n\n**memcached** itself was written by Brad Fitzpatrick for LiveJournal in 2003: a single-machine hash table with get, set and delete, slab allocation and per-class LRU, and no replication, persistence or server-to-server communication. Facebook adopted it early; by 2008 a company post described roughly 800 servers holding 28 TB. Clients hashed keys to servers. That was enough while one cluster sufficed.\n\nThe alternatives at the time were storage systems rather than caches. Dynamo (2007) and its descendant Cassandra, which Facebook itself built for inbox search in 2008, offered replicated, partitioned storage with eventual consistency, but they were designed for write availability and would have meant replacing MySQL, which held the company's data and its operational knowledge. Redis (2009) offered richer types but was young and single-threaded. RAMCloud (2011) argued for keeping all data in DRAM with durability, but was a research project. On the consistency side, leases for cache coherence dated to Gray and Cheriton (1989), and TxCache (OSDI 2010) showed transactional caching of database queries, but neither addressed a cache fed by application code at this scale.\n\nThe authors made an explicitly pragmatic bet. Keep MySQL as the only source of truth. Treat the cache as a separate, demand-filled tier that the application reads first and invalidates on write, so cache and storage can be scaled and changed independently. Keep memcached servers dumb and push routing, batching, failure handling and invalidation into stateless clients, proxies and daemons that can be changed quickly. Treat the probability of reading stale data as a parameter to tune, not a correctness condition. The paper is candid that many choices were the best available given limited engineering time, not optimal designs, and that is how it should be read: as an experience report of a system evolving under load, organised by the problems that appeared at each scale.",
  "contributions": [
-  "An account of how the architecture evolved across three scales: one cluster, several clusters in a region, several regions.",
-  "Leases, which fix stale sets and thundering herds with a single per-key token.",
-  "Gutter pools, mcrouter and mcsqueal: failure absorption, request routing and commit-log driven invalidation.",
-  "Single-server changes: fine-grained locking, an adaptive slab allocator and a transient item cache.",
-  "A workload characterisation from production: fan-out, value sizes, pool traffic and invalidation latency."
+  "A demand-filled look-aside cache with delete-on-write, plus leases that reject stale sets after an invalidation and rate-limit refills of hot keys to stop thundering herds.",
+  "Client-side machinery for one cluster: dependency-DAG batching of fetches, UDP gets, a per-machine TCP proxy (mcrouter) for writes, a sliding window against incast, separate and replicated pools, and a Gutter pool that absorbs failed servers' traffic without rehashing.",
+  "Region-level invalidation by daemons (mcsqueal) that tail MySQL commit logs and broadcast deletes embedded in SQL statements, plus regional pools and cold-cluster warmup with delete hold-offs.",
+  "Cross-region consistency with one master region, invalidations that follow MySQL replication, and remote markers that send reads to the master after a local write.",
+  "Single-server improvements to memcached (fine-grained locking, UDP per-thread ports, age-balancing slab allocator, transient item cache, shared-memory restarts) and a characterisation of production fan-out, value sizes, pool statistics and invalidation latency."
  ],
  "sections": [
   {
-   "title": "1-2 Introduction and overview",
+   "title": "1 Introduction",
    "page": 1,
-   "summary": "Facebook's workload is dominated by reads that pull data from many different sources, so a flexible cache in front of them pays off. The paper uses memcached as a look-aside cache: the client reads the cache, falls back to the database on a miss and deletes the key on a write. It also sets two design goals that explain many later choices.",
+   "summary": "The introduction frames the problem as a social network's needs: near-real-time communication, pages aggregated on the fly from many sources, very popular shared content, and millions of requests per second. It claims the largest memcached installation in the world, over a billion requests per second and trillions of items, and argues that cheap, low-latency access to a shared memory pool is what makes data-heavy features feasible at all. The paper promises to show which properties become hard at which scale, and lists four contributions: the architecture's evolution, server enhancements, operational mechanisms and a workload characterisation.",
    "notes": [
     {
      "page": 1,
-     "quote": "users consume an order of magnitude more con-",
+     "quote": "issues hundreds of database queries per page request",
      "kind": "context",
-     "note": "The whole design follows from this read-to-write ratio. When reads dominate by ten to one, a cache that absorbs reads is the cheapest way to scale, and occasional staleness is acceptable."
-    },
-    {
-     "page": 2,
-     "quote": "We choose to delete cached data instead of updating it because deletes",
-     "kind": "key",
-     "note": "A delete is idempotent and can be replayed safely, whereas an update applied twice or out of order can leave a wrong value. This choice is why invalidation can later be replayed from a commit log.",
+     "note": "This sentence says more than it seems. Features were designed on the assumption that most reads hit the cache, and the databases were provisioned for the miss traffic, not the full read load. That makes the cache load-bearing: if its hit rate drops sharply, the database tier cannot serve the resulting load and the site fails. Facebook's outage of September 2010 was exactly this, a bad configuration value that sent every client to the database and kept it overloaded. Later work on metastable failures, co-authored by TAO's Nathan Bronson, uses the cold cache as its canonical example of a system that stays down after the trigger is removed.",
      "refs": [
-      "tao-2013"
+      "metastable-failures-2022"
      ]
-    },
-    {
-     "page": 2,
-     "quote": "We treat the probability of reading transient stale data as a parameter to",
-     "kind": "key",
-     "note": "Staleness is something they tune, like latency. They accept slightly stale reads to shield the database, which explains leases with stale reads, gutter and best-effort cross-region consistency."
-    },
-    {
-     "page": 2,
-     "quote": "As is, memcached provides no server-to-server co-",
-     "kind": "context",
-     "note": "Stock memcached is a single-node hash table. Everything distributed in this paper (routing, replication, invalidation) is built around it by Facebook."
     }
    ]
   },
   {
-   "title": "3.1 In a cluster: reducing latency",
-   "page": 3,
-   "summary": "A page fetches hundreds of keys from hundreds of servers, so the client is where latency is won. The authors batch requests along a dependency graph, use UDP for gets, route sets and deletes through a TCP proxy and cap the number of outstanding requests with a sliding window.",
+   "title": "2 Overview",
+   "page": 2,
+   "summary": "Two workload properties drive the design: users consume an order of magnitude more than they create, so reads dominate, and data comes from heterogeneous sources, so the cache must be generic. memcache is used both as a query cache in front of MySQL, filled on demand and invalidated by deletes, and as a general key-value store for precomputed results. The overall architecture groups frontend clusters with a storage cluster into a region, and designates one master region whose databases feed the others. Two goals govern every change: it must affect a user-facing or operational problem, and the probability of reading transient stale data is a parameter to be traded against backend load.",
+   "notes": [
+    {
+     "page": 2,
+     "quote": "delete cached data instead of updating it because deletes",
+     "kind": "key",
+     "note": "Idempotence is the reason given, but the deeper reason is ordering. If writers set new values, two concurrent writes can reach the cache in the opposite order from the database commits, leaving a value the database no longer holds, with nothing to correct it until the next write. A delete has no value to get wrong; the next reader refills from the database. Delete-on-write does not remove every race, though: a reader that fetched the old row before the write can still set it after the delete. That residual race, the stale set, is what leases in section 3.2.1 exist to close. Look-aside plus delete plus leases is a package; any one alone is incomplete."
+    },
+    {
+     "page": 2,
+     "quote": "ability of reading transient stale data as a parameter to",
+     "kind": "key",
+     "note": "This is the paper's consistency model stated plainly: staleness is a dial, set against database load, not a property to guarantee. Almost every mechanism that follows makes the same trade: Gutter serves possibly stale entries with short expiry, stale values are returned during lease waits, cold-cluster warmup tolerates a race window, remote markers can be evicted. What the paper never supplies is the other side of the dial, a measurement of how often users actually read stale data. That gap was filled only later, by Facebook's own consistency studies and, for TAO, by Skybridge's bound on staleness.",
+     "refs": [
+      "skybridge-2025"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "3.1 In a Cluster: Reducing Latency",
+   "page": 2,
+   "summary": "Within a cluster, keys are spread over hundreds of memcached servers by consistent hashing, so every web server talks to every cache server, and a popular page fetches about 521 distinct items on average. Latency work therefore focuses on the client. Web code builds a dependency DAG of data fetches to batch independent ones (24 keys per request on average). Clients are stateless and memcached servers never talk to each other. Gets go over UDP directly to memcached, with drops and reordering treated as misses, while sets and deletes go over TCP through mcrouter, a local proxy that coalesces connections. A sliding window on outstanding requests, grown on success and shrunk on loss, controls incast congestion.",
    "notes": [
     {
      "page": 3,
-     "quote": "loading one of our popular pages results in an average of 521 distinct items",
+     "quote": "popular pages results in an average of 521 distinct items",
      "kind": "context",
-     "note": "This fan-out is the reason latency and all-to-all traffic dominate the design. One slow server or one lost packet affects a page that waits for the slowest of many fetches."
-    },
-    {
-     "page": 3,
-     "quote": "we embed the complexity of the system into a stateless",
-     "kind": "key",
-     "note": "Servers stay simple and never talk to each other. Routing, batching, compression and retries live in a client library or the mcrouter proxy, which is easy to redeploy because it holds no state."
-    },
-    {
-     "page": 3,
-     "quote": "We rely on UDP for get requests to",
-     "kind": "method",
-     "note": "Gets over UDP skip connection setup and avoid holding TCP state for every web thread and server pair. Dropped gets are treated as misses, which is safe for a cache. Sets and deletes use TCP because they must be confirmed.",
+     "note": "Fan-out turns cache tail latency into page median latency. If a page waits on dozens of servers, the slowest one sets the page's time, so a server that is slow 1% of the time delays a large share of pages. The footnote gives the 95th percentile at 1,740 items, and section 7 shows popular pages touching hundreds of distinct servers. This is the regime Dean and Barroso analysed in The Tail at Scale the same year. Facebook's answers here (batching by DAG, flow control, replication for hot keys, Gutter for failures) are all ways of bounding the worst server a request can depend on.",
      "refs": [
       "the-tail-at-scale-2013"
      ]
     },
     {
      "page": 3,
-     "quote": "relying on UDP can lead to a",
-     "kind": "result",
-     "note": "UDP cuts latency by about 20 per cent against going through mcrouter over TCP, at the price of about 0.25 per cent of gets being dropped at peak."
+     "quote": "we embed the complexity of the system into a stateless",
+     "kind": "key",
+     "note": "Keeping memcached servers ignorant of each other and putting routing, batching, retries, failover and replication in a client library or proxy is the paper's most transferable architectural lesson, repeated as lesson three in the conclusion. Stateless clients can be redeployed in minutes, while a stateful cache fleet takes hours to warm. The cost is that every client must agree on the server map and pool configuration, so configuration distribution becomes a critical dependency. mcrouter was open-sourced in 2014 and the same pattern later reappeared in sidecar proxies and service meshes, where per-host proxies own routing and retries for every service."
+    },
+    {
+     "page": 3,
+     "quote": "We rely on UDP for get requests to",
+     "kind": "critique",
+     "note": "UDP saves connection state and gives about 20% lower latency, and dropped gets are treated as misses, which is safe because gets are idempotent. The subtle cost is feedback under load. Drops rise when the network or a server is congested, each drop becomes a database query, and the paper's mitigation is that clients then skip the refill so as not to add load. That protects the cache server but not the database, which still serves the miss. At 0.25% of gets the effect is small; in an overload it grows exactly when the database can least afford it. UDP gets were not widely copied; most later deployments use pooled TCP through a proxy."
     },
     {
      "page": 4,
-     "quote": "Clients therefore use a sliding window mechanism",
+     "quote": "to TCP’s congestion control, the size of this sliding",
      "kind": "method",
-     "note": "A page asking for many keys makes all servers reply at once and overflows switch buffers (incast). The window grows slowly on success and shrinks on loss like TCP, but it spans all destinations. Figure 4 shows a sweet spot: too small serialises requests, too large causes drops.",
-     "refs": [
-      "dctcp-2010"
-     ]
+     "note": "Incast arises because a single page request triggers many simultaneous responses converging on one web server's switch port, overflowing shallow buffers and causing loss and timeouts. TCP's per-connection window cannot help because the burst spans many connections. The client window here applies across all destinations, an application-level congestion control. Figure 4 picks the window by measuring how long requests wait to be scheduled, a proxy reasoned through Little's law, rather than measuring page latency directly. The best window depends on cluster size and topology, so it is a tuning parameter, not a solution; DCTCP (2010) and later datacentre transports attacked the same problem in the network stack."
     }
    ]
   },
   {
-   "title": "3.2-3.3 In a cluster: reducing load and handling failures",
+   "title": "3.2 In a Cluster: Reducing Load",
    "page": 4,
-   "summary": "Cache misses are the dangerous events because they hit the database. Leases stop concurrent misses and stale writes, pools separate workloads that would evict each other, replication spreads hot read-mostly sets, and gutter servers absorb traffic when cache servers fail.",
+   "summary": "Three techniques reduce load on the database. Leases: a miss returns a 64-bit token bound to the key, a set must present it, and a delete invalidates it, so a delayed set of an old value is rejected; issuing at most one token per key every 10 seconds makes other missers wait and retry rather than all querying the database. A variant returns recently deleted values marked stale to applications that can use them. Pools partition the cluster's servers by workload so that keys with different churn and miss costs do not evict each other. Replication within a pool, rather than further partitioning, serves small, hot, multiget-heavy key sets, because a multiget costs a server about the same whether it asks for 50 keys or 100.",
    "notes": [
     {
      "page": 4,
-     "quote": "We introduce a new mechanism we call leases to address",
-     "kind": "definition",
-     "note": "A lease is a 64-bit token tied to a key and handed to the client that misses. A set is only accepted with a valid token, and a delete invalidates it. That blocks the stale set where an old read overwrites a newer invalidation.",
+     "quote": "The lease is a 64-bit token bound",
+     "kind": "key",
+     "note": "The stale-set race goes like this. Client A misses and reads value v1 from the database, then stalls. A writer commits v2 and deletes the key. Client B misses, reads v2 and sets it. A's delayed set of v1 then lands, and the cache holds v1 indefinitely, because a look-aside cache never re-checks the database on a hit. With leases, the delete invalidated A's token, so A's set fails. The paper compares it to load-link/store-conditional; in distributed-systems terms it is a fencing token issued by the cache. Note what it does not fix: a set that arrives before the writer's delete is still accepted, and is then removed by that delete, which is correct."
+    },
+    {
+     "page": 4,
+     "quote": "servers to return a token only once every 10 seconds per",
+     "kind": "critique",
+     "note": "Rate-limiting tokens turns a herd of misses into one database query plus many short waits, which is the right shape. The 10-second interval hides a failure case the paper does not discuss: if the client holding the token crashes or its database query is slow, every other client for that key keeps being told to wait until the interval expires. For a hot key that means seconds of degraded service, softened only where applications accept the stale value. The same idea appears later as request coalescing in CDNs and as Go's singleflight, which have the same failure mode and usually bound it with a much shorter timeout."
+    },
+    {
+     "page": 4,
+     "quote": "17K/s. With leases, the peak database query rate was",
+     "kind": "result",
+     "note": "A drop from 17,000 to 1,300 peak queries per second is the paper's clearest quantitative win, and it matters because databases are provisioned for peak, so a 13x lower peak is directly fewer machines. Read the setup carefully: one week, and only 'a set of keys particularly susceptible to thundering herds', chosen by the authors. The fleet-wide effect is surely smaller, and the paper does not say what share of database load these keys represent. It also compares with and without leases over what are presumably different weeks, since both cannot run at once on the same traffic."
+    },
+    {
+     "page": 5,
+     "quote": "low-churn keys that are still valuable are evicted before",
+     "kind": "hindsight",
+     "note": "Pools are a manual fix for a weakness of LRU: a flood of high-churn keys that are touched once and never again pushes out low-churn keys that would have been reused. Scan-resistant and frequency-aware policies address exactly this without operators partitioning the fleet: ARC already existed in 2003, and TinyLFU (2017) and S3-FIFO (2023) showed that simple admission filters or a small probationary queue keep one-hit wonders out of the main cache. memcached itself moved to a segmented LRU in 1.5 (2017). Pools still make sense when miss costs differ, which no recency or frequency policy accounts for, but the churn argument is now largely a solved problem.",
      "refs": [
-      "chubby-2006"
+      "arc-a-self-tuning-low-overhead-replacement-cache-2003",
+      "tinylfu-a-highly-efficient-cache-admission-polic-2017",
+      "fifo-queues-are-all-you-need-for-cache-eviction-2023"
      ]
     },
     {
-     "page": 4,
-     "quote": "return a token only once every 10 seconds per",
-     "kind": "method",
-     "note": "Rate limiting tokens turns a thundering herd into one database read plus a short wait for everyone else. Waiting clients usually find the value filled in a few milliseconds later."
-    },
-    {
-     "page": 4,
-     "quote": "the peak database query rate was",
-     "kind": "result",
-     "note": "On keys prone to herds, the peak database query rate dropped from 17K per second to 1.3K per second. Databases are provisioned for peak, so this is a direct hardware saving."
-    },
-    {
      "page": 5,
-     "quote": "we partition a",
+     "quote": "However, if we replicate all 100 keys to mul",
      "kind": "method",
-     "note": "Pools stop low-churn but valuable keys being evicted by high-churn keys nobody reads again. Each pool can be sized to the miss cost of its keys."
-    },
-    {
-     "page": 5,
-     "quote": "We favor replication in this instance over further di-",
-     "kind": "key",
-     "note": "When a request asks for 100 keys, splitting the key space doubles the per-server request rate because every request still touches both servers. Replicating the whole set lets a client pick one replica and halves the load. The price is invalidating all replicas."
-    },
-    {
-     "page": 5,
-     "quote": "We dedicate a small set of machines,",
-     "kind": "method",
-     "note": "Gutter is about 1 per cent of servers that stand in for failed ones with short TTLs. The authors argue against rehashing keys onto surviving servers because one hot key can take 20 per cent of a server's load and would overload its new owner."
-    },
-    {
-     "page": 6,
-     "quote": "reduces the rate of client-visible failures by 99%",
-     "kind": "result",
-     "note": "Gutter cut client-visible failures by 99 per cent and converted 10 to 25 per cent of failures into hits each day, at the cost of slightly stale data."
+     "note": "This arithmetic is worth internalising for interviews. A server's cost is dominated by per-request overhead (packets, syscalls, parsing), not per-key work, so splitting a 100-key multiget across two servers leaves each server handling every request, at 50 keys each: total request load doubles, not halves. Replicating the whole set lets each request go to one replica, halving per-server load. It works only when the data set fits in one or two servers, as the conditions in the paper state, and every write must now invalidate every replica. Table 2 confirms the effect: the replicated pool sustains 710k gets per second per server with a 0.053% miss rate."
     }
    ]
   },
   {
-   "title": "4 In a region: replication",
-   "page": 6,
-   "summary": "Adding more web and cache servers makes hot keys hotter and incast worse, so Facebook splits into several frontend clusters sharing one storage cluster, forming a region. That raises the question of how to invalidate many caches, how much to replicate and how to warm a new cluster.",
+   "title": "3.3 Handling Failures",
+   "page": 5,
+   "summary": "Failures at two scales are handled differently. If a whole cluster fails, user traffic is redirected to other clusters. For a few failed hosts, automated remediation takes minutes, long enough for the extra database load to cascade, so about 1% of a cluster's memcached servers form a Gutter pool. A client that gets no reply retries in Gutter and, on a miss, fills Gutter from the database with a short expiry instead of relying on invalidations. The paper contrasts this with rehashing a dead server's keys onto the survivors, which risks overloading whichever server inherits a hot key. Gutter is reported to cut client-visible failures by 99% and convert 10 to 25% of failures into hits each day.",
    "notes": [
     {
-     "page": 6,
-     "quote": "We trade replication of data for more independent failure domains, tractable",
-     "kind": "key",
-     "note": "Many smaller clusters cost extra memory for duplicated cache contents but limit blast radius and keep the network manageable."
+     "page": 5,
+     "quote": "Gutter accounts for approximately 1% of",
+     "kind": "critique",
+     "note": "Gutter trades consistency and capacity for isolation. Its entries receive no invalidations, so reads from Gutter can be stale for up to their short expiry, a deliberate use of the staleness dial. Capacity is the harder limit: 1% of servers can absorb a few failures, but a correlated failure such as a rack or a bad deployment can exceed it, at which point Gutter overloads and the database takes the miss traffic anyway. The paper handles that case by moving users to another cluster. Gutter also needs a clear signal that a server is down; a server that is slow but alive, a gray failure, sends clients down the normal path with timeouts instead.",
+     "refs": [
+      "gray-failure-2017"
+     ]
     },
+    {
+     "page": 6,
+     "quote": "Such an approach risks cascading",
+     "kind": "key",
+     "note": "Rehashing seems natural with consistent hashing, which was designed to move only the failed node's keys. The problem is skew: the paper notes a single key can carry 20% of a server's requests, so the server that inherits it may overload, fail, and pass its own hot keys on, a cascade. Gutter instead sends all of a failed server's traffic to idle capacity reserved for the purpose, so failure never adds load to a healthy server. The general principle, absorb failure in dedicated spare capacity rather than spreading it over a loaded fleet, recurs in later load-balancing and cell-based designs."
+    }
+   ]
+  },
+  {
+   "title": "4 In a Region: Replication",
+   "page": 6,
+   "summary": "Scaling one cluster further makes incast and hot keys worse, so a region holds several frontend clusters, each with its own web and memcached servers, sharing one storage cluster. Each frontend cluster caches independently, so writes must invalidate every cluster's copy. mcsqueal daemons on every database read the commit log, extract the cache keys that applications embedded in their SQL statements, batch them and send them to mcrouter instances in each frontend cluster. Large, rarely used items go in regional pools shared by all frontend clusters to avoid duplicating memory. A new or emptied cluster warms up by reading misses from a warm cluster, with a two-second hold-off on deletes to limit the race this creates.",
+   "notes": [
     {
      "page": 6,
      "quote": "SQL statements that modify authoritative state are",
-     "kind": "method",
-     "note": "The keys to delete are written into the SQL statement, so they are stored in the database's commit log. The mcsqueal daemon reads the log and broadcasts the deletes. A lost delete can be replayed, which a web-server broadcast could not offer.",
+     "kind": "key",
+     "note": "Driving invalidations from the database's commit log is the paper's most important region-level decision. Deletes are emitted only for committed transactions, in commit order, and they can be replayed after a daemon or network failure because the log is durable, which web-server-issued deletes cannot offer. This is change data capture before the term was common; LinkedIn's Databus (2012) and later Debezium on Kafka generalised it. The cost is coupling: application code must embed the right cache keys in each SQL statement, so a developer who forgets one key creates a stale-data bug that no infrastructure can detect.",
      "refs": [
-      "aurora-2018"
+      "kafka-2011"
      ]
     },
     {
      "page": 6,
-     "quote": "The batching results in an 18",
+     "quote": "only 4% of all deletes issued result",
      "kind": "result",
-     "note": "Batching deletes through dedicated mcrouters improves the median deletes per packet by 18 times, which matters because packet rate, not bytes, was the cross-cluster bottleneck."
-    },
-    {
-     "page": 7,
-     "quote": "We call this a regional pool .",
-     "kind": "definition",
-     "note": "A regional pool is one shared set of cache servers for several frontend clusters. It saves memory for big, rarely read items, but crosses cluster boundaries with 40 per cent less bandwidth and more latency, so it is chosen by manual heuristics on access rate and size."
-    },
-    {
-     "page": 7,
-     "quote": "By default, all deletes to the cold",
-     "kind": "method",
-     "note": "A cold cluster fetches from a warm one. Deletes carry a two second hold-off that rejects adds, so a stale value copied from the warm cluster cannot be installed over a newer write. It cuts warm-up from days to hours but admits a small theoretical race."
+     "note": "Ninety-six per cent of invalidations delete nothing, because the key was not cached in that cluster. That is the price of broadcasting every delete to every frontend cluster rather than tracking which clusters hold which keys. Tracking would need a directory that is itself a consistency problem, so broadcasting is the simpler and safer choice, and batching (an 18x improvement in deletes per packet) makes it affordable. It does mean invalidation traffic scales with the number of clusters times the write rate, independent of what is cached, which is one reason the number of frontend clusters per region cannot grow freely."
     }
    ]
   },
   {
-   "title": "5 Across regions: consistency",
+   "title": "4.3 Cold Cluster Warmup",
    "page": 7,
-   "summary": "With a master region and read-only replica regions, replica databases lag the master. The central problem is making sure caches in replica regions do not refill with stale data, and that a user sees their own writes.",
+   "summary": "When a cluster comes online empty, its clients may fill misses from a warm cluster instead of the database, bringing it to full capacity in hours rather than days. This opens a race: a client in the cold cluster updates the database, its delete reaches the cold cluster, and another client then copies the old value from the warm cluster before the warm cluster's invalidation arrives, leaving the cold cluster stale indefinitely. Deletes in the cold cluster therefore carry a two-second hold-off during which add operations fail, and a failed add sends the client to the database. The paper accepts that deletes delayed longer than two seconds can still leave stale data, and turns warmup off once hit rates stabilise.",
    "notes": [
     {
-     "page": 8,
-     "quote": "We provide best-effort eventual consistency but place an",
-     "kind": "key",
-     "note": "The consistency model is deliberately weak. The authors say stricter schemes rarely left the design stage because of their network and storage cost at this volume."
-    },
-    {
-     "page": 8,
-     "quote": "Sending invalidations within the master region is safe.",
-     "kind": "method",
-     "note": "A web server in the master region should not invalidate replica caches itself because the delete can arrive before replication does, and the next read would cache the old row again. Invalidating from the replica's own database log happens after the row has arrived."
-    },
-    {
-     "page": 8,
-     "quote": "We employ a remote marker mechanism to minimize",
-     "kind": "method",
-     "note": "A writer in a replica region sets a marker, writes to the master and deletes the local key. Reads that miss check the marker and go to the master region while it exists. They pay latency on a miss to avoid reading stale data.",
-     "refs": [
-      "spanner-2012"
-     ]
-    },
-    {
-     "page": 8,
-     "quote": "As a cache, deleting or evicting keys is always a",
-     "kind": "limitation",
-     "note": "Markers break the usual rule that a cache entry can be dropped at any time. If a marker is evicted, a stale read becomes possible, so the authors rely on this being rare."
+     "page": 7,
+     "quote": "cluster are issued with a two second hold-off",
+     "kind": "critique",
+     "note": "This is correctness by timing assumption: the design is safe only if invalidations reach the warm cluster within two seconds of reaching the cold one. Section 7.3 shows that invalidations in the master region miss one second about once in ten thousand, so the race is not hypothetical at Facebook's write rates, and when it happens the stale value has no expiry beyond its TTL. The authors accept it explicitly because warmup is temporary and the database protection is worth more. That is a reasonable engineering call, but it shows how the staleness dial is set by judgement rather than by measured rates of stale reads."
     }
    ]
   },
   {
-   "title": "6 Single server improvements",
-   "page": 8,
-   "summary": "Because every web server talks to every cache server, one slow node hurts the whole cluster. The authors improve concurrency, memory allocation and expiry inside memcached itself and make upgrades cheap.",
+   "title": "5 Across Regions: Consistency",
+   "page": 7,
+   "summary": "Regions put servers near users, spread risk and exploit cheap power. One region holds the master databases; others hold read replicas fed by MySQL replication, and the key problem is that replicas lag. Writes from the master region are safe because invalidations in each region come from mcsqueal on that region's own databases, so a delete arrives only after the data it refers to. Writes from a non-master region risk a user not seeing their own update, so remote markers record that a key has a pending write: the writer sets a marker, writes to the master with the key and marker embedded for invalidation, and deletes the key locally; a later miss that finds the marker reads from the master. Deletes are buffered when downstream components fail and replayed later.",
    "notes": [
     {
-     "page": 9,
-     "quote": "Employing fine-grained locking triples the peak get",
-     "kind": "result",
-     "note": "Moving from one global lock to finer locks raised peak hit throughput from 600k to 1.8M items per second. Misses go faster still because a multiget miss needs one static reply."
-    },
-    {
-     "page": 9,
-     "quote": "Slab classes start at 64 bytes and exponentially in-",
+     "page": 7,
+     "quote": "clusters. We designate one region to hold the master",
      "kind": "context",
-     "note": "Slab classes pre-allocate uniform chunks to avoid fragmentation, but when the item size mix shifts, memory sits in the wrong class and hit rates fall."
-    },
-    {
-     "page": 10,
-     "quote": "It identifies slab classes as needing more",
-     "kind": "method",
-     "note": "The adaptive allocator moves a slab from the class holding the oldest items to one that evicts young items. Balancing age approximates a single global LRU, which is better than balancing eviction rate."
-    },
-    {
-     "page": 10,
-     "quote": "We therefore introduce a hybrid scheme that relies on",
-     "kind": "result",
-     "note": "Short-lived keys go into a circular buffer indexed by expiry second and are evicted on time. One key family dropped from 6 per cent to 0.3 per cent of its pool without losing hit rate."
-    },
-    {
-     "page": 10,
-     "quote": "We modified memcached to store its cached values and main",
-     "kind": "method",
-     "note": "Keeping data in System V shared memory lets a process restart without losing the cache. Otherwise a restart means over 12 hours of careful rollout to protect the database."
-    }
-   ]
-  },
-  {
-   "title": "7-9 Workload, related work and conclusion",
-   "page": 10,
-   "summary": "Production measurements show wide fan-out, very small median items and sharply different traffic per pool. Invalidation reliability is monitored by sampling deletes. The closing lessons stress separation of cache and storage, operability and simplicity.",
-   "notes": [
-    {
-     "page": 10,
-     "quote": "Fanout: Figure 9 shows the distribution of distinct",
-     "kind": "result",
-     "note": "56 per cent of page requests touch fewer than 20 servers, but popular pages hit over 100 and sometimes several hundred. The long tail is what makes all-to-all communication a real problem."
-    },
-    {
-     "page": 11,
-     "quote": "Observe that the replicated pool",
-     "kind": "result",
-     "note": "The replicated pool has the highest get rate, the smallest items and a 0.053 per cent miss rate. This matches the design: replicate small hot sets and batch requests."
-    },
-    {
-     "page": 11,
-     "quote": "reliability drops to three 9s within a second and",
-     "kind": "limitation",
-     "note": "Cross-region invalidations are less reliable than in-region ones. Most missing invalidations are simply retried failures, which is why delete pipelines buffer and replay."
-    },
-    {
-     "page": 12,
-     "quote": "TAO [37] is another Facebook system that relies heav-",
-     "kind": "context",
-     "note": "TAO later replaced direct memcache use for the social graph, taking over persistence and graph semantics while reusing mcrouter and client code.",
+     "note": "A single master region keeps the consistency story simple: every write is ordered by one set of databases and replicated outward, so caches only need to worry about lag, not conflicts. The cost is that every write from a distant user crosses a continent, and the master region is a blast radius for write availability. Systems of the same period took other routes: PNUTS gave each record its own master region, so mastership could follow the user. Facebook's later systems moved toward placing masters per shard, with TAO's leaders following the same database topology.",
      "refs": [
+      "pnuts-2008",
       "tao-2013"
      ]
     },
     {
+     "page": 8,
+     "quote": "We provide best-effort eventual consistency but place an",
+     "kind": "critique",
+     "note": "'Best-effort eventual consistency' is honest but weak, because it is not even a guarantee of convergence: a lost delete or a stale set outside the lease mechanism leaves a wrong value until TTL or the next write. The paper argues that stronger models rarely leave design because they are too expensive at this scale, which was a fair reading of 2013 options. Two years later Facebook measured it: the SOSP 2015 study on existential consistency sampled real traffic and found anomalies rare. That later result vindicates the trade, but this paper asks readers to accept it without numbers."
+    },
+    {
+     "page": 8,
+     "quote": "mcsqueal after scaling to multiple regions",
+     "kind": "hindsight",
+     "note": "The admission that mcsqueal came after multi-region shows the design was driven by a real race, not foresight. If a web server in the master region invalidated a replica region's cache directly, the delete could arrive before MySQL replication delivered the new row; a reader in the replica region would then miss, read the old row from its lagging replica and cache it, with nothing left to invalidate it. Sending invalidations through each region's own database log ties the delete to the data's arrival. The general rule, invalidate from the same ordered stream that carries the data, is what later CDC-driven cache designs and Skybridge's metadata stream build on.",
+     "refs": [
+      "skybridge-2025"
+     ]
+    },
+    {
+     "page": 8,
+     "quote": "We employ a remote marker mechanism to minimize",
+     "kind": "critique",
+     "note": "Remote markers give approximate read-your-writes for a user writing outside the master region, at the price of a cross-region read on the next miss. The paper itself names two holes. The marker lives in a regional memcache pool, so it can be evicted, after which a reader trusts the stale local replica; using a cache for something whose loss affects correctness departs from the cache's normal contract. And concurrent writes to the same key can delete each other's markers. A sturdier design ties read-your-writes to a replication position, as Facebook's later FlightTracker (OSDI 2020) did with per-user write tickets, rather than to a cache entry."
+    }
+   ]
+  },
+  {
+   "title": "6 Single Server Improvements",
+   "page": 8,
+   "summary": "Because all-to-all traffic makes any slow server a bottleneck, Facebook improved memcached itself. Early changes added hash-table growth, multi-threading under a global lock and a UDP port per thread; later ones replaced the global lock with fine-grained locking, tripling peak hit throughput to 1.8 million items per second on a 12-core Xeon with gigabit Ethernet. UDP beat TCP by 13% for single gets, and 10-key multigets moved about four times as many items as single gets. An adaptive slab allocator moves memory between slab classes so their oldest items have similar ages, approximating a global LRU. A transient item cache evicts short-lived keys as soon as they expire, and storing the cache in System V shared memory lets a server upgrade without losing its contents.",
+   "notes": [
+    {
+     "page": 9,
+     "quote": "Employing fine-grained locking triples the peak get",
+     "kind": "context",
+     "note": "The numbers are modest by later standards, and the paper says improving single-server performance is an active research area. MemC3, presented at the same NSDI in 2013, replaced memcached's chained hash table and LRU lists with optimistic cuckoo hashing and CLOCK, reaching about 3x higher throughput. MICA (2014) and later multicore stores pushed tens of millions of operations per second per server with kernel-bypass networking. Facebook's own answer, years later, was CacheLib (OSDI 2020), a single caching library for many services that added flash. For this paper, the point is that a 1 GbE NIC and a lock were the bottlenecks, not the data structure.",
+     "refs": [
+      "cache-craftiness-for-fast-multicore-key-value-st-2012"
+     ]
+    },
+    {
+     "page": 10,
+     "quote": "while our algorithm focuses on balancing the age of the",
+     "kind": "method",
+     "note": "memcached's slab allocator fixes memory per size class at the time the class first fills, so a shift in value sizes leaves some classes starved and evicting fresh items while others hold stale ones. Balancing eviction rates, as open-source memcached did, can reward a class just because it is churning. Balancing the age of each class's oldest item asks the right question: is this class evicting items that are much younger than those other classes are keeping? That approximates one global LRU over the whole server. It is still LRU, though, with the churn problem pools work around; it fixes allocation across sizes, not eviction quality within them."
+    }
+   ]
+  },
+  {
+   "title": "6.4 Software Upgrades and 7 Memcache Workload",
+   "page": 10,
+   "summary": "A restarted memcached takes hours to approach its peak hit rate, so upgrading a fleet took over 12 hours of carefully managed database load until caches were kept in shared memory across restarts. The workload section samples production traffic: 56% of page requests touch fewer than 20 memcached servers, but popular pages touch hundreds; median value size is 135 bytes against a mean of 954; median round-trip latency is 333 microseconds with a p95 of 1.135 ms, against 178 and 374 microseconds from an idle web server. Pool statistics show very different get, set and delete rates and item sizes across the wildcard, app, replicated and regional pools. Invalidation monitoring samples one delete in a million and checks every cluster for stale copies.",
+   "notes": [
+    {
+     "page": 10,
+     "quote": "rate within a few hours. Consequently, it can take us over",
+     "kind": "hindsight",
+     "note": "This sentence quantifies how much state a 'cache' really holds: losing it costs hours of database overload, so a deployment that restarts servers must be paced like a database migration. Persisting the cache across process restarts in shared memory is the fix here, and it became standard: CacheLib supports warm restarts, and memcached later gained a restartable mode backed by a memory-mapped file. The broader lesson, that warm cache state is part of capacity planning, is the one metastable-failure work later formalised. Any interview design with a cache should say how it survives a cold start.",
+     "refs": [
+      "metastable-failures-2022"
+     ]
+    },
+    {
+     "page": 11,
+     "quote": "higher and achieve four 9s of reliability within 1 second",
+     "kind": "result",
+     "note": "Figure 11 is the only consistency-related measurement in the paper, and it is worth reading precisely. It reports the fraction of sampled deletes whose key was still cached after a given delay: in the master region, about one in ten thousand after a second and one in a hundred thousand after an hour; between replica regions, one in a thousand after a second. Those fractions apply to deletes, not reads, and at tens of thousands of deletes per second per server they mean a steady trickle of keys left stale for seconds or longer. Whether users read those keys in the window is exactly what the paper does not measure."
+    }
+   ]
+  },
+  {
+   "title": "8 Related Work and 9 Conclusion",
+   "page": 11,
+   "summary": "Related work positions memcache against Dynamo and Voldemort (built for write-heavy workloads), Cassandra (rejected for complexity), RAMCloud and SDDS (which provide persistence that memcache leaves to other systems), TxCache, leases and stale-read research, software routers, Coda, Scatter and COPS. It distinguishes TAO, which shares client libraries and mcrouter but owns its graph data model and persistence. The conclusion admits many trade-offs are not fundamental but products of engineering limits on a live system, and lists five lessons: separate cache from storage, value monitoring and operability as much as performance, keep logic in stateless clients, support gradual rollout and rollback, and keep things simple.",
+   "notes": [
+    {
      "page": 12,
-     "quote": "Separating cache and persistent storage sys-",
-     "kind": "key",
-     "note": "The first lesson. A separate cache can be scaled, replaced and failed independently of the database, which is also what made later systems like TAO possible."
+     "quote": "TAO differs from memcache in two fundamental",
+     "kind": "hindsight",
+     "note": "TAO, published the same year, is the clearest verdict on look-aside caching for structured data. With memcache, every product team wrote its own fill and invalidation code, embedded cache keys in SQL, and handled consistency races individually. TAO replaced that for the social graph with a data-model-aware, write-through cache that owns persistence, so writes go through the cache tier and invalidation is the system's job. memcache remained the generic key-value cache for everything that is not graph-shaped. The lesson for designs: look-aside caching scales the infrastructure but pushes consistency onto every application, and at enough applications that becomes the real cost.",
+     "refs": [
+      "tao-2013"
+     ]
     }
    ]
   }
  ],
+ "evaluation": "This is an experience report, and its numbers are production observations rather than controlled experiments. That is its value and its limit.\n\n**What is measured.** Single effects in production: UDP gets about 20% faster than TCP through mcrouter (Figure 3); queueing delay as a function of the incast window (Figure 4); peak database queries for herd-prone keys falling from 17K/s to 1.3K/s with leases; Gutter cutting client-visible failures by 99%; regional pools saving about 25% of a cluster's wildcard memory for one item family; cold clusters warming in hours rather than days; a transient item cache shrinking one key family from 6% to 0.3% of a pool. Single-server microbenchmarks on a 12-core X5650 with gigabit Ethernet show fine-grained locking tripling hit throughput to 1.8M items per second. The workload section gives fan-out, value sizes, latency percentiles and per-pool rates, and Figure 11 gives invalidation delay.\n\n**How to read the key numbers.** The lease result is the strongest, because databases are provisioned for peak and the reduction is large, but it is for authors' chosen keys over one week. Table 2's pool statistics are the most useful for design intuition: miss rates from 0.053% (replicated) to 7.85% (app), and per-server rates from 9.1k to 710k gets per second, show why one cache configuration cannot serve every workload.\n\n**What is missing.**\n- Any measurement of stale reads seen by users, even though the design accepts staleness in at least six places.\n- Fleet-wide distributions; results are for selected keys, pools, racks and time windows.\n- Comparisons with alternatives such as write-through caching, a cache integrated with the database, or versioned compare-and-set instead of leases.\n- Cost: fleet sizes, memory, the database capacity saved.\n- Failure-case data beyond Gutter: how often regions or clusters were drained, and what invalidation backlogs looked like during outages.\n\n**Threats to validity.** Before-and-after comparisons in production run on different days with different traffic. Figure 4's queueing proxy assumes a constant arrival rate. The single-server benchmark uses 1 GbE, which caps the result.\n\n**Do the claims follow?** The claims are mostly modest (this worked for us), and they follow. The implicit claim that the staleness trade is acceptable is plausible and later work bore it out, but this paper does not demonstrate it.",
+ "strengths": [
+  {
+   "point": "Mechanisms that became the standard caching playbook",
+   "detail": "Delete-on-write, leases against stale sets and herds, a gutter pool instead of rehashing, invalidation from the commit log and regional pools are all now textbook patterns, and each is explained with the race or overload that motivated it. Few papers have shaped everyday system design as directly."
+  },
+  {
+   "point": "Organised by scale, which teaches when each problem appears",
+   "detail": "Cluster, region and multi-region sections show that latency and load dominate first, replication and memory efficiency next, and consistency last. That ordering helps engineers decide what to build when, instead of designing for the largest scale on day one."
+  },
+  {
+   "point": "Honest about races and compromises",
+   "detail": "The paper names the cold-cluster race, the two-second assumption, remote-marker eviction and concurrent marker deletion, and calls its trade-offs non-fundamental. That candour makes the design easier to adapt, because readers know which parts are principled and which are expedient."
+  },
+  {
+   "point": "Operability treated as a first-class concern",
+   "detail": "Stateless clients, replayable invalidations, warm restarts through shared memory and gradual rollout appear as design drivers, not afterthoughts. The conclusion's five lessons hold up a decade later in most large-scale caching systems."
+  },
+  {
+   "point": "A rare production workload characterisation",
+   "detail": "Fan-out distributions, value sizes, per-pool rates and miss rates, and invalidation latency give concrete numbers that designers still use to sanity-check assumptions about cache workloads."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Consistency is accepted but never measured",
+   "detail": "The design tolerates staleness in Gutter, stale values, cold warmup, remote markers and buffered deletes, yet the paper never reports how often users read stale data. Facebook measured it only in 2015 (existential consistency) and built continuous consistency monitoring later."
+  },
+  {
+   "point": "Application code carries the consistency burden",
+   "detail": "Developers must embed the right cache keys in SQL and write fill logic for every key family. A missing key is a silent stale-data bug. TAO replaced this for the social graph precisely because pushing consistency into every application did not scale."
+  },
+  {
+   "point": "Correctness rests on timing assumptions",
+   "detail": "Cold-cluster warmup assumes deletes arrive within two seconds, lease waits assume refills finish quickly, and remote markers assume they are not evicted. Each is usually true, and each fails silently, leaving stale values until TTL or the next write."
+  },
+  {
+   "point": "Selective, uncontrolled evidence",
+   "detail": "Most results are for chosen keys, pools or windows, compared before and after on different traffic, with no fleet-wide distribution. They show mechanisms work but not how much they contribute overall."
+  },
+  {
+   "point": "Hot keys are bounded by one server per replica",
+   "detail": "Replication within a pool and Gutter help, but a single extremely hot key still lands on one server per replica set, and replication must be chosen manually per key family. Later systems detect hot keys automatically and spread them, or cache them in the client."
+  },
+  {
+   "point": "Single master region for writes",
+   "detail": "Every write from far away crosses a continent and remote markers add cross-region reads after writes. PNUTS-style per-record mastership or per-shard master placement would reduce both, at the cost of a more complex consistency story."
+  },
+  {
+   "point": "Manual tuning everywhere",
+   "detail": "Pool assignment, replication, regional placement, incast windows and lease intervals are all hand-set by heuristics. The paper calls regional placement 'manual heuristics'; at this scale, that becomes an operational burden that later systems automated."
+  }
+ ],
+ "hindsight": "**Aged very well.** Look-aside caching with delete-on-write, leases or their equivalent, gutter pools, proxy-based routing and invalidation from the database log are now what engineers reach for by default. mcrouter was open-sourced in 2014. memcached's own protocol absorbed the lease ideas: the meta commands added in the 1.6 series let a client win the right to refill a missing key while others receive a stale value, the same herd control in standard form. Go's singleflight (from groupcache, 2013) and CDN request coalescing apply the same idea inside a process or an edge server. The five closing lessons hold up.\n\n**The graph moved to TAO.** For social-graph data, Facebook replaced direct memcache use with TAO (ATC 2013), a write-through cache that owns its data model and persistence, because look-aside pushed consistency into every product. RAMP-TAO (VLDB 2021) added atomic visibility for multi-object writes, and Skybridge (OSDI 2025) bounded staleness to about two seconds with a side stream that tells caches which keys changed recently. That line of work is the strongest critique of this paper's consistency model: it took a decade of further systems to turn 'best-effort eventual' into something with stated bounds.\n\n**Consistency got measured.** Lu and colleagues' SOSP 2015 study of existential consistency sampled production reads and found anomalies rare, vindicating the bet in practice. Meta's 2022 engineering post on making caches consistent describes a monitoring system that compares cache and database continuously and reports consistency levels many nines higher than the paper's invalidation figures imply. FlightTracker (OSDI 2020) replaced remote markers' role with explicit read-your-writes tickets.\n\n**Failure dynamics became a research topic.** The cold-cache feedback loop that this paper fights with Gutter, warmup and paced upgrades is the canonical example in the metastable-failures work (HotOS 2021), which explains why such systems stay overloaded after the trigger is gone.\n\n**The engine changed.** CacheLib (OSDI 2020) unified Facebook's many caches into one library with hybrid DRAM and flash storage. Eviction research moved on from pools: TinyLFU (2017), S3-FIFO (2023) and SIEVE (2024) handle one-hit wonders automatically. Twitter's Segcache (NSDI 2021) attacked the expired-item problem that the transient item cache addresses.\n\n**What looks narrow now.** UDP gets were not widely copied. The single-master-region topology gave way to per-shard placement. And the claim that stronger semantics rarely leave design was true for 2013 hardware and staffing, less so after Spanner-era systems showed strong consistency at global scale for workloads willing to pay its latency.",
+ "future": "**Keep** look-aside with delete-on-write for generic key-value data, stateless client-side routing in a per-host proxy, gutter-style spare capacity for failures, and invalidation driven by the database's commit log.\n\n**Change invalidation.** Use a standard CDC pipeline (database log into Kafka or a similar log) instead of keys embedded in SQL, and derive cache keys from table and row identity in a shared library, so a developer cannot forget one. Attach the row version to every cached value and make sets conditional on version, so a late fill or a late delete can never regress a value; that subsumes the stale-set half of leases and removes the two-second assumption in cold warmup.\n\n**Bound and measure staleness.** Sample reads continuously against the database, as Meta later did, and publish a staleness SLO. For data that needs it, adopt a Skybridge-style recent-writes side channel so caches know when a hit might be stale.\n\n**Automate the tuning.** Detect hot keys and replicate them, or serve them from a small client-side cache, automatically. Replace manual pools with cost-aware admission and eviction (miss cost times probability of reuse). Put flash behind DRAM, as CacheLib does, to cut cost for large, cold item families.\n\n**Multi-region.** Place mastership per shard near its writers, and give read-your-writes through replication positions carried with the user's session rather than cache-resident markers.\n\n**Open problems** remain hot-key isolation without manual work, safe cache recovery after correlated failures without overloading storage, and consistent caching of derived data (aggregates, ranked lists) whose invalidation sets are hard to compute from row changes.",
+ "refs": [
+  "metastable-failures-2022",
+  "skybridge-2025",
+  "the-tail-at-scale-2013",
+  "arc-a-self-tuning-low-overhead-replacement-cache-2003",
+  "tinylfu-a-highly-efficient-cache-admission-polic-2017",
+  "fifo-queues-are-all-you-need-for-cache-eviction-2023",
+  "sieve-is-simpler-than-lru-2024",
+  "gray-failure-2017",
+  "kafka-2011",
+  "pnuts-2008",
+  "tao-2013",
+  "cache-craftiness-for-fast-multicore-key-value-st-2012",
+  "dynamo-2007",
+  "cassandra-2009",
+  "spanner-2012"
+ ],
  "terms": [
   {
-   "term": "Look-aside cache",
-   "meaning": "The application reads the cache first, then the database on a miss and fills the cache itself. The cache never talks to the database."
+   "term": "Look-aside (demand-filled) cache",
+   "meaning": "The application reads the cache first, queries the database on a miss and sets the result; on a write it updates the database and deletes the cache key. The cache never talks to the database itself."
   },
   {
    "term": "Stale set",
-   "meaning": "A write to the cache of a value already out of date, caused by reordered concurrent reads and invalidations. Leases prevent it."
+   "meaning": "A fill carrying a value read before a concurrent write, arriving after that write's delete, which leaves the cache holding an old value with nothing to remove it."
   },
   {
    "term": "Thundering herd",
-   "meaning": "Many clients missing on the same hot key at once and all querying the database."
+   "meaning": "Many clients missing on the same hot key at once, usually right after it is invalidated, and all querying the database."
   },
   {
-   "term": "Incast congestion",
-   "meaning": "Many servers answering one client at once so replies overflow a switch buffer and are dropped."
-  },
-  {
-   "term": "Gutter",
-   "meaning": "A small pool of idle cache servers that serves keys when a normal server fails, with short TTLs."
+   "term": "Lease",
+   "meaning": "A 64-bit token issued on a miss that a client must present to set the key; a delete invalidates it, and tokens are rate-limited per key to throttle refills."
   },
   {
    "term": "mcrouter",
-   "meaning": "A proxy that speaks the memcached protocol, routes keys to servers and coalesces connections."
+   "meaning": "A memcached-protocol proxy running on each web server that routes, batches and coalesces connections for sets and deletes, and receives batched invalidations in each cluster."
+  },
+  {
+   "term": "Pool",
+   "meaning": "A partition of a cluster's memcached servers dedicated to key families with similar access patterns or miss costs; 'wildcard' is the default pool."
+  },
+  {
+   "term": "Gutter",
+   "meaning": "About 1% of a cluster's servers held idle to take over requests for failed servers, filled from the database with short expiry and not invalidated."
+  },
+  {
+   "term": "Frontend cluster and region",
+   "meaning": "A frontend cluster is a set of web and memcached servers; a region is several frontend clusters sharing one storage cluster of databases."
   },
   {
    "term": "mcsqueal",
-   "meaning": "A daemon on each database that reads committed SQL for cache keys to delete and broadcasts the deletes."
+   "meaning": "A daemon on each database that reads the commit log, extracts the cache keys embedded in committed SQL statements and sends batched deletes to every frontend cluster."
+  },
+  {
+   "term": "Regional pool",
+   "meaning": "A memcached pool shared by all frontend clusters in a region, used for large or rarely accessed items to avoid storing a copy per cluster."
+  },
+  {
+   "term": "Cold cluster warmup",
+   "meaning": "Letting an empty cluster fill misses from a warm cluster rather than the database, with a delete hold-off to limit the resulting race."
   },
   {
    "term": "Remote marker",
-   "meaning": "A key in a replica region that says the local database may be stale for a given item, so reads go to the master region."
+   "meaning": "A regional cache entry set before a write from a non-master region; a miss that finds it reads from the master region instead of the lagging local replica."
+  },
+  {
+   "term": "Incast",
+   "meaning": "Congestion caused by many simultaneous responses converging on one receiver's switch port, overflowing its buffer."
+  },
+  {
+   "term": "Slab class",
+   "meaning": "memcached's fixed-size memory chunks for items of a size range, each with its own free list and LRU."
   }
  ],
  "questions": [
-  "Why do they delete cache entries on a write rather than update them, and how does that help invalidation replay?",
-  "How does a lease stop both a stale set and a thundering herd, and what does the 10 second token rate trade away?",
-  "Why does Gutter avoid rehashing a failed server's keys across the remaining servers?",
-  "Why must replica regions invalidate from the replica database log, not from the web server that wrote to the master?",
-  "When is it right to replicate a key set across servers instead of partitioning it further, given a multiget workload?"
+  {
+   "q": "Why does memcache delete the key on a write instead of updating the cached value?",
+   "a": "Concurrent updates can reach the cache in a different order from the database commits, leaving a value the database never ends up with, and look-aside caches never re-check the database on a hit, so the error persists. A delete carries no value to get wrong and is idempotent: the next reader refills from the database. Delete-on-write still leaves the stale-set race, where a reader that fetched the old row sets it after the delete, which leases close. The trade-off is one extra miss per write, which matters for keys that are written as often as they are read."
+  },
+  {
+   "q": "What do leases give you that a short TTL does not, and how do they fail?",
+   "a": "A TTL bounds how long a stale set survives but lets it be served for the whole TTL, and short TTLs increase misses and herds. A lease token invalidated by the delete rejects the stale set at once, and rate-limiting tokens turns a herd into one database query plus brief waits; the paper's herd-prone keys dropped from 17K to 1.3K peak queries per second. Leases fail when the token holder crashes or is slow: other clients keep waiting until the interval (10 seconds here) expires, unless they accept the stale value. Versioned conditional sets are an alternative that avoids server-side token state."
+  },
+  {
+   "q": "Why do invalidations come from the MySQL commit log rather than from the web server that made the write?",
+   "a": "Three reasons. Commit-log deletes are emitted only for committed transactions and in commit order. They are durable, so they can be replayed after a daemon, network or routing failure, while a web server's delete is lost if the server dies. Most importantly across regions, a delete sent directly to a replica region can arrive before MySQL replication delivers the new row, letting a reader cache the old row from the lagging replica with nothing left to invalidate it; deletes from each region's own database log arrive only after the data. The cost is that applications must embed cache keys in their SQL."
+  },
+  {
+   "q": "How do remote markers provide read-your-writes for a user in a non-master region, and where do they break?",
+   "a": "Before writing, the web server sets a marker for the key in a regional pool, writes to the master with the key and marker embedded for invalidation, and deletes the key locally. A later miss that finds the marker reads from the master region instead of the lagging local replica, and the marker is removed when replication brings the invalidation back. It breaks if the marker is evicted, since it lives in a cache, and when concurrent writes to the same key delete each other's markers. A sturdier approach records the replication position of the user's write and waits for the replica to reach it, as FlightTracker later did."
+  },
+  {
+   "q": "A memcached server dies. Why not just rehash its keys onto the remaining servers?",
+   "a": "Because load is skewed: one key can carry 20% of a server's requests, so the server inheriting it may overload, fail and pass its hot keys on, cascading through the cluster. Gutter sends the failed server's traffic to a small pool of idle servers instead, so failure never adds load to a healthy server, and short expiry bounds the staleness of entries that receive no invalidations. Gutter's limits are capacity, about 1% of servers, against correlated failures, and its reliance on a clear failure signal; slow-but-alive servers are not routed there."
+  },
+  {
+   "q": "A small set of keys is fetched in 100-key multigets at 1M requests per second, more than one server can handle. Partition or replicate?",
+   "a": "Replicate. Per-request overhead dominates per-key cost, so splitting each 100-key multiget across two servers means both servers still see 1M requests per second, just with 50 keys each. Replicating the full set lets each request go to one replica, halving per-server load. It only works if the set fits in one or two servers, and every write must invalidate every replica, so it suits read-heavy, small, hot key sets; Table 2's replicated pool shows 710k gets per second per server at a 0.053% miss rate."
+  },
+  {
+   "q": "If you rebuilt this caching tier today with a CDC pipeline, which races remain and how would you close them?",
+   "a": "A CDC stream (database log into Kafka, consumed by invalidators) keeps the commit-order and replay benefits of mcsqueal without embedding keys in SQL. The stale-set race remains, since a reader can still fill an old value after the delete, and the cold-start race remains wherever fills come from another cache. Attaching the row version to each cached value and making every set conditional on version closes both: a fill or a late delete can never move a key backwards. You would also bound staleness by monitoring, sample reads against the database, and treat invalidation lag as an SLO."
+  },
+  {
+   "q": "What is the weakest part of the paper, and what experiment would you add?",
+   "a": "It accepts eventual consistency in many places but never measures stale reads; Figure 11 measures how long deleted keys linger, not whether anyone reads them. I would sample a fraction of cache hits, read the same key from the master database, and report the rate and age of stale reads by pool and region, before and after each mechanism (leases, Gutter, warmup, remote markers). Facebook effectively ran this study in 2015 and found anomalies rare, which supports the design but was not available to readers of this paper."
+  }
  ],
  "related": [
   {
    "id": "tao-2013",
-   "why": "Facebook's follow-on system that gives the social graph its own model and persistence on top of the same caching ideas."
+   "why": "Facebook's successor for social-graph data: a write-through, data-model-aware cache that owns persistence, replacing per-application look-aside logic built on memcache."
   },
   {
-   "id": "dynamo-2007",
-   "why": "A contrasting key-value store tuned for writes and availability, which the paper cites as the write-heavy counterpart."
+   "id": "skybridge-2025",
+   "why": "Adds a bounded-staleness guarantee to TAO's caches using a recent-writes side stream, answering the consistency question this paper leaves open."
+  },
+  {
+   "id": "metastable-failures-2022",
+   "why": "Explains the cold-cache overload loops that Gutter, cold warmup and paced upgrades are designed to avoid."
   },
   {
    "id": "the-tail-at-scale-2013",
-   "why": "Explains why fan-out of hundreds of requests makes tail latency the thing to manage."
+   "why": "The general analysis of why high fan-out, as in 521-item page loads, makes tail latency of individual servers dominate request latency."
   },
   {
-   "id": "cache-craftiness-for-fast-multicore-key-value-st-2012",
-   "why": "Single-node key-value store design that addresses the same single-server throughput problem."
+   "id": "dynamo-2007",
+   "why": "The contemporary alternative of replacing the database with a replicated key-value store, which Facebook rejected in favour of keeping MySQL and adding a cache."
   },
   {
-   "id": "chubby-2006",
-   "why": "Leases of a different kind, used for locks and caching, with similar invalidate-or-expire reasoning."
+   "id": "fifo-queues-are-all-you-need-for-cache-eviction-2023",
+   "why": "Modern eviction that handles high-churn one-hit wonders automatically, the problem memcache pools solved by hand."
   },
   {
-   "id": "dctcp-2010",
-   "why": "Datacentre congestion control for the incast problem the client window tries to avoid."
+   "id": "memorydb-2024",
+   "why": "The opposite end of the spectrum: an in-memory store made durable and linearizable, where memcache is deliberately disposable and eventually consistent."
+  },
+  {
+   "id": "pnuts-2008",
+   "why": "Per-record mastership across regions, the alternative to memcache's single master region for geo-distributed writes."
   }
  ]
 }

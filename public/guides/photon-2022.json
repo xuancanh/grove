@@ -1,324 +1,490 @@
 {
  "id": "photon-2022",
- "tldr": "Photon is Databricks' native C++ vectorized query engine, plugged into the Spark-based Databricks Runtime one operator at a time. It wins by running tight columnar kernels that adapt per batch to NULLs, sparse rows and ASCII data, while staying semantically identical to Spark.",
- "why": "Lakehouse queries hit raw, uncurated files with no statistics, wide schemas and big strings, and the JVM engine (generated Java over Spark) was becoming CPU-bound as I/O got faster. Warehouses had fast engines but only over curated data in proprietary formats. Photon showed that an open-format lakehouse can match warehouse SQL speed without asking customers to rewrite Spark jobs.",
+ "version": 2,
+ "tldr": "Photon is a native C++ execution engine that Databricks slid under its Spark-based runtime: it runs the operators of a single Spark task over columnar batches, using X100-style vectorised kernels instead of Spark's JVM code generation. Its distinctive ideas are per-batch adaptivity (specialised kernels for no-NULL, fully dense or ASCII-only batches), a vectorised hash table that overlaps cache misses, and a bottom-up plan conversion that lets queries fall back to the JVM engine wherever Photon lacks an operator. Customers saw about 3 times speedups on average, and it powered an audited TPC-DS record. Verdict: a sound and influential engineering paper whose evidence compares Photon only with the company's own JVM engine, and whose largest wins come partly from that engine's weak spots.",
+ "why": "Photon set the pattern for a whole generation of systems: keep a JVM data platform's API, planner, scheduler and shuffle, and replace the per-task execution engine with native vectorised code. Velox with Gluten, DataFusion Comet and Microsoft Fabric's native engine all follow it. The paper is also the most candid industrial account of why a team chose vectorisation over code generation, and of what it costs to run two engines that must return identical answers. Both topics come up often in interviews on query engines and lakehouse architecture.",
+ "context": "Spark SQL (2015) gave Spark a relational optimiser, Catalyst, and Project Tungsten followed with off-heap binary rows and, in Spark 2.0 (2016), whole-stage code generation modelled on HyPer: each pipeline of operators is fused into one generated Java method that the JVM's JIT then compiles. That made Spark competitive for a while, but it inherited the JVM's constraints. HotSpot declines to JIT methods above a bytecode size threshold and Java caps methods at 64 KB, so generated code for wide tables or complex expressions falls back to a slow interpreted path; garbage collection degrades on large heaps; and SIMD, prefetching and memory layout are left to the JIT's discretion. Ousterhout et al. (NSDI 2015) had already found that Spark jobs were mostly CPU-bound rather than disk- or network-bound, and Databricks' own NVMe caching, data skipping and shuffle work made that more true.\n\nThe business context was the lakehouse. Databricks argued (Delta Lake, VLDB 2020; Lakehouse, CIDR 2021) that one platform over open Parquet files on object storage could replace the split between a data lake for raw data and machine learning and a warehouse for BI. That argument needs warehouse-grade SQL speed, and Databricks was selling a SQL product against Snowflake, BigQuery and Redshift. Two properties of lake data shaped the engine: much of it is uncurated (strings holding numbers and dates, sentinel values instead of NULLs, no statistics, wide denormalised rows, UUIDs as text), and every workload, including Python and Scala user code, has to keep running unchanged with the same results.\n\nThe design space was well mapped. MonetDB/X100 (2005) and its descendants Vectorwise and Snowflake used interpreted, vectorised execution; HyPer (2011), Impala and Spark used compilation; Kersten et al. (VLDB 2018) showed the two were broadly competitive, each winning on different query shapes. Flare (OSDI 2018) had shown that compiling Spark plans to native code could be much faster, but did not tackle memory management or coexistence with the JVM. Weld (CIDR 2017), from Shoumik Palkar's Stanford work and one of the paper's authors, offered a compiler IR for data-intensive code.\n\nDatabricks' bet had three parts. Go native, in C++, to escape the JVM's ceilings. Choose vectorised interpretation rather than generated code, for engineering velocity, observability and the ability to specialise per batch at run time. And roll out incrementally inside the existing runtime, operator by operator, reusing Spark's planner, scheduler, shuffle and memory manager, because rewriting a fast-moving open-source SQL engine in one step was not feasible. The paper is a report on how that bet played out in production, written by the team that made it.",
  "contributions": [
-  "A vectorized, interpreted, columnar C++ engine chosen deliberately over code generation, with the reasoning written down",
-  "Batch-level runtime adaptivity: kernels specialised on NULLs, inactive rows, ASCII strings, plus join-time batch compaction",
-  "Operator-level integration with Spark: a Catalyst rule swaps in Photon nodes, with adapter and transition nodes and fallback to the old engine",
-  "A unified memory model with reservations separate from allocations, so Photon and Spark operators can spill each other",
-  "A testing regime (unit, end-to-end, fuzz) that keeps semantics identical to Spark, and results: 4x average on TPC-H, 100TB TPC-DS record"
+  "A production native, vectorised execution engine for Spark workloads that runs inside the executor JVM through JNI and shares Spark's scheduling, shuffle, metrics and memory management.",
+  "A reasoned account, from building prototypes of both, of choosing interpreted vectorisation over code generation, centred on development speed, per-operator observability and run-time adaptivity.",
+  "Batch-level adaptivity: kernels specialised by template on the absence of NULLs and inactive rows, plus case-specific paths for ASCII strings, batch compaction before hash probes and UUID-aware shuffle encoding.",
+  "A vectorised hash table whose hash, probe and compare steps run as kernels, so independent cache misses overlap, with entries stored as rows.",
+  "A partial-rollout mechanism: a Catalyst rule that converts plans to Photon bottom-up from the scan, with zero-copy adapters in and a single column-to-row transition out.",
+  "Integration of a native engine with the JVM's unified memory manager through separate reservation and allocation phases, allowing spills across Photon and Java consumers, plus a three-layer testing regime for semantic equivalence with Spark."
  ],
  "sections": [
   {
-   "title": "1 Introduction",
+   "title": "Abstract and 1 Introduction",
    "page": 1,
-   "summary": "Frames the lakehouse as one tier of storage with warehouse features on top, and says an engine for it faces two problems: raw data with no clustering or statistics, and the need to behave exactly like Spark. Those two problems drive the design.",
+   "summary": "The introduction frames the lakehouse as a single tier replacing lakes plus warehouses, and argues that storage improvements such as Delta Lake must be matched by faster query processing. It reports production results up front (average 3 times and maximum over 10 times speedup over the previous runtime across hundreds of customers, plus an audited 100 TB TPC-DS record) and names two challenges: good performance on raw, uncurated data, and full semantic compatibility with Spark's DataFrame API. These drive the two early decisions, vectorised interpretation and native C++, and the integration strategy of running Photon as physical operators inside the existing runtime with fallback for unsupported features.",
    "notes": [
     {
      "page": 1,
-     "quote": "this two-tier architecture is complex and expensive, as only a subset of data is available in the warehouse",
-     "kind": "context",
-     "note": "This is the lakehouse pitch: stop copying curated data into a warehouse, query the lake directly. It only works if the engine on the lake is as fast as the warehouse's, which is the job Photon is given.",
-     "refs": [
-      "lakehouse-2021",
-      "delta-lake-2020"
-     ]
+     "quote": "observed average speedups of 3 × over our previous Databricks",
+     "kind": "critique",
+     "note": "The production figure is the paper's most persuasive and least specified number. It averages over customers who chose to enable Photon on queries Photon could run, against the company's own previous engine, with no distribution, no share of queries that fell back to the JVM, and no statement of whether the average is arithmetic or geometric. It also says nothing about cost: Photon compute has been billed at a higher rate per unit of time than the standard runtime, so the price-performance gain customers see is smaller than the speedup."
     },
     {
-     "page": 2,
-     "quote": "we chose to build the engine using the vectorized-interpreted model in lieu of code generation",
-     "kind": "key",
-     "note": "The first big decision. Vectorized execution makes it easy to pick a specialised code path per batch at run time, which suits data you know nothing about in advance.",
-     "refs": [
-      "monetdb-x100-2005",
-      "spark-sql-2015"
-     ]
-    },
-    {
-     "page": 2,
-     "quote": "Queries can partially run in Photon and fall back to Spark SQL for unsupported operations",
-     "kind": "key",
-     "note": "Partial rollout is as important as speed. Spark moves too fast to reimplement in one go, so Photon takes the parts of a plan it supports and leaves the rest alone."
-    }
-   ]
-  },
-  {
-   "title": "2 Background",
-   "page": 2,
-   "summary": "Describes the Databricks stack: object storage, Delta Lake, and the Databricks Runtime (DBR) with a driver and executors. Photon sits at the lowest level and runs one single-threaded task on one partition.",
-   "notes": [
-    {
-     "page": 3,
-     "quote": "Stage boundaries in DBR are blocking, i.e., the next stage starts after the previous stage ends.",
-     "kind": "context",
-     "note": "Blocking stage boundaries give a clean place for fault tolerance and adaptive re-planning, and they also mean Photon never has to worry about cross-stage pipelining.",
-     "refs": [
-      "spark-rdds-2012"
-     ]
-    },
-    {
-     "page": 2,
-     "quote": "traditional warehouses ingest customer data into a proprietary format in the name of query performance",
-     "kind": "context",
-     "note": "Photon's bet is that open formats plus clustering and data skipping in the storage layer, plus a fast engine, remove the need for a proprietary format.",
+     "page": 1,
+     "quote": "TPC-DS world record in November 2021 with Photon on a Lake-",
+     "kind": "hindsight",
+     "note": "The record was audited and real, but it set off a public dispute. Days after the announcement Snowflake published its own unaudited TPC-DS run with claims of better price-performance, Databricks replied with a reproduction of Snowflake's numbers, and the exchange became a lesson in how vendors use benchmarks. An audited TPC-DS result measures a whole system tuned for the run, 256 nodes here, including data layout, optimiser and pricing. It says little about Photon's engine design specifically, which is what the rest of the paper is about.",
      "refs": [
       "snowflake-2016"
      ]
-    },
-    {
-     "page": 4,
-     "quote": "the driver converts the query plan to executable code via the Apache Spark RDD API",
-     "kind": "method",
-     "note": "Planning, pruning and join strategy stay in the Spark driver. Photon is only the per-partition execution engine, which is why it can slot in without changing the planner."
     }
    ]
   },
   {
-   "title": "3 Execution engine design decisions",
+   "title": "1 (cont.) Challenges: raw data and Spark compatibility",
+   "page": 2,
+   "summary": "Lake data ranges from curated tables to raw data with small files, many columns, large values, strings standing in for numbers and dates, placeholder values instead of NULLs and missing schema information. The first answer is vectorised interpretation, which enables runtime adaptivity; the authors concede code generation wins in some cases such as complex conditional expressions but found vectorisation easier to build, profile, debug and operate. The second is native code, to escape JVM performance ceilings and just-in-time compiler cliffs. Compatibility is achieved by integrating at the operator level with the Databricks Runtime, a Spark fork, so queries can run partly in Photon and fall back to Spark SQL elsewhere, with rigorous testing to keep semantics identical.",
+   "notes": [
+    {
+     "page": 2,
+     "quote": "Queries can partially run in Photon and fall back to Spark SQL for",
+     "kind": "key",
+     "note": "This is the decision that made the project shippable. Rewriting all of Spark SQL natively before launch would have meant years without customer feedback while chasing a moving target; operator-level fallback let Databricks ship a subset, measure it on real workloads and extend coverage gradually, the strangler-fig pattern applied to a query engine. The price is permanent: two engines that must agree on every result, a boundary between columnar and row formats, and performance that depends on which operators a query happens to use. Gluten, Comet and Fabric's native engine later copied the pattern, costs included."
+    }
+   ]
+  },
+  {
+   "title": "2 Background: Databricks' Lakehouse and the Databricks Runtime",
+   "page": 2,
+   "summary": "Storage is customer-owned object storage holding Parquet, mostly managed through Delta Lake for transactions, time travel and metadata, with clustering and caching layered on top. Execution happens on clusters of cloud VMs, with a driver that plans and schedules and executors that run tasks. Jobs split into stages separated by blocking exchanges, which allows replay for fault tolerance and re-planning for adaptive execution, and stages split into tasks over data partitions. Photon sits at the bottom: it executes one task's operators on one thread, and the runtime supplies parallelism across tasks and nodes. A worked example shows partition pruning and data skipping before Photon runs the remaining operators.",
+   "notes": [
+    {
+     "page": 3,
+     "quote": "ton fits into this execution layer by handling single-threaded query",
+     "kind": "limitation",
+     "note": "Everything above a task stays Spark's: the driver, task scheduling, blocking stage boundaries and the shuffle service. Photon therefore makes each task's CPU work cheaper but cannot remove per-query planning, task launch or stage barriers, which dominate short interactive queries, nor share a hash table between threads the way morsel-driven engines do. For BI-style queries of a second or less, the critical path often lies outside the engine. Databricks attacked those costs separately in its serverless SQL product; the paper's evaluation avoids them by using long TPC-H runs.",
+     "refs": [
+      "morsel-driven-parallelism-2014",
+      "spark-rdds-2012"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "3.1 Overview and 3.2 JVM vs. Native Execution",
    "page": 4,
-   "summary": "Four choices: native C++ over the JVM, interpreted vectorization over code generation, columnar over row layout, and partial rollout beside the old engine. Each is justified by experience, not benchmarks alone.",
+   "summary": "Photon is a C++ shared library invoked from the runtime, executing a tree of operators that pull column batches through HasNext and GetNext, and able to pull from or be pulled by Java operators through JNI. The move to native code is justified by four observations: workloads became CPU-bound as caching, shuffle improvements and data skipping cut I/O; getting good JIT output required rare expertise; garbage collection degraded on heaps above 64 GB, forcing off-heap memory anyway; and generated Java methods for wide tables regularly exceeded size limits and fell back to a slow interpreted path.",
    "notes": [
     {
      "page": 4,
-     "quote": "our workloads were becoming CPU-bound, and that improving the performance of the existing engine was increasingly difficult",
-     "kind": "key",
-     "note": "Faster SSD caching, data skipping and shuffle had cut I/O waits, so CPU became the bottleneck. That is the precondition for any engine rewrite to pay off."
+     "quote": "in the observation that our workloads were becoming CPU-bound,",
+     "kind": "context",
+     "note": "This premise has outside support. Ousterhout et al. (NSDI 2015) profiled Spark workloads and found CPU was the main bottleneck, with network optimisation buying only a few per cent. Since then fast local NVMe caches, column pruning and file skipping on clustered Delta tables cut I/O further. The premise is still workload-dependent: scans of cold data straight from object storage, or queries dominated by shuffle, gain much less, which the authors acknowledge in Section 6.1 and which shows up in Q9's profile."
     },
     {
      "page": 4,
-     "quote": "garbage collection performance was seriously impacted on heaps greater than 64GB in size",
-     "kind": "limitation",
-     "note": "Concrete JVM limits: GC trouble on big heaps, and generated-code size limits that forced a fall back to slow interpreted paths on wide tables with hundreds of columns."
-    },
-    {
-     "page": 5,
-     "quote": "it took our engineers two months to prototype aggregation with a code-generating engine",
-     "kind": "method",
-     "note": "The prototype comparison used Weld for code generation. Two months against a couple of weeks for the vectorized version is the practical argument: debuggability and time to a working engine count as much as peak speed."
-    },
-    {
-     "page": 5,
-     "quote": "it is challenging to efficiently report metrics on how much time is spent within each query operator",
-     "kind": "key",
-     "note": "Fused code-generated loops erase operator boundaries, so you cannot say where time went. Vectorized operators keep their boundaries and can report per-operator metrics, which matters when you cannot reproduce a customer's query."
-    },
-    {
-     "page": 5,
-     "quote": "we found that in many cases, we could get similar benefits with our vectorized engine",
-     "kind": "limitation",
-     "note": "Code generation does win in places (common sub-expression elimination, sparse batches). Photon hand-writes fused operators such as BETWEEN instead, and admits complex expressions may still favour code generation. Later hybrid designs try to get both.",
+     "quote": "Volcano-style [31] interpreted code path. For wide tables (e.g., 100s",
+     "kind": "context",
+     "note": "This is a specific failure of whole-stage code generation on the JVM. Spark fuses a pipeline into one generated method; if it exceeds Java's 64 KB method limit or the JIT's size threshold for compiling, Spark either falls back to its row-at-a-time interpreted path or runs the method in the bytecode interpreter, and performance drops by an order of magnitude without warning. Lake tables with hundreds of columns hit this routinely. A native vectorised engine has no such cliff, since its code is compiled ahead of time and is the same size regardless of schema width. Garbage collectors have since improved (generational ZGC shipped in 2023), but the code-size cliff is structural.",
      "refs": [
-      "duckdb-2019"
+      "spark-sql-2015"
      ]
-    },
-    {
-     "page": 5,
-     "quote": "we generally buffer data in data structures such as hash tables as rows",
-     "kind": "method",
-     "note": "Columnar is the default, but hash table entries are rows because comparing a composite key across separate columns would cause many random memory accesses."
     }
    ]
   },
   {
-   "title": "4 Vectorized execution in Photon",
+   "title": "3.3 Interpreted Vectorization vs. Code-Gen",
+   "page": 4,
+   "summary": "The team prototyped both models natively, using Weld for the compiled one, and chose vectorisation for four reasons. It was easier to build and debug with ordinary C++ tools; most of the work in a compiled engine turned out to be tooling and observability, and aggregation took two months to prototype with code generation against a couple of weeks vectorised. Operator boundaries give per-operator metrics, essential for diagnosing customer queries the team cannot run. Dynamic dispatch makes per-batch adaptivity natural, whereas a compiled engine would need many branches or recompilation. And code generation's advantages, such as common-subexpression elimination and immunity to sparse batches, can be partly recovered with hand-written fused operators for common patterns such as BETWEEN.",
+   "notes": [
+    {
+     "page": 4,
+     "quote": "mentations of both of the above approaches, using Weld [45] as",
+     "kind": "critique",
+     "note": "The comparison is between a mature vectorised design and a code-generating prototype built on Weld, a research IR, which needed performance fixes before it was even comparable. That is a fair test of engineering cost for this team, and the conclusion about tooling is valuable, but it is not a test of the best a compiled engine can do; HyPer and Umbra had years of work on debugging and fast compilation. The paper itself concedes code generation is better on complex conditional expressions and never quantifies how much of the gap fused operators closed."
+    },
+    {
+     "page": 5,
+     "quote": "issues in customer workloads where queries may not be shareable",
+     "kind": "key",
+     "note": "This is the argument that carries most weight for a cloud vendor and is rarely made in academic comparisons. Engineers usually cannot see or rerun a customer's query or data, so per-operator time, row counts and memory are the only evidence available when a query is slow. Fused, generated code blurs those boundaries, and instrumenting it costs performance. Vectorised engines get the metrics almost for free because each operator processes a batch and returns. Observability, not peak speed, is why several later engines, Velox and DataFusion among them, chose the same model."
+    },
+    {
+     "page": 5,
+     "quote": "get similar benefits with our vectorized engine by creating special-",
+     "kind": "critique",
+     "note": "Hand-written fused operators are compound primitives under another name, the same remedy X100 described in 2005, and they are code generation done offline by engineers. That works for a few hot patterns such as BETWEEN, but the space of expression combinations is combinatorial and each fused kernel multiplies the template specialisations described in Section 4.6. The paper's claim that this closed the gap 'in many cases' is unquantified, and its related-work section still lists hybrid compilation as future work, which suggests the gap on complex expressions did not fully close.",
+     "refs": [
+      "monetdb-x100-2005"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "3.4 Row vs. Column-Oriented Execution and 3.5 Partial Rollout",
+   "page": 5,
+   "summary": "Photon defaults to columnar data in memory: it suits SIMD and tight loops, serialises well for exchanges and spills, avoids pivoting Parquet's columns into rows, and allows dictionaries for strings. It switches to rows inside hash tables, where comparing composite keys column by column would cause a cache miss per column. Partial rollout is forced by practicality: open-source Spark changes constantly (321 commits in July 2021, almost half to the SQL package), so a replacement engine with full coverage was impossible, and Photon must run part of a query and hand the rest to the old engine.",
+   "notes": [
+    {
+     "page": 5,
+     "quote": "as hash tables as rows, since storing data as columns here requires",
+     "kind": "method",
+     "note": "Columnar for streaming, row-wise for random access is the pragmatic consensus, and Photon states it clearly. A probe that finds a candidate entry must compare all key columns and then fetch payload columns; if each column lived in its own array, every probe would miss in cache once per column. Packing an entry into one row keeps it to one or two lines. HyPer, DuckDB and Velox make the same choice for hash tables and sort runs. The cost is a scatter into row format at build time and a gather back to columns at probe output, both of which vectorise well."
+    },
+    {
+     "page": 5,
+     "quote": "July 2021, the open source Spark project had 321 commits, of which",
+     "kind": "key",
+     "note": "This number explains the architecture better than any performance argument. A second engine must chase every semantic change, new function and bug fix in the first, indefinitely, or customers see different answers depending on which engine ran their query. Partial rollout turns that from a launch blocker into a permanent background cost. Open-source efforts that later copied the approach (Gluten over Velox, DataFusion Comet) report the same issue as their main burden: their coverage of Spark expressions and the exactness of edge-case semantics is what limits adoption."
+    }
+   ]
+  },
+  {
+   "title": "4.1-4.4 Vectorized Execution in Photon",
    "page": 6,
-   "summary": "The mechanics: column vectors grouped into column batches with a position list of active rows, kernels as tight loops, filters that edit the position list, a hash table built for batch probing, and a buffer pool for allocations. Adaptivity chooses kernels using batch metadata.",
+   "summary": "A column batch holds one column vector per column, each with a values buffer, a byte vector of NULL flags and batch metadata such as string encoding, plus a position list of active rows. Position lists beat byte-vector masks in most cases because loops run over active rows rather than the whole batch. Kernels, a concept credited to X100, implement almost everything on the data path, rely mostly on compiler auto-vectorisation with restrict hints and occasional intrinsics, and are specialised with C++ templates. Filters shrink the position list, and CASE WHEN runs each branch on a subset of positions writing into one output vector, so kernels may never write to inactive rows. Hash lookups are split into hashing, probing and column-by-column key comparison kernels, with quadratic probing for non-matches.",
    "notes": [
     {
      "page": 6,
-     "quote": "a column batch contains a position list data structure, which stores the indices of the rows in batch",
-     "kind": "definition",
-     "note": "A filter does not copy rows out, it shrinks the list of active indices. The alternative, a byte vector of flags, suits SIMD better but loops over every row even when few survive, and was slower in their tests for all but the simplest queries.",
+     "quote": "but requires iterating over all rows even in sparse batches. Our",
+     "kind": "method",
+     "note": "The trade-off is work proportional to batch size versus work proportional to survivors. A byte or bit mask lets kernels run dense SIMD loops but touches every row; a position list skips dead rows but makes every access indirect. Photon picked position lists, supported by Ngom et al. (DaMoN 2021); Velox chose bitmaps for the same decision, so the matter is not settled. Listing 2 shows the position list typed as a 16-bit integer, which caps a batch at about 32,000 rows and keeps the list itself cache-friendly, a small detail that says a lot about batch sizing.",
+     "refs": [
+      "velox-meta-s-unified-execution-engine-2022"
+     ]
+    },
+    {
+     "page": 6,
+     "quote": "on” within the kernel invocation for each branch, while writing",
+     "kind": "key",
+     "note": "This is a subtle constraint with a performance cost. Because each CASE branch writes into the same output vector on its own subset of positions, slots that look inactive to one kernel may hold valid results from another branch. Kernels therefore cannot use the common SIMD trick of computing every lane and discarding inactive ones, since that would overwrite live data. The alternative, separate output vectors per branch merged at the end, costs memory and a merge pass. The testing framework in Section 5.6 explicitly checks that inactive rows are never overwritten, which shows how easy this rule is to break."
+    },
+    {
+     "page": 6,
+     "quote": "random memory accesses, it also benefits from vectorization. The",
+     "kind": "key",
+     "note": "This is where vectorisation earns most in practice. A row-at-a-time probe issues one load, waits roughly 100 ns for the miss, then moves on; a probe kernel over a batch issues hundreds of independent loads back to back, and an out-of-order core keeps ten or more misses in flight at once. Kersten et al. (2018) found the same effect explains why vectorised engines beat compiled ones on join-heavy TPC-H queries. The authors reject explicit software prefetching (group prefetching, AMAC) as hard to tune across hardware, letting the CPU find the parallelism instead.",
+     "refs": [
+      "everything-you-always-wanted-to-know-about-compi-2018"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "4.5 Vector Memory Management and 4.6 Adaptive Execution",
+   "page": 7,
+   "summary": "Transient batches come from an internal buffer pool that reuses recently freed allocations, since the number of vectors per batch is fixed for a plan. Variable-length data lives in an append-only pool cleared per batch and tracked globally, and long-lived state for joins and aggregations goes through an external memory manager. Adaptivity happens per batch: every kernel is specialised for the presence of NULLs and inactive rows, string kernels have ASCII-only paths chosen from per-vector metadata, sparse batches can be compacted before hash probes so loads stay parallel, and a prototype encodes UUID strings as 128-bit integers before shuffles.",
+   "notes": [
+    {
+     "page": 7,
+     "quote": "Every execution kernel in Photon can adapt to at least two vari-",
+     "kind": "method",
+     "note": "Two boolean template parameters already mean four compiled versions of every kernel, and each further specialisation (ASCII, constant inputs, type combinations) multiplies again, so the binary and the test matrix grow geometrically. That is the cost of moving specialisation from query compile time to engine build time. Compared with Vectorwise's micro-adaptivity (SIGMOD 2013), which timed alternative implementations and learned which was fastest, Photon chooses by observed data properties. That is deterministic and cheap, but it cannot discover that a nominally better variant is slower on a particular machine or data distribution."
+    },
+    {
+     "page": 7,
+     "quote": "example, we found that many users encode unique identifiers as",
+     "kind": "critique",
+     "note": "The UUID trick shows the lakehouse premise in miniature: the engine compensates at run time for schemas that a warehouse would have forced users to fix at load time. It works, halving shuffle volume in Table 1, but it only reached prototype stage, and the end-to-end gain on its own microbenchmark is 15%. Parquet has a UUID logical type, and an ingestion-time fix would help every engine reading the data. Adaptivity of this kind is a bet that bad data is permanent, which on most lakes is probably right."
+    }
+   ]
+  },
+  {
+   "title": "5.1-5.2 Converting and Executing Photon Plans",
+   "page": 7,
+   "summary": "A Catalyst rule walks the physical plan from file scans upward, replacing supported nodes with Photon nodes and inserting a transition node at the first unsupported one; it never starts converting mid-plan, to avoid repeated column-to-row pivots. Plans are serialised as Protobuf, passed through JNI and rebuilt inside Photon. Shuffles use Spark's protocol but Photon's own serialisation, so a Photon write must be read by Photon. The adapter at the bottom hands pointers to Spark's off-heap column vectors without copying, at about one JNI call per batch costing roughly as much as a virtual call; the transition at the top pivots to rows, a step Spark would perform anyway after a columnar scan.",
+   "notes": [
+    {
+     "page": 7,
+     "quote": "engine uses. We do not transform nodes starting in the middle of",
+     "kind": "critique",
+     "note": "Bottom-up conversion guarantees no regression: Spark's own plan already pivots columns to rows once after a columnar scan, so a Photon prefix adds no extra pivot. The flip side is that one unsupported operator low in the plan, an unsupported expression in a filter or a Python UDF next to the scan, sends everything above it to the JVM even if Photon supports it. The paper gives no measure of how often that happens. Coverage, not kernel speed, then decides customer speedups, which is consistent with the gap between 3 times in production and larger factors in microbenchmarks."
+    }
+   ]
+  },
+  {
+   "title": "5.3-5.4 Unified Memory Management",
+   "page": 8,
+   "summary": "Photon plugs into Spark's unified memory manager by separating reservations from allocations. A reservation asks Spark for memory and may cause any consumer, Photon or Java, to spill, including a Photon operator spilling on behalf of another; once reserved, allocation is local and cannot trigger spills. Spilling operators process each batch in a reservation phase and then an allocation phase. The spill victim is chosen as in Spark: the consumer with the least memory that still holds enough to satisfy the request. Off-heap usage created a new failure: broadcast data copied onto the JVM heap was rarely collected because the heap looked idle, so Photon ties that state to query lifetime instead.",
+   "notes": [
+    {
+     "page": 8,
+     "quote": "where memory is acquired for the new input batch and spilling",
+     "kind": "method",
+     "note": "Splitting reservation from allocation is what makes spilling safe in a native engine sharing memory with Java code. If a spill could be triggered in the middle of building output for a batch, an operator might be asked to spill structures it is halfway through modifying. Reserving first, at a point where the operator's state is consistent, and then allocating without side effects removes that hazard. It is the same discipline as acquiring locks before mutating shared state. The policy of spilling the smallest sufficient consumer minimises spill count, but ignores cost: spilling a nearly finished aggregation may be the worst choice."
+    }
+   ]
+  },
+  {
+   "title": "5.5-5.6 Other SQL Features and Ensuring Semantics Consistency",
+   "page": 9,
+   "summary": "Photon participates in adaptive query execution by exporting stage statistics, and works with exchange and subquery reuse, dynamic file pruning and live metrics. Because any expression may run in either engine depending on what else is in the plan, results must match exactly, despite differences such as C++ and Java float casts and the version of the time zone database bundled with the JVM. Testing has three layers: native expression unit tests run across all specialisations, Spark's own expression and SQL test suites run against both engines, and fuzzers generating random data and queries. Photon's decimal arithmetic deliberately differs from Spark's for speed, and the fuzzer tolerates a whitelist of known differences.",
+   "notes": [
+    {
+     "page": 9,
+     "quote": "The JVM ships with a particular version of this database, and if Pho-",
+     "kind": "key",
+     "note": "This example shows how deep semantic equivalence goes. Results can depend not just on algorithms but on data bundled with the runtime, such as time zone rules, and on library behaviour such as float-to-integer casts, Unicode case mapping and regular expressions. Differential testing against Spark is the right tool, since Spark's behaviour is the specification, but it only finds differences on inputs someone generates. The decimal whitelist a few paragraphs later admits that full equivalence was traded away where performance demanded, which slightly qualifies the introduction's promise of uniform semantics."
+    }
+   ]
+  },
+  {
+   "title": "6.1 Micro-benchmarks",
+   "page": 9,
+   "summary": "Photon targets CPU-heavy work (joins, aggregations, expressions) and is not expected to help I/O- or network-bound queries. Micro-benchmarks run on one thread of an i3.2xlarge over in-memory tables. A count over an equi-join of two 1 GB integer tables runs 3.5 times faster than both of Spark's join strategies, mainly from parallel loads in the vectorised hash table. A collect_list aggregation is up to 5.7 times faster. A SIMD ASCII path for upper() is 3 times faster than the runtime's and 4 times faster than ICU. Writing a 200-million-row Parquet table to S3 is twice as fast, almost entirely from faster column encoding.",
+   "notes": [
+    {
+     "page": 10,
+     "quote": "Figure 4 shows the results. Photon’s vectorized hash table out-",
+     "kind": "result",
+     "note": "Read Figure 4 as 18.9 and 19.4 seconds for Spark's sort-merge and shuffled hash joins against 5.3 for Photon, about 3.6 times. The authors attribute it mainly to overlapping cache misses during probes, with SIMD hashing a minor factor, which matches the academic evidence. What the benchmark omits is what makes joins hard in practice: string or composite keys, skew, build sides larger than memory, and selective probes producing sparse batches. Section 6.4 shows the last of these can erase the advantage entirely without compaction."
+    }
+   ]
+  },
+  {
+   "title": "6.2 Comparison vs. DBR on TPC-H, 6.3 JVM transitions and 6.4 Adaptivity",
+   "page": 11,
+   "summary": "On TPC-H at scale factor 3,000, eight i3.2xlarge workers reading Delta tables on S3, Photon is 4 times faster on average and 23 times on Q1, reporting the minimum of three runs after a warm-up. Plans are identical, and profiles attribute the gains to hash joins and aggregations, expression evaluation and shuffle serialisation. Q1's gain comes from decimal arithmetic on native integers instead of Java's arbitrary-precision decimals; Q9 becomes dominated by shuffle writes. An audited 100 TB TPC-DS run held the overall record as of February 2022. A worst-case transition test finds JNI and adapter overheads below 0.3%. Compaction before join probes speeds TPC-DS Q24 by 1.5 times, and without it Photon is slightly slower than the JVM engine. UUID encoding halves shuffle volume for a 15% end-to-end gain.",
+   "notes": [
+    {
+     "page": 11,
+     "quote": "time across three runs for all queries, after a warm-up run.",
+     "kind": "critique",
+     "note": "Minimum of three runs after a warm-up, on i3 instances with local NVMe and Databricks' disk cache, means much of the data was probably read from local SSD rather than S3. That suits the paper's claim that the engine is CPU-bound once I/O is fast, but it makes the 4 times average an upper bound for cold queries on object storage. The average itself is not specified as arithmetic or geometric; with one 23 times outlier, an arithmetic mean of speedups would be noticeably higher than the geometric one."
+    },
+    {
+     "page": 11,
+     "quote": "than DBR—because it is heavily bottlenecked on Decimal arithmetic.",
+     "kind": "critique",
+     "note": "The headline 23 times on Q1 is mostly a fix for the baseline's decimal implementation, which falls back to Java's arbitrary-precision BigDecimal beyond low precision, with some expressions over 80 times faster in Photon. Fixed-point decimals on 64- or 128-bit integers are standard in Vectorwise, HyPer, DuckDB and Trino, including JVM engines, so this gain says little about vectorisation versus code generation. It is the same query X100 used in 2005 to make its case, and both papers show that Q1 rewards whoever has the cheapest arithmetic.",
      "refs": [
       "monetdb-x100-2005"
      ]
     },
     {
-     "page": 6,
-     "quote": "Almost all operations on the data plane are implemented as kernels.",
-     "kind": "definition",
-     "note": "A kernel is a tight loop over vectors, specialised with C++ templates and left to the compiler to auto-vectorize, with hand-written SIMD only where needed."
+     "page": 11,
+     "quote": "files for data shuffles (50% of the total time).",
+     "kind": "hindsight",
+     "note": "Once joins are fast, Q9 spends half its time writing shuffle files: Amdahl's law moves the bottleneck to the part Photon reuses from Spark. Shuffle has been the focus of much later work, from push-based merged shuffle (LinkedIn's Magnet, VLDB 2020, in Spark 3.2) to remote shuffle services such as Apache Celeborn and Uniffle, and Databricks has since reworked its own shuffle and moved SQL warehouses to serverless infrastructure. The paper's encoding experiments with UUIDs point at the same problem from the data side."
     },
     {
-     "page": 6,
-     "quote": "Photon’s hash table is optimized for vectorized access",
-     "kind": "method",
-     "note": "Hash a whole batch, load all bucket pointers, then compare keys column by column. Because the random loads sit next to each other in the loop, the hardware overlaps the cache misses. They prefer this to manual prefetching, which needs retuning per CPU."
+     "page": 11,
+     "quote": "rest of the profile was identical for Photon and DBR: roughly 95% of",
+     "kind": "critique",
+     "note": "The transition test is meant to be the worst case, but its profile is dominated by serialising rows into Scala objects for a no-op UDF, 95% of time in both engines. Any overhead from the adapter, JNI or the column-to-row pivot is measured as a fraction of a very expensive denominator, so 0.06% and 0.2% are bound to look small. A fairer test would hand Photon's output to a cheap JVM-native operator, such as an aggregate Photon does not support, where pivot cost would be visible. The conclusion that JNI per batch is cheap is plausible; the measurement does not establish it."
     },
     {
-     "page": 7,
-     "quote": "our engine supports batch-level adaptivity",
-     "kind": "key",
-     "note": "Photon computes cheap facts per batch (any NULLs? any inactive rows? all ASCII?) and picks a kernel to match, removing branches and indirection. Listing 2 shows how template flags make the unused branches vanish at compile time."
-    },
-    {
-     "page": 7,
-     "quote": "dense batches can better exploit memory parallelism by issuing loads from the hash table in parallel",
-     "kind": "method",
-     "note": "Sparse batches waste the memory-level parallelism that makes probing fast, so Photon compacts a batch before a join probe when it is sparse."
+     "page": 11,
+     "quote": "In addition, we note that Photon without compaction regresses vs.",
+     "kind": "result",
+     "note": "Figure 9 is the most honest result in the paper: 118 seconds for the JVM engine, 120 for Photon without compaction, 76 with it. A selective join leaves sparse batches, and every downstream kernel then pays per-batch overhead for few live rows, exactly the weakness code generation does not have. Compaction fixes it but requires the engine to notice sparsity and pay a copy. The general lesson is that a vectorised engine's speed depends on keeping batches full, and that every operator that drops rows needs a policy for it."
     }
    ]
   },
   {
-   "title": "5 Integration with Databricks Runtime",
-   "page": 7,
-   "summary": "How a Catalyst rule rewrites a Spark plan bottom-up from the scan, inserting adapter and transition nodes, how Photon is called through JNI, how it shares memory with Spark, and how semantic equality is tested.",
-   "notes": [
-    {
-     "page": 7,
-     "quote": "We do not transform nodes starting in the middle of the plan to avoid regressions from too many column-to-row pivots.",
-     "kind": "method",
-     "note": "Conversion starts at the scan and stops at the first unsupported node. One pivot to rows is needed with or without Photon, so it never loses to Spark. Converting middle sections could add pivots and make queries slower."
-    },
-    {
-     "page": 8,
-     "quote": "the overhead of making a JNI call is comparable to a C++ virtual function call",
-     "kind": "result",
-     "note": "About 23ns per call, and one call per batch, so crossing the Java and C++ boundary is negligible. Batching is what makes the mixed-language design affordable."
-    },
-    {
-     "page": 8,
-     "quote": "we separate the concept of memory reservations from allocations in Photon",
-     "kind": "key",
-     "note": "Reserving asks Spark's memory manager and may trigger spills, including of other operators. Once reserved, allocation is local and cannot spill, so processing a batch is split into a reservation phase and a safe allocation phase."
-    },
-    {
-     "page": 8,
-     "quote": "we sort the memory consumers from least to most allocated memory",
-     "kind": "method",
-     "note": "Spill the smallest consumer that holds enough bytes. This minimises the number of spills and avoids evicting more than needed."
-    },
-    {
-     "page": 9,
-     "quote": "Java and C++ implement integer-to-floating point casts differently",
-     "kind": "limitation",
-     "note": "The same expression may run in Photon or in Spark depending on the rest of the plan, so any difference becomes a visible bug. Hence unit, end-to-end and fuzz tests against Spark, with a whitelist for deliberate decimal differences."
-    }
-   ]
-  },
-  {
-   "title": "6 Experimental evaluation",
-   "page": 9,
-   "summary": "Micro-benchmarks for joins, aggregations, string functions and Parquet writes, then TPC-H against the previous engine, JNI overhead, and the benefit of adaptivity. The claims are about CPU-bound queries only.",
-   "notes": [
-    {
-     "page": 9,
-     "quote": "We do not expect Photon to significantly improve the performance of queries that are IO or network bound.",
-     "kind": "limitation",
-     "note": "An honest scope statement. All the gains come from CPU work: joins, aggregations and expression evaluation."
-    },
-    {
-     "page": 10,
-     "quote": "primarily due to better memory hierarchy utilization by parallelizing loads",
-     "kind": "result",
-     "note": "The vectorized hash join runs about 3 to 3.5 times faster than DBR's joins. The explanation is memory-level parallelism, not SIMD, which is the lesson most people miss."
-    },
-    {
-     "page": 11,
-     "quote": "Photon achieves a maximum speedup of 23",
-     "kind": "result",
-     "note": "On TPC-H at SF 3000 the average is 4x and Q1 reaches 23x because it is dominated by decimal arithmetic, which Photon does on native integers while DBR used Java's slow arbitrary-precision decimal."
-    },
-    {
-     "page": 11,
-     "quote": "holds the TPC world record on the overall benchmark",
-     "kind": "result",
-     "note": "The audited 100TB TPC-DS run on 256 i3.2xlarge nodes with Delta on S3 is the headline claim that open formats can reach warehouse performance."
-    },
-    {
-     "page": 11,
-     "quote": "Photon without compaction regresses vs. DBR",
-     "kind": "result",
-     "note": "On TPC-DS Q24 sparse batches make Photon slower than code generation, and compaction fixes it for a 1.55x speedup over DBR. This is the clearest evidence of the vectorized model's weak spot and of what extra specialisation it needs."
-    }
-   ]
-  },
-  {
-   "title": "7 Related work",
+   "title": "7 Related Work and 8 Conclusion",
    "page": 12,
-   "summary": "Places Photon among vectorized engines (X100, Vectorwise, Vertica, Snowflake), code-generating engines (HyPer, Impala, Spark SQL) and Spark-embedded engines, and leaves hybrid designs as future work.",
+   "summary": "Photon credits its execution model to MonetDB/X100, with C-Store, Vertica and Snowflake as industrial proof, likens batch adaptivity to Vectorwise's micro-adaptivity and its filter representation to Ngom et al., and positions itself against compiled engines such as HyPer while naming hybrid compilation as future work. Flare is the closest prior work on native execution inside Spark but did not address memory management or spilling. Apache Arrow offers a similar columnar format and kernel concept. The conclusion restates the native, vectorised, incrementally deployed design and its results.",
    "notes": [
     {
      "page": 12,
-     "quote": "Photon’s vectorized execution model was introduced by MonetDB/X100",
-     "kind": "context",
-     "note": "Photon is a modern industrial descendant of X100, adding runtime adaptivity and a Spark-compatible integration layer.",
+     "quote": "The Apache Arrow project [2] provides an in-memory",
+     "kind": "hindsight",
+     "note": "Photon uses its own vector format, close to Arrow but not Arrow, and stays proprietary. The open-source world took the other road: Velox (2022), DataFusion and Comet build on Arrow or Arrow-compatible layouts, so engines, Python UDFs and file readers can exchange batches without conversion. Gluten (2022, now an Apache project) and Microsoft Fabric's native engine (2024) put Velox under Spark, reproducing Photon's architecture in the open. Photon was first and remains the most mature commercially, but the composable, Arrow-based stack described in the 2023 composable data management manifesto is where most new engines start.",
      "refs": [
-      "monetdb-x100-2005",
-      "c-store-2005"
+      "velox-meta-s-unified-execution-engine-2022",
+      "apache-arrow-datafusion-2024",
+      "the-composable-data-management-system-manifesto-2023"
      ]
-    },
-    {
-     "page": 12,
-     "quote": "we have observed that code-gen is likely to help for complex expressions",
-     "kind": "limitation",
-     "note": "The authors say outright that fully giving up code generation is not free, and leave hybrid designs open."
     }
    ]
   }
+ ],
+ "evaluation": "The evaluation answers three questions the authors set themselves: which query shapes gain, how much end to end, and what adaptivity contributes. Every comparison is against DBR, Databricks' own Spark-based runtime.\n\n**Micro-benchmarks** run single-threaded on one i3.2xlarge over in-memory tables, with Photon given 35 GB off-heap and the JVM 11 GB. They show 3.5 times on an integer hash join (5.3 against about 19 seconds), up to 5.7 times on collect_list aggregation, 3 times on upper() with a SIMD ASCII path, and 2 times on Parquet writes. These isolate CPU work well; the join result matches academic evidence that batched probes overlap cache misses. But the chosen operations lean towards the baseline's weak spots: collect_list cannot be code-generated in Spark, upper() falls back to generic libraries, and writes use the Java Parquet library.\n\n**TPC-H at SF 3,000** on eight workers gives a 4 times average and 23 times on Q1, as the best of three warm runs. Q1's gain comes mainly from replacing Java BigDecimal arithmetic. Plans are identical, so the comparison isolates execution, which is a strength. Missing are per-query numbers in text form, cold-cache runs from S3, variance, and whether the average is arithmetic or geometric.\n\n**TPC-DS 100 TB** on 256 nodes is an audited whole-system result. It shows the platform can compete at scale on open formats, which matters for the lakehouse argument, but it cannot be attributed to Photon alone and was contested by a competitor at the time.\n\n**Transitions and adaptivity.** The JNI and adapter overheads of 0.06% and 0.2% are measured in a query that spends 95% of its time serialising for a no-op UDF, which masks them. The compaction experiment is the most informative: without it Photon regresses slightly against the JVM engine on TPC-DS Q24, with it Photon is 1.55 times faster.\n\n**What is missing.** No comparison with any other engine, open or commercial; no multi-threaded or multi-tenant contention data; no measurement of how often production queries fall back to the JVM or how coverage grew; no cost per query, although Photon is billed differently; no latency figures for short interactive queries; no measurement of the testing regime's effectiveness, such as bugs found in production.\n\nThe claims that do follow: a native vectorised engine beats this JVM engine by large factors on CPU-bound work, batching hash probes is the biggest single win, and partial rollout works in production. The broader claim of state-of-the-art SQL performance rests on the TPC-DS run rather than on the engine experiments.",
+ "strengths": [
+  {
+   "point": "Production experience, stated candidly",
+   "detail": "The paper reports what happened when the engine met real workloads: JIT method-size cliffs on wide tables, garbage collection trouble on large heaps, broadcast memory leaking because the heap looked idle, and a regression on sparse batches before compaction. Industrial papers rarely admit as much, and these details are the most reusable part."
+  },
+  {
+   "point": "A clear argument for vectorisation from operability",
+   "detail": "The case rests on engineering velocity, debuggability with standard tools and per-operator metrics for queries engineers cannot see, not only on speed. Two months versus two weeks to prototype aggregation is anecdotal but specific, and the argument has been borne out by the choices of Velox, DataFusion and others."
+  },
+  {
+   "point": "Incremental rollout inside a live system",
+   "detail": "Converting plans bottom-up from the scan, with zero-copy adapters and one transition, guarantees no extra pivots compared with Spark and lets coverage grow operator by operator. It turned a multi-year rewrite into a product that shipped early and improved continuously."
+  },
+  {
+   "point": "Sound memory integration with the JVM",
+   "detail": "Separating reservations from allocations lets a native engine participate in Spark's spill protocol without spilling mid-mutation, and allows spills across native and Java consumers. Lakehouse queries often exceed memory, and this is what lets Photon survive there rather than only run fast."
+  },
+  {
+   "point": "Adaptivity aimed at real data",
+   "detail": "Specialising per batch for NULL-free, dense and ASCII-only data, and compacting before probes, targets the properties of uncurated lake data that schemas do not declare. The Q24 compaction result shows such adaptivity can be the difference between losing and winning."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Only the vendor's own baseline",
+   "detail": "Every engine-level comparison is against DBR, and several benchmarks hit DBR's weakest paths (BigDecimal arithmetic, collect_list without code generation, Java Parquet writes). The results establish improvement over the previous engine, not superiority over other native engines such as Velox, DuckDB or commercial warehouses."
+  },
+  {
+   "point": "Coverage and fallback unmeasured",
+   "detail": "Production speedups depend on how much of each plan Photon can run, since one unsupported operator near the scan sends everything above it to the JVM. The paper reports no fallback rates, no coverage over time and no breakdown of the 3 times average, so readers cannot tell how much benefit is lost at the boundary."
+  },
+  {
+   "point": "Two engines, one semantics, indefinitely",
+   "detail": "Every Spark change must be mirrored in C++, and some differences, such as decimal behaviour, are accepted on a whitelist. The testing regime is described but not evaluated. Open-source successors such as Gluten and Comet show that this maintenance burden, not kernel speed, is the long-run cost of the design."
+  },
+  {
+   "point": "Engine-level gains, platform-level bottlenecks",
+   "detail": "Photon runs one task on one thread and leaves scheduling, stage barriers and shuffle to Spark. Q9 becomes half shuffle once joins are fast, and short interactive queries are dominated by planning and task launch, none of which Photon touches. The evaluation's long TPC-H runs hide this."
+  },
+  {
+   "point": "Benchmark conditions favour the new engine",
+   "detail": "Micro-benchmarks give Photon three times the baseline's memory, TPC-H reports the best of three warm runs on nodes with local NVMe caches, and the JNI overhead test is dominated by UDF serialisation. Each choice is defensible alone; together they make the reported factors upper bounds."
+  },
+  {
+   "point": "Proprietary and format-private",
+   "detail": "Photon is closed and uses its own vector and shuffle formats rather than Arrow. The ideas are reproducible, but the engine is not, and open alternatives built on Arrow-compatible formats have since become the shared foundation for new systems."
+  }
+ ],
+ "hindsight": "The paper won the SIGMOD 2022 industry best paper award, and its architecture became the template for accelerating Spark. **Velox** (Meta, VLDB 2022) packaged a vectorised C++ engine as a reusable library; **Gluten**, started by Intel and Kyligence in 2022 and later an Apache project, places Velox or ClickHouse under Spark using the same plan-conversion-with-fallback approach; Microsoft Fabric shipped a native execution engine on Velox and Gluten in 2024; Apple donated **DataFusion Comet**, a Rust engine plugging into Spark, to Apache in 2024; and Meta's Prestissimo replaces Presto's Java workers with Velox. Each of these reproduces Photon's trade-offs, including partial coverage, transition costs and the burden of matching Spark semantics, and their issue trackers suggest the semantics work is the hardest part.\n\nThe decision to vectorise rather than compile has held up well in industry. Apart from Velox and DataFusion, DuckDB, ClickHouse and Snowflake are vectorised, and the arguments that now carry the most weight are Photon's: operability, debuggability and adaptivity. Compilation persists where its strengths matter, in Umbra and its commercial successor CedarDB, in Redshift's compiled and cached C++ segments, and in SingleStore. Photon's own conclusion that hybrid compilation would help on complex expressions has not, as far as public material shows, been followed up.\n\nInside Databricks, Photon became the default engine for Databricks SQL warehouses and is available on general compute, typically at a higher billing rate, so customers weigh speedup against price per hour. The surrounding platform evolved in directions the paper hints at: serverless SQL removed cluster start-up and some per-query overhead, predictive I/O and liquid clustering (2023) attacked the storage side, and the acquisition of Tabular in 2024 tied Databricks to Iceberg as well as Delta, so Photon reads both table formats.\n\nWhat the paper did not anticipate:\n\n- **The commoditisation of the engine layer.** By 2024 open, Arrow-based native engines could be slotted under Spark by anyone, reducing Photon's uniqueness to maturity and integration.\n- **Python as the main workload.** DataFrame and pandas-on-Spark users increasingly run Python UDFs, which Photon cannot execute; Arrow-based UDF exchange became the important boundary, and Photon's private format does not help there.\n- **The benchmark dispute.** The TPC-DS record became a marketing argument with Snowflake within days, a reminder that whole-system benchmarks are weak evidence for engine design claims.\n\nThe technical core, vectorised kernels with per-batch specialisation, row-wise hash tables probed in batches, and reservation-based memory integration, has aged well and is now standard.",
+ "future": "Keep the core choices: native code, interpreted vectorisation with per-batch specialisation, columnar batches with row-wise hash tables, and integration through the host system's memory manager. They are now the consensus design, and the operability argument has only strengthened as engines run as managed cloud services.\n\nChange the substrate and the boundaries:\n\n- **Use Arrow or an Arrow-compatible layout**, including StringView-style strings, so Python UDFs, file readers and other engines exchange batches without conversion. The biggest remaining JVM boundary in practice is user code, not SQL operators.\n- **Share the engine.** Building on or contributing to an open library such as Velox or DataFusion spreads the cost of semantic compatibility, which the paper shows is the dominant long-term burden.\n- **Make conversion cost-based.** Allow Photon to run mid-plan segments when its estimated speedup outweighs an extra pivot, rather than stopping at the first unsupported operator.\n- **Compile selectively.** Generate code for complex expressions and CASE trees that fused kernels cannot cover, keeping interpretation as the default, which is what both this paper and HyPer's interpreter point towards.\n- **Attack the platform overheads.** Intra-node, morsel-style parallelism with shared hash tables instead of independent single-threaded tasks; pipelined rather than blocking exchanges for interactive queries; and a shuffle designed for native columnar data.\n- **Exploit hardware explicitly.** AVX-512 and Arm SVE kernels on Graviton-class machines, and operating directly on Parquet encodings (dictionary codes, run lengths) before decoding.\n\nOpen problems remain: proving semantic equivalence between engines beyond differential fuzzing; keeping batches dense through selective joins without wasted copies; and choosing spill victims by cost rather than size.",
+ "refs": [
+  "monetdb-x100-2005",
+  "spark-sql-2015",
+  "spark-rdds-2012",
+  "delta-lake-2020",
+  "lakehouse-2021",
+  "efficiently-compiling-efficient-query-plans-for-2011",
+  "everything-you-always-wanted-to-know-about-compi-2018",
+  "velox-meta-s-unified-execution-engine-2022",
+  "apache-arrow-datafusion-2024",
+  "the-composable-data-management-system-manifesto-2023",
+  "snowflake-2016",
+  "morsel-driven-parallelism-2014",
+  "redshift-re-invented-2022"
  ],
  "terms": [
   {
    "term": "Lakehouse",
-   "meaning": "A single-tier design with warehouse features (transactions, governance, SQL) implemented directly over open files in object storage."
+   "meaning": "Databricks' term for warehouse features (transactions, governance, fast SQL) implemented directly over open files on cloud object storage, replacing a separate lake and warehouse."
   },
   {
-   "term": "Vectorized-interpreted execution",
-   "meaning": "Operators process batches of values through pre-compiled kernels chosen by dynamic dispatch, spreading call overhead over a whole batch."
+   "term": "Databricks Runtime (DBR)",
+   "meaning": "Databricks' fork of Apache Spark with performance and reliability changes; Photon runs inside it as an alternative set of physical operators."
+  },
+  {
+   "term": "Whole-stage code generation",
+   "meaning": "Spark's technique, from HyPer, of fusing a pipeline of operators into one generated Java method compiled by the JIT; the approach Photon replaces."
+  },
+  {
+   "term": "Interpreted vectorisation",
+   "meaning": "Executing a plan by dispatching dynamically to pre-compiled kernels that each process a batch of values, amortising dispatch over the batch, as in MonetDB/X100."
+  },
+  {
+   "term": "Column vector and column batch",
+   "meaning": "A column vector holds one column's values for a batch plus a byte per value for NULLs; a column batch groups vectors for all columns with a position list of active rows."
   },
   {
    "term": "Position list",
-   "meaning": "An array of the indices of rows in a batch that are still active after filters, so inactive rows are skipped rather than copied."
+   "meaning": "An array of indices of the rows in a batch still active after filters, which kernels iterate over instead of a byte mask."
   },
   {
    "term": "Kernel",
-   "meaning": "A highly optimised loop over one or more column vectors that implements an expression, hash probe or similar primitive."
+   "meaning": "A tight, type-specialised function looping over vectors, used for expressions, hashing, probing, serialisation and statistics; specialised with C++ templates."
   },
   {
    "term": "Batch-level adaptivity",
-   "meaning": "Collecting metadata on each batch at run time (NULLs, ASCII, sparsity) and choosing a specialised kernel or compaction step."
+   "meaning": "Choosing a kernel variant at run time from properties observed in the current batch, such as absence of NULLs, no inactive rows or all-ASCII strings."
+  },
+  {
+   "term": "Batch compaction",
+   "meaning": "Copying the active rows of a sparse batch into a dense one, chiefly before hash probes, so loads stay parallel and downstream kernels avoid per-batch overhead on few rows."
   },
   {
    "term": "Transition node",
-   "meaning": "The plan node at the top of a Photon section that pivots columnar data to rows for the legacy Spark engine."
+   "meaning": "The operator at the top of a Photon plan fragment that pivots columnar batches into Spark's row format for the JVM engine."
+  },
+  {
+   "term": "Adapter node",
+   "meaning": "The leaf of a Photon plan that passes pointers to Spark's off-heap columnar scan output into Photon without copying."
+  },
+  {
+   "term": "Memory reservation vs allocation",
+   "meaning": "A reservation asks Spark's memory manager for budget and may trigger spills anywhere; allocation then happens locally within the reserved budget without side effects."
+  },
+  {
+   "term": "Recursive spill",
+   "meaning": "A Photon operator spilling its own data to satisfy a reservation made by another Photon operator, possible because all consumers share Spark's memory manager."
+  },
+  {
+   "term": "JNI",
+   "meaning": "The Java Native Interface, through which Photon is called from the executor JVM; the paper measures a call at about 23 ns, similar to a C++ virtual call."
   }
  ],
  "questions": [
-  "Why does Photon only convert a plan from the scan upwards and stop at the first unsupported operator, rather than converting any supported subtree?",
-  "The authors say the vectorized join's gains come from memory parallelism rather than SIMD. Why does batching make cache-miss latency less painful?",
-  "What are the real trade-offs between code generation and interpreted vectorization, and which of them did Photon weigh most heavily?",
-  "Why must memory reservation be separated from allocation, and what goes wrong if an operator can spill in the middle of processing a batch?",
-  "Why do sparse batches make Photon slower than the code-generating engine, and how does adaptive compaction repair that?"
+  {
+   "q": "Why did Databricks choose interpreted vectorisation rather than native code generation for Photon?",
+   "a": "They prototyped both and found vectorisation faster to build and debug with standard C++ tools, with per-operator metrics that matter for diagnosing customer queries they cannot run, and natural support for choosing kernels per batch from observed data. Code generation's advantages, such as better handling of complex expressions and sparse batches, were partly recovered with fused operators and batch compaction. The evidence is a Weld-based prototype, so it compares engineering cost more than peak speed, but Kersten et al. (2018) found the two models within about two times of each other, which makes operability the deciding factor."
+  },
+  {
+   "q": "Why go native at all instead of improving Spark's JVM code generation?",
+   "a": "Generated methods for wide tables exceeded JVM size limits and fell back to a much slower path, garbage collection degraded on heaps above 64 GB and forced off-heap memory anyway, and getting SIMD and good loop code from the JIT required rare expertise. Native code makes memory layout, SIMD and prefetching explicit and its performance easier to explain. The cost is a language boundary inside every executor, with JNI calls, two memory managers and a second implementation of Spark's semantics."
+  },
+  {
+   "q": "How does Photon coexist with the JVM engine in a single query, and what are the trade-offs?",
+   "a": "A Catalyst rule converts supported operators bottom-up from the scan, with a zero-copy adapter at the leaf and a transition node that pivots to rows at the first unsupported operator. Because Spark itself pivots once after a columnar scan, this adds no pivots and cannot regress. The trade-off is that an unsupported operator low in the plan sends everything above it to the JVM, so coverage decides benefit; and both engines must produce identical results since either may run a given expression. A cost-based scheme that allows mid-plan Photon segments could recover more speed at the risk of extra pivots."
+  },
+  {
+   "q": "Explain why a vectorised hash join is faster than a tuple-at-a-time one.",
+   "a": "Probing a large hash table is a random access that usually misses cache. One row at a time, the core waits on each miss before the next; with a batch, the probe kernel issues many independent loads consecutively, and an out-of-order CPU keeps a dozen or more misses in flight, so latency overlaps. Photon measures 3.5 times on an integer join from this effect. It needs dense batches: with sparse batches the loads are too few to overlap and per-batch overhead dominates, which is why Photon compacts before probes."
+  },
+  {
+   "q": "What does Photon's TPC-H Q1 result of 23 times actually show?",
+   "a": "Mostly that the baseline used Java's arbitrary-precision BigDecimal for most decimal operations while Photon uses native integers, with some expressions over 80 times faster. Any engine with fixed-point decimals on 64- or 128-bit integers, including JVM engines such as Trino, avoids that cost. So Q1 demonstrates the value of cheap decimal arithmetic more than vectorisation over code generation. The more representative engine result is the 4 times average and joins such as Q9, which then become shuffle-bound."
+  },
+  {
+   "q": "How should a native engine embedded in a JVM handle memory, and what went wrong for Photon?",
+   "a": "It should account all memory through the host's manager so both runtimes see one budget, and it should separate reservation, which may trigger spills anywhere, from allocation, so an operator is never asked to spill while its state is inconsistent. Photon did this and supports spills across native and Java consumers. What went wrong is lifetime: on-heap copies made for broadcasts were rarely garbage-collected because most memory was off-heap and the heap looked idle, causing Java out-of-memory errors. The fix ties Photon's on-heap state to query lifetime rather than to the collector."
+  },
+  {
+   "q": "What does the evaluation fail to show, and what experiments would you add?",
+   "a": "It never compares Photon with another engine, so it shows improvement over DBR, not state of the art. I would add a comparison with Velox or DuckDB on the same hardware and data, cold-cache runs reading from S3, multi-threaded micro-benchmarks to expose memory-bandwidth contention, the distribution of production speedups and fallback rates, cost per query given Photon's billing, and latency for short interactive queries where Spark's scheduling dominates. A transition test ending in a cheap JVM operator rather than a UDF would measure pivot cost properly."
+  },
+  {
+   "q": "Photon uses position lists for filtered batches. When would a bitmap be better?",
+   "a": "Position lists make work proportional to surviving rows but add an indirect load per access and block straightforward SIMD. Bitmaps or byte masks let kernels run dense SIMD loops over every slot, which wins when most rows survive and the operation is cheap, and they make combining predicates with AND and OR trivial. Photon found position lists better for all but the simplest queries, as did Ngom et al. (2021), but Velox chose bitmaps. A well-designed engine can switch representation per batch by selectivity, or compact sparse batches as Photon does before probes."
+  }
  ],
  "related": [
   {
    "id": "monetdb-x100-2005",
-   "why": "Origin of vectorized execution and kernels, which Photon adopts and extends with adaptivity."
+   "why": "The origin of the vectorised kernel model Photon adopts, including the fused-primitive remedy Photon reinvents for common expressions."
   },
   {
    "id": "spark-sql-2015",
-   "why": "The code-generating engine Photon replaces operator by operator, and the Catalyst optimizer it plugs into."
+   "why": "Spark SQL and Catalyst, whose planner Photon reuses and whose JVM code generation Photon replaces."
+  },
+  {
+   "id": "efficiently-compiling-efficient-query-plans-for-2011",
+   "why": "HyPer's compiled execution, the main alternative Photon argues against and whose interpreter it cites as evidence."
+  },
+  {
+   "id": "everything-you-always-wanted-to-know-about-compi-2018",
+   "why": "The controlled study showing vectorisation and compilation each win on different query shapes, which frames Photon's choice."
+  },
+  {
+   "id": "velox-meta-s-unified-execution-engine-2022",
+   "why": "Meta's open, reusable vectorised C++ engine, published the same year, which brought Photon's architecture to Presto and, through Gluten, to Spark."
   },
   {
    "id": "delta-lake-2020",
-   "why": "The storage layer whose clustering and skipping make Photon's CPU-bound regime reachable."
+   "why": "The storage layer Photon reads, providing the transactions, clustering and data skipping that made workloads CPU-bound."
   },
   {
    "id": "lakehouse-2021",
-   "why": "Describes the architecture Photon is built to serve."
+   "why": "The architectural argument Photon was built to make credible: warehouse-speed SQL over open lake formats."
   },
   {
-   "id": "snowflake-2016",
-   "why": "A warehouse competitor that also uses vectorized execution, over a proprietary format."
-  },
-  {
-   "id": "duckdb-2019",
-   "why": "Another vectorized embedded engine, using a similar design for a different deployment."
-  },
-  {
-   "id": "spark-rdds-2012",
-   "why": "The execution model of stages, tasks and shuffles that Photon runs inside."
+   "id": "redshift-re-invented-2022",
+   "why": "A contemporary industrial engine that chose the opposite path, compiling C++ per query segment with a compilation cache."
   }
  ]
 }

@@ -1,215 +1,409 @@
 {
  "id": "can-applications-recover-from-fsync-failures-2020",
- "tldr": "When fsync fails, Linux file systems mark the unwritten pages clean, so retrying fsync reports success without writing anything. The paper characterises what ext4, XFS and Btrfs leave behind after a failed fsync, then shows that Redis, LMDB, LevelDB, SQLite and PostgreSQL each mishandle it in some configuration, producing lost, stale or corrupt data.",
- "why": "In 2018 a PostgreSQL user lost data because PostgreSQL retried a failed fsync, got success and then truncated its write-ahead log. PostgreSQL had done this for twenty years. The paper asks whether the 'crash and restart' fix is enough and finds that file systems differ, POSIX is silent, and the page cache hides the problem until pages are evicted.",
+ "version": 2,
+ "tldr": "The paper asks what a Linux file system leaves behind when fsync fails with EIO, and whether real storage engines cope. Injecting single transient block-write faults under ext4, XFS and Btrfs shows that all three mark the failed pages clean, so retrying fsync silently succeeds; ext4 and XFS keep the unwritten data in the page cache while Btrfs reverts it, and ext4's data-journaling mode reports the error one fsync late. A FUSE file system, CuttleFS, then replays these reactions under Redis, LMDB, LevelDB, SQLite and PostgreSQL, and every one loses, corrupts or falsely fails data in some combination of restart and cache eviction. Verdict: a decisive characterisation of a failure mode most engineers had never considered, built on a narrow fault model and tiny workloads, whose main lesson (treat fsync failure as fatal and recover only from what is on disk) has held up.",
+ "why": "Every database, log and queue that promises durability does so by calling fsync, and this paper shows the error path of that call is unspecified, different across file systems, and mishandled by mature software, including PostgreSQL for twenty years. It is the standard reference for interview and design questions like 'what do you do when fsync returns EIO?', and for why serious storage engines move toward direct I/O, crash-and-recover error handling and fault injection below the file system.",
+ "context": "Durability on Unix rests on a short contract: write puts data in the page cache, and fsync forces the file's dirty pages and metadata to stable storage and issues a cache flush to the device. The research literature had spent decades on the success path of that contract. Journaling, soft updates and copy-on-write kept file systems consistent across crashes, and the 2014 study from the same Wisconsin group showed that applications misuse even the success path, by assuming orderings and atomicity file systems do not give. The error path had received much less attention. IRON file systems (SOSP 2005) and later fault-injection studies asked whether file systems detect and report device faults, but stopped once the error reached the caller; nobody asked what the page cache looked like afterwards, or what happened to applications that kept running.\n\nThe question became urgent in 2018. Craig Ringer reported on the PostgreSQL hackers list that a storage error during a checkpoint had led to silent data loss, and the investigation, quickly nicknamed fsyncgate, found a design assumption dating to the 1990s. PostgreSQL's checkpointer called fsync on each table file, and on failure logged the error and retried at the next checkpoint. On Linux, the failed pages had already been marked clean, so the retry had nothing to write, returned success, and PostgreSQL truncated the write-ahead log that held the only good copy. Error reporting compounded it: PostgreSQL's backends write through one file descriptor and the checkpointer later reopens the file, and Linux's per-mapping error flag could be consumed by whichever caller looked first. Linux 4.13 (2017) had introduced errseq_t so each open descriptor sees a writeback error once, and later fixes made sure an error nobody had yet seen is reported, but none of this changed the page state. Kernel developers at LSFMM 2018 declined to keep failed pages dirty, because a removed USB stick would then pin dirty memory indefinitely and block unmount.\n\nPostgreSQL changed to PANIC on fsync failure in its early-2019 minor releases, and MySQL and WiredTiger reviewed their handling. What remained unknown was whether that fix was enough, whether ext4, XFS and Btrfs even behave alike after the failure, and whether other engines had the same bug. The authors' bet is a two-step method: characterise each file system's post-failure state precisely with deterministic block-level fault injection, then emulate those behaviours in user space so that each application can be tested against every reaction, with cache eviction and restarts under the tester's control.",
  "contributions": [
-  "A study of how ext4 (ordered and data modes), XFS and Btrfs behave after a block write fails during fsync, in 11 questions covering state, reporting and after-effects",
-  "CuttleFS, a FUSE file system with its own page cache that emulates each file system's fsync failure behaviour",
-  "A test of five applications (Redis, LMDB, LevelDB, SQLite, PostgreSQL) under those behaviours, with five error classes and a view of when each appears",
-  "Nine lessons for file system and application developers, including advice to recover only from on-disk state"
+  "Builds dm-loki, a device-mapper target that fails chosen block writes by access pattern, and uses it with SystemTap to answer eleven questions about ext4 (ordered and data modes), XFS and Btrfs after an fsync failure, summarised in Table 1.",
+  "Shows that all three file systems mark failed pages clean, that ext4 and XFS keep the new contents while Btrfs reverts them, that ext4 data mode reports the error on the next fsync, and that journal-block failures always make the file system unavailable.",
+  "Shows that ext4 and XFS persist metadata after a data-block failure, leaving non-overwritten blocks inside files, while Btrfs leaves holes because the file offset advances past the reverted write.",
+  "Builds CuttleFS, a FUSE file system with its own page cache that can emulate each file system's reaction and evict pages on command.",
+  "Tests Redis, LMDB, LevelDB, SQLite (rollback and WAL) and PostgreSQL (buffered and direct I/O) across reactions, restarts and evictions, and finds old values, false failures, corruption and lost keys in every one.",
+  "Distils nine lessons, chief among them that recovery must use only on-disk state, that file systems should behave uniformly or expose their failure semantics, and that applications should test with block-level faults."
  ],
  "sections": [
   {
-   "title": "1 Introduction and 2 Motivation",
+   "title": "1 Introduction",
    "page": 2,
-   "summary": "fsync is how applications force data to disk, and most update protocols depend on it. Its behaviour on failure is undefined, and the PostgreSQL incident showed what happens when an application assumes a retry will work. The paper asks what file systems do and how applications react.",
+   "summary": "The introduction frames fsync as the application's only lever over ordering and durability, and notes that its behaviour on failure is ill-defined and that the obvious response, retrying, does not work. It asks two questions: what file systems do after a failed fsync, and how data-intensive applications react. It previews the answers: all three file systems mark pages clean, page contents and error timing differ, journal failures cause unavailability, no file system suggests running a checker; Redis ignores the return code, LMDB reports false failures, several applications corrupt data, PostgreSQL can lose old and new data, and several applications look correct until the page cache is evicted. It ends by claiming copy-on-write handles these failures better than journaling.",
    "notes": [
     {
      "page": 2,
-     "quote": "Simple application responses, such as retrying the failed fsync",
+     "quote": "such as retrying the failed fsync , will not work as expected,",
      "kind": "key",
-     "note": "A retry is the natural reaction to a transient error and here it is exactly wrong. The first failure clears the dirty flags, so the second call has nothing to flush and returns 0."
+     "note": "Retrying is the natural response because EIO looks like it might be transient, and POSIX says only that outstanding I/O may not have completed, which reads as permission to try again. The trap is that fsync is not an operation on specific bytes but a request to clean whatever is dirty. Once the file system has marked the failed pages clean, a second fsync is asked to clean nothing and truthfully succeeds. The error was the only record that the data never reached disk, and the first caller to see it has to act on it. That inversion, a success meaning nothing, is the point every later recommendation follows from."
+    },
+    {
+     "page": 2,
+     "quote": "ext4 and XFS contain the latest copy in",
+     "kind": "key",
+     "note": "Neither behaviour is safe, and they fail differently. On ext4 and XFS the cache holds data that is not on disk, so the application reads back its new value, concludes all is well, and loses it silently when the page is evicted or the machine reboots. On Btrfs the cache matches the disk, so reads are honest, but the write the application issued has vanished and later appends land past a hole. An application written for one cannot assume the other, and the paper's point is that applications target 'Linux', not a specific file system, so the same binary meets both."
     },
     {
      "page": 3,
-     "quote": "PostgreSQL had been using fsync incorrectly for 20 years",
-     "kind": "context",
-     "note": "The failure needs a real I/O error, so ordinary testing never hit it. Checkpoints call fsync on table files and then truncate the log, so a false success destroys the only good copy."
-    },
-    {
-     "page": 3,
-     "quote": "developers changed PostgreSQL to respond to the fsync error by crashing and",
-     "kind": "context",
-     "note": "The fix was to crash and replay the log. The paper tests whether this is actually safe, and finds that it depends on what the page cache holds after the restart."
+     "quote": "the copy-on-write strategy seems to be more robust",
+     "kind": "critique",
+     "note": "This claim, repeated as lesson 2, is narrower than it sounds. Btrfs also marks pages clean and also loses the failed write; what it gets right is that memory and disk agree afterwards, so no application reads data that is not durable. But Table 1 shows Btrfs creating holes because the file offset is not rolled back, remounting read-only on metadata-block failures without failing fsync, and the application study shows Redis losing entries on Btrfs regardless of cache state. 'More consistent after failure' is supported; 'handles fsync failures better' in the sense of preserving data is not. Copy-on-write makes rollback clean, not durability stronger.",
+     "refs": [
+      "btrfs-the-linux-b-tree-filesystem-2013"
+     ]
     }
    ]
   },
   {
-   "title": "3 File system study",
+   "title": "2 Motivation",
    "page": 3,
-   "summary": "A device-mapper module fails one write to one block during fsync, for two workloads: a single block update and a multi-block append. Eleven questions are answered for ext4, XFS and Btrfs and summarised in Table 1.",
+   "summary": "The section retells the PostgreSQL incident. PostgreSQL acknowledges commits once the write-ahead log is fsynced, and periodically checkpoints by writing dirty buffers to table files, fsyncing them and truncating the log. Devices fail partially and transiently, with latent sector errors, corruption and misdirected writes surfacing as EIO. When a checkpoint fsync failed, PostgreSQL retried; the retry succeeded because the pages were clean, the log was truncated and data was lost. PostgreSQL now crashes on fsync failure and replays the log, and MySQL and WiredTiger made similar changes. The authors ask whether that approach actually works on every file system, and what other applications do.",
+   "notes": [
+    {
+     "page": 3,
+     "quote": "had been using fsync incorrectly for 20 years",
+     "kind": "context",
+     "note": "Twenty years of exposure without a diagnosis says something about how these failures present. Write errors on local disks are rare because drives remap bad sectors on write, so EIO from writeback mostly comes from thin-provisioned volumes running out of space, network and multipath storage, and removed devices, which are exactly the environments of cloud and container deployments. The symptom, old data after a restart, looks like a database bug or a hardware fault, not a kernel contract issue. Tomas Vondra's FOSDEM 2019 talk, the paper's reference [55], made the story widely known, and the LWN coverage in 2018 forced a kernel discussion that had not happened before."
+    },
+    {
+     "page": 3,
+     "quote": "this crash and restart approach will not lose data",
+     "kind": "critique",
+     "note": "The paper's phrasing, 'the hope and intention', is deliberately sceptical, and section 4 justifies it. Crashing and replaying the log is correct only if the log on disk is complete and the error is reported by the fsync that covers the failed write. On ext4's data-journaling mode the error arrives one fsync late, after PostgreSQL has already truncated the log, and in buffered mode PostgreSQL's restart can read log pages from a page cache that no longer matches disk. PANIC-and-replay is the right shape of fix, a crash-only response to an unknown state, but it depends on file-system behaviour PostgreSQL does not control.",
+     "refs": [
+      "crash-only-software-2003"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "3.1 to 3.2 Background and methodology",
+   "page": 3,
+   "summary": "Writes dirty pages in the kernel's page cache; the file system cleans them during periodic writeback or on fsync, and fsync also sends a flush to the device. O_DIRECT bypasses the page cache but still needs fsync for the device cache. The study ignores errors detectable before I/O (ENOSPC, EDQUOT, EBADF, EINVAL) and targets EIO from writeback. A device-mapper target fails one chosen write to one sector or block, transiently. Two workloads drive the fsync path: a single-block in-place update with two fsyncs and a 40-second sleep, and a multi-block append with fsync and sleeps, both long enough for journal checkpoints. Runs use default options on Linux 5.2.11, map each failed block to its structure with debugfs and xfs_db, and inspect page and buffer state with SystemTap, answering eleven questions about errors, page state, reporting, unavailability, file damage and fsck.",
    "notes": [
     {
      "page": 4,
      "quote": "Calls to fsync are still required since data may be cached",
-     "kind": "context",
-     "note": "Even with O_DIRECT, fsync sends a flush to the device so data leaves the drive's volatile cache. Skipping the kernel page cache removes one problem, not the need for fsync."
+     "kind": "definition",
+     "note": "A common misconception is that O_DIRECT makes writes durable. It only bypasses the kernel page cache; the data can still sit in the drive's volatile write cache, so a flush (from fsync or fdatasync) or a write with the FUA flag is still needed, and allocating writes still need metadata committed. What O_DIRECT does change is error reporting. The write call itself fails when the device rejects the I/O, attached to the exact range, instead of the error surfacing later and only per file through fsync. That precision is the real reason the paper ends up recommending direct I/O."
     },
     {
-     "page": 5,
-     "quote": "However, the updated page is still marked clean and contains the newly written data",
-     "kind": "key",
-     "note": "In ext4 a failed data write leaves memory showing the new content and disk holding the old. Readers see the new data until the page is evicted or the machine restarts, then the old data comes back."
+     "page": 4,
+     "quote": "discovered by validating input and metadata before initiating",
+     "kind": "critique",
+     "note": "This exclusion is the study's biggest blind spot. ENOSPC and EDQUOT are not always detectable up front: NFS and other network file systems report them at writeback, often only to fsync or close, and thin-provisioned block devices fail writes with EIO or ENOSPC when the pool fills, which is one of the most common real causes of writeback failure in virtualised and container environments. XFS added configurable metadata error handling around 2016 largely for the thin-provisioning case. A study of post-failure state that leaves out the failures operators most often see covers the mechanism well and the frequency poorly."
     },
     {
-     "page": 6,
-     "quote": "the first fsync after a write may succeed even if a data block will not be",
+     "page": 4,
+     "quote": "we consider single, transient, write",
      "kind": "limitation",
-     "note": "Ext4 data mode writes data to the journal first, so fsync succeeds, and the later checkpoint to the final location fails. The error then surfaces on a later fsync that may belong to a different operation. The paper calls this a failed intention."
+     "note": "A single transient fault is the cleanest test of the mechanism and the least representative of the field. Real failures tend to persist (a full thin pool stays full, a lost path stays lost) or cluster, and the interesting behaviours under persistent faults, endless XFS metadata retries, repeated Btrfs failures on the same reallocated block, are only touched on. The deterministic injector is a genuine improvement over dm-flakey, which fails by time window; failing 'the second write to block 20' makes every case reproducible. The cost is that each run explores exactly one fault, so interactions between a data fault and a later metadata fault are not covered."
     },
     {
-     "page": 7,
-     "quote": "Btrfs effectively reverts the contents of the data block",
-     "kind": "result",
-     "note": "Copy-on-write lets Btrfs go back to the last consistent state, so memory matches disk. The price is holes: the file offset has already advanced, so the next append leaves a gap."
-    },
-    {
-     "page": 7,
-     "quote": "do not set the dirty bit in case of failure in order to",
-     "kind": "context",
-     "note": "Each file system clears the dirty bit itself, to avoid leaking memory when a device such as a USB stick disappears. The behaviour is independent, not inherited from the VFS layer, which is why FreeBSD can choose differently."
+     "page": 4,
+     "quote": "includes a sleep for 40 seconds.",
+     "kind": "method",
+     "note": "The sleep is what separates this study from earlier fault-injection work. Journaling file systems acknowledge fsync once data and journal blocks are written, and write metadata to its home location later during checkpoint, about every 5 seconds for ext4 and 30 for Btrfs commits. A fault during that later write happens after fsync has already returned success, so it can only be reported by a future call or not at all. Running the workload past a checkpoint, and continuing to write after the fault, exposes exactly the delayed and missing reports in Table 1 that a test which stops at the first error would never see."
     }
    ]
   },
   {
-   "title": "4.1 and 4.2 CuttleFS and methodology",
+   "title": "3.3 Findings: ext4, XFS and Btrfs",
+   "page": 5,
+   "summary": "In ext4 ordered mode a failed data-block write fails fsync but leaves the page clean with the new data; the inode update is still journaled on the next fsync, and appends leave the inode pointing at blocks that never received their data. Journal-block faults abort the journal and remount read-only, and the data_err=abort and errors=remount-ro options made no difference. Ext4 data mode behaves the same except that the first fsync succeeds once data is in the journal and the failure surfaces on the next one. XFS matches ext4 ordered mode, except that it shuts down entirely on journal faults, retries metadata writes indefinitely by default, and does not extend the file size for a failed final append. Btrfs fails fsync, reverts page contents and related metadata to the old state and marks the page clean, but the file offset still advances, leaving holes. All three clear the dirty bit independently in their writeback code; none retries data writes or suggests fsck, and only the Btrfs checker detects the damage.",
+   "notes": [
+    {
+     "page": 5,
+     "quote": "page is still marked clean and contains the newly written data",
+     "kind": "key",
+     "note": "This is the mechanism behind every application failure in section 4. A clean page is eligible for eviction and will never be written again, yet it holds data that exists nowhere else. Until it is evicted, every read returns the new value, so the application, its tests and any monitoring see a healthy system. After eviction from memory pressure, a drop of caches or a reboot, reads silently return the old block. The bug is therefore invisible to the usual crash tests, which kill the process but keep the kernel's page cache, and to most restart tests, which do not evict."
+    },
+    {
+     "page": 5,
+     "quote": "a non-overwritten block where it was supposed to contain",
+     "kind": "critique",
+     "note": "This is a stronger indictment of ext4 ordered mode than the paper draws out. Ordered mode exists to guarantee that metadata never points at a data block before that block has been written, which is what prevents a crash from exposing stale contents. After a data-block write error, ext4 commits the inode and bitmap anyway, so for an append the file now includes a newly allocated block holding whatever that disk block last contained, potentially another file's deleted data. The ordering guarantee is enforced on the success path and abandoned on the error path, and fsck, as the paper reports, neither notices nor repairs it."
+    },
+    {
+     "page": 6,
+     "quote": "We observe that the results are identical with and without",
+     "kind": "critique",
+     "note": "data_err=abort is documented as aborting the journal when a file data write fails, which is precisely the option an administrator would set to make ext4 stop rather than continue after this kind of error. The authors found it changed nothing and filed a bug. That mismatch matters beyond ext4: operators reasonably trust mount options to describe error behaviour, and few have ever tested them under fault injection. Section 4 shows the consequence for PostgreSQL, which would reject a bad log entry after restart if the file system had actually aborted, and does not because it continues."
+    },
+    {
+     "page": 6,
+     "quote": "the error reporting by fsync is delayed due to a failed intention",
+     "kind": "key",
+     "note": "Data-journaling mode writes data into the journal first, so the fsync that covers a write succeeds once the journal is safe, and the in-place write happens at checkpoint. If that later write fails, the error has no fsync to attach to and surfaces on whichever fsync comes next, possibly for unrelated data. Applications cannot tell which operation failed, and an engine that has already acted on the earlier success, such as PostgreSQL truncating its log, has nothing left to recover from. The irony is that the data was durable in the journal when fsync returned; the loss happens because the file system later discards the journal copy after failing to write it home."
+    },
+    {
+     "page": 6,
+     "quote": "fault, XFS shuts down the file system entirely instead",
+     "kind": "context",
+     "note": "XFS's stance is deliberate: when metadata integrity is in doubt it stops all I/O rather than risk writing a corrupted structure, and its log-recovery path then deals with the state at next mount. The infinite default retry for metadata writes comes from the same philosophy and has a known cost. On a thin-provisioned volume that has run out of space, XFS could retry forever and hang. The sysfs error-configuration knobs the paper mentions were added in 2016 for exactly that case, letting administrators bound retries per error type so the file system shuts down instead of hanging."
+    },
+    {
+     "page": 7,
+     "quote": "Btrfs effectively reverts the contents of the data block",
+     "kind": "method",
+     "note": "Reverting falls out of copy-on-write naturally. The failed write was to a newly allocated extent that no committed tree references, so Btrfs drops the pending extent and its metadata changes, and the page is reset to match the last committed state. The benefit is that no reader ever sees data that is not on disk, which removes the 'works until eviction' class of bugs. The cost is that the application's view of the file moves backwards without warning: data it wrote and that a read would have returned a moment ago is gone, which is why Redis on Btrfs loses entries even when nothing is evicted."
+    },
+    {
+     "page": 7,
+     "quote": "to write at the (incorrectly) updated offset stored in the file",
+     "kind": "critique",
+     "note": "This detail shows the limits of rollback. The file position lives in the VFS open-file structure, outside anything Btrfs commits or reverts, so after the revert the next append writes past the old end of file and leaves a hole. Because the free-space tree was also rolled back, the deterministic allocator picks the same faulty block again, so a persistent fault produces a hole on every attempt. Copy-on-write can make the file system's own state transactional, but the system call interface carries state the file system does not own, and a correct revert would have to reach into it."
+    },
+    {
+     "page": 7,
+     "quote": "do not set the dirty bit in case of failure in order to",
+     "kind": "hindsight",
+     "note": "Each file system clears the dirty bit before submitting the I/O and never sets it again on failure, to avoid pinning memory that can never be written, the USB-stick case in footnote 5. Keeping pages dirty would turn every dead device into an unbounded memory leak and an unmountable file system, which is why kernel developers rejected that fix in 2018. FreeBSD re-dirties on error except when the device is gone, which the paper recommends as a model. As of the mid 2020s Linux still marks failed pages clean; the kernel improved how errors are reported (errseq_t in 4.13, per-superblock errors for syncfs in 5.8), not what happens to the data."
+    }
+   ]
+  },
+  {
+   "title": "4.1 to 4.2 CuttleFS, workloads and environment",
    "page": 8,
-   "summary": "CuttleFS keeps its own user-space page cache so the tester can pick page state (clean or dirty), content (new or reverted) and when the error is reported, and can evict pages on demand. Five error types are tracked across four environment combinations of application restart and cache eviction.",
+   "summary": "Since journal faults cause unavailability and metadata faults do not fail fsync, the application study injects only data-block faults. CuttleFS is a FUSE file system with its own page cache that can trace which blocks an application eventually writes, then fail the i-th write to a chosen block or sector and react as ext4 ordered or XFS (clean, new contents, immediate error), ext4 data mode (clean, new contents, error on the next fsync) or Btrfs (clean, old contents, immediate error), and can evict clean pages on command. Each application runs a single insert or update of one key-value pair, with small and large keys and values. Outcomes are classified as old value, false failure, key or value corruption, or key not found, under four environments: application keeps going or restarts, crossed with page cache kept or evicted.",
    "notes": [
     {
      "page": 8,
-     "quote": "Instead of using the kernel’s page cache, CuttleFS",
-     "kind": "method",
-     "note": "A kernel page cache cannot be told to forget a page at a chosen moment. A private cache lets tests ask what happens after eviction or restart, which is where bugs hide."
+     "quote": "maintains its own page cache in user-space memory",
+     "kind": "critique",
+     "note": "CuttleFS is a model of a model: the application results are against an emulation of three reactions distilled from section 3, not against the kernel. That buys control, since eviction and error timing are exact and repeatable, but it omits behaviours section 3 found, including non-overwritten blocks, holes from advancing offsets and read-only remounts, and FUSE changes timing, write-back granularity and mmap behaviour that LMDB depends on. Each application also runs one key insertion, so checkpoints, compaction and concurrent clients are barely exercised; the authors note a richer workload could reveal more errors or hide these. Treat Table 2 as existence proofs of failure modes, not as a complete or proportional picture."
     },
     {
-     "page": 8,
-     "quote": "OldValue (OV): The system returns the new value for a",
-     "kind": "definition",
-     "note": "The five error types are OldValue, FalseFailure (error reported but the data is later visible), key corruption, value corruption and KeyNotFound. Most appear only after the cache is evicted or the app restarts."
+     "page": 9,
+     "quote": "BufferCache=Evict: One or more clean pages are evicted.",
+     "kind": "key",
+     "note": "Separating process restart from cache eviction is the paper's best methodological idea. A process crash, the standard database test, keeps the kernel's page cache, so an application that recovers by reading its own files sees the cached new data and passes. A machine reboot clears both, and memory pressure can evict a page while the application keeps running. Most of Table 2's failures appear only in particular cells of this grid, which explains how bugs survived years of crash testing. Any test plan for durability under I/O errors should cover all four combinations explicitly."
     }
    ]
   },
   {
    "title": "4.3 Application findings",
    "page": 9,
-   "summary": "Redis does not check the fsync return code at all. LMDB reports false failures. LevelDB, SQLite and PostgreSQL work while data stays in the page cache and break after eviction. PostgreSQL's crash-and-restart avoids the retry bug but still reads bad entries from the cache on restart.",
+   "summary": "Redis with fsync on every write ignores the return code and acknowledges anyway, yielding old values, corruption and lost keys after restart and eviction, or on Btrfs after any restart. LMDB reports false failures on ext4 and XFS because a fault in an unused sector of the meta page fails fsync though the transaction id and root reached disk, and on ext4 data mode serves old or corrupt values after eviction because the late error came after success. LevelDB resurrects writes it reported as failed if it restarts with the cache intact, and on ext4 data mode corrupts SSTables or loses keys. SQLite rollback mode rolls back in-memory state from a journal it failed to write, producing false failures or corruption after eviction; WAL mode only shows false failures on restart and errors during checkpoint on ext4 data mode. PostgreSQL crashes and replays, which produces false failures when the log is read from cache, and on ext4 data mode loses existing rows because the late error lets the checkpoint truncate the log; direct I/O for the WAL removes false failures but not the table-file losses.",
    "notes": [
     {
      "page": 9,
-     "quote": "Redis trusts the file system to successfully persist the data and does not",
-     "kind": "result",
-     "note": "Redis replies success whatever fsync returns, so after eviction and restart it can come back with old, missing or corrupt keys."
+     "quote": "the file system to successfully persist the data and does not",
+     "kind": "critique",
+     "note": "Redis's appendfsync always setting is documented as the most durable configuration and costs throughput to deliver it, yet the code acknowledged clients whether or not the fsync succeeded. That is the worst possible combination: users pay for durability and get none on the error path, with no signal. Redis later made a failed AOF fsync under that policy fatal, logging and exiting, which is the crash-and-recover shape PostgreSQL adopted. The broader lesson is that a durability setting is only as good as its error handling, and documentation rarely says what happens when the sync fails."
     },
     {
      "page": 10,
-     "quote": "even though the sector is persisted to",
+     "quote": "disk, failures in the seven other sectors of the metadata page",
+     "kind": "key",
+     "note": "False failures come from a granularity mismatch. LMDB's commit needs only the transaction id and root pointer, which fit in one sector, but fsync reports errors per file, not per range, so a fault in an irrelevant sector of the same page fails the commit. LMDB tells the client the transaction failed and rewrites the old id in memory only; after a reboot the on-disk meta page names the 'failed' transaction as current. A false failure can be as harmful as data loss, since a client that retries a payment or an order will now apply it twice. Error reports that say which bytes failed would let LMDB distinguish the cases."
+    },
+    {
+     "page": 10,
+     "quote": "FalseFailures only on App=Restart with BufferCache=Keep.",
      "kind": "result",
-     "note": "LMDB only needs one sector of its metadata page, but fsync fails if any of the other seven sectors fail. It reports failure for a transaction that is on disk, and after a restart the 'failed' transaction is the latest one."
+     "note": "This LevelDB result is the cleanest demonstration of the paper's most general lesson. The log write failed and the client was told so, but on restart LevelDB replays the log through the page cache, where the clean page still holds a complete, checksum-valid record, and resurrects the write. Its CRCs, which do catch the problem after eviction, cannot help because the cached bytes are correct; they just are not on disk. Recovery that reads through the page cache is recovering from memory, not storage. The only portable way to read what is actually on disk is direct I/O, which is one reason the paper leans toward it."
     },
     {
      "page": 11,
-     "quote": "This approach works well as",
-     "kind": "result",
-     "note": "SQLite rolls back by reading its rollback journal, but the journal write was the thing that failed. As long as the journal is still in the page cache, the cached copy hides the problem."
+     "quote": "SQLite chooses to revert in-memory state using",
+     "kind": "critique",
+     "note": "SQLite's rollback path uses the rollback journal it has just failed to write as the source for undoing its in-memory changes. While the cache holds the journal's new contents this works; after eviction it reads stale journal data and either keeps the new state while reporting failure or corrupts its buffers. The design flaw is general: after an I/O error, any file involved in the failed operation must be treated as untrusted, and undo information for in-memory state should come from memory. SQLite's WAL mode, where a failed commit simply does not update in-memory state, avoided most of these outcomes."
     },
     {
      "page": 11,
-     "quote": "PostgreSQL, aware of the problems with fsync [8], chooses",
+     "quote": "keys on updates as it modifies the table file in-place.",
      "kind": "result",
-     "note": "PostgreSQL's crash on checkpoint fsync failure is right, but on restart it reads WAL entries that are valid in the page cache and invalid on disk, giving FalseFailures. Direct I/O mode removes those, yet table writes still cause lost data under ext4 data mode."
+     "note": "This is the outcome PostgreSQL's 2019 fix was meant to prevent, and it still happens under ext4 data mode. The checkpoint's fsync succeeds because the table data is in the ext4 journal, PostgreSQL truncates its log, the in-place write then fails at ext4's checkpoint, and the error goes to a later fsync. After eviction and restart, PostgreSQL rebuilds from a table file missing the update, and because updates overwrite rows in place, the old version is gone too. PANIC on error cannot help when the error arrives after the decision it should have stopped. Only an fsync contract that reports errors for the data it covered closes this."
+    },
+    {
+     "page": 11,
+     "quote": "FalseFailures do not occur as the page cache is bypassed.",
+     "kind": "hindsight",
+     "note": "Direct I/O removes the class of bugs where the application trusts cached bytes, and the paper's discussion names it the best available approach. PostgreSQL moved slowly in that direction: version 16 (2023) added a developer-only debug_io_direct setting for data and WAL files, and version 18 (2025) added asynchronous I/O, groundwork for making direct I/O practical. Engines designed after this paper, such as TigerBeetle, use direct I/O from the start and treat storage faults as part of the model. The cost is that the engine must do its own caching, read-ahead and write scheduling, which is why most engines still use the page cache for table data."
     }
    ]
   },
   {
-   "title": "5 Discussion and 7 Conclusions",
-   "page": 12,
-   "summary": "Nine lessons. File systems disagree and POSIX is vague. Copy-on-write fares better than journaling. Ext4 data mode gives a false sense of durability. Applications should recover from on-disk state only and should test with block-level faults, not mocked return codes.",
+   "title": "5 Discussion",
+   "page": 11,
+   "summary": "Nine lessons. File systems handle fsync failures differently because POSIX is vague, and the specification should be clarified. Copy-on-write handles failures better than journaling. Ext4 data mode gives a false sense of durability because errors can belong to earlier operations. File-system fault tests stop at the first error and should continue running workloads afterwards. Linux leaves page handling to each file system while FreeBSD re-dirties pages unless the device is gone. Applications treat all file systems on an OS alike. None of the applications' strategies is sufficient, though PostgreSQL's direct-I/O mode comes closest, and applications could re-dirty pages themselves if file systems published their failure semantics. Recovery must read on-disk state, not the page cache. And applications should test recovery with block-level fault injection.",
    "notes": [
     {
      "page": 12,
-     "quote": "Ext4 data mode provides a false sense of durability.",
-     "kind": "key",
-     "note": "Data journaling is chosen for safety, but it delays error reports and breaks the link between the fsync that failed and the write that caused it."
-    },
-    {
-     "page": 12,
-     "quote": "Applications run recovery logic that accesses incorrect",
-     "kind": "key",
-     "note": "Recovery that reads through the page cache sees data that is not on disk. Real crash recovery starts with an empty cache, so tests that restart the process but keep the cache miss the bug."
-    },
-    {
-     "page": 12,
-     "quote": "the approach currently taken by PostgreSQL to use",
-     "kind": "limitation",
-     "note": "Direct I/O avoids the clean-page problem for the log, but no single strategy is sufficient. The authors suggest file systems expose their failure characteristics so applications can adapt, which has not happened."
+     "quote": "pages and re-dirty them by reading and writing back a single",
+     "kind": "critique",
+     "note": "This workaround is risky as stated. Re-dirtying by reading and rewriting a byte assumes the page still holds the new data, but a page marked clean can be evicted at any moment between the failed fsync and the rewrite, in which case the application reads the old block from disk and rewrites old data, then fsyncs it successfully and believes the new data durable. Against a persistent fault, the loop never terminates. It also requires knowing which pages were dirty, which the application does not track in buffered I/O. The safer advice, which the paper also gives, is to crash and rebuild from a log known to be on disk."
     },
     {
      "page": 13,
-     "quote": "Applications should test",
-     "kind": "context",
-     "note": "Mocking return codes or killing processes skips the file system's own error handling. Block-level injectors like the one used here exercise it.",
-     "refs": [
-      "all-file-systems-are-not-created-equal-2014",
-      "redundancy-does-not-imply-fault-tolerance-2017"
-     ]
+     "quote": "recovery logic using low-level block injectors that force under",
+     "kind": "hindsight",
+     "note": "This recommendation has been adopted unevenly. File-system developers already had dm-error and dm-flakey in xfstests; the paper's dm-loki adds pattern-based determinism. Among applications, the designs that took it most seriously are newer engines with explicit storage fault models: TigerBeetle simulates corrupt, lost and misdirected writes in its deterministic test harness, and FoundationDB's simulator had long injected disk errors. Most established databases still test recovery by killing processes, which keeps the page cache warm and misses exactly the failure class this paper documents. Linux has offered no standard way to inject writeback errors into a running application's files."
     }
    ]
   }
  ],
+ "evaluation": "The evaluation has two parts with different strengths.\n\n**File-system study.** Two small workloads (an in-place single-block update and a periodic append) run on ext4 ordered, ext4 data, XFS and Btrfs with default options on Linux 5.2.11, with one transient write fault injected per run at every block the workload touches. Page state is read directly with SystemTap and on-disk state with debugfs and xfs_db. Table 1 is the result to remember: all four configurations mark failed pages clean; ext4 and XFS keep new contents, Btrfs reverts; ext4 data mode reports on the next fsync; journal faults always cause unavailability and metadata faults do on XFS and Btrfs; ext4 and XFS leave non-overwritten blocks, Btrfs leaves holes; fsck finds damage only on Btrfs. The method is direct observation rather than inference, so these findings are solid for that kernel and those defaults.\n\n**Application study.** Five applications, at their most durable settings, each perform a single insert or update of one key under CuttleFS, which emulates the three reactions and controls eviction and restart. Table 2 reports which error types appear in which of four environment cells. It shows that every application fails in some cell and explains each mechanism in prose, which is more useful than the table itself.\n\nWhat is missing or weak:\n\n- **Fault model.** Single transient faults on data blocks only. Persistent faults, device disappearance, ENOSPC from thin provisioning and network storage errors, the common real causes, are excluded or only described.\n- **Emulation gap.** Application results come from a user-space model of each file system that omits holes, non-overwritten blocks and remounts, and FUSE changes timing and mmap paths. A spot check of a few application results on the real kernel stack with dm-loki would have anchored Table 2.\n- **Workload size.** One key per run means checkpoints, compaction, group commit and concurrency are largely untested; the authors say results may differ for complex workloads.\n- **Frequency and severity.** The study shows what can happen, not how often or with what probability per fault. There is no field data on how often fsync fails in practice.\n- **Kernel versions.** One kernel; behaviour of earlier kernels (before errseq_t) and later ones is not compared, though reporting semantics changed several times.\n- **Fixes.** No proposed fix is implemented and measured, neither re-dirtying pages in a file system nor application changes.\n\nThe central claims follow from what was measured. Retrying fsync is ineffective on all three file systems, post-failure state differs by file system, recovery through the page cache can resurrect or hide failed writes, and none of the five applications handled every case. The comparative claim that copy-on-write is better is supported only in the narrow sense that memory and disk agree.",
+ "strengths": [
+  {
+   "point": "Turns an incident into a characterisation",
+   "detail": "Fsyncgate was known as a PostgreSQL story; Table 1 turns it into a precise, per-file-system account of page state, content, error timing, availability and on-disk damage. That table is what later engineers cite when they explain why retrying fsync is wrong."
+  },
+  {
+   "point": "Observes state, not just return codes",
+   "detail": "Earlier fault-injection studies checked whether errors were detected and reported. Reading page flags with SystemTap and continuing the workload after the fault exposes the after-effects (clean pages with unwritten data, late reports, holes) that return codes alone never show."
+  },
+  {
+   "point": "Restart and eviction as separate axes",
+   "detail": "Crossing application restart with page-cache eviction explains why these bugs survived years of crash testing and gives a concrete test matrix. LevelDB's resurrected writes and SQLite's corrupt rollbacks appear only in particular cells."
+  },
+  {
+   "point": "Deterministic, reusable tooling",
+   "detail": "dm-loki fails writes by access pattern rather than time, making each case reproducible, and CuttleFS lets application developers test against each file system's reaction without needing that file system. Both address the lack of practical error-path testing the paper complains about."
+  },
+  {
+   "point": "Actionable lessons that held",
+   "detail": "Do not retry fsync, crash and recover from durable state, read only on-disk data during recovery, and inject faults below the file system. These recommendations match what PostgreSQL, Redis and newer engines eventually adopted."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Narrow fault model",
+   "detail": "Single, transient, data-block write faults miss the common real causes of writeback errors: full thin pools, network and multipath storage, and vanished devices, which are persistent and often hit many blocks. ENOSPC and EDQUOT are excluded on the mistaken premise that they are always detected before I/O."
+  },
+  {
+   "point": "Application results rest on an emulation",
+   "detail": "CuttleFS reproduces page state, content and error timing but not holes, non-overwritten blocks or read-only remounts, and runs through FUSE. No application finding is cross-checked on the real kernel path, so Table 2 measures behaviour against a model of each file system."
+  },
+  {
+   "point": "Tiny workloads",
+   "detail": "A single key insert per run barely exercises checkpoints, compaction, concurrent commits or recovery after repeated faults. The authors acknowledge complex workloads may reveal or mask errors, which limits how far the per-application verdicts generalise."
+  },
+  {
+   "point": "Copy-on-write claim overstated",
+   "detail": "Btrfs keeps memory and disk consistent, but it still loses the failed write, creates holes from an un-reverted offset, and remounts read-only without failing fsync on metadata faults. Calling copy-on-write better at handling failures conflates consistency with durability."
+  },
+  {
+   "point": "Recommendations not implemented",
+   "detail": "The paper proposes uniform re-dirtying in Linux, a richer fsync contract and application-level re-dirtying, but builds and measures none of them. The re-dirtying workaround in particular has an eviction race that can rewrite old data and report success."
+  },
+  {
+   "point": "No sense of frequency",
+   "detail": "There is no field data on how often writeback fails, on which hardware and with what triggers, so readers cannot weigh these risks against others. The Linux developers' position, that failed writes are rare and usually unrecoverable, is not engaged with evidence."
+  }
+ ],
+ "hindsight": "The paper's core lessons are now standard practice in storage engineering. 'Never retry fsync; treat its failure as fatal and recover from a log you know is on disk' appears in database design documents, in code review checklists and in interview rubrics. PostgreSQL's change to PANIC on fsync failure, shipped in its early-2019 minor releases with a data_sync_retry setting that defaults to off, became the reference fix; MySQL and WiredTiger made similar changes, and Redis later made a failed AOF fsync under its strictest policy fatal. An extended version of the paper appeared in ACM Transactions on Storage in 2021.\n\nThe kernel side moved less. Linux had already improved error reporting before the paper (errseq_t in 4.13, 2017, so every descriptor opened before an error sees it once, and follow-up changes so an unseen error reaches descriptors opened later), and Linux 5.8 (2020) made syncfs report writeback errors per superblock, which PostgreSQL 14's syncfs-based startup sync relies on. But the paper's main request, that failed pages stay dirty or that file systems behave uniformly, was not adopted. Failed pages are still marked clean, ext4, XFS and Btrfs still differ in what the page holds, and POSIX still does not say what state a file is in after fsync fails. Kernel developers' objection, that a dead device would pin dirty memory forever, is reasonable, and nobody has proposed an interface that satisfies both sides, such as an fsync variant that reports exactly which ranges were lost.\n\nWhat changed instead was the direction of engine design. The safest pattern the paper found, PostgreSQL with a direct-I/O log, pointed to engines owning their buffers. PostgreSQL added a developer-only direct I/O option in version 16 (2023) and asynchronous I/O in 18 (2025); RocksDB has direct I/O options for reads and compaction; ScyllaDB and TigerBeetle were built on direct I/O, and TigerBeetle's design documents treat lost, misdirected and corrupt writes as normal events, citing this line of Wisconsin work. io_uring made direct I/O easier to use well, and it reports errors per request, which removes the per-file ambiguity of fsync.\n\nThe paper sits in a trilogy with the group's 2014 study of crash consistency and 2017 study of distributed storage reactions to single faults. Together they shift the question from 'is the file system consistent?' to 'does the application end up with the right data?', and the 2017 paper's finding that replicated systems often spread rather than contain a local fault means an fsync error mishandled on one node can become a cluster problem. Protocol-aware recovery (FAST 2018) from the same group showed how consensus systems should repair such local faults using replicas.\n\nWhat the paper underweighted is where these errors come from in practice: thin provisioning, network block storage and cloud volume detachments rather than bad sectors. Those make failures more frequent and more persistent than its single transient fault, which strengthens rather than weakens its conclusions.",
+ "future": "Redoing this study today, I would keep the two-step method (characterise the file system with deterministic block faults, then test applications against each reaction with eviction and restart as explicit axes) and change four things.\n\n**Use the faults operators see.** Inject persistent faults, a full thin pool, a network block device that disappears and returns, and errors on cloud volumes such as EBS and Persistent Disk, and include ENOSPC and EDQUOT at writeback on NFS. Measure availability as well as correctness, since hangs and read-only remounts are what operators notice first.\n\n**Close the emulation gap.** Run every application result on the real kernel path with dm-loki as well as CuttleFS, cover all file-system reactions including holes and stale blocks, and use realistic workloads with checkpoints, compaction and concurrent commits.\n\n**Cover the modern I/O paths.** Test io_uring, direct I/O with FUA writes, and container overlay file systems, and test managed runtimes, where error handling sits behind library abstractions.\n\n**Propose and measure an interface.** The open problem is a contract both sides can accept. Candidates: an fsync variant that keeps failed ranges dirty until an explicit discard, with a memory cap; error reports that name the failed byte ranges; or a per-file flag that makes any writeback error fatal to the file until it is reopened. Each needs an implementation and a measurement of its memory and latency cost.\n\nFor application designers the open question is narrower and largely answered: own the log with direct I/O and checksummed records, crash on any durability error, recover only from data read from the device, and test recovery with block-level faults in CI. What remains open is how to do that cheaply for engines that rely on the page cache for their data files.",
+ "refs": [
+  "all-file-systems-are-not-created-equal-2014",
+  "redundancy-does-not-imply-fault-tolerance-2017",
+  "btrfs-the-linux-b-tree-filesystem-2013",
+  "crash-only-software-2003"
+ ],
  "terms": [
   {
-   "term": "fsync",
-   "meaning": "System call that forces a file's dirty pages and metadata to stable storage before returning."
+   "term": "fsync failure (EIO)",
+   "meaning": "An error from fsync after writeback has started, meaning some dirty data or metadata for the file could not be written to the device; distinct from errors detectable before I/O."
   },
   {
-   "term": "Page cache",
-   "meaning": "Kernel memory holding file contents; a write only dirties a page here and it reaches disk later."
+   "term": "Clean versus dirty page",
+   "meaning": "A dirty page in the page cache still has to be written back; a clean one is considered on disk and may be evicted. Marking a failed page clean is what makes a retried fsync a no-op."
   },
   {
-   "term": "Failed intention",
-   "meaning": "In a journaling file system, an update that is logged and acknowledged but fails when later checkpointed to its final location."
+   "term": "Page eviction (BufferCache=Evict)",
+   "meaning": "Removal of clean pages from the page cache by memory pressure, an explicit drop or a reboot, after which reads come from disk and expose any mismatch."
   },
   {
    "term": "Non-overwritten block",
-   "meaning": "A block allocated and referenced by the inode but still holding old content because its data write failed."
+   "meaning": "A block that the file's metadata references as holding new data but that still contains its previous contents because the data write failed."
+  },
+  {
+   "term": "Hole",
+   "meaning": "A region of a file with no allocated block; Btrfs produces one when the file offset advances past a reverted write."
+  },
+  {
+   "term": "Failed intention",
+   "meaning": "A journaled operation that commits to the journal but fails when checkpointed to its home location, so the error surfaces after the fsync that covered it reported success."
+  },
+  {
+   "term": "False failure",
+   "meaning": "An application reports that an operation failed although the data did reach disk, and the supposedly failed value appears later."
+  },
+  {
+   "term": "dm-loki",
+   "meaning": "The authors' device-mapper target that fails chosen writes by access pattern, such as the second write to block 20, for deterministic fault injection."
   },
   {
    "term": "CuttleFS",
-   "meaning": "The paper's FUSE file system that emulates different fsync failure behaviours with a user-space page cache."
+   "meaning": "A FUSE file system with a user-space page cache that emulates each file system's reaction to fsync failure and can evict pages on command."
   },
   {
-   "term": "FalseFailure",
-   "meaning": "The application reports an operation failed but the new value later becomes visible."
+   "term": "errseq_t",
+   "meaning": "The Linux mechanism, from 4.13, that records writeback errors per file mapping with a sequence counter so each open descriptor sees each error once."
+  },
+  {
+   "term": "Fsyncgate",
+   "meaning": "The 2018 discovery that PostgreSQL lost data by retrying a failed fsync on Linux, which prompted this study."
+  },
+  {
+   "term": "O_DIRECT",
+   "meaning": "Opening a file to bypass the page cache; errors are reported on the write itself, but a flush or FUA write is still needed for the device's cache."
   }
  ],
  "questions": [
-  "Why does retrying fsync after an error appear to succeed, and what does that do to a database that truncates its log afterwards?",
-  "Why do many of the application errors appear only after the cache is evicted or the application restarts?",
-  "How does ext4 data mode make error attribution harder than ordered mode?",
-  "What are the trade-offs of Btrfs reverting page contents on failure?",
-  "Why is crash-and-restart not sufficient on its own, and what would you do in addition?"
+  {
+   "q": "Your database's fsync on the WAL returns EIO. What do you do, and why not retry?",
+   "a": "On Linux the failed pages have already been marked clean, so a retry has nothing to write and returns success while the data is not on disk. The safe response is to stop: crash or close the database, so the page cache contents no longer matter, and on restart recover from what is actually durable, which may mean the last good point of the log. If the log itself cannot be written, the node should stop accepting commits and fail over rather than continue. This is what PostgreSQL adopted in 2019; the paper shows it still depends on the file system reporting the error on the right fsync, which ext4 data mode does not."
+  },
+  {
+   "q": "Why did these bugs survive years of crash testing in mature databases?",
+   "a": "The usual crash test kills the process but leaves the kernel's page cache intact. On ext4 and XFS a failed page is clean but still holds the new data, so the restarted database reads it back and everything looks correct. The data is lost only when the page is evicted, by memory pressure or reboot, which ordinary tests do not cause. Testing also rarely injects write errors below the file system. The paper's restart-by-eviction grid is the fix for the test plan."
+  },
+  {
+   "q": "ext4 and XFS keep the new data in the page after a failed write; Btrfs reverts it. Which is better for an application?",
+   "a": "Btrfs is more honest: memory matches disk, so nothing the application reads later is non-durable, and the 'works until eviction' bugs disappear. But the write is lost either way, the application's view jumps backward without warning, and Btrfs leaves a hole because the file offset is not reverted. ext4 and XFS let an application that knows what happened recover the data from the cache, but no portable application can know that. Neither preserves data; Btrfs at least fails visibly."
+  },
+  {
+   "q": "How does ext4's data=journal mode give a false sense of durability?",
+   "a": "Data goes to the journal first, so fsync succeeds as soon as the journal write completes. The in-place write happens later at checkpoint, and if it fails the error is reported on the next fsync, possibly for different data. An application that acted on the first success, like PostgreSQL truncating its WAL after a checkpoint, has already discarded its recovery source. The mode makes the file system consistent, not the application's data correct."
+  },
+  {
+   "q": "Why does the paper recommend direct I/O, and what does it not solve?",
+   "a": "With O_DIRECT, write errors are reported on the write call for the exact range, and recovery reads come from the device rather than a cache that may hold unwritten data, which removed PostgreSQL's false failures in the study. It does not remove the need to flush the device cache with fsync or FUA, does not cover files still written through the page cache (PostgreSQL's table files in that mode), and requires the engine to implement its own caching and read-ahead. It moves the responsibility to the application, which is the point."
+  },
+  {
+   "q": "Why don't Linux file systems just keep failed pages dirty, as FreeBSD mostly does?",
+   "a": "Because a device that has gone away will never accept the write, so dirty pages would accumulate without bound, consume memory and prevent unmount; the paper's footnote cites the removed-USB-stick case. FreeBSD re-dirties unless it decides the device is gone, which pushes the problem to classifying failures, and network storage that disconnects and reconnects sits awkwardly in between. A workable interface would bound the memory, for example keeping failed ranges dirty until an explicit discard or a limit, and report exactly which ranges failed. Nobody has merged such a design."
+  },
+  {
+   "q": "LMDB reports a commit as failed, but after a reboot the 'failed' transaction is visible. Explain, and say why it matters.",
+   "a": "LMDB's commit point is a transaction id and root pointer in one sector of a meta page. A fault in another sector of the same 4 KB page fails fsync for the whole file, so LMDB reports failure and resets the id only in memory, while the sector that matters reached disk. After a reboot the on-disk meta page names the new transaction. A client told 'failed' may retry, applying a payment or order twice, so false failures can be as harmful as lost data. Per-range error reporting would let LMDB tell the cases apart."
+  },
+  {
+   "q": "How would you test a storage engine's handling of fsync failures?",
+   "a": "Inject write errors below the file system with a deterministic device-mapper target (dm-error, dm-flakey or a pattern-based one like dm-loki) at every block the workload touches, including during checkpoints after fsync has returned. Continue the workload after the fault, then check outcomes in four cells: process kept running or restarted, page cache kept or dropped. Repeat on each supported file system and mode, since reactions differ. Add persistent faults and ENOSPC from a thin pool, which are the common real cases. Check client acknowledgements against final state, so both lost writes and false failures are caught."
+  },
+  {
+   "q": "How does this paper relate to the group's 2014 crash-consistency study?",
+   "a": "The 2014 study assumed clean power loss on hardware that honours flushes and asked whether applications rely on ordering and atomicity file systems do not provide. This one asks what happens when a write simply fails while the system keeps running, a case the earlier model excluded. Both reach the same structural conclusion: POSIX leaves the essential behaviour unspecified, file systems fill the gap differently, and applications test against one file system's accidental behaviour. Together with the 2017 study of single faults in replicated systems, they move the question from file-system consistency to application correctness."
+  }
  ],
  "related": [
   {
    "id": "all-file-systems-are-not-created-equal-2014",
-   "why": "Earlier study of crash-consistency assumptions that applications make about file systems."
+   "why": "The same group's earlier study of crash consistency under clean power loss; this paper covers the write-failure case that study left out."
   },
   {
    "id": "redundancy-does-not-imply-fault-tolerance-2017",
-   "why": "Same group; injects block faults and shows replication does not recover from them."
+   "why": "Extends single-fault injection to replicated systems and shows local faults often spread through replicas instead of being repaired."
   },
   {
    "id": "btrfs-the-linux-b-tree-filesystem-2013",
-   "why": "The copy-on-write file system that handled fsync failure best."
+   "why": "Explains the copy-on-write and log-tree design that makes Btrfs revert failed writes instead of leaving unwritten data in the cache."
   },
   {
    "id": "crash-only-software-2003",
-   "why": "The crash-and-restart philosophy that PostgreSQL adopted and that this paper shows is incomplete."
+   "why": "The principle behind PostgreSQL's fix: when state is uncertain, crash and recover from durable state rather than attempt in-place repair."
   },
   {
-   "id": "fastcommit-2024",
-   "why": "A later ext4 journaling change that again alters what fsync does."
+   "id": "aries-1992",
+   "why": "The write-ahead logging discipline whose correctness depends on knowing when a page is on disk, exactly the assumption fsync failures break."
+  },
+  {
+   "id": "simple-testing-can-prevent-most-critical-failure-2014",
+   "why": "Finds that catastrophic failures come from untested error-handling code, the same pattern this paper shows for fsync error paths."
+  },
+  {
+   "id": "end-to-end-arguments-in-system-design-1984",
+   "why": "Supports the paper's conclusion that the application, not the page cache, must verify what reached storage before relying on it."
   }
  ]
 }

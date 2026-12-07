@@ -1,160 +1,205 @@
 {
  "id": "cockroachdb-2020",
- "tldr": "CockroachDB is a shared-nothing, geo-distributed SQL database built as layers: SQL on top of a transactional key-value layer, over range-partitioned data replicated with Raft. It provides serializable transactions on commodity hardware using MVCC, write intents, hybrid-logical clocks and read refreshes instead of Spanner's atomic clocks and commit wait.",
- "why": "Global companies need data kept in specific regions for latency and legal reasons, survival of whole-region failures, and real SQL with serialisable transactions. Spanner offered this but only inside Google and with special clock hardware. Cloud databases like Aurora scale reads but not writes. CockroachDB aimed to deliver the Spanner model to everyone, on any cloud or on premises, and the paper is also a record of what broke when Raft and SQL met production.",
+ "version": 2,
+ "tldr": "CockroachDB is a Spanner-shaped SQL database (range partitioning, one Raft group per range, MVCC with timestamps, a stateless-looking SQL layer on top) that runs on ordinary NTP clocks. The idea that makes it work is to treat clock error as uncertainty the reader resolves, by restarting or refreshing a transaction when it meets a value inside its uncertainty window, instead of as time every writer waits out; write pipelining and parallel commits then bring most transactions down to one round of consensus. Verdict: a sound and influential engineering design whose weaker real-time guarantee is stated honestly, attached to an evaluation that is mostly a product brochure.",
+ "why": "It is the clearest public description of how to build Spanner's architecture without TrueTime, and its mechanisms (hybrid logical clocks with uncertainty intervals, write intents with a transaction record, parallel commits, read refresh, closed timestamps for follower reads) are now the vocabulary of distributed SQL. Interviewers use it to test whether you can say exactly what is lost when commit wait is removed and where the cost moves to.",
+ "context": "In 2014, when the project started, a team that needed transactional data across machines had three unhappy choices. A single PostgreSQL or MySQL primary with asynchronous replicas gave full SQL but one writer, manual failover and lost commits on failover. Manual sharding (the path AdWords took before **F1**, and that Vitess packaged for MySQL) gave scale at the price of cross-shard transactions done badly in application code. The NoSQL systems of the late 2000s, **Dynamo** and **Bigtable** and their descendants, scaled by dropping multi-key transactions and often consistency. Percolator (2010) had shown snapshot-isolated transactions over Bigtable, but with a central timestamp oracle and lock cleanup that made it a batch-processing design.\n\n**Spanner** (2012) and F1 (2013) had shown the way out: range-partitioned data, a Paxos group per partition, two-phase commit across groups, MVCC reads at timestamps, and SQL on top, with strict serialisability. The catch was TrueTime. Spanner's guarantees rest on GPS and atomic clocks in every datacentre that bound clock error to a few milliseconds, and on waiting out that bound on every commit. Nothing like it was available outside Google until Cloud Spanner in 2017, and then only as a managed service. **Calvin** (2012) avoided clocks and two-phase commit altogether, but only for transactions whose read and write sets are known in advance, which rules out interactive SQL sessions.\n\nThe founders, several of them ex-Google engineers, bet that the Spanner architecture could be rebuilt on commodity clocks if the guarantee were weakened slightly and the cost of clock error were moved off the common path. Clocks would be **hybrid logical clocks** (Kulkarni, Demirbas and others, 2014) with a configured maximum offset, by default 500 ms. Instead of each writer waiting out the error, a reader that sees a value in its uncertainty window would move its own timestamp forward. Raft would replace Paxos, partly because a precise, widely implemented spec existed (etcd's library), and the PostgreSQL wire protocol would give them a client ecosystem for free. The system would be cloud-neutral and source-available, so it could span providers and on-premises sites.\n\nThe paper appeared at SIGMOD 2020 after five years of product development and describes version 19.2. It is an industry paper: its job is to explain the design rationale of a shipping product and show it performs, not to isolate one research idea. Read it as a design document with lessons learned, and expect the evaluation to argue for the product rather than test hypotheses.",
  "contributions": [
-  "A layered architecture (SQL, transactional KV, distribution, replication, storage) with ranges of about 64 MiB, each a Raft group",
-  "A transaction protocol using write intents, transaction records, timestamp pushes and read refreshes to give serializable isolation without specialised clocks",
-  "Write pipelining and parallel commits that let a multi-statement transaction finish in about one round of consensus",
-  "Hybrid-logical clocks with uncertainty intervals for single-key linearizability, and safeguards that keep isolation under clock skew",
-  "Fine-grained geo-placement policies, a distribution-aware optimiser and honest lessons learned (Raft at scale, joint consensus, dropping snapshot isolation)"
+  "A transaction protocol that gives serialisable isolation over Raft-replicated ranges using MVCC timestamps, write intents and a per-transaction record, with no specialised clock hardware.",
+  "Write pipelining and parallel commits, which together let a multi-statement, multi-range transaction commit after roughly one round of consensus instead of one per write plus two for commit, with the commit protocol checked in TLA+.",
+  "Read refresh: moving a transaction's timestamp forward by re-validating its read set over the gap, which turns many conflicts and uncertainty events into a revalidation instead of a restart.",
+  "A clock design built on hybrid logical clocks and uncertainty intervals that gives single-key linearisability while clocks stay within a bound, and keeps serialisability even when they do not, through lease intervals and lease sequence checks in the Raft log.",
+  "Closed timestamps that let any replica serve consistent reads a few seconds in the past, plus SQL-level placement controls (geo-partitioned replicas, geo-partitioned leaseholders, duplicated indexes) for latency, survival and data domiciling.",
+  "Lessons from five years in production: joint consensus for membership changes, proposing evaluated effects instead of commands, why snapshot isolation was dropped, and why automatic lease placement went unused."
  ],
  "sections": [
   {
-   "title": "1 Introduction and 2 System overview",
+   "title": "1 Introduction",
    "page": 1,
-   "summary": "The motivating company needs GDPR domiciling, low latency near users, regional fault tolerance and serialisable SQL. Every node does both storage and computation. Data is split into ordered ranges, each replicated three ways with Raft, with a leaseholder serving reads.",
+   "summary": "The introduction motivates the system with one customer: a company with users in Europe, Australia and the US that must keep EU personal data in the EU, wants low latency near users, must survive a region failure and wants serialisable SQL. From this it derives three requirements: replication with automatic recovery, user-controlled partitioning and placement, and geo-distributed transactions without special hardware. It also pitches the licence and cloud neutrality as defences against vendor lock-in. The framing matters, because it says the paper is about a product's requirements rather than one mechanism.",
    "notes": [
     {
-     "page": 2,
-     "quote": "It provides serializable isolation using no specialized hardware",
-     "kind": "key",
-     "note": "The pitch against Spanner: NTP-grade clock sync is enough. Correctness for serialisability does not depend on clocks, only the stronger linearizability guarantee does."
+     "page": 1,
+     "quote": "the EU’s General Data Protection Regulation (GDPR), per-",
+     "kind": "critique",
+     "note": "Data domiciling is presented as a placement problem: pin a partition's replicas to EU nodes and the data stays in the EU. That covers the primary copy of rows, but not everything a regulator would count. Range descriptors, system ranges, logs, backups, changefeeds and query results returned to a gateway in another region can all carry personal data across borders. In 2020 the user also had to add and maintain a region column and partition every table and index by it by hand. The 2021 multi-region abstractions (REGIONAL BY ROW tables, described in VanBenschoten et al., SIGMOD 2022) hid most of that work, which says the original controls were too low-level for the use case the paper leads with."
     },
     {
      "page": 2,
-     "quote": "In general, the SQL layer is not aware of how data is partitioned or distributed",
-     "kind": "method",
-     "note": "The layers below present one monolithic ordered key space. This keeps the SQL layer simple, though section 5 shows distributed query execution has to peek beneath it."
-    },
-    {
-     "page": 3,
-     "quote": "Ranges are ~64 MiB because it is a size small enough to allow Ranges to quickly move between nodes",
-     "kind": "method",
-     "note": "A trade-off in granularity: small enough to rebalance fast, large enough to keep related keys together. Ranges split on size and also on load to break hotspots."
-    },
-    {
-     "page": 3,
-     "quote": "It is the only replica allowed to serve authoritative up-to-date reads",
-     "kind": "method",
-     "note": "A lease on each range, usually held by the Raft leader, lets reads skip consensus. Leases are acquired through Raft log entries, and non-overlap of leases is what the isolation proofs rely on later.",
-     "refs": [
-      "raft-2014"
-     ]
-    },
-    {
-     "page": 4,
-     "quote": "This policy enables fast intra-region reads and survival of regional failures",
-     "kind": "context",
-     "note": "A placement policy that pins the leaseholder to the home region but spreads other replicas elsewhere. Reads are local and a region failure is survivable, at the cost of cross-region write latency. Geo-partitioned replicas are faster for writes but lose the region's data on a regional outage."
+     "quote": "The core features of the database are under a Business Source",
+     "kind": "hindsight",
+     "note": "The paper uses the licence as an argument against lock-in: the source is public and each release becomes Apache 2.0 after three years. That argument did not hold. In August 2024 Cockroach Labs announced the end of the free core edition; from version 24.3 the binary is offered under an enterprise licence, free only for small companies and with telemetry requirements. Anyone citing this paper for build-on-open-source reasoning should date it. The technical content is unaffected, and the protocols remain well documented in the source tree and in the TLA+ specifications the paper links to."
     }
    ]
   },
   {
-   "title": "3 Transactions",
+   "title": "2 System overview: ranges, Raft, leases and placement",
+   "page": 2,
+   "summary": "Each node runs the same layered stack: SQL, transactional KV, distribution, replication and storage (RocksDB at the time). The key space is cut into ranges of about 64 MiB, each replicated by its own Raft group, and one replica per range holds a lease that lets it serve consistent reads without a Raft round and propose all writes. Ranges split and merge by size and by load, and replicas are placed by user constraints on node attributes and by automatic spreading across failure domains. Section 2.3 lists three multi-region placement patterns, each a different point on the latency versus survival curve.",
+   "notes": [
+    {
+     "page": 3,
+     "quote": "nodes heartbeat a special record in a system Range every 4.5",
+     "kind": "critique",
+     "note": "Epoch-based leases are cheap: one heartbeat per node renews every lease that node holds, instead of one renewal per range. The cost is a hidden dependency. Every user range's lease validity now depends on one system range, the node liveness range, staying available and fast; a slow disk or lost quorum on that range can stall leases cluster-wide. Failover after a node dies also waits for its liveness record to expire before anyone can take its leases. CockroachDB later moved to leader leases (2024 to 2025), which tie the lease to Raft leadership with per-store liveness, specifically to cut failover time and remove the shared dependency."
+    },
+    {
+     "page": 4,
+     "quote": "Region-wide failures result in unavailability for",
+     "kind": "hindsight",
+     "note": "The three patterns expose the real trade-off well: with three or more regions you can have local writes or survival of a region, not both, because a Raft quorum that survives a region loss must span regions. Geo-partitioned replicas pick local writes, geo-partitioned leaseholders pick survival and pay a cross-region round trip per write, and duplicated indexes buy local reads with extra write amplification. Users found per-table, per-index zone configurations hard to get right. Version 21.1 replaced them with declarative table localities (REGIONAL BY TABLE, REGIONAL BY ROW, GLOBAL) and database survival goals (ZONE or REGION), and the duplicated-index pattern was superseded by GLOBAL tables."
+    }
+   ]
+  },
+  {
+   "title": "3.1 Transaction overview: write pipelining and parallel commits",
    "page": 4,
-   "summary": "A gateway node coordinates each transaction. Write pipelining acknowledges writes before they replicate and parallel commits overlap the final commit with outstanding writes. Writes are provisional intents tied to a transaction record whose status flips atomically. Conflicts are handled by timestamp pushes, waiting and read refreshes.",
+   "summary": "A SQL session's gateway node coordinates its transaction. Algorithm 1 shows the coordinator: every operation carries the transaction timestamp, writes are sent to leaseholders and acknowledged before they replicate (write pipelining), and only operations on the same key wait for earlier ones. At commit, the coordinator writes a staging transaction record listing its in-flight writes in parallel with those writes' replication (parallel commits), so the transaction is committed as soon as both succeed. Algorithm 2 shows the leaseholder side: check the lease, take latches, push a write's timestamp above any later read of the key, evaluate, reply early for non-commit writes, replicate. Figure 2 measures parallel commits against the older two-round commit.",
    "notes": [
     {
      "page": 4,
-     "quote": "they allow many multi-statement SQL transactions to complete with the latency of just one round of replication",
+     "quote": "SQL requires that a response to the current operation must",
      "kind": "key",
-     "note": "Without pipelining each statement waits for Raft, and a naive commit needs another full round after the last write. Pipelining tracks in-flight writes, and a dependent later operation causes a pipeline stall."
+     "note": "This sentence is why the design looks the way it does. Interactive SQL means the database does not know the transaction's next statement until it answers the current one, which rules out Calvin-style ordering of whole transactions and forces per-statement round trips. Without pipelining, each write would wait for a Raft round, which is a cross-region round trip when replicas span regions. Pipelining removes the replication wait from each statement but not the distance: every statement still pays a round trip from gateway to leaseholder, so a ten-statement transaction against a remote leaseholder pays ten WAN round trips regardless. That is why placement, not the protocol, decides multi-region latency.",
+     "refs": [
+      "calvin-2012"
+     ]
     },
     {
      "page": 5,
-     "quote": "the Parallel Commits protocol employs a staging transaction status",
-     "kind": "method",
-     "note": "The coordinator writes a staging record at the same time as the writes replicate. If all writes succeed the transaction is in fact committed and can be acknowledged at once. A reader finding a staging record checks whether all writes landed, and either confirms commit or aborts."
+     "quote": "which makes the true status of the transaction conditional",
+     "kind": "key",
+     "note": "The commit point is no longer one durable write. It is a predicate over several ranges: a staging record exists and every write it lists is replicated at a timestamp no higher than the record's. No single node can read that predicate atomically, so a reader that finds a staging record left by a stalled coordinator must make it stable. It checks each listed write, and if one is missing it prevents that write from ever landing at that timestamp (by bumping the timestamp cache on that key) and then aborts the transaction. This recovery path is why the record must list in-flight writes and why the coordinator still marks the record explicitly committed afterwards: implicit commits are cheap to create and expensive to read."
     },
     {
      "page": 5,
-     "quote": "Parallel Commits improves throughput by up to 72% and reduces p50 latency by up to 47%",
+     "quote": "We formally verified the safety properties of Parallel",
+     "kind": "critique",
+     "note": "The TLA+ model checks atomicity (every staging transaction ends committed or aborted, and clients are never told otherwise) and durability. It does not check isolation, interaction with timestamp pushes and refreshes, lease transfers that drop the in-memory timestamp cache, or the Go implementation itself. That is still more than most industry papers offer, and the specification is public. The useful habit is to read 'formally verified' as 'the model of this one protocol was model checked under bounded parameters'; the bugs that Jepsen-style testing finds in such systems usually sit at the joins between protocols, not inside one."
+    },
+    {
+     "page": 5,
+     "quote": "for this workload, Parallel Commits improves throughput",
      "kind": "result",
-     "note": "Measured on single-row writes with secondary indexes across three regions, where each index update makes the transaction multi-range."
+     "note": "Read Figure 2 knowing the setup: three servers in three regions, so every consensus round is a wide-area round trip. With zero secondary indexes a single-row write touches one range and takes the one-phase fast path in both systems, which is why the bars match. From one index upwards the transaction spans ranges, the old protocol needs two sequential rounds and parallel commits needs one, so a latency cut of about half is what theory predicts and 47% is what was measured. The figure does not show contention, coordinator failure (where readers pay for recovery) or the asynchronous intent cleanup that later transactions may run into."
+    },
+    {
+     "page": 5,
+     "quote": "is after any conflicting readers, incrementing it if necessary",
+     "kind": "method",
+     "note": "This is the timestamp cache, and it is how reads stay cheap: a read leaves no replicated lock, only an in-memory high-water mark per key on the leaseholder, and later writes are pushed above it. Being in memory has consequences. The cache is bounded, so evicted entries are folded into a low-water mark that pushes every write on the range. When a lease moves, the new leaseholder has none of the old one's entries, so it must assume a read could have happened at any time up to the start of its lease, which pushes writes for a while. Pushed writes force read refreshes, so lease churn shows up as refresh and retry traffic."
+    }
+   ]
+  },
+  {
+   "title": "3.2 to 3.4 Atomicity, concurrency control and read refreshes",
+   "page": 6,
+   "summary": "Writes are write intents: ordinary MVCC values marked provisional and pointing at the transaction record, which flips all of them visible at once. A reader that meets an intent consults the record and treats the value as committed, ignores it, waits, or (for staging) runs the recovery check. Conflicts are handled by timestamp ordering: read-write conflicts push the writer's timestamp, write-write conflicts wait or push, and a distributed deadlock detector aborts one member of a cycle. Whenever the commit timestamp moves, the transaction tries a read refresh, re-scanning its read set over the gap; if nothing changed it continues at the new timestamp, otherwise it restarts, internally if no results have reached the client.",
+   "notes": [
+    {
+     "page": 6,
+     "quote": "If the coordinator node fails, contending",
+     "kind": "critique",
+     "note": "Readers block on pending writers. Unlike Spanner's lock-free snapshot reads at a past timestamp, a CockroachDB read at a timestamp above a pending intent waits until the writer commits or aborts. If the writer's gateway crashes, nobody knows until the transaction record's heartbeat expires, which takes seconds, so a crash on a hot row stalls every reader of that row for that long. The paper's 'eventually' hides this tail. Later releases added a lock table with explicit wait queues and faster liveness-based detection of abandoned transactions, which is an admission that the simple push-and-wait scheme behaved badly under contention.",
+     "refs": [
+      "spanner-2012"
+     ]
     },
     {
      "page": 6,
-     "quote": "A write running into an uncommitted intent with a lower timestamp will wait",
-     "kind": "method",
-     "note": "Section 3.3 sets the rules. Reads wait on lower-timestamp intents and ignore higher ones. A write below an existing read timestamp is pushed above it, which prevents invalidating a read already served. Deadlocks are broken by distributed detection."
+     "quote": "volves re-scanning the read set and checking whether any",
+     "kind": "key",
+     "note": "A refresh is optimistic validation over a timestamp interval: prove nothing you read changed in the gap, then slide forward. It is closer to TicToc's lazy timestamp adjustment (2016) than to PostgreSQL's SSI, which the paper invokes. SSI aborts on a dangerous structure of two consecutive read-write antidependencies; CockroachDB resolves each antidependency immediately by pushing the writer, then makes the writer revalidate. The cost scales with the read set, and the set is tracked only up to a memory budget, after which spans are coarsened, so large or long transactions get more false conflicts and eventually cannot refresh at all.",
+     "refs": [
+      "serializable-isolation-for-snapshot-databases-2008"
+     ]
     },
     {
      "page": 6,
-     "quote": "Advancing a transaction’s read timestamp from t a to t b",
-     "kind": "method",
-     "note": "A read refresh re-scans the read set to check nothing changed in (ta, tb]. If so the transaction continues at the later timestamp, otherwise it restarts. Like PostgreSQL's SSI it can produce false positives to avoid tracking a full dependency graph."
-    },
+     "quote": "have been delivered, the client is informed to discard them",
+     "kind": "critique",
+     "note": "This is where serialisable-by-default leaks into applications. The server retries transparently only while it still holds all results; once a result has been streamed to the client, the client gets a retry error (SQLSTATE 40001) and must rerun the whole transaction, including any application logic between statements. Stock PostgreSQL drivers and ORMs do not do this, which is the friction section 7.3 describes. Under contention the retry rate climbs, and the footnote's trick of laying intents before restarting only helps the second attempt. This is the operational cost that later pushed the company to add read committed isolation."
+    }
+   ]
+  },
+  {
+   "title": "3.5 Follower reads",
+   "page": 6,
+   "summary": "Any replica can serve a read at a past timestamp if two things hold: the leaseholder has promised not to accept writes at or below that timestamp, and the replica has applied the Raft log up to the point that covers it. Leaseholders publish closed timestamps with the matching log indexes, generated per node rather than per range for efficiency, and a node receiving an AS OF SYSTEM TIME read forwards it to the nearest replica. Closed timestamps trail real time by about two seconds, so these reads are consistent but stale.",
+   "notes": [
     {
      "page": 7,
-     "quote": "the leaseholder must no longer be accepting writes for timestamps T",
-     "kind": "method",
-     "note": "Follower reads with AS OF SYSTEM TIME depend on a closed timestamp, a point below which no more writes will land, roughly two seconds behind real time. Followers that have caught up to it can serve consistent historical reads nearby."
+     "quote": "at the node level (as opposed to the Range level).",
+     "kind": "hindsight",
+     "note": "Closing timestamps per node is cheaper but couples ranges: one range with a long-running write or a slow proposal holds back the closed timestamp for every range on the node, so follower reads everywhere get staler. Version 21.1 rewrote the mechanism per range, with a side transport for idle ranges. The bigger change came with GLOBAL tables (VanBenschoten et al., SIGMOD 2022): leaseholders close timestamps in the future, writers commit at a future timestamp and wait until it passes, and any replica can serve fresh, consistent reads. That is Spanner's commit wait reintroduced deliberately, for read-mostly data only, which is a fair verdict on what the paper's design could not do.",
+     "refs": [
+      "spanner-2012"
+     ]
     }
    ]
   },
   {
    "title": "4 Clock synchronisation",
    "page": 7,
-   "summary": "Nodes use hybrid-logical clocks with a configured maximum offset of 500 ms. Each transaction has an uncertainty interval, and values inside it force a restart above them. Under skew beyond the bound, leases still guarantee serialisability, though single-key linearizability can be lost.",
+   "summary": "Each node keeps a hybrid logical clock that combines physical time with a Lamport counter and is bumped by every message. The section derives three properties from it: causality tracking (used to keep lease intervals disjoint), strict monotonicity across restarts (by waiting out the maximum offset on startup) and self-stabilisation. Section 4.2 defines the guarantee, single-key linearisability, and the mechanism: an uncertainty interval of max_offset above the transaction's timestamp, inside which any value forces an uncertainty restart. Section 4.3 separates safety into a clock-independent part (serialisability, protected by lease intervals and lease sequence numbers in the Raft log) and a clock-dependent part (no stale reads), and describes how nodes shut down when their clocks drift too far.",
    "notes": [
     {
      "page": 7,
-     "quote": "HLCs provide causality tracking through their logical component upon each inter-node exchange",
-     "kind": "definition",
-     "note": "A hybrid-logical clock combines a physical timestamp with a Lamport-style counter that is advanced by every message. It keeps timestamps close to real time while preserving cause and effect, and tends to pull drifting nodes together."
-    },
-    {
-     "page": 8,
-     "quote": "it performs an uncertainty restart, moving its provisional commit timestamp above the uncertain value",
-     "kind": "method",
-     "note": "A value timestamped slightly in the future might actually have committed before the reader started. Treating everything inside [commit_ts, commit_ts + max_offset] as past gives single-key linearizability without commit wait."
+     "quote": "configuration defaults to a conservative value of 500 ms",
+     "kind": "critique",
+     "note": "The bound is a safety assumption, not a measurement, and its performance cost grows with it: any value written within max_offset above a reader's timestamp forces a refresh or restart. At 500 ms, two or more orders of magnitude above typical cloud NTP error, a read of a key written in the last half-second could restart. What keeps this tolerable is a mechanism the paper never mentions, observed timestamps: once a transaction has read from a node, it records that node's clock, and values written later on that node cannot be in its causal past, so the window shrinks per node. The evaluation never reports how often uncertainty restarts happen."
     },
     {
      "page": 7,
-     "quote": "CRDB does not support strict serializability",
-     "kind": "limitation",
-     "note": "Transactions on disjoint keys may appear in an order that differs from real time. This only matters if clients communicate outside the database. Spanner provides strict serialisability and pays for it with commit wait.",
+     "quote": "to the maximum clock offset between lease intervals.",
+     "kind": "key",
+     "note": "This is where the clock bound turns up in availability. Spanner pays its clock error on every commit; CockroachDB moves the payment to rarer events. A replica that takes a lease without the old holder's cooperation must wait max_offset after the old lease ends, and a restarting node waits max_offset before serving. Both keep lease intervals disjoint in real time without a shared clock. With a 500 ms default this adds half a second to every non-cooperative failover and restart, on top of liveness expiry. The trade is sensible when failures are rare, but it means max_offset is not a free knob to set generously."
+    },
+    {
+     "page": 7,
+     "quote": "In practice, this is not a problem for applications",
+     "kind": "critique",
+     "note": "The anomaly being waved away is the causal reverse. Transaction A writes key x through a gateway with a fast clock; the client tells another service; transaction B then writes key y through a gateway whose clock is slower, getting a lower timestamp. A snapshot reader can see B's write without A's, although A finished first in real time. The paper's escape clause, an external low-latency channel between clients, describes most modern systems: queues, RPCs between microservices, a user with two browser tabs. The anomaly needs disjoint keys and clock skew within the bound, so it is rare, but Spanner's external consistency excludes it and this design does not.",
      "refs": [
-      "spanner-2012"
+      "linearizability-1990"
      ]
     },
     {
      "page": 8,
-     "quote": "Each write to a Range’s Raft log includes the sequence number of the Range lease",
+     "quote": "These two safeguards ensure that a pair of leaseholders",
+     "kind": "key",
+     "note": "This is the most careful idea in the clock section. Serialisability depends only on Raft ordering and on each lease's timestamp range: a write proposed under an old lease is rejected when it reaches the log if the lease sequence has changed, and a new leaseholder cannot write below its lease start, so two nodes that both think they hold the lease cannot produce a non-serialisable history. Clocks only affect recency, whether a read sees the latest write. In Spanner both properties rest on TrueTime. Separating them means a bad clock in CockroachDB causes stale reads, never corrupted isolation, which is the right failure to choose."
+    },
+    {
+     "page": 8,
+     "quote": "above the uncertain value but keeping the upper bound of",
      "kind": "method",
-     "note": "A write proposed under an old lease is rejected on apply. Together with lease intervals this makes serialisability hold even when clocks drift far past the bound. Only linearizability between causally related transactions can break, and nodes that are too far off self-terminate."
+     "note": "Keeping the upper bound fixed guarantees termination: each restart moves the read timestamp up while the ceiling stays put, so the window shrinks and a transaction can restart at most once per distinct write inside it. On a key written continuously, a reader can still restart several times before it finds a clear window, and each restart may be a full retry if the refresh fails. In practice the restart is first attempted as a read refresh (section 3.4), so a transaction whose earlier reads are unchanged just slides forward. This is the concrete price of avoiding commit wait, paid by readers of recently written keys."
+    },
+    {
+     "page": 8,
+     "quote": "exceeds the configured maximum offset by more than 80%",
+     "kind": "critique",
+     "note": "Self-termination is a detector, not a guarantee. Offsets are measured periodically and relative to a majority of peers, not to true time, so a node whose clock jumps between measurements can serve stale reads until the next check, and a majority drifting together is invisible. The paper is honest that linearisability holds only while the bound holds; the practical answer since then has been better clocks. AWS added microsecond-accurate time on EC2 and the ClockBound daemon in 2023, and other clouds offer PTP-based time. With error bounds in the tens of microseconds, max_offset could drop by four orders of magnitude, and Spanner-style commit wait becomes cheap enough to offer."
     }
    ]
   },
   {
-   "title": "5 SQL",
+   "title": "5 SQL: data model, optimiser, execution and schema changes",
    "page": 8,
-   "summary": "Tables and indexes map to ordered key-value data. A Cascades-style optimiser with over 200 rules, written in a DSL called Optgen, is aware of data partitioning. Queries run gateway-only or as distributed DAGs of operators pushed to the nodes holding the data, using row-at-a-time or vectorised engines. Schema changes follow the F1 protocol.",
+   "summary": "Tables and indexes map to ordered key ranges, the primary index holding the row. The optimiser is Cascades-style, with over 200 rules written in a DSL (Optgen) that compiles to Go, and it is aware of partitioning (it can infer partition predicates to use an index) and of index replicas near the gateway. Execution is either gateway-only or distributed, with physical plans that push operators to the nodes holding the data, and a vectorised engine modelled on MonetDB/X100 runs some queries on columnar batches. Online schema changes follow F1's protocol of intermediate states with at most two versions live.",
    "notes": [
     {
      "page": 9,
-     "quote": "the query SELECT * FROM t WHERE id = 5 can be rewritten",
-     "kind": "method",
-     "note": "Because partition values are known from the schema, the optimiser adds region predicates so an index on (region, id) can serve a lookup by id alone, a static cousin of an index skip scan."
-    },
-    {
-     "page": 9,
-     "quote": "At the time of writing, only read-only queries can execute in distributed mode",
+     "quote": "read-only queries can execute in distributed mode.",
      "kind": "limitation",
-     "note": "Writes are still planned at the gateway. Distribution is decided by a heuristic on the amount of data that would cross the network."
-    },
-    {
-     "page": 10,
-     "quote": "speedup of over two orders of magnitude for individual operators, and up to 4x on queries in the TPC-H",
-     "kind": "result",
-     "note": "The vectorised engine processes column batches with type-specialised code and selection vectors. Since Go lacks generic specialisation, they generate the code from templates."
+     "note": "Writes are always driven from the gateway. A large UPDATE, DELETE or INSERT ... SELECT runs its writes through one node's coordinator, which must track every intent and in-flight write in memory and refresh a large read set at commit. Big transactions are therefore slow, retry-prone and capped by memory, and the documented advice has long been to batch bulk changes into small transactions or use IMPORT and row-level TTL jobs. This is not a flaw of the SQL layer alone: interactive serialisable transactions with per-key intents are expensive when they touch millions of keys, which is the same pressure that led Spanner to its mutation limits."
     },
     {
      "page": 10,
      "quote": "CRDB implements the solution used by F1",
-     "kind": "context",
-     "note": "Online schema change in stages, with at most two schema versions live at once, as in F1.",
+     "kind": "hindsight",
+     "note": "Borrowing F1's protocol was the right call: at most two adjacent schema versions live, with intermediate delete-only and write-only states so no node writes data another considers invalid. The hard part turned out to be everything around the protocol. Schema changes inside explicit transactions were not atomic with the transaction's other statements, failed changes needed complex rollback, and multi-step changes interacted badly. CockroachDB rebuilt the machinery as a declarative schema changer from 2022, planning each change as a graph of element state transitions. The F1 paper gives the safety argument; production taught that the orchestration is most of the work.",
      "refs": [
       "f1-2013"
      ]
@@ -164,142 +209,282 @@
   {
    "title": "6 Evaluation",
    "page": 10,
-   "summary": "Throughput per vCPU stays flat as clusters grow. TPC-C scales to 100,000 warehouses with about 97 to 99 percent efficiency, while single-master Aurora falls to 7.3 percent at 10,000. Placement policies trade latency for survivability, and a YCSB comparison against Cloud Spanner favours CockroachDB on most workloads.",
+   "summary": "The evaluation has five parts: Sysbench point selects and inserts showing constant throughput per vCPU as nodes and cores grow; TPC-C with varying remote-warehouse percentages and replication factors on small GCP machines; TPC-C up to 100,000 warehouses compared with Amazon Aurora's published efficiency; a three-region TPC-C run with injected AZ and region failures under four placement policies; and YCSB against Cloud Spanner. It closes with two customer case studies. The data shows the system scales on partitionable workloads and that placement policies behave as designed, but it says little about contention, tail latency, uncertainty restarts or failover time.",
    "notes": [
     {
-     "page": 10,
-     "quote": "throughput per vCPU (for both reads and writes) stays nearly constant",
+     "page": 11,
+     "quote": "put by up to 48% for three replicas or 57% for five replicas",
      "kind": "result",
-     "note": "On embarrassingly parallel Sysbench, scaling both up (2 to 36 vCPUs) and out (3 to 48 nodes). It confirms that range-based sharding adds capacity linearly when transactions do not cross ranges."
+     "note": "How to read Figure 5: the drop from one to three replicas is not latency but resources. Every write is applied on three disks and runs through Raft, so the same machines sustain about half the tpmC. Remote New Order transactions add up to another 46%, because a transaction touching two warehouses becomes a multi-range commit. The linear-scaling claim holds because the remote fraction is held fixed while warehouses and nodes grow together; TPC-C partitions by warehouse, so per-node coordination stays constant by construction. A workload whose cross-partition fraction grows with cluster size, such as a social graph, would not scale this way."
     },
     {
      "page": 11,
-     "quote": "the overhead of replication can reduce throughput by up to 48% for three replicas or 57% for five replicas",
-     "kind": "result",
-     "note": "Figure 5 separates the costs: replication takes a large share, distributed transactions up to another 46 percent, but every curve is linear in cluster size."
-    },
-    {
-     "page": 11,
-     "quote": "CRDB scales to support up to 100,000 warehouses",
-     "kind": "result",
-     "note": "Table 1: 1.25 million tpmC on 81 nodes at 98.8 percent efficiency, with 8 TB of data. Aurora's published 10,000-warehouse result had only 7.3 percent efficiency, because a single writer is the limit."
-    },
-    {
-     "page": 11,
-     "quote": "only geo-partitioned leaseholders is tolerant to region-wide failures",
-     "kind": "result",
-     "note": "Figure 6 shows that partitioned replicas are fastest but lose their region's data on a regional outage, while geo-partitioned leaseholders survive it with higher p90 latency."
+     "quote": "achieves 7.3% efficiency with 10,000 warehouses",
+     "kind": "critique",
+     "note": "The Aurora figure comes from a 2017 conference talk slide (reference 55), with no instance size, configuration or audit; the paper's own table says latency, machine type and node count were not reported. Efficiency, tpmC as a share of the maximum allowed by the warehouse count, rewards scale-out by definition, and a single-writer database cannot keep up as warehouses grow tenfold. CockroachDB's 100,000-warehouse run used 81 c5d.9xlarge nodes, about 2,900 vCPUs, and no price per tpmC is given. NewOrder p90 also rises from 40 ms to over 400 ms between the smallest and larger runs. The fair statement is that CockroachDB scales out and single-writer Aurora does not, which nobody disputed.",
+     "refs": [
+      "aurora-2018"
+     ]
     },
     {
      "page": 12,
-     "quote": "CRDB shows significantly lower latencies at all percentiles, which we attribute in part to Spanner’s commit-wait",
-     "kind": "result",
-     "note": "On YCSB under light load. The comparison is imperfect, since Spanner's hardware is hidden and CRDB does not scale on the contended Workload A. It shows what dropping commit wait buys."
+     "quote": "For most YSCB workloads, CRDB shows significantly higher",
+     "kind": "critique",
+     "note": "Comparing a self-managed cluster with a managed service whose hardware is hidden can only show price-matched behaviour, and the price match (three n2-standard-8 VMs against one Spanner node) ignores that Spanner's price includes operations, backups and its SLA. Workload A, the contended one, is where CockroachDB does not scale, and the footnote promises a fix in the next release (SELECT FOR UPDATE arrived in 20.1). Attributing the latency gap partly to commit wait is speculative: in a single region TrueTime's bound is a few milliseconds, and Spanner's client path through Google's front ends adds its own hops. Latency under heavy load is omitted as noisy.",
+     "refs": [
+      "spanner-2012"
+     ]
     }
    ]
   },
   {
-   "title": "7 Lessons learned and 8 Related work",
+   "title": "7 Lessons learned",
    "page": 12,
-   "summary": "Raft needed heartbeat coalescing and quiescing for hundreds of thousands of groups, and joint consensus for safe rebalancing. Snapshot isolation was dropped because it could not be offered safely alongside serialisable. Postgres compatibility helped adoption but hid retries and paging from clients. Evaluating requests before replicating them made rolling upgrades safe, and 'follow the workload' went unused.",
+   "summary": "Five lessons from production. Raft needed heartbeat coalescing and quiescence to run hundreds of thousands of groups, and joint consensus to move replicas without dropping region survivability. Snapshot isolation was dropped as a real option because mixing isolation levels safely would have needed pessimistic locking on the common path. PostgreSQL compatibility helped adoption but hid behavioural differences (retries, paging) that every application had to learn. Mixed-version upgrades forced a switch from replicating requests to replicating their evaluated effects. And automatic lease placement (follow the workload) went unused because operators prefer predictable performance.",
    "notes": [
     {
-     "page": 12,
-     "quote": "we coalesce the heartbeat messages into one per node",
-     "kind": "method",
-     "note": "With one Raft group per range, per-group heartbeats multiply. Coalescing them per node pair, and pausing idle groups, makes huge numbers of groups affordable.",
+     "page": 13,
+     "quote": "we recommend that all production-grade Raft-based systems",
+     "kind": "context",
+     "note": "The Raft paper (2014) described joint consensus, but Ongaro's dissertation recommended single-server membership changes as simpler, and many implementations, etcd's included, shipped only those. The scenario here shows why that is not enough: with one replica per region in three regions, moving a replica by add-then-remove creates a moment with two replicas in one region, and remove-then-add a moment with two replicas total, and either loses quorum if the wrong region fails. Joint consensus requires majorities of both configurations, so it never passes through a weaker one. CockroachDB's engineers added joint consensus to etcd's Raft library in 2019, so the lesson reached other Raft users too.",
      "refs": [
       "raft-2014"
      ]
     },
     {
-     "page": 12,
-     "quote": "both intermediate configurations lose availability during a single region outage",
-     "kind": "limitation",
-     "note": "Single-step Raft membership changes mean a rebalance temporarily runs with two replicas or an uneven four. Joint consensus requires both old and new majorities during the change, and the authors found it hardly harder to implement."
+     "page": 13,
+     "quote": "we opted to eschew true support for SNAPSHOT",
+     "kind": "hindsight",
+     "note": "The 2020 position was that serialisable is what developers should want and that offering snapshot isolation safely would pessimise everyone. The market disagreed. Applications migrating from PostgreSQL and Oracle assume read committed and are not written to retry 40001 errors, and that limited adoption. Version 23.2 previewed and 24.1 shipped read committed, built on the replicated shared and exclusive locks and per-statement snapshots this section declines, and repeatable read (snapshot) followed. The lesson is not that the analysis was wrong, mixed isolation levels do require pessimistic locks, but that the cost of retries was a product problem the paper underestimated.",
+     "refs": [
+      "a-critique-of-ansi-sql-isolation-levels-1995"
+     ]
     },
     {
      "page": 13,
-     "quote": "we opted to eschew true support for SNAPSHOT, keeping it as an alias to SERIALIZABLE instead",
-     "kind": "context",
-     "note": "A weaker isolation level is not simply the strong one minus a check. Safe snapshot isolation would require pessimistic locking on every update, penalising the common serialisable path."
-    },
+     "quote": "propose the effect of an evaluated request, rather than the",
+     "kind": "key",
+     "note": "This is a shift from state machine replication of commands to primary-backup replication of effects, and it matters well beyond upgrades. With commands in the log, every replica re-executes them, so any non-determinism or code difference between versions makes replicas diverge silently. With effects (the exact storage writes), only the leaseholder evaluates, under its latches, and followers apply bytes. The costs are that effects can be much larger than commands (a range deletion versus the keys it removes) and that evaluation must finish before proposal, which Algorithm 2 reflects. Most later Raft-based databases replicate effects or physical log records for the same reason."
+    }
+   ]
+  },
+  {
+   "title": "8 Related work and 9 Conclusion",
+   "page": 13,
+   "summary": "Related work positions CockroachDB against Spanner (stronger guarantee, but needs specialised clocks and read locks), deterministic systems such as Calvin, FaunaDB and SLOG (strict serialisability, but no conversational SQL), main-memory partitioned systems such as H-Store and VoltDB, and other commercial systems including Aurora, F1, TiDB, NuoDB and FoundationDB. It claims one wide-area round trip per commit in the common case and consensus only among written partitions. The conclusion previews a new storage engine and a move towards serverless operation with disaggregated storage and usage-based pricing.",
+   "notes": [
     {
      "page": 13,
-     "quote": "we moved the evaluation stage first, and now propose the effect of an evaluated request",
-     "kind": "method",
-     "note": "Early versions replicated requests and let each replica evaluate them, so a code change between versions in a rolling upgrade could make replicas diverge. Replicating the evaluated effect makes the stored result identical regardless of version."
-    },
-    {
-     "page": 13,
-     "quote": "Operators favor consistency in performance; the unpredictability in this dynamic scheme hindered adoption",
-     "kind": "limitation",
-     "note": "Automatic lease movement toward users was rarely used. Operators preferred explicit placement they could reason about."
+     "quote": "quiring read locks in all read-write transactions and waiting",
+     "kind": "critique",
+     "note": "This characterisation of Spanner is accurate but tilted. Spanner's commit wait overlaps with its Paxos round and two-phase commit, so it adds latency only when TrueTime's bound exceeds the commit's own duration; the 2012 paper reported an average bound of about 4 ms. Spanner's read-only transactions take no locks at all. The stronger claim in the next sentences, that the protocol is practical only with specialised hardware, has aged worst: since 2023 public clouds offer clock error bounds in the tens of microseconds, and AWS built Aurora DSQL (2024) on precise time. The cost difference that justified uncertainty restarts in 2015 is much smaller now.",
+     "refs": [
+      "spanner-2012"
+     ]
     }
    ]
   }
  ],
+ "evaluation": "The evaluation answers one question well: does the system scale out on workloads that partition? Sysbench point operations (Figure 4) keep throughput per vCPU flat from 6 to 1,728 vCPUs, on about 38 GB of data that fits in memory, with no cross-range transactions. TPC-C on small GCP machines (Figure 5) scales linearly at a fixed fraction of remote warehouses, with replication costing about half the raw throughput and distributed transactions up to another 46%. TPC-C at 100,000 warehouses (Table 1) reaches 1.25 million tpmC at 98.8% efficiency on 81 nodes, spec-compliant with wait times and foreign keys but not audited and with no price per tpmC.\n\nThe baselines are weak. Aurora's 7.3% efficiency comes from a conference slide with no configuration, and the metric favours scale-out by construction. Cloud Spanner is a managed service with hidden hardware, matched only on list price, and the latency gap is attributed to commit wait without evidence. The parallel-commits microbenchmark (Figure 2) compares the system with its own older protocol on a three-region, three-node cluster, which isolates the saved consensus round cleanly but nothing else.\n\nThe multi-region experiment (Figure 6) is the most useful figure for practitioners, because it shows the four placement policies' throughput and p90 latency through an AZ failure and a region failure. Read it qualitatively: it runs TPC-C with 1,000 warehouses on nine four-vCPU machines, does not report the length of unavailability windows or failover time, and does not measure what was lost or delayed.\n\nWhat is missing matters more than what is shown. There is no measurement of uncertainty restarts as a function of max_offset or clock quality, though that is the central cost of the clock design. There is no contention study beyond YCSB workload A, where the system does not scale. Tail latency appears only as NewOrder p90, which grows tenfold from the smallest TPC-C run to the larger ones. There is no data on lease failover time, retry rates seen by clients, behaviour when the clock bound is violated, or recovery of transactions left in the staging state. The case studies are descriptions of customer intentions, not measurements. The design claims are plausible and mostly borne out by later practice, but they do not follow from these experiments.",
+ "strengths": [
+  {
+   "point": "Honest statement of the guarantee",
+   "detail": "The paper says plainly that it provides serialisability and single-key linearisability, not strict serialisability, and explains what breaks when clocks exceed the bound. Many systems of the era claimed Spanner equivalence; this one draws the line and explains the anomaly, which makes it a good teaching text."
+  },
+  {
+   "point": "Isolation decoupled from clocks",
+   "detail": "Lease intervals plus lease sequence numbers checked in the Raft log keep serialisability under arbitrary clock skew, so a bad clock causes stale reads rather than corrupted isolation. That is a deliberate and well-argued choice of failure mode, and it is stronger than designs where every safety property rests on the clock."
+  },
+  {
+   "point": "Commit latency close to one consensus round",
+   "detail": "Write pipelining and parallel commits remove the per-statement replication wait and the second commit round, and Figure 2 shows the predicted halving of latency once transactions span ranges. Both ideas are general to any intent-based protocol over replicated shards and have been reused elsewhere."
+  },
+  {
+   "point": "Read refresh turns conflicts into revalidation",
+   "detail": "Pushing a timestamp and revalidating the read set lets many conflicts and uncertainty events complete without a restart, which is the reason a timestamp-ordering protocol with a 500 ms uncertainty window is usable at all. It also gives conversational SQL a serialisable path without read locks."
+  },
+  {
+   "point": "Useful lessons from production",
+   "detail": "Joint consensus, replicating evaluated effects, the failure of automatic lease placement and the hidden cost of PostgreSQL compatibility are each backed by a concrete scenario. Section 7 is the part of the paper that most often changes how engineers build similar systems."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Uncertainty cost never measured",
+   "detail": "The design's central trade, restarts for readers instead of commit wait for writers, is not quantified. There is no experiment varying max_offset or clock quality, and observed timestamps, the mechanism that makes a 500 ms bound tolerable, are not described."
+  },
+  {
+   "point": "Contention handled poorly and evaluated less",
+   "detail": "Timestamp ordering with pushes, waits and refreshes behaves well at low contention, but YCSB workload A does not scale and the paper defers the fix to a footnote. Later releases added SELECT FOR UPDATE, a lock table with wait queues and eventually read committed, which shows how much the contended path needed."
+  },
+  {
+   "point": "Retries pushed onto applications",
+   "detail": "Once results reach the client, conflicts surface as retry errors the application must handle by rerunning its whole transaction. Section 7.3 admits this is a recurring source of friction; it was a large part of why read committed was added in 2023 and 2024."
+  },
+  {
+   "point": "Leases depend on one liveness range",
+   "detail": "Epoch-based leases make renewals cheap but tie every user range to the availability of the node liveness range and to liveness expiry for failover. Leader leases, introduced from 2024, were built to remove that coupling and shorten failover."
+  },
+  {
+   "point": "Baselines that cannot be checked",
+   "detail": "Aurora's number is from a slide and Spanner is a black box matched on price. Neither comparison controls hardware, configuration or operations cost, so the headline comparisons show the shape of scale-out, not a ranking."
+  },
+  {
+   "point": "Placement left to the user",
+   "detail": "Geo-partitioning in 2020 meant adding region columns and writing zone configurations per table and index, and getting it wrong cost either latency or survivability. The 2021 table localities and survival goals replaced this, confirming that the original interface was too low-level."
+  },
+  {
+   "point": "No strict serialisability",
+   "detail": "The causal reverse anomaly is possible across disjoint keys when clients coordinate outside the database, which is common in service architectures. The paper dismisses it as rare; it is rare, but it is a real semantic gap against Spanner."
+  }
+ ],
+ "hindsight": "Most of the paper's architecture has held up. Range partitioning with consensus per range, intents with a transaction record, and a SQL layer that sees one ordered key space describe CockroachDB, YugabyteDB (which shares the hybrid-clock approach) and, with a central timestamp oracle instead of HLCs, **TiDB**. Parallel commits and write pipelining remain the paper's most reusable ideas. Replicating evaluated effects rather than commands is now standard practice for Raft-based databases.\n\nSeveral decisions were reversed or reworked within five years, which tells you where the 2020 design was weakest.\n\n- **Isolation.** The refusal to offer real snapshot isolation became read committed in 2023 to 2024, built on replicated shared and exclusive locks, followed by repeatable read. Serialisable-only with client retries proved a commercial obstacle for migrating applications.\n- **Placement.** The per-table zone configurations of section 2.3 gave way in 2021 to declarative localities (REGIONAL BY ROW, REGIONAL BY TABLE, GLOBAL) and survival goals. VanBenschoten et al. (SIGMOD 2022) describe the result, including **global tables** that commit at future timestamps and wait them out so any region can serve fresh reads, a deliberate reuse of Spanner's commit wait for read-mostly data.\n- **Closed timestamps** moved from node level to range level, and **leases** moved from liveness epochs to leader leases to shorten failover and remove the shared dependency on the liveness range.\n- **Storage** moved from RocksDB to Pebble, a Go rewrite, in 2020, to control the engine's behaviour and avoid cgo costs. Range size rose from 64 MiB to 512 MiB.\n- **Licensing** ended as an open-core story in 2024, which removes one of the paper's arguments against lock-in.\n\nThe premise that limited Spanner's approach to Google has also eroded. **Spanner** has been a public service since 2017 and gained a PostgreSQL interface; since 2023 AWS offers microsecond-accurate time with ClockBound, and other clouds offer PTP-based time. Aurora DSQL (2024) builds a distributed SQL service on that precise time. With clock error bounds measured in microseconds, both commit wait and uncertainty windows shrink to noise, and the difference between CockroachDB's guarantee and Spanner's becomes a configuration choice rather than a hardware one. Research has kept pushing the same question of how to order transactions cheaply across regions: Detock (2023) does it deterministically without clocks, and Tiga (2025) uses synchronised clocks to commit in one wide-area round trip.\n\nWhat the paper got most right is the separation in section 4.3: isolation must not depend on clocks, recency may. What it got most wrong is the belief that developers would accept retries as the price of serialisability.",
+ "future": "Starting again today I would keep the core: ranges with per-range consensus, MVCC with intents and a transaction record, parallel commits, read refresh, the clock-independent isolation argument, and replication of evaluated effects.\n\nI would change the clock assumption first. Cloud time services now publish error bounds in tens of microseconds, so I would read the bound from the time service rather than configure 500 ms, shrink uncertainty windows accordingly, and offer commit wait as an option for strict serialisability where the application needs it. That removes most uncertainty restarts and closes the causal-reverse gap for little latency.\n\nI would design for contention from the start: a lock table with fair queues, replicated locks where needed, and multiple isolation levels (read committed, snapshot, serialisable) with clear anomaly documentation, because migrations depend on them. Leases would be tied to Raft leadership from day one, with per-store liveness, to keep failover short and avoid a single liveness range.\n\nStorage would be disaggregated, as the conclusion anticipates: hot ranges on local NVMe, cold MVCC history and snapshots in object storage, and compute that scales independently, which is the direction serverless CockroachDB, Neon and Aurora DSQL took. Placement would be declarative by default (row-level home regions and survival goals) rather than zone configurations.\n\nOpen problems remain. Automatic placement that adapts to shifting access patterns without unpredictable performance is still unsolved, as section 7.5 found. Large transactions in an intent-based design are still expensive. And a clean, measured comparison of uncertainty restarts, commit wait and deterministic ordering under realistic clock error and contention has still not been published.",
+ "refs": [
+  "spanner-2012",
+  "f1-2013",
+  "calvin-2012",
+  "percolator-2010",
+  "tidb-2020",
+  "aurora-2018",
+  "raft-2014",
+  "detock-2023",
+  "tiga-2025",
+  "dynamo-2007",
+  "bigtable-2006",
+  "linearizability-1990",
+  "serializable-isolation-for-snapshot-databases-2008",
+  "monetdb-x100-2005",
+  "a-critique-of-ansi-sql-isolation-levels-1995"
+ ],
  "terms": [
   {
    "term": "Range",
-   "meaning": "A contiguous slice of the key space of about 64 MiB, replicated by its own Raft group."
+   "meaning": "A contiguous slice of the ordered key space, about 64 MiB in the paper, that is the unit of replication, splitting, merging and rebalancing; each has its own Raft group."
   },
   {
    "term": "Leaseholder",
-   "meaning": "The replica with the range lease, which serves reads and proposes writes for the range."
+   "meaning": "The one replica of a range allowed to serve consistent reads without a Raft round and to propose writes. Usually the Raft leader, but not necessarily."
+  },
+  {
+   "term": "Gateway node",
+   "meaning": "The node a SQL client connects to; it plans queries and acts as transaction coordinator."
   },
   {
    "term": "Write intent",
-   "meaning": "A provisional MVCC value tied to a transaction record, made visible or discarded when that record commits or aborts."
+   "meaning": "A provisional MVCC value marked as uncommitted and pointing at its transaction record; it acts as a write lock until resolved."
   },
   {
-   "term": "Parallel commit",
-   "meaning": "Committing by writing a staging record at the same time as the last writes replicate, so the transaction is committed once all succeed."
+   "term": "Transaction record",
+   "meaning": "A per-transaction key holding its status (pending, staging, committed, aborted); flipping it changes the visibility of all the transaction's intents at once."
   },
   {
-   "term": "Hybrid-logical clock",
-   "meaning": "A timestamp combining physical time with a logical counter that advances on every message."
+   "term": "Write pipelining",
+   "meaning": "Acknowledging a write to the coordinator before it replicates, and waiting only when a later operation touches the same key or at commit."
   },
   {
-   "term": "Uncertainty interval",
-   "meaning": "The window of max_offset after a transaction's timestamp in which a value's ordering relative to the transaction is ambiguous."
+   "term": "Parallel commits",
+   "meaning": "Writing a staging transaction record that lists in-flight writes at the same time as those writes replicate; the transaction is implicitly committed once all succeed."
+  },
+  {
+   "term": "Timestamp cache",
+   "meaning": "An in-memory, per-leaseholder record of the latest read timestamp per key, used to push later writes above earlier reads; bounded, and reset to a low-water mark on lease transfer."
+  },
+  {
+   "term": "Read refresh",
+   "meaning": "Re-checking a transaction's read set over the interval between its old and new timestamp so it can move forward instead of restarting."
+  },
+  {
+   "term": "Hybrid logical clock (HLC)",
+   "meaning": "A timestamp combining physical time with a logical counter, updated on every message so causally related events get ordered timestamps even with skewed clocks."
+  },
+  {
+   "term": "max_offset and uncertainty interval",
+   "meaning": "The configured bound on clock skew (500 ms by default) and the window [ts, ts + max_offset] in which a value's real-time order relative to the reader is unknown."
+  },
+  {
+   "term": "Uncertainty restart",
+   "meaning": "Moving a transaction's timestamp above a value found in its uncertainty window, while keeping the window's upper bound fixed, so the value is treated as in the past."
   },
   {
    "term": "Closed timestamp",
-   "meaning": "A timestamp below which a leaseholder promises to accept no more writes, enabling follower reads."
+   "meaning": "A timestamp below which a leaseholder promises to accept no more writes, which lets caught-up followers serve consistent reads at or below it."
+  },
+  {
+   "term": "Single-key linearisability",
+   "meaning": "Operations on each individual key appear in an order consistent with real time; the guarantee does not extend to transactions on disjoint keys."
+  },
+  {
+   "term": "Joint consensus",
+   "meaning": "Raft membership change through an intermediate configuration that needs majorities of both old and new member sets, so a replica can move without passing through a less fault-tolerant state."
   }
  ],
  "questions": [
-  "How does CockroachDB achieve serializable isolation without Spanner's TrueTime and commit wait, and what weaker guarantee does that cost in return?",
-  "Walk through how parallel commits lets a transaction commit in one round of consensus, and what a reader does if it finds a staging record.",
-  "What is the uncertainty interval for, and what happens to single-key linearizability if the clock offset bound is violated? Why does serialisability survive anyway?",
-  "Why did CockroachDB remove true snapshot isolation?",
-  "Compare geo-partitioned replicas, geo-partitioned leaseholders and duplicated indexes in terms of read latency, write latency and tolerance of a regional outage."
+  {
+   "q": "CockroachDB has no TrueTime. How does it avoid stale reads, and what exactly does it give up compared with Spanner?",
+   "a": "Each transaction gets an HLC timestamp and an uncertainty window of max_offset above it. A value inside the window may have been written before the reader started in real time, so the reader moves its timestamp above it, first trying a read refresh and restarting only if earlier reads changed. That gives single-key linearisability as long as clocks stay within the bound. It gives up strict serialisability across disjoint keys, so the causal reverse anomaly is possible, and correctness depends on a configured bound rather than a measured one. Spanner pays its clock error as commit wait on every write; CockroachDB pays it as restarts for readers of recently written keys and as waits during lease takeovers and restarts."
+  },
+  {
+   "q": "Walk through parallel commits. What happens if the coordinator crashes after writing the staging record?",
+   "a": "The coordinator writes a staging transaction record listing its in-flight writes, in parallel with replicating those writes, and acknowledges the client once all succeed, saving one consensus round. The transaction is committed when the record is staging and every listed write is replicated at a timestamp no higher than the record's. If the coordinator dies, a reader that meets one of its intents finds the staging record and checks each listed write. If one is missing, it prevents that write from landing at that timestamp by bumping the timestamp cache, then aborts; if all are present, it marks the record committed. Recovery is correct but slow, which is why the coordinator records explicit commit asynchronously in the normal case."
+  },
+  {
+   "q": "Why does serialisability survive arbitrary clock skew while linearisability does not?",
+   "a": "Serialisability needs a single order of conflicting operations per range, and Raft provides that without clocks. The danger is two nodes both believing they hold the lease. Leases carry timestamp intervals that never overlap, so a new holder cannot write below its lease start, and each Raft entry carries the lease sequence it was proposed under, so writes from a stale leaseholder are rejected when applied. Linearisability is about real-time recency, whether a read sees a write that finished earlier, and that depends on the reader's timestamp being close to real time. With skew beyond the bound, a reader can get a timestamp below a completed write and miss it."
+  },
+  {
+   "q": "What is a read refresh, and when does it fail to save a transaction?",
+   "a": "When a transaction's commit timestamp is pushed (by a later read in the timestamp cache, a newer committed value, or an uncertain value), its reads must be valid at the new timestamp. A refresh re-scans the read spans and checks for any committed versions in the gap; if none, the transaction moves forward with no restart. It fails when something it read really did change, when the read set exceeded its memory budget and was coarsened into wide spans that catch unrelated writes, or when results already went to the client so a server-side retry is impossible. Under contention on hot keys refreshes fail often, which is why later releases added pessimistic locking."
+  },
+  {
+   "q": "Why did CockroachDB refuse to offer snapshot isolation in 2020, and why did it add read committed later?",
+   "a": "Their transactions do not take read locks; serialisability comes from timestamp ordering and refreshes. A snapshot transaction running alongside serialisable ones could write a key that a serialisable transaction read without the serialisable side detecting it, unless every update took pessimistic locks, which would slow the common serialisable path. So SNAPSHOT became an alias for SERIALIZABLE. Later, customers migrating PostgreSQL and Oracle applications needed read committed semantics and could not rewrite code to handle retry errors. Versions 23.2 and 24.1 added read committed with replicated locks, accepting the locking cost the paper avoided because the retry cost turned out to be a bigger barrier."
+  },
+  {
+   "q": "Design low-latency reads for a reference table that every region reads and rarely writes. What does the paper offer and what came later?",
+   "a": "The paper offers two options. Duplicated indexes pin a copy of the index's leaseholder in each region, so reads are local and current, but every write updates all copies across regions. Follower reads at a timestamp a few seconds old are cheap but stale. The 2021 GLOBAL table locality does better: writers commit at a timestamp in the future, about max_offset plus the replication delay ahead, and wait until it passes, while leaseholders close timestamps in the future, so any replica can serve consistent, current reads. Writes become slow, hundreds of milliseconds, which is acceptable for read-mostly data. It is Spanner's commit wait applied selectively."
+  },
+  {
+   "q": "Is the TPC-C comparison with Aurora fair? What would you measure instead?",
+   "a": "Not really. The Aurora figure comes from a conference slide with no configuration, efficiency rewards scale-out by definition, and TPC-C partitions perfectly by warehouse, which flatters any sharded design. A single-writer database is expected to saturate when warehouses grow tenfold. A fair study would run both systems on matched hardware, report cost per tpmC, add a workload whose cross-partition fraction grows with size, measure p99 latency and retry rates under contention, and inject failures to measure write unavailability. For CockroachDB specifically I would also vary max_offset to measure uncertainty restarts."
+  },
+  {
+   "q": "Why replicate evaluated effects instead of commands in the Raft log?",
+   "a": "If replicas each re-execute commands, any difference in code between versions during a rolling upgrade, or any non-determinism, makes replicas diverge without anyone noticing. Evaluating once on the leaseholder under latches and replicating the resulting storage writes means followers only apply bytes. The price is that effects can be larger than commands, and evaluation must complete before proposal, adding to latency. It also simplifies reasoning about isolation, since only one node decides what a request does. This is effectively primary-backup replication on top of a consensus-ordered log."
+  }
  ],
  "related": [
   {
    "id": "spanner-2012",
-   "why": "The model CockroachDB follows, with lease disjointness and MVCC, but replaced TrueTime and commit wait with HLCs and read refreshes."
-  },
-  {
-   "id": "raft-2014",
-   "why": "The replication protocol for each range, with lessons on running it at scale."
+   "why": "The architecture CockroachDB rebuilds; it replaces TrueTime and commit wait with HLCs and uncertainty restarts, giving up strict serialisability."
   },
   {
    "id": "f1-2013",
-   "why": "Source of the online schema change protocol with at most two live schema versions."
+   "why": "Source of the online schema change protocol and inspiration for the distributed SQL execution engine."
   },
   {
-   "id": "aurora-2018",
-   "why": "The single-writer cloud database that CockroachDB beats on TPC-C scaling."
+   "id": "raft-2014",
+   "why": "The consensus protocol used per range, which the lessons section extends with joint consensus, heartbeat coalescing and quiescence."
   },
   {
    "id": "tidb-2020",
-   "why": "A contemporary Raft-based distributed SQL database with a different transaction design based on Percolator."
+   "why": "The closest open-source competitor: also Raft per region of keys, but Percolator-style transactions with a central timestamp oracle instead of HLCs."
   },
   {
-   "id": "percolator-2010",
-   "why": "Another intent-and-record style distributed transaction protocol on a key-value store."
+   "id": "calvin-2012",
+   "why": "The deterministic alternative that avoids clocks and two-phase commit but cannot run conversational SQL, which CockroachDB cites as the reason not to use it."
+  },
+  {
+   "id": "serializable-isolation-for-snapshot-databases-2008",
+   "why": "The paper compares read refresh to SSI's detection of read-write antidependencies; the two differ in when and how conflicts are resolved."
+  },
+  {
+   "id": "detock-2023",
+   "why": "A later answer to multi-region transactions that keeps strict serialisability with deterministic ordering and uses CockroachDB as its contention baseline."
+  },
+  {
+   "id": "aurora-2018",
+   "why": "The single-writer cloud OLTP design that the TPC-C section compares against, using a published efficiency figure."
   }
  ]
 }

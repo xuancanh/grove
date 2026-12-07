@@ -1,268 +1,543 @@
 {
  "id": "megascale-2024",
- "tldr": "MegaScale is ByteDance's production system for training LLMs on more than 10,000 GPUs. It reaches 55.2 percent model FLOPs utilisation on a 175B model with 12,288 GPUs (1.34 times Megatron-LM) through algorithm and system co-design, and keeps jobs alive for weeks with automatic fault detection, diagnosis and recovery built on deep observability.",
- "why": "At this scale two problems dominate: efficiency, because training is communication heavy and every inefficiency multiplies across thousands of GPUs, and stability, because failures and stragglers are the norm and one slow GPU holds up everyone. Open-source frameworks like Megatron-LM were built for smaller clusters. The paper shares how a production team closed both gaps and what odd problems appeared.",
+ "version": 2,
+ "tldr": "MegaScale is ByteDance's production stack for training one LLM on more than 10,000 Ampere GPUs: Megatron-LM plus model changes (parallel blocks, sliding-window attention, LAMB), communication overlap in every parallel dimension, fast communicator start-up, network tuning, and a fault-tolerance and observability layer built on heartbeats, self-checks, CUDA-event timelines and two-stage checkpoints. It reports 55.2% MFU for a 175B model on 12,288 GPUs, 1.34 times a January 2023 Megatron-LM, and a weeks-long production run that restarted over 100 times while keeping effective training time above 90%. Verdict: the operational half set the template for every later training-infrastructure paper; the efficiency half mixes system wins with model changes and needs to be read with the ablation open.",
+ "why": "It was the first systems paper from a lab training frontier-scale models to treat staying up for weeks as a first-class goal alongside MFU, and its vocabulary (effective training time, stop-check-evict-restart, always-on per-rank timing, straggler heat maps) is now how the field talks about large training jobs. It is a common choice in papers interviews because the numbers invite careful critique: which part of 1.34x is the system, what 90% effective training time hides, and what the self-checks cannot see.",
+ "context": "By 2023 the recipe for training a dense transformer across thousands of GPUs was public. **Megatron-LM** (2021) combined tensor parallelism inside a node, pipeline parallelism with an interleaved 1F1B schedule across nodes, and data parallelism on top; **ZeRO** (2020) and PyTorch FSDP sharded optimizer state and gradients across data-parallel ranks; sequence parallelism (2022) cut activation memory. Published runs such as GPT-3, OPT-175B and BLOOM used hundreds to a few thousand GPUs, and their reports were about models, with only scattered remarks on infrastructure. OPT's logbook was the main public evidence that a long run is a sequence of crashes, hangs and manual restarts.\n\nByteDance's situation in 2023 was a step change in unit size. Its GPU clusters had been shared by many jobs of tens to hundreds of GPUs each, the regime that schedulers and ops tooling were built for. LLM pre-training made one job own a cluster of more than 10,000 GPUs for weeks. Two things break at that size. First, efficiency: in strong scaling with a fixed global batch (6,144 sequences of 2,048 tokens here), each GPU gets less work as GPUs are added, so communication that was hidden at 1,000 GPUs becomes exposed at 12,000. Megatron-LM's MFU in the paper's own measurements falls from 48.7% at 3,072 GPUs to 41.2% at 12,288. Second, stability: a synchronous job runs at the speed of its slowest rank and stops when any rank stops, so a fault rate that is negligible per machine becomes a restart every few hours for the job, and a single slow machine taxes everyone.\n\nExisting tools were not built for this. PyTorch's `torch.distributed` initialised communicators through a single-threaded key-value store with global barriers, taking over 17 minutes on 2,048 GPUs. Profilers such as the PyTorch profiler view one process at a time and add synchronisation overhead, so nobody leaves them on in production. Datacenter diagnosis systems (Pingmesh, EverFlow, NetBouncer) find network faults but know nothing about training ranks, pipeline stages or collectives. Research systems for recovery, GEMINI and Oobleck, appeared at SOSP in late 2023 and were evaluated far below this scale.\n\nThe authors' bet has two parts. For efficiency, **algorithm-system co-design**: change the model and optimizer where that makes the system faster at small quality risk, and overlap every communication that is not on the critical path. For stability, **in-depth observability**: instrument every rank cheaply enough to stay on in production, detect anomalies from signals that do not depend on error messages, and make restart cheap enough that restarting often is acceptable. The paper is an experience report, not a controlled study, and its evidence is strongest where it reports operations and weakest where it compares against a baseline.",
  "contributions": [
-  "Full-stack efficiency work: parallel transformer blocks, sliding window attention, overlap of communication and compute in data, pipeline and tensor parallelism, fused operators, a faster data pipeline and faster NCCL initialisation",
-  "Network tuning: a CLOS topology, reduced ECMP hash conflicts, a congestion control mixing Swift and DCQCN ideas, and retransmit timeouts tuned for link flapping",
-  "A fault-tolerant training framework: heartbeats, lightweight diagnostic tests, node eviction through Kubernetes and fast two-stage checkpointing",
-  "Observability tools: a CUDA event monitor with heat maps and timelines, and a visualisation of dependencies between ranks",
-  "Production results and war stories: over 100 automatic recoveries in a multi-week run and three hard-to-find problems explained"
+  "A set of model and optimizer changes (parallel transformer block, sliding-window attention, LAMB with a larger batch) adopted explicitly for system efficiency, validated on a 13B model.",
+  "Communication overlap designed per parallelism dimension: prefetched and prioritised data-parallel all-gathers, decoupled pipeline sends and receives, and tensor/sequence-parallel collectives fused into chunked GEMMs.",
+  "Communicator initialisation cut from 1,047 seconds to under 5 seconds on 2,048 GPUs by replacing TCPStore with Redis and reordering group creation to remove most global barriers.",
+  "A fault-tolerance workflow of heartbeats carrying logs and RDMA counters, lightweight network and NCCL self-checks, eviction of failing nodes, two-stage checkpoints and fan-out restore.",
+  "Always-on observability: CUDA-event timers on every rank feeding a straggler heat map and distributed timeline, and a 3D-parallel view that finds the hung rank after a collective timeout.",
+  "An operational record: 55.2% MFU on 12,288 GPUs, and a production run on more than 10,000 GPUs restarted over 100 times with over 90% of faults handled automatically."
  ],
  "sections": [
   {
-   "title": "1 Introduction and 2 Background",
+   "title": "1 Introduction",
    "page": 1,
-   "summary": "Frames training at ten thousand GPUs as two challenges, efficiency and stability, and two principles to tackle them: algorithm-system co-design and in-depth observability. Background covers LLM structure and parallelism.",
+   "summary": "The introduction frames the problem as two challenges that appear only when one job owns a whole cluster: efficiency, measured by model FLOPs utilisation, and stability, defined as keeping that efficiency over weeks despite failures and stragglers. It names the two principles that organise the paper, algorithm-system co-design and in-depth observability, and previews the headline numbers. The useful idea here is the reframing of stability as an efficiency problem: time lost to failures and slow machines is counted against the same budget as communication overhead.",
    "notes": [
     {
-     "page": 1,
-     "quote": "Model FLOPs utilization (MFU) is the ratio of the",
-     "kind": "definition",
-     "note": "MFU is observed throughput divided by what the hardware could theoretically do at peak FLOPs. It is the paper's headline efficiency number, and it translates directly into training days."
-    },
-    {
      "page": 2,
-     "quote": "Failures and stragglers are the",
-     "kind": "key",
-     "note": "At tens of thousands of GPUs and weeks of runtime, something is always broken or slow. One straggler slows the whole synchronous job, so detection and replacement must be automated."
-    },
-    {
-     "page": 2,
-     "quote": "MegaScale achieves 55.2% MFU when training a",
-     "kind": "result",
-     "note": "A 175B model on 12,288 GPUs reaches 55.2 percent MFU, a 1.34 times improvement over Megatron-LM, with over 100 automatic repairs in a weeks-long production run.",
+     "quote": "affects its own work, but slows down the entire job involving",
+     "kind": "context",
+     "note": "This is the property that separates LLM training from the batch systems that preceded it. MapReduce could launch backup copies of slow tasks and take whichever finished first, because tasks were independent and their inputs replicated. In synchronous SPMD training every rank holds a unique shard of state and every step ends in collectives, so the job advances at the pace of the slowest rank and there is nothing to speculate on. Every mitigation in this paper (find and evict the slow machine, overlap communication so jitter is absorbed) follows from the absence of that escape hatch.",
      "refs": [
-      "megatron-lm-at-scale-2021"
+      "mapreduce-2004"
      ]
     }
    ]
   },
   {
-   "title": "3 Efficient training at scale",
-   "page": 3,
-   "summary": "Algorithmic changes, overlap of every off-critical-path communication, fused operators, a leaner data pipeline, fast communicator initialisation and network tuning.",
+   "title": "2 Background",
+   "page": 2,
+   "summary": "A short primer on data parallelism with ZeRO stage 2, interleaved 1F1B pipeline parallelism, and tensor and sequence parallelism, and on combining them as 3D parallelism. The one design decision stated here is placement: tensor parallelism stays inside a server, and data-parallel groups are built before pipeline groups so that data-parallel traffic stays inside a minipod. That choice shapes the network tuning in section 3.6.",
    "notes": [
     {
      "page": 3,
-     "quote": "the computation of the attention block",
-     "kind": "method",
-     "note": "A parallel transformer block computes attention and the MLP from the same input and adds them, so both can run together. Prior work shows quality holds at hundreds of billions of parameters."
+     "quote": "In this case, we choose to prioritize building the data",
+     "kind": "context",
+     "note": "Compare Llama 3, which orders dimensions as tensor, context, pipeline, then data parallelism outermost. The two choices weigh different properties of the traffic. Data-parallel collectives move the most bytes per step (every gradient and parameter shard), so MegaScale keeps them close to save bandwidth on oversubscribed upper tiers. Pipeline sends are small but sit on the critical path between stages, while sharded data-parallel collectives can be prefetched and overlapped, so Meta keeps the pipeline close and pushes data parallelism across pods. Neither is wrong; the right answer depends on the fabric's oversubscription and on how well the data-parallel traffic is hidden, which is exactly what section 3.2 works on.",
+     "refs": [
+      "llama-3-infrastructure-2024",
+      "zero-2020"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "3.1 Algorithmic Optimizations",
+   "page": 3,
+   "summary": "Three changes to what is trained, justified by speed. The parallel transformer block computes attention and MLP from one layer-normed input, as in PaLM. Sliding-window attention restricts each token to a fixed window, relying on stacked layers for long-range reach. LAMB, a layer-wise adaptive optimizer, is used to grow the batch fourfold without convergence loss, which shrinks pipeline bubbles relative to work. The section asserts that accuracy is unaffected and defers the evidence to section 6.2, where it rests on a 13B model.",
+   "notes": [
+    {
+     "page": 3,
+     "quote": "With this approach, the computation of the attention block",
+     "kind": "critique",
+     "note": "The stated benefit, running attention and MLP in parallel, is not where the speed comes from: the GPU still executes them one after the other. The real gain is fusion. One LayerNorm instead of two, the input projections of attention and MLP can be concatenated into one larger GEMM, and under tensor and sequence parallelism a block needs one all-gather and one reduce-scatter instead of two of each. That halving of critical-path collectives is why this change pairs naturally with the overlap work in 3.2. It is still a different function from the serial block; PaLM reported a small quality cost at 8B that vanished at large scale, and most later frontier dense models (Llama 2 and 3, DeepSeek, Qwen) kept the serial block.",
+     "refs": []
+    },
+    {
+     "page": 3,
+     "quote": "is a sparse attention mechanism that employs a fixed",
+     "kind": "critique",
+     "note": "The paper never gives the window size, and at its 2,048-token sequence length the possible saving is small. For a 175B model with hidden size 12,288, attention score and value FLOPs are roughly s/(6d), about 3%, of the dense layer FLOPs, which matches the 1.0-point MFU gain in Table 3. If MFU is computed with full-attention FLOPs while fewer are executed, the metric is inflated by about that much. The larger concern is quality at long range, which a loss curve on a 13B model does not test. The field's later answer was a mix: Mistral 7B used pure sliding windows in 2023, while Gemma 2 and 3 interleave local and global layers so long-range retrieval survives.",
+     "refs": []
     },
     {
      "page": 4,
-     "quote": "Inspired by PyTorch FSDP",
-     "kind": "method",
-     "note": "In data parallelism the first all-gather and the last reduce-scatter cannot be hidden by compute, so the first all-gather is prefetched during data loading. Higher-priority communication goes first, ordered by which computation depends on it.",
+     "quote": "that LAMB can scale the batch size to 4 × without accuracy",
+     "kind": "critique",
+     "note": "Three things do not line up. This section claims 4x and an 87.5% cut in pipeline bubbles; the ablation in Table 3 actually triples the batch (256 to 768) and gains 3.0 MFU points. And Figure 10b shows LAMB at 4x batch reaching Adam's loss only after about 250B tokens, which means it was behind for a while: beyond the critical batch size, each step buys less progress, so some of the throughput gain is paid back in tokens. The honest comparison is time to a target loss, which the paper does not report. In hindsight AdamW with a scheduled batch-size ramp (Llama 3 went from 4M to 16M tokens) stayed the default; LAMB did not catch on for LLM pre-training.",
      "refs": [
+      "llama-3-infrastructure-2024"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "3.2 Communication Overlapping in 3D Parallelism",
+   "page": 4,
+   "summary": "The section works through each parallel dimension and asks which communication is on the critical path. For data parallelism, all-gathers and reduce-scatters are issued per model chunk, the first all-gather is prefetched during data loading, and collectives are launched in the order their consumers need them. For pipeline parallelism, sends and receives are decoupled so a send never waits on an unrelated receive. For tensor and sequence parallelism, the all-gather and reduce-scatter on the FFN path are fused into the adjacent linear layers and pipelined chunk by chunk with the GEMM. This is the part of the paper that is a pure system gain on the same model.",
+   "notes": [
+    {
+     "page": 4,
+     "quote": "Inspired by PyTorch FSDP [15], the initial all-gather",
+     "kind": "method",
+     "note": "Overlapping data-parallel traffic leaves two exposed pieces: the first all-gather of an iteration (nothing to hide behind yet) and the last reduce-scatter (nothing left to compute). Prefetching the first one during data loading removes half of that exposure. Why this matters most at scale shows in Table 2: with a fixed global batch, adding GPUs shrinks each replica's compute while its data-parallel traffic per GPU stays about constant, so exposed communication grows. Megatron-LM's MFU drops 7.5 points from 3,072 to 12,288 GPUs; MegaScale's drops 3.9. That widening gap, from 1.21x to 1.34x, is the best evidence in the paper that the overlap work is real.",
+     "refs": [
+      "pytorch-fsdp-2023",
       "zero-2020"
      ]
     },
     {
      "page": 4,
-     "quote": "We thus decouple the send",
-     "kind": "method",
-     "note": "In pipeline warm-up a forward pass depends only on the previous receive, so splitting send from receive lets the send overlap with compute instead of being blocked by the slower of the pair."
-    },
-    {
-     "page": 5,
-     "quote": "Notably, we observe that in the",
-     "kind": "method",
-     "note": "GPUs in one machine share a tensor-parallel group, so they need identical input. One loader per machine reads into shared memory and each GPU copies from it, removing duplicate disk reads."
-    },
-    {
-     "page": 5,
-     "quote": "the initialization time for Megatron-LM on 2,048 NVIDIA Ampere GPUs is approx-",
-     "kind": "result",
-     "note": "Initialising communication groups took about 1047 seconds at 2,048 GPUs. Replacing the single-threaded TCPStore with Redis gave 361 seconds, and reordering group setup to avoid global barriers took it under 5 seconds, and under 30 seconds at over 10,000 GPUs."
-    },
-    {
-     "page": 6,
-     "quote": "Excessive use of PFC can result",
-     "kind": "context",
-     "note": "Default DCQCN with heavy all-to-all traffic triggers lots of priority flow control, which causes head-of-line blocking. The custom algorithm combines Swift's precise RTT measurement with ECN's fast response.",
+     "quote": "depends on its previous receive . We thus decouple the send",
+     "kind": "hindsight",
+     "note": "Megatron-LM at the time grouped a stage's send and receive into one batched call, so a fast send waited for a slow receive from the other neighbour. Splitting them is simple once you look at the dependency graph, and it is now standard. Later work went further on the same graph: Zero Bubble pipeline parallelism (2024) splits the backward pass into input-gradient and weight-gradient parts so weight gradients fill bubbles, and DeepSeek's DualPipe (2024) feeds micro-batches from both ends to overlap pipeline and expert traffic. MegaScale's version removes waiting but not the bubble itself, which is why it still needed a bigger batch.",
      "refs": [
-      "roce-at-meta-2024",
-      "alibaba-hpn-2024"
+      "zero-bubble-2024",
+      "deepseek-v3-insights-2025"
+     ]
+    },
+    {
+     "page": 5,
+     "quote": "To eliminate this overhead, we choose to fuse all-gather",
+     "kind": "hindsight",
+     "note": "Tensor and sequence-parallel collectives sit between dependent operations, so they cannot be overlapped by reordering; the only way to hide them is to split the GEMM. Chunk i of the gathered input feeds its slice of the GEMM while chunk i+1 is still arriving. The costs are smaller GEMMs that run less efficiently and communication kernels stealing streaming multiprocessors from compute, so the chunk count must be tuned per shape, and it only pays off on the large FFN GEMMs. This idea went mainstream quickly: NVIDIA's Transformer Engine shipped comm-GEMM overlap in 2023, ByteDance's own Flux (2024) fused it at tile level inside the kernel, and PyTorch added asynchronous tensor parallelism in TorchTitan (2024).",
+     "refs": [
+      "reducing-activation-recomputation-2023"
      ]
     }
    ]
   },
   {
-   "title": "4 Fault tolerance",
+   "title": "3.3 Efficient Operators and 3.4 Data Pipeline",
+   "page": 5,
+   "summary": "FlashAttention-2 replaces the attention kernel, and LayerNorm and GeLU are fused to cut launches and memory traffic. Data preprocessing for the next step runs during the gradient synchronisation of the current one. Because all eight GPUs of a machine form one tensor-parallel group and need identical inputs, a single loader per machine reads into shared memory and each GPU copies from there, removing seven of eight redundant reads.",
+   "notes": []
+  },
+  {
+   "title": "3.5 Collective Communication Group Initialization",
+   "page": 5,
+   "summary": "Creating NCCL communicators for 2,048 GPUs took 1,047 seconds with Megatron-LM on torch.distributed. Profiling found two causes: barriers implemented over TCPStore, a single-threaded blocking key-value store, and a global barrier after creating each group. Swapping TCPStore for Redis brought it to 361 seconds; ordering group creation to avoid most global barriers brought it under 5 seconds on 2,048 GPUs and under 30 seconds on more than 10,000.",
+   "notes": [
+    {
+     "page": 5,
+     "quote": "for Megatron-LM on 2,048 NVIDIA Ampere GPUs is approx",
+     "kind": "key",
+     "note": "This looks like a development-convenience fix and is really a fault-tolerance one. Every restart rebuilds every communicator, so start-up time is paid once per failure. At 1,047 seconds and over 100 restarts, initialisation alone would cost about 29 hours of the whole cluster, and the number grows with scale because the barrier cost was quadratic. Upstream later fixed the same problems: NCCL 2.18 (2023) added communicator splitting so subgroups derive from one global communicator, and PyTorch 2.4 (2024) replaced TCPStore's backend with a libuv event loop for large jobs. The paper does not break down the rest of restart time (scheduling pods, loading checkpoints, warm-up), which matters as much.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "3.6 Network Performance Tuning",
    "page": 6,
-   "summary": "A driver talks to executors on every node. Heartbeats and logs reveal anomalies, lightweight self-checks find the bad nodes, Kubernetes evicts them and training resumes from a fast checkpoint.",
+   "summary": "The fabric is a three-tier Clos of Tomahawk 4 switches (64 ports of 400 Gbps) with no oversubscription at any tier. To reduce ECMP collisions, each 400G ToR downlink is split into two 200G ports so uplinks are twice as fast as any one flow, each server's eight 200G NICs go to eight different ToRs, and data-heavy groups are scheduled under the same ToR set. Congestion control combines Swift-style RTT measurement with DCQCN-style ECN reaction, and NCCL and NIC retransmission timers are tuned for link flaps.",
    "notes": [
     {
      "page": 6,
-     "quote": "or fails to receive a heartbeat",
+     "quote": "level, one 400G downlink port is split into two 200G down",
      "kind": "method",
-     "note": "A missing heartbeat or abnormal status makes the driver suspend all executors, run diagnostics, evict suspected nodes and replace them with healthy ones. A manual eviction path exists for cases found by humans."
+     "note": "Training traffic is a few long elephant flows, so ECMP's statistical assumption of many small flows fails: when two flows hash onto one uplink, both run at half speed and the collective runs at the speed of its slowest flow. Making each uplink twice the speed of any downlink flow means a two-way collision no longer congests; it takes three. This is one of several answers the industry tried at the same time. Meta spread each GPU pair over 16 flows and hashed on extra RoCE header fields; Alibaba's HPN built dual-plane fabrics; NVIDIA's Spectrum-X and InfiniBand use adaptive per-packet routing. The 1:1 design at every tier is also expensive; Meta accepted 1:7 at aggregation and kept jobs inside pods instead.",
+     "refs": [
+      "roce-at-meta-2024",
+      "alibaba-hpn-2024",
+      "llama-3-infrastructure-2024"
+     ]
+    },
+    {
+     "page": 6,
+     "quote": "an algorithm incorporating principles from both Swift [20]",
+     "kind": "critique",
+     "note": "This is a significant design change described in one sentence and evaluated with none: no algorithm, no parameters, no throughput or PFC-pause comparison against DCQCN. A reader cannot reproduce it or judge how much of the MFU gain depends on it, and since network tuning is applied to both MegaScale and the baseline in the ablation, its effect never appears in any number. The interesting contrast is Meta, which on a similar problem turned DCQCN off altogether and relied on deep-buffer spines plus admission control in its collective library. The two labs agree that stock DCQCN is a poor fit for collective traffic and disagree on whether the fix belongs in the NIC or in the collective library.",
+     "refs": [
+      "roce-at-meta-2024"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "4 Fault Tolerance",
+   "page": 6,
+   "summary": "A driver on a customised Kubernetes launches one executor per node; each executor runs a daemon that sends heartbeats with node identity, process status, filtered logs and RDMA traffic counters. On an anomaly or a missed heartbeat, all executors stop and run self-checks: loopback bandwidth from each NIC to memory and GPUs, NIC-to-NIC tests, an intra-node all-to-all and an all-reduce with neighbours under the same ToR. Failing nodes are evicted and replaced and training resumes from the latest checkpoint. Checkpoints are written in two stages, first to pinned host memory in seconds and then asynchronously to HDFS; on restore, one worker per data-parallel group reads from HDFS and broadcasts.",
+   "notes": [
+    {
+     "page": 6,
+     "quote": "in a particular training process, or fails to receive a heartbeat",
+     "kind": "key",
+     "note": "The workflow is stop the world, check, evict, restart, and the paper never questions that shape. It is the natural choice for synchronous training: the job cannot proceed without any rank, so the only variables are how fast you notice, how accurately you pick the culprit, and how cheaply you restart. The alternatives keep the job running through a failure: Oobleck re-forms pipelines from surviving replicas, and redundant computation schemes such as Bamboo trade spare capacity for continuity. MegaScale's bet, shared by Llama 3 and every production report since, is that detection and restart can be made fast enough that elasticity is not worth its complexity.",
+     "refs": [
+      "oobleck-2023",
+      "llama-3-infrastructure-2024"
+     ]
     },
     {
      "page": 7,
-     "quote": "Some anomalies in the training process may not",
-     "kind": "method",
-     "note": "Training is periodic, so RDMA traffic per step should look the same. A dip or irregular pattern signals trouble even when no error is logged, and traffic stopping entirely triggers recovery."
+     "quote": "the training tasks, the network traffic characteristics for each",
+     "kind": "key",
+     "note": "The most transferable idea in the paper. Hangs produce no error message, and a hung collective looks to the process like a long wait. But training is periodic, so each step's RDMA traffic looks like the last, and a drop is a symptom even without a log line. Its limits are worth stating: a slow but live rank lowers every rank's traffic together, so the signal says something is wrong without saying where; and only a complete stop triggers automatic recovery, while declines go to humans. This is why the paper still needs section 5's per-rank timers to localise stragglers.",
+     "refs": []
     },
     {
      "page": 7,
      "quote": "There exists a trade-off between execution time and accuracy",
-     "kind": "key",
-     "note": "A long diagnostic wastes training time, and a loose one wrongly evicts good machines. The deployed tests (intra-host loopback, RNIC-to-RNIC, NCCL all-to-all and all-reduce with ToR neighbours) are lightweight yet cover most faults."
+     "kind": "critique",
+     "note": "The trade-off is named but never quantified: no test durations, no false-positive or false-negative rates, no count of faults the tests missed. Look at what the suite covers: PCIe paths, NIC bandwidth, intra-node all-to-all, all-reduce with ToR neighbours. All of it checks that data moves. Nothing checks that a GPU computes correctly, so a GPU producing wrong results passes. Llama 3 later attributed 1.4% of its interruptions to silent data corruption, and Meta and Google both published fleet studies of silently faulty CPUs in 2021. Later systems, including ByteRobust and the lemon-node detection in Meta's RSC study, add compute checks and track repeat offenders over time.",
+     "refs": [
+      "llama-3-infrastructure-2024",
+      "byterobust-2025",
+      "rsc-reliability-2025"
+     ]
     },
     {
      "page": 7,
-     "quote": "To achieve fast checkpointing, we introduce an optimized, two-stage approach",
-     "kind": "method",
-     "note": "Stage one copies state to host memory in seconds and training continues. Stage two uploads to HDFS in the background. On recovery, one worker per data-parallel group reads the shared state and broadcasts it, cutting load on HDFS.",
+     "quote": "two-stage approach. In the first stage, each GPU worker writes",
+     "kind": "key",
+     "note": "Splitting the checkpoint lets the stall be a fast GPU-to-host copy while durability comes later. The catch is the window between the two stages: until the HDFS upload finishes, the newest checkpoint lives only in the memory of the machines being checkpointed, so if one of them dies, restore falls back to the previous one. The paper gives neither the checkpoint interval nor the upload time, so the window cannot be judged. GEMINI (SOSP 2023) closes it by placing copies in peer machines' memory, and ByteRobust later did the same across groups. With a stall of seconds and a failure every few hours, Young's formula puts the ideal interval at a few minutes, far more often than HDFS-bound checkpoints allow.",
      "refs": [
-      "gemini-2023"
+      "gemini-2023",
+      "byterobust-2025"
+     ]
+    },
+    {
+     "page": 7,
+     "quote": "GPU workers often share the same state partition, e.g., the",
+     "kind": "critique",
+     "note": "The fan-out restore assumes data-parallel replicas hold the same bytes, but under ZeRO stage 2, which section 2 says MegaScale uses, optimizer state is sharded across the data-parallel group. Only the BF16 parameters of a tensor and pipeline shard are replicated across data-parallel ranks. Optimizer state (FP32 master weights and two Adam or LAMB moments, about 12 bytes per parameter) is roughly six times the BF16 weights, and each rank's slice is unique. Unless the layout differs from what the paper describes, the broadcast trick helps the smaller part of the checkpoint. The paper also ignores restoring into a different parallel layout after losing machines, which ByteCheckpoint (NSDI 2025) later addressed.",
+     "refs": [
+      "zero-2020",
+      "bytecheckpoint-2025"
      ]
     }
    ]
   },
   {
-   "title": "5 Training troubleshooting",
+   "title": "5 Training Troubleshooting",
    "page": 8,
-   "summary": "For faults that self-checks cannot find, MegaScale records fine-grained CUDA events across ranks and shows them as heat maps and timelines, plus a view of data dependencies between ranks.",
+   "summary": "For problems that self-checks cannot find, the paper adds two tools. A CUDA-event timer on every rank records the duration of key code segments without host synchronisation, so it can stay on in production; its data flows through Kafka into an analytical database and feeds a heat map of per-rank compute time and a distributed timeline across tensor, pipeline and data-parallel groups. A 3D-parallel visualiser shows each rank's position and dependencies, and after a collective timeout it reveals the hung rank as the one that did not log its in-flight operation.",
    "notes": [
     {
      "page": 8,
-     "quote": "Even with identical con-",
-     "kind": "context",
-     "note": "Identical runs reached different MFU, and MFU drifted down over time, yet single-GPU GEMM benchmarks looked fine. The problem only existed at scale and needed system-wide tracing."
+     "quote": "of machines (approximately 0.5%) exhibit substantially",
+     "kind": "result",
+     "note": "Do the arithmetic. A 12,288-GPU job uses 1,536 eight-GPU machines; at 0.5% that is about eight slow machines in an average allocation, and the chance that a random allocation contains none is about 0.995 to the power 1,536, under one in a thousand. So straggler handling is not about bad luck; every large job will contain slow machines unless they are found and removed. It also explains Figure 6, where identical configurations give different MFU from run to run: the peak numbers in this paper describe a cluster after the slow machines were found by eye on a heat map and excluded, not a typical allocation. Section 6.3 adds that removing hosts about 10% slower gained 0.7% MFU. The later stragglers study from the same company (OSDI 2025) found that most slowdowns across its fleet came from software and workload imbalance rather than bad machines.",
+     "refs": [
+      "stragglers-2025"
+     ]
     },
     {
      "page": 8,
-     "quote": "This approach minimizes the need for CUDA synchronization",
-     "kind": "method",
-     "note": "Timing with CUDA events avoids forcing synchronisation, so the tool is cheap enough to leave on in production jobs, unlike the torch profiler or Megatron timers."
+     "quote": "our tool times events based on the CUDA events",
+     "kind": "hindsight",
+     "note": "CUDA events are timestamps recorded by the GPU in stream order, so reading them later costs no synchronisation; that is what lets the timer run on every rank of every production job, unlike the PyTorch profiler. The design (cheap per-rank timing, shipped off-box, analysed centrally) became the norm. PyTorch's NCCL flight recorder (2024) keeps a ring buffer of collective metadata on every rank, Llama 3 used it to find hangs, and ByteDance's stragglers paper ran what-if simulations over this kind of trace for 3,079 jobs. The paper's version still relies on a human reading a heat map; turning it into automatic attribution was the next step.",
+     "refs": [
+      "llama-3-infrastructure-2024",
+      "stragglers-2025"
+     ]
+    },
+    {
+     "page": 9,
+     "quote": "the faulty GPUs are hung and do not log any such",
+     "kind": "key",
+     "note": "A neat inversion. When one GPU hangs inside a collective, every other rank eventually times out and floods the logs, and the culprit is the only rank that says nothing. Logging each rank's in-flight operation on timeout turns the silence into a locator. PyTorch's flight recorder later generalised this by comparing the sequence numbers of the last completed collective across ranks to find the one that is behind. Note the last sentence of the section, though: isolation is manual. ByteRobust automated it with stack-trace clustering and deliberately evicts a slightly larger set of suspects, accepting some false evictions to avoid a second restart.",
+     "refs": [
+      "byterobust-2025"
+     ]
     }
    ]
   },
   {
-   "title": "6 Experience",
+   "title": "6.1 Training Performance",
    "page": 9,
-   "summary": "Compares with Megatron-LM on 175B and 530B models, shows convergence and stability in a real run, and lists the problems found.",
+   "summary": "MegaScale is built on Megatron-LM and compared with a specific Megatron-LM commit at equal batch size, on 175B and 530B models with 2,048-token sequences. Weak scaling on the 530B model holds MegaScale at about 54% MFU from 2,240 to 11,200 GPUs while Megatron-LM slips from 49.2% to 48.2%. Strong scaling on the 175B model with a fixed batch of 6,144 shows MegaScale falling from 59.1% to 55.2% and Megatron-LM from 48.7% to 41.2%, so the ratio grows to 1.34x at 12,288 GPUs. An ablation on 256 GPUs goes from 47.7% to 65.3% step by step.",
    "notes": [
     {
-     "page": 10,
-     "quote": "MegaScale achieves up to 1.34",
-     "kind": "result",
-     "note": "In strong scaling on 175B with constant batch size, MegaScale gets 1.23x to 1.32x at small scale and 1.34x at the largest. MFU slips from 59.1 to 55.2 percent as GPUs increase because the compute to communication ratio falls.",
+     "page": 9,
+     "quote": "(commit hash: 285068c8) on Github [21], chosen for its",
+     "kind": "critique",
+     "note": "The baseline is a snapshot from early 2023, chosen months before the paper. During 2023 Megatron-Core gained overlap of the distributed optimizer's parameter all-gather and gradient reduce-scatter, and tensor-parallel communication overlap through Transformer Engine, which are much of what section 3.2 adds. So 1.34x measures the gap to a moving target at one point in time. The comparison is otherwise fair in two ways worth crediting: both systems get the same network tuning and the same batch size. But MegaScale's number includes the parallel block and sliding-window attention, so the two systems are not training the same model.",
      "refs": [
       "megatron-lm-at-scale-2021"
      ]
     },
     {
      "page": 10,
-     "quote": "MegaScale outperforms the",
+     "quote": "size. This experimental setting is more realistic, given that",
      "kind": "result",
-     "note": "The ablation on 256 GPUs goes from 47.7 percent MFU to 17.6 points higher: algorithmic changes about 5.6, communication overlap 6.2, operators 1.7, data pipeline and code fixes 1.1, and larger batch with LAMB 3.0."
+     "note": "How to read Table 2. At 12,288 GPUs MegaScale delivers 2,166 PFLOP/s, about 176 TFLOP/s per GPU against the A100's 312 BF16 peak, and would train 300B tokens in 1.75 days. The trend matters more than the peak: Megatron-LM loses 7.5 points as GPUs quadruple, MegaScale 3.9, which is what overlap should do as per-GPU work shrinks. The small-scale rows hide a subtlety: both systems run at batch 768 there, and Megatron-LM gets 53.0% at that batch against 47.7% at batch 256 in Table 3. So the larger batch helps both, and the 1.34x does not credit LAMB at all; LAMB's role is only to argue the larger batch is safe.",
+     "refs": []
+    },
+    {
+     "page": 10,
+     "quote": "and sliding window attention, to Megatron-LM, achieving",
+     "kind": "critique",
+     "note": "Decompose Table 3's 17.6 points. Model changes: parallel block 4.6 and sliding window 1.0. Overlap: tensor 2.2, pipeline 2.5, data parallel 1.5. Kernels 1.7, miscellaneous 1.1, and the LAMB batch increase 3.0. Same-model system work is about 9 points; the rest changes the model or the batch. The order matters too: gains are measured cumulatively, so the parallel block, applied first, also halves the tensor-parallel collectives that the later overlap step works on, and a different order would split credit differently. And 256 GPUs is the regime where communication matters least; an ablation at 12,288 GPUs would likely show overlap worth more.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "6.2 Model Convergence and Stability",
+   "page": 10,
+   "summary": "Convergence is checked on a 13B model: the modified architecture matches Megatron-LM's loss over about 100B tokens, and LAMB at 4x batch matches Adam's loss after about 250B tokens. A production run of a proprietary model with hundreds of billions of parameters, on more than 10,000 GPUs for several weeks over multi-trillion tokens, shows a smooth normalised loss curve across more than 100 restarts, with over 90% of faults handled automatically.",
+   "notes": [
+    {
+     "page": 11,
+     "quote": "the microbenchmarks are done on the 13B model",
+     "kind": "critique",
+     "note": "The evidence for 'without compromising accuracy' is two loss curves on a model about a thirteenth the size of the 175B benchmark model, over 100B to 250B tokens, against a production run of multi-trillion tokens. Effects of architectural changes can appear late or only downstream: a sliding window hurts long-range retrieval tasks that next-token loss barely registers, and optimizer differences can surface in loss spikes deep into training. No downstream evaluation is shown. For a systems paper this is a reasonable shortcut, but it means the model-change part of the speedup is a claim, not a result.",
+     "refs": []
     },
     {
      "page": 11,
-     "quote": "Our findings indicate that over 90% of the exceptions",
+     "quote": "several weeks of this run, we experience training restarts over",
      "kind": "result",
-     "note": "Over 90 percent of faults were handled automatically. Detection and diagnosis took under 10 minutes and the job caught up within 15 minutes, keeping above 90 percent effective training time."
-    },
-    {
-     "page": 12,
-     "quote": "irregular garbage collection can",
-     "kind": "key",
-     "note": "A slowly falling MFU came from ranks launching reduce-scatter at drifting times. The cause was jitter in the forward pass from code such as garbage collection, fixed by removing that code. A good example of why fine-grained tracing is needed."
-    },
-    {
-     "page": 12,
-     "quote": "the timeout threshold",
-     "kind": "limitation",
-     "note": "Network flapping drops packets for seconds, and default NCCL timeouts fire before the link returns. The fix is a larger timeout plus better link quality control on cables and NICs.",
+     "note": "Over 100 restarts in several weeks is one every five to ten hours if 'several' means three to six, on more than 10,000 A100-class GPUs. Llama 3 later reported 419 unexpected interruptions in 54 days on up to 16,384 H100s, one every 3.1 hours. The rates are the same order of magnitude, which is the lesson both papers teach: at this size, failures are a scheduling input, not an exception. The two counts are not directly comparable, since MegaScale counts restarts without classifying causes and Llama 3 counts interruptions by root cause, and neither gives rates per GPU-day.",
      "refs": [
-      "gray-failure-2017"
+      "llama-3-infrastructure-2024"
      ]
     }
    ]
   },
   {
-   "title": "7 Related work and 8 Conclusion",
-   "page": 13,
-   "summary": "Compares with other large-scale training systems and states that co-design and observability are what make training at this scale sustainable.",
+   "title": "6.3 Problems Discovered and Fixed",
+   "page": 11,
+   "summary": "Detection plus diagnostics takes under 10 minutes on average, and the job catches up to its pre-crash progress within 15 minutes of the latest checkpoint, keeping effective training time above 90%. Three case studies follow: machines consistently about 10% slower in forward compute, whose removal gained 0.7% MFU; MFU that decayed over a run because some ranks launched the data-parallel reduce-scatter late, traced to garbage collection and some PyTorch operations; and NIC flapping, mitigated by longer NCCL timeouts and fixed at the root by better cables and signal quality.",
+   "notes": [
+    {
+     "page": 12,
+     "quote": "as the number of iterations multiplied by the iteration training",
+     "kind": "critique",
+     "note": "This definition is looser than it looks. If 'number of iterations' counts every executed iteration, then iterations re-run after rolling back to a checkpoint count as useful, and effective time is overstated by exactly the work a failure destroyed. If 'iteration training time' is measured rather than ideal, straggler-slowed iterations count in full. A stricter definition is final step count times ideal step time over wall-clock time. A consistency check: 100 restarts at roughly 25 minutes each (detection plus catch-up) is about 42 hours, around 6% of a four-week run, so 'above 90%' is plausible but leaves no room to see what dominates. Meta's RSC study later gave an analytical model for this quantity.",
+     "refs": [
+      "rsc-reliability-2025"
+     ]
+    },
+    {
+     "page": 12,
+     "quote": "code segments. For instance, irregular garbage collection can",
+     "kind": "hindsight",
+     "note": "The mechanism deserves spelling out. Python's generational collector runs when allocation counts cross thresholds, and those counts drift apart across ranks, so each rank pauses at a different step. In a synchronous job every pause on any rank delays the collective for all ranks, and with thousands of ranks some rank pauses almost every step, so MFU decays as drift grows. The fix that became standard is to disable automatic collection and collect on all ranks at the same step (Megatron-LM later added a manual garbage-collection option). ByteDance's stragglers study (OSDI 2025) found garbage collection among the leading causes of slowdowns across its fleet, so this anecdote turned out to be typical.",
+     "refs": [
+      "stragglers-2025"
+     ]
+    },
+    {
+     "page": 12,
+     "quote": "should be set explicitly to a larger value",
+     "kind": "limitation",
+     "note": "Raising the timeout so a flapping link can come back is a trade-off the paper does not weigh: the same longer timeout delays detection of a real failure, because a genuinely dead peer now takes longer to declare. With restarts every few hours, every extra minute of detection is paid on every hang. The root-cause finding is the more useful lesson: flaps came from physical link quality across NIC, active optical cable and switch, and were fixed by quality control. Llama 3's table later put network switches and cables at 8.4% of unexpected interruptions, so optics remain a first-order reliability item.",
+     "refs": [
+      "llama-3-infrastructure-2024"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "7 Related Work and 8 Conclusion",
+   "page": 12,
+   "summary": "Related work notes that LLM technical reports rarely describe infrastructure, lists overlap techniques and datacenter diagnosis tools, and divides fault tolerance into reactive techniques (retry, replication, checkpointing, message logging) and proactive ones (migration, load balancing), dismissing the latter as relying on failure prediction. The conclusion restates the MFU result and the case for observability.",
    "notes": [
     {
      "page": 13,
-     "quote": "We emphasize the need for",
-     "kind": "context",
-     "note": "The closing message is that fault tolerance and deep observability are first-class parts of a training system, not add-ons. Later production reports from other companies describe similar failure handling.",
+     "quote": "balancing [69]. However, these approaches often assume that",
+     "kind": "critique",
+     "note": "The dismissal of proactive approaches conflates prediction with redundancy. Keeping warm spares or in-memory replicas does not require knowing which machine will fail, only accepting some idle capacity. GEMINI and Oobleck, both published at SOSP in October 2023 before this paper's February 2024 arXiv version, are not discussed, though both target exactly this restart cost. Practice moved toward redundancy anyway: ByteRobust keeps warm standby machines and replicates checkpoints across groups in memory, and hot spares inside each fabric are now a routine part of large-cluster planning.",
      "refs": [
-      "llama-3-infrastructure-2024",
+      "gemini-2023",
+      "oobleck-2023",
       "byterobust-2025"
      ]
     }
    ]
   }
  ],
- "terms": [
+ "evaluation": "The evaluation has two halves of very different quality.\n\n**Efficiency.** Megatron-LM (a specific commit from early 2023) is the only baseline, compared at equal batch size with MegaScale's network tuning applied to both. Models are a 175B GPT-3-like configuration (TP 8, PP 8) and a 530B one (TP 8, PP 35), with 2,048-token sequences. Numbers to keep: 55.2% MFU on 12,288 GPUs against 41.2% (1.34x); strong-scaling MFU loss of 3.9 points against 7.5 as GPUs quadruple; weak-scaling 530B MFU flat at about 54%; an ablation from 47.7% to 65.3% on 256 GPUs. Read Table 2 by its slope rather than its peak: the widening gap as per-GPU work shrinks is exactly what communication overlap predicts, and that is the most convincing evidence in the paper.\n\nWhat weakens the headline:\n- **Model changes are inside the number.** Parallel blocks and sliding-window attention (5.6 points at 256 GPUs) change the function being trained, and the MFU formula's treatment of sliding-window FLOPs is not stated. Same-model system gains are about 9 of the 17.6 ablation points.\n- **Convergence evidence is small.** A 13B model over 100B to 250B tokens, loss only, no downstream evaluation.\n- **The ablation is at 256 GPUs and cumulative.** Order effects are not explored, and communication matters least at that size.\n- **Network tuning is unmeasured.** The custom congestion control and ECMP mitigations are applied to both systems, so their value never appears.\n\n**Stability.** One unnamed production run on more than 10,000 GPUs: over 100 restarts in several weeks, over 90% of faults automatic, detection and diagnosis under 10 minutes, catch-up within 15 minutes, effective training time over 90%. There is no failure taxonomy, no distribution of recovery times, no checkpoint interval or size, no false-positive rate for the self-checks, and an effective-time definition that may count recomputed iterations as useful. The straggler and MFU-decay findings are case studies, persuasive as stories and impossible to generalise from.\n\nDo the claims follow? The overlap work and the start-up fix clearly do. The operational claims are credible as an existence proof and became the field's template, but they cannot be compared with anything, which is why ByteDance's own later papers (ByteCheckpoint, Stragglers, ByteRobust) are largely about supplying the measurements this one lacks.",
+ "strengths": [
   {
-   "term": "MFU",
-   "meaning": "Model FLOPs utilisation: observed throughput as a fraction of the hardware's theoretical peak."
+   "point": "Stability treated as efficiency",
+   "detail": "The paper counts time lost to failures and slow machines against the same budget as communication overhead and reports effective training time alongside MFU. That framing, rare in 2023, became standard in Llama 3, the RSC reliability study and ByteRobust."
   },
   {
-   "term": "3D parallelism",
-   "meaning": "Combining data, pipeline and tensor parallelism to split a model over many GPUs."
+   "point": "Overlap designed from the dependency graph",
+   "detail": "Each parallel dimension gets a different technique matched to where its communication sits relative to compute: prefetch for data parallelism, decoupled point-to-point for pipelines, chunked fusion for tensor parallelism. The strong-scaling slope in Table 2 shows the effect where it should appear, as per-GPU work shrinks."
+  },
+  {
+   "point": "Always-on, low-overhead observability",
+   "detail": "CUDA-event timers on every rank, shipped through Kafka to a database, cost little enough to run on every production job, which is the only way to catch problems that appear once in thousands of machines or after days. The heat map and the who-did-not-log trick turned anecdotes into a method."
+  },
+  {
+   "point": "Start-up time recognised as a recovery cost",
+   "detail": "Cutting communicator initialisation from 17 minutes to seconds is the kind of unglamorous fix that matters more than many algorithmic ones once restarts happen every few hours. Upstream NCCL and PyTorch later fixed the same bottlenecks."
+  },
+  {
+   "point": "Honest war stories",
+   "detail": "Garbage collection skew, machines 10% slower in forward compute, and link flapping from optical cables are concrete, checkable failure modes that practitioners recognise. Later fleet-scale work confirmed garbage collection as a common straggler cause."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Headline mixes system and model",
+   "detail": "The 1.34x includes a parallel transformer block and sliding-window attention, which change the model, and the MFU formula for sliding-window attention is unstated. Only about half of the ablation's gain is same-model system work, so the paper's comparison with Megatron-LM is not like for like."
+  },
+  {
+   "point": "Stale, single baseline",
+   "detail": "An early-2023 Megatron-LM commit is the only comparison, and Megatron-Core added much of the same overlap during 2023. No comparison with DeepSpeed, PyTorch FSDP or a tuned Megatron makes the gap a snapshot rather than a durable result."
+  },
+  {
+   "point": "Operational claims without measurements",
+   "detail": "No failure taxonomy, no recovery-time distribution, no checkpoint interval, no self-check accuracy, and a loose effective-time definition. ByteDance's later papers (Stragglers, ByteCheckpoint, ByteRobust) and Llama 3's interruption table supplied what this one omits."
+  },
+  {
+   "point": "Self-checks test data movement, not correctness",
+   "detail": "The diagnostics verify PCIe, NIC and NCCL bandwidth but nothing about whether GPUs compute correctly, and the paper admits some faults escape them. Silent data corruption, later reported by Llama 3 as 1.4% of interruptions, is not discussed."
+  },
+  {
+   "point": "HDFS-bound checkpoints with a durability gap",
+   "detail": "Host-memory staging hides the stall, but the newest checkpoint is not durable until upload completes, and the fan-out restore does not obviously apply to ZeRO-sharded optimizer state. Peer-memory checkpoints (GEMINI) and resharding-aware checkpoints (ByteCheckpoint) addressed both."
+  },
+  {
+   "point": "Diagnosis still manual for hard cases",
+   "detail": "Stragglers are found by reading a heat map and hung nodes are isolated by hand. Automatic attribution came later, in the stragglers study's monitoring service and ByteRobust's automated eviction."
+  }
+ ],
+ "hindsight": "**What aged well.** Nearly all of the operational design became standard practice within two years. Fast communicator initialisation was fixed upstream (communicator splitting in NCCL 2.18, a libuv-based store in PyTorch 2.4). Heartbeats carrying traffic counters, stop-check-evict-restart, host-memory checkpoint staging and always-on per-rank timing appear in Llama 3's description of its 16K-GPU run, in PyTorch's NCCL flight recorder, and in every production report since. Tensor-parallel comm-GEMM overlap went from a MegaScale feature to a library default: Transformer Engine's userbuffer overlap (2023), ByteDance's Flux kernels (2024), and asynchronous tensor parallelism in PyTorch's TorchTitan (2024). Splitting pipeline send and receive is now unremarkable.\n\n**What did not.** The model-side choices did not spread to frontier dense models. Llama 3, DeepSeek and Qwen kept serial transformer blocks; pure sliding-window attention gave way to interleaved local and global layers (Gemma 2 and 3); and AdamW with a scheduled batch-size ramp, not LAMB, remained the default optimizer recipe until newer optimizers such as Muon appeared in 2024 and 2025. HDFS as the checkpoint tier was replaced in ByteDance's own stack by ByteCheckpoint's asynchronous, resharding-aware pipeline and by in-memory replication across groups in ByteRobust.\n\n**What the same team learned next.** The follow-ups read as answers to this paper's gaps. The stragglers study (OSDI 2025) ran what-if simulation over traces of 3,079 jobs and found that 42.5% of large jobs ran at least 10% slower than they should, mostly because of pipeline-stage imbalance, sequence-length skew and garbage collection rather than faulty machines; this reframes MegaScale's '0.5% slow machines' as the minority cause. ByteCheckpoint (NSDI 2025) addressed checkpoint resharding across parallel layouts and frameworks. ByteRobust (SOSP 2025) automated diagnosis with stack-trace clustering and deliberate over-eviction, added warm standbys and hot code updates, and reported 97% effective training time over three months on 9,600 GPUs, a measured breakdown of the kind MegaScale never gave.\n\n**What the industry learned that the paper did not anticipate.** Compute correctness, not just connectivity, has to be tested: silent data corruption and 'lemon' nodes that fail repeatedly are now tracked explicitly (Llama 3, Meta's RSC reliability study at HPCA 2025). The network argument moved from tuning ECMP to designing fabrics around it, with multi-plane topologies (Alibaba HPN, DeepSeek's eight-plane fat tree) and adaptive routing. And the scale moved on: 100,000-GPU clusters made the restart-centric design more expensive, because restart time and failure rate both grow with size, which is why in-memory checkpoints and spares, which this paper dismissed, became mainstream.",
+ "future": "Keep the shape: synchronous training with stop, check, evict and restart, made cheap by instrumentation. At 2024 to 2026 failure rates there is still no convincing case for fully elastic training of dense models. Keep always-on per-rank timing and the traffic-as-heartbeat signal; both are cheap and general.\n\nChange the checkpoint path first. Replicate snapshots into peer host memory across failure domains so the newest checkpoint is durable within seconds, upload to remote storage lazily, and store checkpoints in a layout-independent format so a job can restart on fewer machines without waiting for replacements. Keep warm spares inside each network pod so replacement does not wait on the scheduler.\n\nAdd correctness checks to the self-test suite: deterministic GEMM and collective tests with known outputs, periodic cross-replica checksums of parameters, and a per-machine failure history that retires repeat offenders. Make straggler attribution automatic and continuous, comparing each rank's timeline against a model of the expected step rather than relying on a human reading a heat map.\n\nReport the metrics others can use: effective training time with a breakdown into detection, replacement, restore and recomputation; interruption rates per GPU-day by cause; and MFU at a fixed model, separate from any model changes, with the FLOP formula stated. Open problems remain in detecting silent corruption cheaply during training, in handling stragglers caused by data (sequence-length skew) rather than hardware, and in keeping restart time flat as jobs grow toward 100,000 GPUs.",
+ "refs": [
+  "megatron-lm-at-scale-2021",
+  "zero-2020",
+  "pytorch-fsdp-2023",
+  "gemini-2023",
+  "oobleck-2023",
+  "llama-3-infrastructure-2024",
+  "stragglers-2025",
+  "bytecheckpoint-2025",
+  "byterobust-2025",
+  "rsc-reliability-2025",
+  "alibaba-hpn-2024",
+  "deepseek-v3-insights-2025",
+  "mapreduce-2004",
+  "roce-at-meta-2024"
+ ],
+ "terms": [
+  {
+   "term": "MFU (model FLOPs utilisation)",
+   "meaning": "Useful model FLOPs per second divided by the hardware's peak, excluding recomputation. Comparable only for the same model and FLOP-counting formula."
+  },
+  {
+   "term": "Effective training time ratio",
+   "meaning": "The share of wall-clock time spent on training progress. The paper computes it as iterations times iteration time over total time, which may count recomputed iterations."
+  },
+  {
+   "term": "Parallel transformer block",
+   "meaning": "A block that computes attention and MLP from the same normalised input and adds both to the residual, allowing fused projections and fewer tensor-parallel collectives per layer."
+  },
+  {
+   "term": "Sliding-window attention",
+   "meaning": "Attention restricted to a fixed number of preceding tokens per layer; long-range information travels only through stacked layers."
+  },
+  {
+   "term": "LAMB",
+   "meaning": "An optimizer that scales each layer's update by the ratio of weight norm to update norm, proposed for very large-batch BERT training; used here to justify a larger batch."
+  },
+  {
+   "term": "ZeRO stage 2",
+   "meaning": "Data parallelism with optimizer state and gradients sharded across ranks, so the all-reduce becomes a reduce-scatter plus an all-gather of updated parameters."
+  },
+  {
+   "term": "Interleaved 1F1B",
+   "meaning": "Megatron-LM's pipeline schedule in which each GPU holds several non-adjacent model chunks, shrinking the warm-up and cool-down bubble at the cost of more point-to-point messages."
+  },
+  {
+   "term": "Comm-GEMM overlap",
+   "meaning": "Splitting a tensor-parallel GEMM into chunks so that the all-gather or reduce-scatter of one chunk runs while another chunk computes."
+  },
+  {
+   "term": "ECMP hash collision",
+   "meaning": "Two large flows hashed onto the same equal-cost path, halving both; common in training because traffic is a few long elephant flows."
+  },
+  {
+   "term": "Two-stage checkpoint",
+   "meaning": "Copy GPU state to pinned host memory (seconds, blocking), then upload to a distributed file system in the background (minutes, non-blocking)."
   },
   {
    "term": "Straggler",
-   "meaning": "A GPU or host that runs slower than the rest and holds back the synchronous step."
+   "meaning": "A rank that runs slower than its peers but does not fail; in synchronous training it sets the pace for every other rank."
   },
   {
-   "term": "ECMP hashing conflict",
-   "meaning": "Several large flows hashed to the same network path, causing congestion while other paths sit idle."
-  },
-  {
-   "term": "Heartbeat",
-   "meaning": "A periodic message from each executor with status, logs and RDMA traffic metrics so the driver can detect anomalies."
-  },
-  {
-   "term": "Effective training time rate",
-   "meaning": "Time spent doing useful iterations divided by total wall-clock time."
+   "term": "CUDA event timer",
+   "meaning": "Timing via GPU-recorded timestamps read asynchronously, avoiding the host synchronisation that makes ordinary profilers too costly for production."
   }
  ],
  "questions": [
-  "Why does a straggler cost more than its own slowdown in synchronous training at this scale?",
-  "How does the two-stage checkpoint cut the time training is blocked, and how does recovery reduce the load on HDFS?",
-  "Why must diagnostic tests balance run time against false positives?",
-  "In the MFU-decline investigation, how did the authors rule out slow communication and reach the real cause?",
-  "Which optimisations contribute most to the 17.6 percent MFU improvement, and why is communication overlap among them?"
+  {
+   "q": "How much of MegaScale's 1.34x over Megatron-LM is a system improvement on the same model?",
+   "a": "From the 256-GPU ablation, about 9 of 17.6 MFU points come from overlap (5.2), kernels (1.7) and miscellaneous fixes (1.1); 5.6 come from the parallel block and sliding-window attention, which change the model, and 3.0 from a larger batch. In Table 2 both systems use the same batch, so the 1.34x excludes the batch effect but includes the model changes. The fair claim is that same-model gains are real and grow with scale, as the strong-scaling slope shows, but the headline is not like for like."
+  },
+  {
+   "q": "Why did communicator initialisation time matter enough to get its own section?",
+   "a": "Every restart rebuilds every NCCL communicator, so start-up time is paid on every failure, not once. At 1,047 seconds on 2,048 GPUs and more than 100 restarts, initialisation alone would cost over a day of the whole cluster, and the barrier cost grew quadratically with ranks. Cutting it to seconds is a direct gain in effective training time; upstream NCCL and PyTorch later fixed the same problems."
+  },
+  {
+   "q": "Why is RDMA traffic a good health signal for training but a poor one for a web service?",
+   "a": "Training is periodic: every step runs the same collectives with the same sizes, so traffic per step is nearly constant and a drop means something is wrong even when no process logs an error. A web service's traffic follows users and varies for benign reasons. The signal has limits even in training: a slow rank lowers everyone's traffic together, so it detects but does not localise, which is why per-rank timers are still needed."
+  },
+  {
+   "q": "What can MegaScale's self-checks not catch, and what would you add?",
+   "a": "They test that data moves at the right speed (PCIe, NIC, intra-node all-to-all, ToR-neighbour all-reduce) but not that GPUs compute correctly, so silent data corruption and marginal arithmetic faults pass. I would add deterministic GEMM tests with known outputs, periodic cross-replica parameter checksums, and a per-machine failure history to retire nodes that fail repeatedly. The cost is test time on every restart, which must be balanced against false negatives that cause a second restart."
+  },
+  {
+   "q": "Critique the two-stage checkpoint and the fan-out restore.",
+   "a": "Staging to host memory makes the stall seconds long, but the checkpoint is not durable until the HDFS upload finishes, so a failure on one of the checkpointed machines during that window forces a fall back to the previous checkpoint. Peer-memory replication (GEMINI) closes the gap. The restore broadcasts one data-parallel replica's read to the others, but with ZeRO-2 the optimizer state, the larger part of a checkpoint, is sharded across data-parallel ranks and not shared, so the saving applies mainly to the weights. Neither the interval nor the checkpoint size is reported, so the design cannot be checked against Young's formula."
+  },
+  {
+   "q": "Why does strong scaling expose communication more than weak scaling, and what does Table 2 show?",
+   "a": "With a fixed global batch, adding GPUs shrinks each data-parallel replica's work while its per-GPU communication stays roughly constant, so the communication-to-compute ratio rises. Unhidden communication therefore costs more at scale. Table 2 shows Megatron-LM losing 7.5 MFU points from 3,072 to 12,288 GPUs and MegaScale 3.9, so the gap widens from 1.21x to 1.34x, the signature of effective overlap."
+  },
+  {
+   "q": "What does 'over 90% effective training time' not tell you?",
+   "a": "It does not split lost time into detection, replacement, restore and recomputation, so you cannot tell which investment would help. The definition counts iterations times iteration time, which may count recomputed iterations as useful and does not penalise straggler-slowed steps. It is one run with no distribution and no comparison, and it excludes time lost to slow steps that never trigger a restart. A better report gives final steps times ideal step time over wall-clock, with a breakdown by phase."
+  },
+  {
+   "q": "MegaScale places data-parallel groups close together; Llama 3 puts data parallelism outermost. Which is right?",
+   "a": "It depends on the fabric and on overlap. Data-parallel collectives move the most bytes, which argues for keeping them on cheap, close links when upper tiers are oversubscribed. But sharded data-parallel traffic can be prefetched and overlapped with compute, while pipeline sends are small but on the critical path, which argues for keeping the pipeline close, as Meta did with 1:7 oversubscription at aggregation. MegaScale's 1:1 Clos makes the choice less critical; on an oversubscribed fabric, Llama 3's order with good prefetching is usually better."
+  }
  ],
  "related": [
   {
    "id": "megatron-lm-at-scale-2021",
-   "why": "The baseline framework that MegaScale extends and compares against."
-  },
-  {
-   "id": "gemini-2023",
-   "why": "A research design for faster recovery through in-memory checkpoints, a different take on the same checkpointing bottleneck."
-  },
-  {
-   "id": "oobleck-2023",
-   "why": "Another approach to recovering from failures in hybrid-parallel training."
+   "why": "The baseline and the base code: MegaScale is Megatron-LM's 3D parallelism with overlap, model changes and operations tooling added."
   },
   {
    "id": "llama-3-infrastructure-2024",
-   "why": "Meta's account of running a similar scale of training and handling failures."
+   "why": "Meta's account of a 16K-GPU run five months later, with an interruption taxonomy MegaScale lacks and the opposite parallelism ordering."
   },
   {
-   "id": "byterobust-2025",
-   "why": "The follow-up from the same company on failure detection and recovery in large training."
+   "id": "gemini-2023",
+   "why": "Peer-memory checkpoints that close the durability gap in MegaScale's host-memory staging; published months earlier and not discussed."
   },
   {
    "id": "stragglers-2025",
-   "why": "Analyses straggler causes in large training jobs, the problem MegaScale tackles with tracing."
+   "why": "ByteDance's fleet-wide follow-up showing most slowdowns come from workload imbalance and garbage collection, not the bad machines MegaScale emphasised."
   },
   {
-   "id": "roce-at-meta-2024",
-   "why": "Network design for large RoCE clusters, relevant to congestion control and topology choices."
+   "id": "byterobust-2025",
+   "why": "ByteDance's successor that automates diagnosis, adds warm standbys and in-memory checkpoints, and reports the breakdowns MegaScale omitted."
+  },
+  {
+   "id": "bytecheckpoint-2025",
+   "why": "Replaces MegaScale's HDFS checkpoint path with an asynchronous, resharding-aware system."
+  },
+  {
+   "id": "rsc-reliability-2025",
+   "why": "Meta's cluster-wide failure study, giving per-node failure rates and an analytical model of effective training time that MegaScale's single run cannot."
+  },
+  {
+   "id": "alibaba-hpn-2024",
+   "why": "A competing answer to the ECMP collision problem that MegaScale handles by splitting ToR downlinks."
   }
  ]
 }

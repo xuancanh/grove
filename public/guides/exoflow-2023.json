@@ -1,302 +1,497 @@
 {
  "id": "exoflow-2023",
- "tldr": "ExoFlow is a workflow system that gives exactly-once DAG execution while letting each part of a pipeline choose its own recovery strategy. It logs the DAG and coordinates checkpoints and rollback itself, while a generic backend (Ray, AWS Lambda) runs the tasks, guided by user annotations on determinism and external effects.",
- "why": "Real pipelines mix batch ETL, ML training, serverless transactions and streaming, and each wants a different trade-off between run-time overhead and recovery cost. Workflow systems like Airflow assume the worst, so every task output is checkpointed synchronously through a database before anything downstream runs. Application-specific frameworks are faster but cannot be composed with each other safely. ExoFlow shows that a workflow layer can keep the strong guarantee and still allow the fast paths, if the user tells it what each task does.",
+ "version": 2,
+ "tldr": "ExoFlow is a workflow layer on Ray that gives exactly-once execution to DAGs of arbitrary tasks run on at-least-once or at-most-once backends (Ray tasks, AWS Lambda). It separates the unit of execution from the unit of recovery: tasks return references to data the backend holds, users annotate each task as deterministic or not and as able to roll back its external effects or not, and a per-workflow controller checks two invariants before running and synchronises checkpoints only where nondeterminism meets an irreversible effect. This lets one pipeline mix lineage-style replay and checkpoint-style rollback, cutting latency by about half against Beldi and matching native Spark where Airflow cannot. Verdict: the right taxonomy of recovery, made practical by a clean API, but its correctness rests on annotations the system cannot verify.",
+ "why": "Every pipeline that chains systems (a Spark job, a training run, a database write, an LLM call) has to answer which steps may be re-run, which outputs must be saved first, and which side effects need undoing. ExoFlow gives the clearest vocabulary for that question: determinism and output visibility decide the recovery strategy. It is directly useful for papers interviews on fault tolerance and for designing durable workflows and agent pipelines, where the same trade-off between logging every step and checkpointing only at commit points now plays out in production.",
+ "context": "Rollback-recovery has two classic families, catalogued in Elnozahy and colleagues' 2002 survey of message-passing systems. **Logging** records nondeterministic events or outputs as they happen, so recovery can replay just the failed process; it costs more at run time and less at recovery. **Checkpointing** periodically saves global state, as in Chandy and Lamport's 1985 snapshot algorithm, and rolls everything back on failure; it is cheap at run time and expensive at recovery. Each modern system picked one: Spark records lineage and recomputes deterministic partitions, Flink takes asynchronous global snapshots and rolls back, MapReduce re-runs tasks and commits output atomically. Each choice is tuned to one kind of workload, and adding the other mode is painful: Spark's continuous processing (2018) never gained exactly-once, and Flink's batch mode needed a separate recovery path.\n\nBy 2022 real pipelines crossed system boundaries. An ML pipeline ingests with Spark or Ray, augments data every epoch, trains on GPUs, then writes a model to a registry or serving system. Such pipelines are glued together by **workflow orchestrators**: Apache Airflow, Kubeflow Pipelines, AWS Step Functions, and durable-execution engines such as Temporal. These are general but pessimistic. They assume any task may be nondeterministic and may have external effects that cannot be undone, so the only safe policy is to persist every output before any downstream task sees it and to demand that external effects be idempotent. They also restrict data passing: Airflow's XCom goes through a metadata database, Step Functions caps payloads at 256 KB, so large data is written to external storage the orchestrator cannot reason about.\n\nServerless research systems had attacked the same problem from the other side. Beldi (OSDI 2020) and Boki (SOSP 2021) log every read and write of external state to give exactly-once semantics to stateful serverless functions, and Aft (EuroSys 2020) buffers writes until commit. Each built its own recovery machinery around its own storage API.\n\nExoFlow comes from the Berkeley and Anyscale group behind Ray and Exoshuffle. Its bet is that a workflow system can learn just enough about each task, whether its outputs are deterministic and whether its external effects can be rolled back, to choose the cheapest correct recovery per task. Because the DAG is declared before it runs, the system can check that every nondeterministic output is committed before an irreversible step depends on it, and otherwise leave execution and data movement to whatever backend is fastest.",
  "contributions": [
-  "Separating the unit of execution from the unit of recovery: the workflow layer logs the DAG and manages checkpoints and rollback, a pluggable backend runs tasks.",
-  "A DAG API with first-class references (Refs, ActorRefs) so tasks can pass large or unserialisable data without going through the controller.",
-  "Task annotations (checkpoint, deterministic, can_rollback, rollback) plus two invariants that the system checks before running, so unsafe specifications are rejected.",
-  "A centralised per-workflow controller with asynchronous checkpointing and a recovery protocol that is argued to give exactly-once outputs.",
-  "Evaluation across ML pipelines, serverless transactions, ETL and stream-plus-batch graph processing, including about 5x over Airflow on a Spark workflow and 51% lower latency than Beldi."
+  "A workflow model that separates execution, delegated to a pluggable at-least-once or at-most-once backend, from recovery, owned by a controller that durably logs the DAG and coordinates checkpoints and rollback.",
+  "First-class references (Refs) and versioned stateful references (ActorRefs) that let tasks pass large, distributed or non-serialisable outputs without the controller moving bytes, while still tracking them for recovery.",
+  "Per-task annotations (checkpoint, deterministic, can_rollback, rollback) and two invariants, external output commit and rollback durability, checked by walking the DAG before execution.",
+  "An execution protocol with asynchronous checkpoints synchronised only before irreversible or rollback-bearing tasks and at the end, plus a recovery protocol that computes a re-execution set, runs rollbacks in reverse order and resumes from a consistent frontier.",
+  "Evaluation on an ML training pipeline, serverless transactions against Beldi, and mixed streaming and batch graph processing, showing large wins from choosing recovery per task."
  ],
  "sections": [
   {
    "title": "1 Introduction",
    "page": 2,
-   "summary": "States the recovery versus run-time overhead trade-off, why composing systems with different strategies is hard, and the idea of decoupling execution from recovery. Previews references and annotations as the two interfaces.",
+   "summary": "The introduction frames fault tolerance as a trade-off between run-time cost and recovery cost, observes that each distributed system hard-codes one point on it, and argues that heterogeneous pipelines need several points at once. Workflow DAGs are the common glue across systems, so the paper proposes to put recovery there: durably log the DAG, coordinate checkpoints, and let a generic backend execute. Doing so lets heterogeneous pipelines use several recovery strategies, upgrades at-least-once backends to exactly-once, and scales execution separately from recovery. Existing orchestrators assume every task is nondeterministic and may cause irreversible effects, so they synchronously checkpoint all outputs before downstream tasks start. ExoFlow instead offers references for workflow-internal data and annotations for task semantics; it checks the specification before execution, synchronises checkpoints during execution and coordinates rollback during recovery.",
    "notes": [
     {
      "page": 2,
-     "quote": "logging generally adds higher execution overhead but reduces recovery time",
-     "kind": "context",
-     "note": "The basic tension: logging pays at run time to make recovery cheap, checkpointing pays little at run time but rolls back more on failure. Spark picks lineage logging, Flink picks checkpoints, and a pipeline using both has no single right answer.",
+     "quote": "decouple the unit of execution from the unit of recovery",
+     "kind": "key",
+     "note": "This is the central move, and the name ExoFlow follows the same exokernel idea as Exoshuffle: separate policy from mechanism. In Airflow or Step Functions, a task is both what runs and what is checkpointed, so every task boundary is a durable write. In ExoFlow, a task can launch arbitrary distributed work inside it, such as Ray tasks or a Spark job, that the backend recovers by its own means, while the workflow only guarantees consistency at task boundaries it chooses to commit. The rest of the paper is about making that choice safe.",
      "refs": [
-      "spark-rdds-2012",
-      "naiad-2013"
+      "exoshuffle-2023"
      ]
     },
     {
-     "page": 2,
-     "quote": "we decouple the unit of execution from the unit of recovery",
-     "kind": "key",
-     "note": "The central idea. The workflow layer durably logs the DAG and decides what must be saved and rolled back, while a generic backend runs the code. That lets exactly-once be added on top of at-most-once or at-least-once systems."
+     "page": 3,
+     "quote": "systems such as Apache Airflow [3] assume that each task",
+     "kind": "critique",
+     "note": "This is a generous description of Airflow. Airflow retries failed tasks and records task state in its metadata database, but it does not checkpoint task outputs in general or guarantee exactly-once effects; tasks normally read and write external storage, and idempotence is the author's job. So the pessimistic baseline the paper argues against is closer to Temporal or Step Functions Standard, which do persist step results. The argument still holds against those, but readers should not take Airflow as an exactly-once system."
     },
     {
      "page": 3,
-     "quote": "by assuming the worst, the workflow system has only one option of ensuring fault tolerance",
-     "kind": "limitation",
-     "note": "Airflow-style systems treat every task as nondeterministic with side effects, so every output is synchronously checkpointed before any consumer starts. That is safe but wastes work when a task is deterministic or has no external effect."
-    },
-    {
-     "page": 3,
-     "quote": "First, we extend the typical workflow DAG API with pluggable first-class references",
+     "quote": "the typical workflow DAG API with pluggable first-class",
      "kind": "method",
-     "note": "References let tasks hand each other large in-memory data (a cached Spark RDD, a distributed dataset) while the workflow system tracks only the reference. The data movement and its own recovery stay with the third-party system."
+     "note": "References are what make the cheap strategies possible. If tasks can only pass data by value through the controller, every output is small and durable by construction, or it bypasses the workflow through external storage the system cannot track. A Ref lets a task return a handle to a cached Spark DataFrame or a set of Ray objects, so the workflow knows the dependency and who created it, can recompute or restore it after failure, and never moves the bytes itself. This is Ray's distributed future lifted to the workflow level.",
+     "refs": [
+      "ray-2018"
+     ]
+    },
+    {
+     "page": 3,
+     "quote": "the safety of the user’s specification",
+     "kind": "critique",
+     "note": "Be precise about what is checked. The pre-run check verifies that checkpoints are placed consistently with the declared annotations; it cannot verify that a task marked deterministic actually is, or that a rollback function actually undoes its effect. A task that reads the clock, samples without a seed, or reads a table that changes, but is marked deterministic, silently breaks exactly-once. The system moves the determinism assumption that Spark and MapReduce make implicitly onto the user, explicitly, which is an improvement in honesty but not in safety."
     }
    ]
   },
   {
-   "title": "2 Motivation",
+   "title": "2.1 Overview of recovery strategies",
    "page": 3,
-   "summary": "Defines exactly-once as consistency with a failure-free run, classifies outputs by visibility and determinism, and shows three applications (ETL, ML, serverless) where the one-size-fits-all approach costs a lot.",
+   "summary": "Exactly-once is defined as outputs consistent with some failure-free execution. Two properties of each output decide recovery: whether it is internal (seen only by other tasks) or external (seen by the outside world), and whether it is deterministic. Nondeterministic internal outputs need either a commit or rollback of everything that saw them; nondeterministic outputs feeding an irreversible external effect must be committed first; deterministic outputs can be replayed and deduplicated. Existing workflow systems apply the most conservative rule everywhere. ExoFlow's insight is that a known DAG makes it easy to find a consistent frontier, so recovery inside a sub-DAG can be chosen independently of recovery outside it.",
    "notes": [
     {
-     "page": 3,
-     "quote": "Output visibility and determinism are important because",
-     "kind": "key",
-     "note": "Figure 1b is a two by two table. Internal and deterministic: replay and dedupe. Internal and nondeterministic: commit or roll back. External and nondeterministic: commit before it becomes visible. The whole system follows from this table."
-    },
-    {
-     "page": 3,
-     "quote": "If we re-execute A to produce a_out 2 and pass",
-     "kind": "method",
-     "note": "A worked example of why nondeterminism hurts. If A reruns and gives a different value, anything already derived from the old value (c_out1) is inconsistent and must be rolled back. If an external write has already been made from it, rollback may be impossible, so the old value must have been committed first."
-    },
-    {
      "page": 4,
-     "quote": "Global checkpointing advances this frontier several tasks at a time",
+     "quote": "long as the task can be replayed on its original inputs and",
      "kind": "context",
-     "note": "Both global checkpointing and logging commit a consistent prefix of the execution. They differ in step size: checkpoints commit a frontier of several tasks and may roll back, logs commit one task at a time and avoid rollback but pay on every task.",
+     "note": "Replay plus deduplication is the same mechanism stream processors use. MillWheel (2013) distinguishes strong productions, which checkpoint an output before sending it so nondeterministic code is safe, from weak productions, which skip the checkpoint when the computation can be replayed; deduplication by record id makes repeated sends harmless. Kafka's idempotent producer and transactional writes (2017) do the same for logs. ExoFlow generalises the choice from records in one engine to tasks in a cross-system workflow, with the deterministic request id in Figure 1 playing the role of MillWheel's record id.",
      "refs": [
-      "naiad-2013"
+      "millwheel-2013",
+      "consistency-and-completeness-rethinking-distribu-2021"
      ]
     },
     {
      "page": 4,
-     "quote": "knowing the DAG structure makes it simple to identify a consistent execution",
+     "quote": "The key insight behind ExoFlow is that knowing the DAG",
      "kind": "key",
-     "note": "Because the DAG is declared up front, a value internal to a sub-DAG can use any recovery method as long as the sub-DAG's inputs and outputs stay consistent. That is what makes mixing strategies safe."
-    },
-    {
-     "page": 5,
-     "quote": "Serverless functions have a limited lifetime, all local state is transient",
-     "kind": "context",
-     "note": "Serverless workflow systems (Aft, Beldi, Boki) each build their own transactional store and recovery. ExoFlow instead treats the external system as a black box and asks only whether its effects can be rolled back."
+     "note": "A static DAG turns global reasoning into graph reasoning. In general message-passing systems, finding a consistent recovery line requires tracking causal dependencies at run time, which is why Chandy-Lamport snapshots and Naiad's progress tracking exist. With dependencies declared up front, the system can identify, before running, a cut of tasks whose checkpoints separate nondeterminism from irreversible effects. The price is that the dependencies really must be declared: any communication that bypasses the DAG, such as a shared table or an untracked actor, is outside the guarantee.",
+     "refs": [
+      "distributed-snapshots-1985",
+      "naiad-2013"
+     ]
     }
    ]
   },
   {
-   "title": "3 API and model",
-   "page": 5,
-   "summary": "Describes the lazy DAG interface, the annotations, Refs and ActorRefs, a formal model with a consistency definition, and two invariants that annotations must satisfy for exactly-once to hold.",
+   "title": "2.2 Applications",
+   "page": 4,
+   "summary": "Three motivating applications. ETL pipelines today write a Spark job's output to an external table and have each consumer re-read it; with references, consumers could share a cached RDD and checkpoint asynchronously. ML pipelines need ingest, per-epoch augmentation and distributed training orchestrated together, with training worker state passed between tasks. Serverless workflows such as a trip reservation need exactly-once effects on external state, which systems like Beldi, Boki and Aft provide by interposing on storage with their own recovery logic; ExoFlow instead treats the external system as a black box described by annotations.",
    "notes": [
     {
      "page": 5,
-     "quote": "Workflow execution is lazy : to evaluate a WorkflowDAG , the developer",
-     "kind": "method",
-     "note": "Tasks are bound, not run, so the whole DAG exists before execution. That lets the system check annotations for correctness and durably log the DAG as a commitment before any task starts."
+     "quote": "does not interpose on the communication to this external system",
+     "kind": "critique",
+     "note": "Not interposing is what makes ExoFlow general, and it is also what makes it dependent on the user. Beldi and Boki can guarantee exactly-once because every external read and write goes through their logged API; they know what happened. ExoFlow knows only what the annotations claim, so a rollback function that misses one side effect, or a task that writes to a second system nobody declared, breaks consistency without any error. The design trades enforced guarantees for flexibility, and the paper's correctness argument is conditional on correct annotations throughout."
+    }
+   ]
+  },
+  {
+   "title": "3.1 Overview and requirements",
+   "page": 5,
+   "summary": "Applications build a WorkflowDAG lazily with f.bind and execute it with run, so the system sees the whole graph first. Tasks may return nested DAGs, so the graph can grow dynamically. Each task carries annotations: checkpoint (save output), deterministic, can_rollback (no external outputs or reversible ones), and an optional idempotent rollback function. Tasks with irreversible external outputs must be idempotent. Refs carry backend-specific handles to volatile data; ActorRefs carry mutable state with restricted sharing. On run, the DAG is checked against the invariants of section 3.3.",
+   "notes": [
+    {
+     "page": 5,
+     "quote": "system can check DAG-level properties before executing it",
+     "kind": "critique",
+     "note": "Static checking and dynamic nesting pull against each other. A task can return a new WorkflowDAG at run time, so part of the graph is not known when run is called, and its invariants can only be checked when it appears. Section 3.3 handles this by restricting what nested workflows may contain when the parent is not checkpointed: no checkpointed sub-tasks and no irreversible or rollback-bearing tasks. Those restrictions keep recovery tractable but rule out common patterns, such as an agent-style workflow that decides at run time to call an external API."
     },
     {
      "page": 6,
-     "quote": "Non-idempotent tasks with external outputs that can be",
-     "kind": "method",
-     "note": "The three cases for external effects: no effect or rollbackable means can_rollback=True; rollbackable with a callback means supply rollback; otherwise the task must be idempotent. Rollback tasks run in reverse dependency order on failure."
-    },
-    {
-     "page": 6,
-     "quote": "A task can only return Refs that it created or that were passed to it by an upstream task.",
-     "kind": "definition",
-     "note": "This restriction means ExoFlow can always trace a lost Ref back to its creator or restore it from a checkpoint. Refs are immutable by default, which keeps checkpointing and rollback simple."
-    },
-    {
-     "page": 8,
-     "quote": "Invariant 1 (External output commit) .",
-     "kind": "key",
-     "note": "For a nondeterministic task, every downstream task that cannot be rolled back must be separated from it by a checkpointed vertex cut. Intuitively the cut commits the nondeterministic output before the irreversible step runs."
-    },
-    {
-     "page": 8,
-     "quote": "Invariant 2 (Rollback durability) .",
-     "kind": "key",
-     "note": "If a task has a rollback function, its inputs must still exist at rollback time, so some task on the path from a nondeterministic ancestor must be checkpointed. Only one checkpoint is needed here because the original output need not be preserved."
-    },
-    {
-     "page": 8,
-     "quote": "we limit ActorRef passing to two patterns, analogous to a read-write lock",
+     "quote": "ensure idempotence, as recovery may require re-execution",
      "kind": "limitation",
-     "note": "Mutable actor state makes recovery hard because one task's write is visible to every holder. The compromise is a single writer at a time, or many concurrent readers using only read-only methods. Untracked actor references void the guarantee."
+     "note": "For effects that cannot be undone, ExoFlow asks exactly what Airflow and Step Functions ask: make the task idempotent. What it adds is a guarantee that the task's inputs will not change between attempts, because the commit invariant fixes them first, so a request id derived from those inputs gives real deduplication. That is a meaningful improvement, since idempotence keyed on inputs that can change after a failure is no idempotence at all, but the hard engineering of idempotent external calls remains the application's."
+    },
+    {
+     "page": 6,
+     "quote": "the task need not return the same Refs as its",
+     "kind": "method",
+     "note": "This small rule makes recovery cheap. A deterministic task's re-execution must produce the same values, not the same object identities, so the backend can allocate fresh Ray objects with new ids, and the controller simply cancels downstream tasks holding the old Refs and re-runs them with the new ones. Without it, recovery would need deterministic object naming across executions, which Ray's lineage reconstruction provides inside one job but not across a workflow that may span controller restarts."
+    }
+   ]
+  },
+  {
+   "title": "3.2 Model",
+   "page": 6,
+   "summary": "A formal model: each vertex has a function, a source of nondeterminism, an optional rollback, and annotations; each execution yields at most one internal and one external output per vertex; external outputs accumulate in a global set readable by anyone. Consistency means any external observer sees a monotonic set of external outputs, each produced by one invocation whose inputs and predecessors' external outputs are also visible. Assumptions: concurrent tasks do not depend on each other's external outputs; deterministic tasks give the same output given their predecessors' effects; irreversible tasks are idempotent; rollbacks are deterministic, idempotent and remove the effect from all past reads.",
+   "notes": [
+    {
+     "page": 7,
+     "quote": "means that we do not consider cases in which a task",
+     "kind": "limitation",
+     "note": "Assumption 1 excludes hidden dependencies through external state, which is where real pipelines often fail. Two concurrent tasks that write and read the same database table, or a task that reads a file another branch writes, have a dependency the DAG does not show. The model handles this only if the reader treats the value as nondeterministic input and the writer is marked irreversible, which is safe but forfeits the cheap strategies. In practice the burden of finding such dependencies falls on whoever writes the annotations."
+    }
+   ]
+  },
+  {
+   "title": "3.3 Guaranteeing exactly-once execution",
+   "page": 7,
+   "summary": "Using a two-phase-locking trip reservation, the section derives two invariants. External output commit: between every nondeterministic task and every downstream task that cannot be rolled back, some vertex cut of checkpointed tasks must exist, forming a commit point. Rollback durability: on every path from a nondeterministic task to a task with a rollback function, at least one task must be checkpointed, so rollback can see the inputs the original saw. Because the reserve tasks are deterministic and their effects invisible under locks, the lock-acquire checkpoints can upload while reservations run, as long as they finish before the irreversible commit. Both invariants are checked by walking the DAG, and the defaults (checkpoint everything) trivially satisfy them.",
+   "notes": [
+    {
+     "page": 8,
+     "quote": "Intuitively the vertex cut of the sub-DAG defines a commit",
+     "kind": "key",
+     "note": "This invariant is the formal heart of the paper and a useful mental model beyond it. Nondeterminism is harmless until something irreversible depends on it; at that moment the nondeterministic choices it depends on must be pinned down so that any future recovery replays the same ones. The checkpointed cut is that pinning. It is the same reason a database must force the commit record to the log before acknowledging a transaction, and the reason sagas need a pivot step: everything before the pivot can be compensated, nothing after it can be undone.",
+     "refs": [
+      "aries-1992"
+     ]
+    },
+    {
+     "page": 8,
+     "quote": "it is safe to annotate the reserve tasks",
+     "kind": "critique",
+     "note": "The example shows how much reasoning a correct annotation can require. Calling reserve deterministic is valid only because two-phase locking holds the row lock, so the table cannot change between attempts, and because reservations are invisible until commit. Change the isolation level, release locks early, or let another client read uncommitted rows, and the same annotation becomes wrong. Expecting application developers to derive this for every task is optimistic; a library author for a specific transactional store could do it once, which the paper suggests in section 8."
+    },
+    {
+     "page": 8,
+     "quote": "To simplify recovery, we limit ActorRef passing to two",
+     "kind": "method",
+     "note": "Mutable state is where exactly-once usually breaks, and the restriction mirrors a read-write lock. With a single writer at a time, the controller can checkpoint the actor between tasks and roll it back with the workflow; with many holders limited to read-only methods, no holder's failure can corrupt what others saw. Without it, one task's failure would force cascading rollback of every task that observed its writes, and a consistent actor checkpoint would need distributed coordination. The cost is that common patterns, such as a parameter server updated by several workers, cannot be expressed as shared ActorRefs."
+    }
+   ]
+  },
+  {
+   "title": "3.4 References",
+   "page": 9,
+   "summary": "Immutable Refs pass large distributed data between tasks, with the backend handling access and ExoFlow tracking dependencies. ActorRefs wrap stateful workers such as a distributed TensorFlow session or a Spark context, and follow single-writer or many-readers discipline, with read-only methods annotated by the user and write calls rejected at run time when shared. Exactly-once holds only if ActorRefs flow through task arguments and outputs, and tasks must wait for outstanding actor calls before returning.",
+   "notes": [
+    {
+     "page": 9,
+     "quote": "cannot be tracked by ExoFlow and exactly-once semantics is",
+     "kind": "critique",
+     "note": "The guarantee depends on discipline the system cannot enforce in Python. Ray lets any code look up a named actor or capture a handle in a closure, and such access is invisible to the controller, so its writes escape checkpointing and rollback. The read-only annotation is also a user claim: a method marked read-only that updates a cache or a counter breaks the model. The paper's analogy with locks is apt, including the weakness: locks also only work if every access goes through them."
     }
    ]
   },
   {
    "title": "4 Architecture",
    "page": 9,
-   "summary": "A centralised controller per workflow, pluggable durable storage and execution backend, asynchronous checkpointing, and a recovery protocol that walks the DAG to find what to re-execute and roll back.",
+   "summary": "A per-workflow controller, sharded across workflows, runs an event loop over task and checkpoint completions and failures, caching critical state and writing it through to durable blob storage such as S3. Executors run tasks on the backend and write checkpoints asynchronously in background threads to deterministic storage locations. The controller passes system-internal Ray futures between tasks, replaces Refs in outputs with placeholders and supplies concrete Refs downstream. Checkpoints are synchronised at the end of a workflow and before any task that cannot roll back or has a rollback function. Recovery walks back from the failed task to find tasks whose inputs are missing, extends the set downstream of any nondeterministic task, clears outputs, runs rollbacks in reverse order and resumes.",
    "notes": [
     {
-     "page": 9,
-     "quote": "All critical workflow state, such as the workflow DAG,",
-     "kind": "method",
-     "note": "The controller is an event loop whose state is written through to blob storage, so a restarted controller scans for unfinished workflows and resumes them. Centralising the logic makes the correctness argument simple, and sharding by workflow gives scale."
+     "page": 10,
+     "quote": "all pending checkpoints for a workflow in any of these cases",
+     "kind": "critique",
+     "note": "The invariants say only a specific cut must be durable before an irreversible task, but the implementation waits for every pending checkpoint in the workflow. In a wide workflow with an irreversible task on one branch, an unrelated slow checkpoint on another branch delays it. The authors argue this simple policy is enough for their applications, which is plausible for the small DAGs evaluated; for wide pipelines with many external writes, the gap between what is needed and what is synchronised would show up in tail latency."
     },
     {
-     "page": 9,
-     "quote": "Checkpointing is carried out asynchronously by background threads on the executors",
+     "page": 10,
+     "quote": "we also re-execute B , even though it has a checkpoint",
+     "kind": "method",
+     "note": "This is the price of nondeterminism made concrete. If A is nondeterministic and must be re-run, its new output may differ, so every downstream task that saw the old one, B included, must be rolled back and re-run even though B's own output was safely checkpointed. A checkpoint on B is only useful if A was committed first. This is why the commit invariant matters and why marking tasks deterministic, when they truly are, saves so much: it stops the cascade at the failed task."
+    },
+    {
+     "page": 10,
+     "quote": "We provide informal proofs that the final",
+     "kind": "critique",
+     "note": "For a protocol whose entire value is correctness in corner cases, prose proofs are thin. The tricky cases include a checkpoint that completes after its task was declared failed, a controller restart during rollback, and backend failure detectors that are not perfect. The paper handles the last by assigning unique checkpoint locations per attempt, at one extra durable write per task, a form of fencing. A model-checked specification in TLA+ or P, now routine for AWS and Azure storage protocols, would have made the guarantee far more credible."
+    },
+    {
+     "page": 10,
+     "quote": "In general, log-based tasks would use",
      "kind": "key",
-     "note": "Executors write checkpoints in parallel and off the critical path, so the controller is not a bottleneck. The controller only waits for a checkpoint when the invariants require it, which is the source of most speed-ups."
-    },
-    {
-     "page": 9,
-     "quote": "Checkpoint synchronization is required: (1) at the end",
-     "kind": "method",
-     "note": "Sync points are the workflow end, before a task that cannot be rolled back, and before a task with a rollback function. The paper uses a simple policy that syncs all pending checkpoints at those points and admits a smarter policy could sync only what is needed."
-    },
-    {
-     "page": 10,
-     "quote": "If a visited task has deterministic=False , then we also add all tasks downstream",
-     "kind": "method",
-     "note": "Recovery walks backward from the failure until all inputs are available (live Ref or checkpoint). A nondeterministic task that must be redone forces its descendants to be redone too, because they may have used its old output."
-    },
-    {
-     "page": 10,
-     "quote": "the ExoFlow controller assigns unique checkpoint locations to prevent races between concurrent",
-     "kind": "limitation",
-     "note": "If failure detection is unreliable, a presumed-dead task might still be writing a checkpoint. Unique locations per execution cost one extra durable write per task but remove the race."
+     "note": "This mapping is the most useful idea to take away from the paper. Lineage-based systems such as Spark correspond to deterministic=True and can_rollback=False: re-run and deduplicate, never undo. Checkpoint-based systems such as Flink correspond to deterministic=False and can_rollback=True: roll back to the last snapshot, then continue. With both expressed as annotations on one DAG, a pipeline can wrap a Spark stage and a Flink-style streaming stage in the same workflow and get exactly-once across the boundary, which neither system offers alone.",
+     "refs": [
+      "spark-rdds-2012",
+      "apache-flink-2017"
+     ]
     }
    ]
   },
   {
-   "title": "5 to 6.2 Implementation, ML pipelines and serverless workflows",
+   "title": "5 Implementation",
    "page": 11,
-   "summary": "A 4k-line Python implementation on Ray with Ray and AWS Lambda backends, then the ML training pipeline and a travel reservation benchmark compared with Beldi.",
+   "summary": "About 4,000 lines of Python on Ray 2.0.1, with two backends: Ray itself and AWS Lambda, where the controller node replaces the Step Functions gateway. Ray was chosen for first-class references to immutable data, actors for ActorRefs and executors, and low task overhead. Porting to Akka or Orleans would require implementing Refs, which for large data means a custom in-memory store or an external key-value store with poor locality.",
    "notes": [
     {
      "page": 11,
-     "quote": "SyncCkpt : Task outputs are synchronized before",
-     "kind": "definition",
-     "note": "The three modes are the experimental baselines: SyncCkpt mimics Airflow-style systems, NoCkpt mimics at-least-once systems and is fastest but needs everything deterministic, AsyncCkpt is ExoFlow's default and syncs only where required."
-    },
-    {
-     "page": 12,
-     "quote": "SyncCkpt represents existing workflow systems (Figure 2c)",
-     "kind": "result",
-     "note": "Synchronous checkpointing of 67 GB of intermediates per data copy grows fastest with dataset size. AsyncCkpt overlaps checkpoints with training, and Selective AsyncCkpt (skipping augmented data, which Ray can rebuild) is nearly as fast as NoCkpt."
-    },
-    {
-     "page": 12,
-     "quote": "Together, Figure 6L and R demonstrate how the developer can flexibly choose the best recovery strategy .",
-     "kind": "result",
-     "note": "Under failures, SyncCkpt recovers well from cluster loss but is slow overall. The selective option recovers quickly because it checkpoints the small, expensive-to-recompute Ingest data and leaves the rest to Ray's lineage reconstruction."
-    },
-    {
-     "page": 12,
-     "quote": "ExoFlow achieves about 51% lower p50 latency than Beldi for request rates up to 400",
-     "kind": "result",
-     "note": "Most requests in the benchmark are read-only and deterministic, so Beldi's extra logging is unnecessary. At over 700 requests per second ExoFlow loses because one controller node is the Lambda invocation bottleneck, which sharding would fix."
-    },
-    {
-     "page": 12,
-     "quote": "Beldi executes these tasks sequentially because asynchronous invocation does not allow",
-     "kind": "result",
-     "note": "In the trip reservation transaction, dropping the write-ahead log, parallelising hotel and flight, and overlapping checkpoints with execution cut latency step by step. Splitting tasks without async checkpointing makes it slower, so the gain comes from the overlap."
+     "quote": "ExoFlow is implemented as a Ray Python",
+     "kind": "hindsight",
+     "note": "ExoFlow is the research design behind Ray Workflows, which Ray shipped as an alpha library from 2021. It stayed an alpha library and never became a mainstream part of Ray, while the market for durable workflows went to Temporal, Restate, DBOS and cloud step-function services. Those systems mostly journal every step and require deterministic workflow code, the conservative end of ExoFlow's spectrum, which suggests that predictability and simple mental models won over the latency gains of per-task annotations."
     }
    ]
   },
   {
-   "title": "6.3 to 7 Graph processing, microbenchmarks and related work",
-   "page": 13,
-   "summary": "Joins a streaming graph engine with batch Spark through ActorRefs, measures base overheads against Airflow, Step Functions and Ray, and compares with workflow, dataflow and actor systems.",
+   "title": "6 Evaluation",
+   "page": 11,
+   "summary": "The evaluation asks what ExoFlow costs over at-least-once backends and how much flexible recovery helps. Baselines are Airflow, Step Functions (standard and express), Beldi and Ray, plus three ExoFlow modes that isolate the recovery choice: SyncCkpt (persist every output first, like conventional orchestrators), NoCkpt (only the final output; correct only if every task is deterministic and idempotent) and AsyncCkpt (synchronise only where the invariants require). Experiments run on AWS us-east-1 with S3 or EFS storage.",
+   "notes": [
+    {
+     "page": 11,
+     "quote": "the recovery strategy of exactly-once workflow systems",
+     "kind": "critique",
+     "note": "Using ExoFlow configurations as stand-ins for other systems isolates the recovery policy cleanly, which is good experimental design for the question asked. It also means the large ML gains are against ExoFlow imitating Airflow, not against Airflow, Kubeflow or Temporal running the same pipeline, which could not pass gigabytes of in-memory data at all. The results therefore show the value of choosing a strategy within one system rather than a measured win over a tuned competitor."
+    }
+   ]
+  },
+  {
+   "title": "6.1 ML training pipelines",
+   "page": 11,
+   "summary": "An image classification pipeline: ingest 225 MB of images per data copy (1.4 GB in memory) on one node, augment per epoch with Ray tasks, and train ConvNeXt Tiny with PyTorch data parallelism on four T4 GPUs for 25 epochs, with worker state passed as ActorRefs. Augmentation produces 67 GB of intermediates and 18 GB of checkpoints per copy. Without failures, SyncCkpt's overhead grows fastest with data, AsyncCkpt overlaps checkpoints with training, and Selective AsyncCkpt (checkpoint only ingest) matches NoCkpt. Under five failure types, Selective AsyncCkpt recovers fast from cluster and ingest loss by restoring Refs, while Ray itself recovers lost augmented data.",
+   "notes": [
+    {
+     "page": 11,
+     "quote": "is high because each data processing task is durably (and",
+     "kind": "result",
+     "note": "The Workflow Tasks configuration, where every data processing step is a workflow task instead of a Ray task behind a Ref, is the slowest of all, and it is the most instructive result. It shows that task granularity is itself a recovery decision: putting fine-grained work into the durable DAG logs each step, which is what step-journaling engines like Temporal do by default. The paper's answer, coarse workflow tasks with backend-level recovery inside them, is also its main usability cost, since the developer must choose the boundaries."
+    },
+    {
+     "page": 12,
+     "quote": "Selective AsyncCkpt checkpoints the Ingest data",
+     "kind": "result",
+     "note": "This configuration is the paper's best demonstration of the idea. Checkpointing only the expensive, rarely changing ingest output, asynchronously, costs almost nothing at run time because the upload overlaps with training, yet it turns a whole-cluster failure from re-ingest into restore. Augmented data, which is cheap to regenerate and huge, is left to lineage. Note the scale: one ingest node, one GPU node, a dataset that fits in memory four times over. Whether the overlap stays free when checkpoint bandwidth competes with training traffic at larger scale is untested."
+    }
+   ]
+  },
+  {
+   "title": "6.2 Stateful serverless workflows",
+   "page": 12,
+   "summary": "On a travel-reservation benchmark using Beldi's state APIs and Lambda for execution, with the controller on one m5.16xlarge and EFS for storage, ExoFlow has about 51 percent lower median latency than Beldi up to 400 requests per second, but higher latency above 700 because its single controller node becomes the Lambda invocation bottleneck. With 10 percent of Lambdas failing, ExoFlow's p99 rises 0 to 31 percent. For the trip reservation, dropping Beldi's dynamic-invocation logs, parallelising the reservations and splitting lock acquisition with asynchronous checkpoints give successive improvements.",
+   "notes": [
+    {
+     "page": 12,
+     "quote": "ExoFlow achieves about 51% lower p50 latency than Beldi",
+     "kind": "critique",
+     "note": "The 51 percent combines several changes, and only one of them is the paper's idea. Most benchmark requests are read-only and deterministic, so skipping Beldi's logging is the annotation effect; but ExoFlow also schedules Lambdas directly from a central controller, while Beldi launches an extra orchestrator Lambda. The failure-case advantage comes from centralised failure detection versus Beldi's timeouts, an architectural choice with its own costs. Figure 7b's step-by-step breakdown on the trip request is the cleaner evidence for what annotations alone buy."
+    },
+    {
+     "page": 12,
+     "quote": "be easily removed through sharding across workflows",
+     "kind": "critique",
+     "note": "Sharding by workflow helps many independent workflows but not one wide or high-rate workflow, which still has one controller. The claim is plausible for request-per-workflow serverless traffic but is asserted rather than measured; the throughput microbenchmark in section 6.4 scales controllers on four nodes with Ray tasks, not Lambda invocations. A single controller per workflow is also a single point of recovery latency: while it restarts and rescans storage, nothing in that workflow progresses."
+    }
+   ]
+  },
+  {
+   "title": "6.4 Microbenchmarks",
+   "page": 14,
+   "summary": "On Lambda, ExoFlow's trigger and task latency match Step Functions, and it can pass up to Lambda's 6 MB payload rather than Step Functions' 256 KB; Airflow is slow because it coordinates through a database. In an ETL workflow where one Spark job feeds several sampling consumers, Airflow's run time grows with consumers while ExoFlow matches native Spark by sharing the cached data. Maximum throughput with many controllers reaches about half of raw Ray's, which is ExoFlow's own backend.",
    "notes": [
     {
      "page": 14,
-     "quote": "AsyncCkpt achieves similar latency as NoCkpt , meaning that checkpointing overhead remains stable",
-     "kind": "result",
-     "note": "The stream-plus-batch app passes Refs to already-checkpointed data, so only new data is saved each epoch. Online latency stays near the no-checkpoint baseline while the batch task still gets exact results."
-    },
-    {
-     "page": 14,
-     "quote": "Airflow has generally high overhead due to coordinating execution",
-     "kind": "result",
-     "note": "Airflow goes through a database for all coordination, which hurts latency and caps data passed between tasks at the XCom limit. AWS Step Functions caps it at 256 KB. ExoFlow on Ray passes data by reference."
-    },
-    {
-     "page": 14,
-     "quote": "Airflow run time grows proportionately with the number of consumers",
-     "kind": "result",
-     "note": "In the ETL benchmark, consumers cannot share data in Airflow so each reloads it. ExoFlow shares Spark's cached DataFrame through an ActorRef and matches native Spark, which is the roughly 5x gain quoted in the introduction."
-    },
-    {
-     "page": 14,
      "quote": "ExoFlow achieved roughly 50% of Ray’s throughput",
-     "kind": "limitation",
-     "note": "With 100 tasks per DAG on four nodes, the exactly-once machinery costs about half of raw Ray throughput. The system scales by adding controllers, but a single workflow's controller is a serial point."
+     "kind": "result",
+     "note": "Half of raw Ray's task throughput is the honest cost of exactly-once orchestration over at-least-once execution: a durable DAG log, controller bookkeeping and checkpoint coordination per task. For coarse workflow tasks lasting seconds this is irrelevant; for fine-grained tasks it is decisive, which is consistent with the Workflow Tasks result in section 6.1. The practical rule is to keep the workflow layer coarse and let the backend handle fine-grained parallelism, which is how the paper's own applications are built."
+    }
+   ]
+  },
+  {
+   "title": "7 Related Work and 8 Discussion",
+   "page": 15,
+   "summary": "Related work positions ExoFlow against industrial workflow systems, transactional serverless stores, event-sourced actor systems such as Temporal, DARQ's composable atomic steps, lineage-based dataflow systems, and global-checkpoint engines such as Naiad and Flink. The discussion admits that effective use requires developer effort to size tasks and choose checkpoints, that annotations are coarse, that there is no transactional grouping of tasks, and that richer semantics for common external systems such as databases would help.",
+   "notes": [
+    {
+     "page": 15,
+     "quote": "this requires the developer to use special",
+     "kind": "hindsight",
+     "note": "The paper treats event sourcing as overkill when replay is not needed, and on cost it is right. But durable execution built on event sourcing, from Temporal (2019) and Azure Durable Functions to Restate and DBOS (2024), became the dominant model for reliable workflows, and from 2024 for LLM agent pipelines whose tool calls are nondeterministic and have external effects. Those systems ask developers for deterministic workflow code and log every step, a simpler contract than ExoFlow's annotations. ExoFlow's taxonomy explains exactly which of those logs could be skipped, which makes it a good lens for optimising such systems."
     },
     {
      "page": 15,
-     "quote": "ExoFlow also supports pluggable actors but only with coarse-grained logging",
-     "kind": "context",
-     "note": "Durable actor and event-sourcing systems log every nondeterministic event, which is costly if replay is not needed. ExoFlow records only the DAG and uses checkpoints, so it can host both log-based and checkpoint-based components."
+     "quote": "Second, currently ExoFlow does not support transactions,",
+     "kind": "limitation",
+     "note": "Without grouping, there is no way to say that B's effect must be undone if C fails, so atomicity across tasks must be hand-built with a final commit-or-abort task, as in the trip reservation. That is the saga pattern done manually, with compensation logic scattered across rollback functions. Systems aimed at this problem, such as Styx (2025) for transactional stateful functions on dataflows or DBOS with database transactions per step, put the transactional boundary in the system, which is where most users need it.",
+     "refs": [
+      "styx-2025"
+     ]
     }
    ]
   }
+ ],
+ "evaluation": "The evaluation covers three applications and microbenchmarks, all on AWS, and its design choice is sensible: compare three ExoFlow recovery modes (SyncCkpt, NoCkpt, AsyncCkpt) on the same workload so that only the recovery policy varies, and add external systems where a fair comparison exists.\n\n**ML pipeline.** One ingest node, one 4-GPU training node, 25 epochs of ConvNeXt Tiny on 1 to 4 copies of a 225 MB image set. The key figure is 6L (duration without failure versus data size) read together with 6R (duration under five failure types). SyncCkpt's overhead grows fastest because checkpoint volume (18 GB per copy) outgrows compute; Selective AsyncCkpt matches NoCkpt while still recovering quickly from whole-cluster loss. This is the clearest evidence that per-task recovery choice pays. It is also small: one node per role, data that fits in memory, a single failure per run.\n\n**Serverless transactions.** Against Beldi on its own benchmark and state APIs: about 51 percent lower median latency up to 400 requests per second, worse above 700 because the single controller saturates, and 0 to 31 percent p99 overhead under 10 percent Lambda failures. The 51 percent mixes the annotation effect (skipping logs for read-only, deterministic requests) with architectural differences (direct central scheduling, central failure detection). Figure 7b separates the effects on the trip request: 17 and 25 percent from dropping logs, 17 and 15 percent from parallelism, 34 and 16 percent from splitting lock acquisition with asynchronous checkpoints.\n\n**Stream and batch graph processing.** A Kineograph-style TunkRank on a 1.5-billion-edge Twitter graph ingests about 45,000 edges per second on three nodes, with snapshots handed to Spark by Ref every 20 epochs. The comparison with Kineograph's 2012 numbers on 50 nodes is not meaningful given a decade of hardware change; the useful result is that AsyncCkpt latency stays near NoCkpt as the graph grows, because only new data is checkpointed each epoch.\n\n**Microbenchmarks.** Latency matches Step Functions; data passing exceeds it; ETL sharing matches native Spark; throughput is about half of raw Ray.\n\nWhat is missing: any test of annotation errors (what happens when a task is wrongly marked deterministic, and how users would detect it); failures during rollback or controller restart mid-recovery; scale beyond a handful of nodes; comparison with Temporal or Kubeflow on the same pipelines; and many concurrent workflows sharded across controllers under failure. The correctness claim rests on informal proofs and is not exercised by fault-injection testing.\n\nThe claims that follow: knowing determinism and reversibility per task lets a workflow system avoid most synchronous checkpoints, and references let it match native frameworks on data passing. The claim of universality is shown by breadth of examples rather than by depth in any one.",
+ "strengths": [
+  {
+   "point": "The right taxonomy",
+   "detail": "Classifying outputs by visibility (internal or external) and determinism, and mapping each cell to a recovery action, unifies lineage, checkpointing, idempotence and compensation in one table. The mapping of Spark-style and Flink-style recovery onto annotation pairs is directly reusable in system design discussions."
+  },
+  {
+   "point": "Checkable invariants",
+   "detail": "The external output commit and rollback durability invariants turn an informal rule (commit nondeterminism before irreversible effects) into a property checked by walking the DAG before execution. The defaults satisfy them trivially, so the conservative behaviour is always available."
+  },
+  {
+   "point": "References keep data out of the control path",
+   "detail": "Passing Refs and ActorRefs lets gigabytes of data and live framework state flow between tasks without a database or controller in the way, which is why ExoFlow matches native Spark where Airflow degrades linearly with consumers. Tracking creators of Refs keeps them recoverable."
+  },
+  {
+   "point": "Experiments isolate the policy",
+   "detail": "Comparing SyncCkpt, NoCkpt, AsyncCkpt and Selective AsyncCkpt on the same pipeline, with and without five kinds of failure, shows the run-time versus recovery trade-off directly. The trip-reservation breakdown attributes latency gains step by step."
+  },
+  {
+   "point": "Composes with backend recovery",
+   "detail": "Hierarchical recovery lets Ray reconstruct deterministic objects itself and escalate only unrecoverable failures, so ExoFlow adds exactly-once without duplicating the backend's mechanisms. The Lambda backend shows the design is not tied to Ray's execution model."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Correctness depends on unverifiable annotations",
+   "detail": "A task wrongly marked deterministic, a read-only method that writes, or a rollback that misses an effect silently breaks exactly-once. The system checks checkpoint placement, not semantics, and the evaluation never tests what happens when annotations are wrong."
+  },
+  {
+   "point": "Hidden dependencies are out of scope",
+   "detail": "The model assumes concurrent tasks do not communicate through external state, and ActorRefs must flow only through task arguments. Real pipelines share tables, files and named actors, and those dependencies void the guarantee unless the user annotates conservatively."
+  },
+  {
+   "point": "Centralised controller per workflow",
+   "detail": "One controller caps throughput, visible above 700 requests per second in the Beldi comparison, and its restart pauses the workflow. Sharding across workflows is asserted as the fix but does not help a single wide workflow and is not measured on the Lambda backend."
+  },
+  {
+   "point": "Coarse synchronisation and coarse annotations",
+   "detail": "The implementation waits for all pending checkpoints before any irreversible task, not just the required cut, and annotations apply to a whole task. Both are simple, both leave latency on the table in wide DAGs."
+  },
+  {
+   "point": "No transactional grouping",
+   "detail": "Atomicity across tasks must be hand-built with commit-or-abort tasks and per-task rollback functions, which is the saga pattern done manually. Users who need multi-step atomicity get little help."
+  },
+  {
+   "point": "Small-scale, informal validation",
+   "detail": "Experiments use one or a few nodes per role and single injected failures; correctness rests on prose proofs. For a recovery protocol, model checking and fault-injection testing under repeated and concurrent failures would be the expected evidence."
+  }
+ ],
+ "hindsight": "ExoFlow's taxonomy aged better than its system. The idea that determinism and output visibility decide recovery, and that checkpoints are needed only where nondeterminism meets an irreversible effect, is now the standard way to reason about durable pipelines. The system itself became Ray Workflows, which stayed in alpha and saw little adoption; Ray's growth went to data processing, training and LLM serving, not to orchestration.\n\nThe durable workflow market went to the conservative end of ExoFlow's spectrum. **Temporal** (open-sourced 2019 from Uber's Cadence), Azure Durable Functions, AWS Step Functions, and newer entrants **Restate** (2023) and **DBOS** (2024, from Stonebraker and Zaharia's group) record every step's result and require deterministic workflow code so replay reconstructs state. They give up ExoFlow's latency savings for a simpler contract that developers can follow without reasoning about two-phase locking. DBOS in particular stores step results in Postgres within the same transaction as the step's database effect, which gives exactly-once for database writes without any user-written rollback, a stronger answer to the external-output problem than annotations.\n\nThe largest new user of this reasoning arrived after the paper: **LLM agent pipelines**. Model calls are nondeterministic, tool calls have external effects, and runs are long. Agent frameworks such as LangGraph added checkpointers that persist state after each step, and durable-execution vendors repositioned around agents in 2024 and 2025. ExoFlow's commit invariant says precisely which of those checkpoints are needed: the nondeterministic model output must be durable before the tool call that acts on it, and nothing else must be synchronous.\n\nOn the research side, **Halfmoon** (SOSP 2023) showed that serverless exactly-once systems need to log only reads or only writes, depending on workload, a related move to cut Beldi and Boki's logging. Transactional dataflow systems such as Styx (2025) and Flink 2.0's disaggregated state (2025) pushed exactly-once state deeper into the execution engine rather than lifting it to a workflow layer.\n\nWhat proved too narrow: the expectation that users would annotate tasks correctly. Industry experience with Spark's indeterminate stages, where a non-deterministic shuffle silently corrupted retries until Spark 3.0 added detection, suggests determinism claims are frequently wrong in practice. What proved right: separating fine-grained backend recovery from coarse workflow recovery, which is how production ML platforms now layer Ray or Spark jobs under a durable orchestrator.",
+ "future": "Keep the taxonomy, the commit invariant and references. These are the parts that transfer to any orchestrator or agent runtime.\n\nChange how annotations are obtained. Infer determinism where possible: pure functions over immutable inputs, Ray tasks without random state, SQL queries over snapshot-isolated tables. Attach recovery semantics to client libraries, so a transactional database client declares its rollback and an HTTP client with idempotency keys declares itself idempotent, rather than asking every application to annotate. Then verify claims cheaply: hash outputs of tasks marked deterministic and compare on re-execution or in shadow runs, failing loudly on mismatch, as Spark eventually did for indeterminate shuffle stages.\n\nChange the controller. Replicate it with a consensus-backed log or store its state in a transactional database, as DBOS does, so failover is fast and no single host caps throughput; shard within large workflows, not only across them. Synchronise only the required cut before an irreversible task, not every pending checkpoint.\n\nAdd transactional groups so that several tasks can commit or abort together, with the system generating compensation order, and add first-class support for the external systems most pipelines write to (Postgres, object stores with conditional writes, Kafka transactions), which can make external outputs effectively internal.\n\nOpen problems: detecting hidden dependencies through shared external state; recovery semantics for streaming or agent workflows whose DAG is discovered at run time rather than declared; and cost-aware checkpoint placement that chooses the commit cut from measured checkpoint sizes and failure rates, rather than leaving it to the developer.",
+ "refs": [
+  "spark-rdds-2012",
+  "apache-flink-2017",
+  "naiad-2013",
+  "ray-2018",
+  "exoshuffle-2023",
+  "distributed-snapshots-1985",
+  "millwheel-2013",
+  "consistency-and-completeness-rethinking-distribu-2021",
+  "structured-streaming-2018",
+  "styx-2025",
+  "disaggregated-state-management-in-apache-flink-2-2025",
+  "aries-1992"
  ],
  "terms": [
   {
    "term": "Exactly-once semantics",
-   "meaning": "Visible outputs are consistent with a single failure-free execution of the workflow, even after failures and retries."
+   "meaning": "Here, all outputs seen by tasks and by the outside world are consistent with some failure-free execution of the DAG on the given inputs."
   },
   {
-   "term": "Internal vs external output",
-   "meaning": "Internal outputs are seen only by other workflow tasks; external outputs are written to systems the workflow cannot control."
+   "term": "Internal output",
+   "meaning": "A value returned by a task and seen only by other workflow tasks, so the workflow controls who observes it and can roll it back."
   },
   {
-   "term": "Ref / ActorRef",
-   "meaning": "A reference to data or actor state held by the execution backend, passed between tasks without going through the controller."
+   "term": "External output",
+   "meaning": "An effect visible outside the workflow, such as a database write or an API call, which may be impossible to undo or to make durable."
   },
   {
-   "term": "Checkpoint frontier / vertex cut",
-   "meaning": "A set of tasks whose outputs are saved, separating a nondeterministic task from the irreversible tasks downstream."
+   "term": "Workflow backend",
+   "meaning": "The execution system that actually runs tasks with at-least-once or at-most-once guarantees, such as Ray or AWS Lambda."
   },
   {
-   "term": "can_rollback / rollback",
-   "meaning": "Annotations that say a task's external effects can be undone and give the function that undoes them."
+   "term": "Ref",
+   "meaning": "A first-class, immutable handle to data held by the backend, returned by a task and tracked by ExoFlow for recovery without passing the bytes through the controller."
   },
   {
-   "term": "Idempotent",
-   "meaning": "Running a task again with the same inputs gives the same external effect, so repeats are harmless."
+   "term": "ActorRef",
+   "meaning": "A versioned handle to stateful backend state, such as a training worker or Spark context, shared under single-writer or many-reader rules."
+  },
+  {
+   "term": "deterministic annotation",
+   "meaning": "A user claim that re-running the task on the same inputs and predecessor effects yields the same outputs, allowing replay instead of rollback."
+  },
+  {
+   "term": "can_rollback annotation",
+   "meaning": "True if a task has no external outputs or they can be undone; if false, the task must be idempotent because it may be re-executed."
+  },
+  {
+   "term": "Rollback function",
+   "meaning": "A user-supplied, idempotent task that undoes a task's external effect during recovery, run in reverse dependency order."
+  },
+  {
+   "term": "External output commit invariant",
+   "meaning": "Between any nondeterministic task and any downstream irreversible task, a vertex cut of checkpointed tasks must exist, acting as a commit point."
+  },
+  {
+   "term": "Rollback durability invariant",
+   "meaning": "On every path from a nondeterministic task to a task with a rollback function, at least one task is checkpointed, so rollback sees the original inputs."
+  },
+  {
+   "term": "Re-execution set",
+   "meaning": "The tasks recovery must clear and re-run: those with missing inputs, traced back from the failure, plus everything downstream of any nondeterministic task among them."
+  },
+  {
+   "term": "SyncCkpt, AsyncCkpt, NoCkpt",
+   "meaning": "Evaluation modes: persist every output before downstream tasks run; persist in the background and synchronise only where invariants need it; persist only the final output."
+  },
+  {
+   "term": "Hierarchical recovery",
+   "meaning": "The backend first tries to recover lost Refs itself, for example by Ray lineage, and escalates to the workflow controller only when it cannot."
   }
  ],
  "questions": [
-  "Why is nondeterminism the problem that forces checkpointing, and what does deterministic=True let the system skip?",
-  "Explain Invariant 1 with the trip reservation example: why must the acquire outputs be saved before commitOrAbort starts, and why need they not be saved before reserve?",
-  "What does an ActorRef allow that an immutable Ref does not, and why does ExoFlow restrict how it is passed?",
-  "Why is a centralised per-workflow controller a reasonable choice here, and where does the evaluation show its limit?",
-  "Why does SyncCkpt recover well from cluster failure yet lose overall to Selective AsyncCkpt in the ML workflow?"
+  {
+   "q": "When must a workflow system checkpoint a task's output synchronously?",
+   "a": "Only when the output is nondeterministic and something irreversible downstream depends on it. A deterministic output can be regenerated identically, and a nondeterministic one that feeds only reversible or internal work can be rolled back with its consumers. Once an irreversible effect is about to happen, the nondeterministic choices it depends on must be fixed so any recovery replays the same ones; ExoFlow expresses this as a checkpointed vertex cut before every can_rollback=False task. Everything else can checkpoint in the background or not at all."
+  },
+  {
+   "q": "Map Spark's lineage recovery and Flink's checkpoint recovery onto ExoFlow's annotations.",
+   "a": "Spark's model is deterministic=True, can_rollback=False: tasks are replayed on their inputs and outputs deduplicated, and nothing is undone. Flink's is deterministic=False, can_rollback=True: on failure, the job rolls back to the last global snapshot and continues, discarding work after it. Expressing both as annotations means one workflow can contain a Spark-like stage and a Flink-like stage and still be exactly-once across the boundary, provided a commit point separates the nondeterministic streaming output from any irreversible downstream write."
+  },
+  {
+   "q": "What happens if a task is wrongly annotated as deterministic?",
+   "a": "Recovery may re-run it instead of restoring a checkpoint, get a different output, and feed downstream tasks a value inconsistent with external effects already produced from the original. Exactly-once is lost with no error, because the pre-run check verifies checkpoint placement, not task behaviour. Mitigations are to hash outputs and compare on re-execution, to run shadow replays in testing, or to infer determinism from code and library metadata. Spark's indeterminate shuffle stages are a real example of this class of bug."
+  },
+  {
+   "q": "In the trip reservation, why can the lock-acquisition checkpoints finish after the reserve tasks have started?",
+   "a": "The reserve tasks are deterministic given the locks held, because two-phase locking prevents the rows changing, and their effects are invisible until commit. If an acquire task had to be re-run, the reserves could be safely replayed or rolled back. Only commitOrAbort is irreversible, so the acquire outputs need to be durable just before it starts. This overlap is where much of the latency gain in Figure 7b comes from, and it depends on the isolation level being exactly as assumed."
+  },
+  {
+   "q": "Why restrict ActorRefs to a single writer or many read-only holders?",
+   "a": "With concurrent writers, one task's failure would require rolling back every task that observed its writes, cascading through the DAG, and a consistent checkpoint of the actor would need coordination among writers. With one writer, the controller can checkpoint the actor between tasks and roll it back with the workflow; with read-only sharing, no failure can change what other holders saw. The cost is that shared mutable patterns, such as several workers updating one parameter server, cannot be expressed as shared ActorRefs."
+  },
+  {
+   "q": "Is the 51 percent latency win over Beldi a result of the annotations?",
+   "a": "Partly. Most requests are read-only and deterministic, so skipping Beldi's intent logging is the annotation effect. But ExoFlow also schedules Lambdas directly from a central controller rather than through an orchestrator Lambda, and detects failures directly rather than by timeout, which explains much of the recovery advantage and also the throughput collapse above 700 requests per second. Figure 7b isolates the annotation-driven steps on one request type and is the better evidence."
+  },
+  {
+   "q": "How would you apply ExoFlow's reasoning to an LLM agent that calls tools?",
+   "a": "Model outputs are nondeterministic and tool calls often have irreversible external effects, so the commit invariant says the model's decision must be durable before the tool call that acts on it; otherwise a retry might choose a different action after the first already happened. Read-only tools can be replayed; reversible actions need compensations; irreversible ones need idempotency keys derived from the committed decision. Steps between commits, such as retrieval or parsing, need not be checkpointed synchronously. This is more targeted than checkpointing after every step, which most agent frameworks do by default."
+  },
+  {
+   "q": "What would you change to run ExoFlow for thousands of workflows in production?",
+   "a": "Replace the single controller with a replicated or database-backed one so failover is quick and state is not tied to a host, and shard within large workflows. Synchronise only the required cut rather than all pending checkpoints. Add determinism verification and library-provided annotations so correctness does not rest on every application developer, and provide transactional task groups instead of hand-built commit tasks. Finally, test the protocol with model checking and fault injection, including failures during rollback and controller restart."
+  }
  ],
  "related": [
   {
+   "id": "spark-rdds-2012",
+   "why": "The lineage-based, deterministic-replay end of ExoFlow's spectrum, which ExoFlow expresses as deterministic=True, can_rollback=False."
+  },
+  {
+   "id": "apache-flink-2017",
+   "why": "The global-checkpoint and rollback end of the spectrum, expressed as deterministic=False, can_rollback=True, which ExoFlow can compose with lineage in one pipeline."
+  },
+  {
    "id": "ray-2018",
-   "why": "The execution substrate: futures, actors and shared-memory objects that ExoFlow's Refs and controller are built on."
+   "why": "The execution backend and the source of distributed futures and actors that become ExoFlow's Refs and ActorRefs."
   },
   {
    "id": "exoshuffle-2023",
-   "why": "Another application-level library on Ray's distributed futures, from the same research group."
+   "why": "Sibling paper from the same group applying the same separation of policy from mechanism to shuffle, and accepting the driver fate-sharing that ExoFlow's durable layer addresses."
   },
   {
-   "id": "spark-rdds-2012",
-   "why": "Lineage-based recovery that ExoFlow reuses for deterministic data through Refs, and shares in-memory through a Spark actor."
+   "id": "millwheel-2013",
+   "why": "Its strong and weak productions are the record-level version of ExoFlow's choice between checkpointing nondeterministic outputs and replaying deterministic ones."
+  },
+  {
+   "id": "distributed-snapshots-1985",
+   "why": "The global checkpoint algorithm behind Flink-style recovery; ExoFlow avoids run-time causal tracking by declaring the DAG up front."
+  },
+  {
+   "id": "styx-2025",
+   "why": "Puts transactional, exactly-once semantics for stateful functions inside a dataflow engine, addressing the cross-task transactions ExoFlow leaves to the user."
   },
   {
    "id": "naiad-2013",
-   "why": "Dataflow with global checkpoints, one of the single-strategy designs ExoFlow aims to compose with others."
-  },
-  {
-   "id": "mapreduce-2004",
-   "why": "Original deterministic re-execution model for fault tolerance in batch jobs."
-  },
-  {
-   "id": "the-dataflow-model-2015",
-   "why": "A unified batch and streaming model; ExoFlow instead composes separate batch and streaming systems at the workflow level."
+   "why": "A single engine combining batch and streaming with global checkpoints, the integrated alternative to ExoFlow's composition of separate systems."
   }
  ]
 }

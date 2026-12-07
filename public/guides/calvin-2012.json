@@ -1,290 +1,472 @@
 {
  "id": "calvin-2012",
- "tldr": "Calvin is a transaction layer that sits above a plain storage engine. Nodes first agree on a global order of transaction inputs, then every replica executes those inputs deterministically with locks taken in that order. Because agreement happens before locking, distributed transactions need no two-phase commit and hold locks only briefly.",
- "why": "Scalable stores had dropped multi-partition ACID transactions largely because two-phase commit keeps locks held across network round trips, which cripples throughput on hot records. Replication likewise forced a choice between weak consistency and expensive synchronous log shipping. Calvin shows another route: move coordination to before execution, replicate inputs rather than effects, and get both strong consistency and near-linear scaling.",
+ "version": 2,
+ "tldr": "Calvin is a transaction layer over a partitioned, non-transactional store that agrees on a global order of transaction inputs before any transaction runs, then has every partition and every replica execute that order deterministically. Because nothing can abort for a non-deterministic reason once the order is fixed, there is no two-phase commit, locks are held only for local execution plus a one-way exchange of reads, and replication ships inputs rather than effects. Verdict: a clean, influential idea that is right about where commit protocols hurt, bought at the price of declaring read and write sets in advance and of a latency floor, and evaluated on the most favourable workload it could have picked.",
+ "why": "Calvin is the canonical statement of the 'order first, execute later' alternative to Spanner-style two-phase commit over replicated shards, and it introduced the contention footprint as the way to reason about distributed transaction throughput. It is a common papers-interview choice because the trade-offs are sharp: no aborts and no 2PC against no interactive transactions and fixed ordering. Its ideas live on in SLOG, Detock, deterministic execution in blockchains, and every design that replicates commands instead of state.",
+ "context": "In 2012 the scalable storage systems people actually ran had mostly given up on multi-partition transactions. Dynamo, Cassandra and MongoDB offered none; Bigtable offered single-row atomicity; Megastore (2011) limited ACID to small entity groups; Azure SQL and Oracle NoSQL restricted transactions to subsets of the data. The stated reason was scalability, and the usual culprit was **two-phase commit**: every participant holds its locks while prepare and commit messages travel and logs are forced, so a hot record involved in distributed transactions is locked for several network round trips each time, and throughput on it collapses. Synchronous replication made it worse, because replicating each participant's effects with Paxos adds replica round trips inside the lock-holding window.\n\nAbadi's group had been attacking this from the main-memory side. H-Store and VoltDB (2007 onwards, from 'The End of an Architectural Era') ran each partition single-threaded in a fixed order and were very fast when transactions stayed in one partition, but still needed a commit protocol and stalled when they did not. Jones, Abadi and Madden (SIGMOD 2010) added speculation for multi-partition transactions. Thomson and Abadi's 'The Case for Determinism in Database Systems' (VLDB 2010) made the central argument: if every replica runs the same inputs in the same order and the system guarantees equivalence to that order, replicas cannot diverge, and if no node can abort non-deterministically, no commit vote is needed. That prototype had a single-node sequencer and required data in memory. Older precedents existed too: active replication by totally ordered commands is state machine replication, and Whitney, Shasha and Apter (1997) and Pacitti et al. (2003) had run transactions serially in an agreed order.\n\nCalvin is the attempt to make that argument practical at scale: a distributed sequencer with no single node in the critical path, Paxos replication of inputs across regions, a deterministic lock manager that still allows concurrency, a trick for disk-resident data, and checkpointing without physical redo logging. The bet is that most of the cost of distributed transactions is the agreement done while locks are held, and that moving all agreement before lock acquisition is worth requiring transactions to declare what they will touch.\n\nThe timing matters for reading it. Spanner appeared at OSDI the same year and chose the opposite design: replicate effects with Paxos, commit with 2PC across Paxos groups, and accept the lock-holding cost. The decade that followed was largely a contest between those two answers.",
  "contributions": [
-  "A three-layer design (sequencer, scheduler, storage) that turns a non-transactional CRUD store into a shared-nothing ACID database",
-  "A distributed, partitioned sequencer using 10 ms epochs, with asynchronous or Paxos replication of transaction inputs",
-  "A deterministic lock manager that grants locks in the sequenced order and removes the need for distributed commit",
-  "Optimistic lock location prediction for transactions whose read and write sets depend on data, and prefetching to support disk-based storage",
-  "Checkpointing based on a virtual point of consistency in the global order, replacing physical redo logging"
+  "A three-layer architecture (sequencer, scheduler, storage) that adds serializable, replicated, multi-partition transactions to any store with a key-value CRUD interface.",
+  "A distributed sequencer that batches inputs in 10 ms epochs on every node, replicates them asynchronously or with Paxos, and lets each scheduler reconstruct the same global order by deterministic interleaving.",
+  "A deterministic locking protocol, with locks requested in sequence order and granted first come first served, that guarantees equivalence to the global order, cannot deadlock, and removes the need for a commit protocol.",
+  "Optimistic Lock Location Prediction (OLLP) for transactions whose read or write sets depend on data, via a reconnaissance query and a deterministic restart if the prediction was wrong.",
+  "Prefetching with an artificial scheduling delay so that disk-resident data is in memory before locks are taken, keeping disk latency out of the contention footprint.",
+  "Input-only logging with checkpoints at a virtual point of consistency in the global order, removing physical redo logging."
  ],
  "sections": [
   {
-   "title": "1 Background and introduction",
+   "title": "Abstract and 1 Background and Introduction",
    "page": 1,
-   "summary": "Many systems abandon full transactions to scale, and replication consistency is being relaxed for the same reason. The paper argues that the real cost of distributed transactions is the contention footprint: how long locks are held, including commit protocol time. Calvin does its agreement before locks are taken.",
+   "summary": "The introduction surveys how scalable stores reduced transactional support to get linear scale-out, leaving atomicity and isolation to application developers, and notes that VoltDB supports full ACID but stops concurrent execution for multi-partition transactions. Calvin is offered as a layer that turns a non-transactional store into a near-linearly scalable shared-nothing database with full ACID and high availability. The key technical move is deterministic locking, which removes distributed commit protocols.",
    "notes": [
     {
-     "page": 2,
-     "quote": "We refer to the total duration that a transaction holds its locks",
-     "kind": "definition",
-     "note": "The contention footprint. Two-phase commit adds several network round trips to it, so records touched by many distributed transactions become serial bottlenecks. Batching commit decisions saves CPU and network but not this time."
-    },
-    {
-     "page": 2,
-     "quote": "this is intrinsically a latency cost only, and need not necessarily affect contention or throughput",
+     "page": 1,
+     "quote": "By replicating transaction inputs rather than effects, Calvin is",
      "kind": "key",
-     "note": "Synchronous replication costs latency but should not cost throughput, provided the agreement round happens outside the locked section. This separation is the paper's central design principle."
-    },
-    {
-     "page": 2,
-     "quote": "they do it outside of transactional boundaries—that is, before they acquire locks and begin executing the transaction",
-     "kind": "key",
-     "note": "Nodes agree first on which transactions run and in what order. After that a transaction must run to completion, so node failure cannot cause an abort."
-    }
-   ]
-  },
-  {
-   "title": "2 Deterministic database systems",
-   "page": 2,
-   "summary": "Two-phase commit exists to handle aborts caused by nondeterministic events such as node failure and by deterministic logic such as a constraint check. With active replicas running the same deterministic execution, the first cause disappears. The second can be handled by one-way messages from nodes that may abort.",
-   "notes": [
-    {
-     "page": 3,
-     "quote": "If there is a replica node performing the exact same operations in parallel to a failed node",
-     "kind": "method",
-     "note": "A replica doing the same work means peers can fetch the data they need from it, and the transaction can still commit. The failed node catches up on recovery. No abort, so no agreement protocol is needed to detect one."
-    },
-    {
-     "page": 3,
-     "quote": "deterministic database systems synchronously replicate batches of transaction requests",
-     "kind": "key",
-     "note": "Replicating inputs is far cheaper than replicating every state change, but it only works if replicas apply them identically. Hence the lock manager must follow the agreed order exactly, not merely something serialisable."
-    },
-    {
-     "page": 3,
-     "quote": "each node involved in a transaction waits for a one-way message from each node that could potentially deterministically abort the transaction",
-     "kind": "method",
-     "note": "Logic-driven aborts, such as insufficient stock, are decided by the nodes holding that data and sent to the others. No round of voting is needed."
-    }
-   ]
-  },
-  {
-   "title": "3 System architecture: sequencer and replication",
-   "page": 3,
-   "summary": "Calvin separates sequencing, scheduling and storage, each partitioned across nodes. The sequencer batches requests in 10 ms epochs and replicates each batch either asynchronously from a master replica or synchronously with Paxos.",
-   "notes": [
-    {
-     "page": 3,
-     "quote": "this decoupling makes it impossible to implement certain popular recovery and concurrency control techniques",
-     "kind": "limitation",
-     "note": "Because the transactional layer cannot see pages or indexes, it cannot use ARIES-style physiological logging or next-key locking. Determinism makes logical logging enough, but range locking against phantoms is left as future work."
-    },
-    {
-     "page": 4,
-     "quote": "The problems with single-node sequencers are (a) that they represent potential single points of failure",
-     "kind": "context",
-     "note": "The earlier prototype used one sequencer node, which caps throughput and is a single point of failure. Calvin partitions the sequencer and distributes it across replicas."
-    },
-    {
-     "page": 4,
-     "quote": "Calvin divides time into 10-millisecond epochs during which every machine’s sequencer component collects transaction requests from clients",
-     "kind": "method",
-     "note": "At the end of each epoch every sequencer batches what it received and replicates the batch. Each scheduler then interleaves all sequencers' batches for that epoch round-robin, giving every node the same global order without a central ordering server."
-    },
-    {
-     "page": 4,
-     "quote": "at the cost of significant complexity in failover",
-     "kind": "limitation",
-     "note": "Asynchronous mode is fastest, but when a master sequencer fails the replicas must agree on which batch was the last valid one and what it contained. Paxos mode avoids that at a latency cost."
-    },
-    {
-     "page": 5,
-     "quote": "since this synchronization step does not extend contention footprints, transactional throughput is completely unaffected",
-     "kind": "result",
-     "note": "Figure 2 shows latency rising with replication mode (and with 100 to 170 ms pings across continents) while throughput stays the same. They used ZooKeeper for Paxos and note a leaner implementation would help latency only."
-    }
-   ]
-  },
-  {
-   "title": "3.2 Scheduler and concurrency control",
-   "page": 5,
-   "summary": "The scheduler's lock manager runs a strict two-phase-locking variant with two extra rules tied to the global order. A worker then runs five phases: analyse read and write sets, read locally, forward reads, collect remote reads and execute. Transactions whose access sets depend on data use a reconnaissance query.",
-   "notes": [
-    {
-     "page": 5,
-     "quote": "if transaction A appears before B in the serial order provided by the sequencing layer",
-     "kind": "method",
-     "note": "Lock requests are made in sequence order by one thread, and grants follow request order. Two transactions touching the same record therefore always run in the agreed order on every replica, which is what keeps replicas identical."
-    },
-    {
-     "page": 5,
-     "quote": "All transactions are therefore required to declare their full read/write sets in advance",
-     "kind": "limitation",
-     "note": "The lock thread requests every lock a transaction will need before it starts. That is the main restriction Calvin imposes on programs, and the reason for OLLP."
-    },
-    {
-     "page": 6,
-     "quote": "Assuming a distributed transaction begins executing at approximately the same time at every participating node",
-     "kind": "method",
-     "note": "Participants push their local reads to each other in parallel, so there is no request and reply at execution time. Passive participants, which only hold read data, finish after forwarding; active ones run the transaction code and apply only their local writes."
-    },
-    {
-     "page": 6,
-     "quote": "Calvin supports a scheme called Optimistic Lock Location Prediction",
-     "kind": "method",
-     "note": "A cheap unreplicated reconnaissance query finds the read and write set. The real transaction is then sequenced and checks the set is still valid, restarting deterministically if not. Secondary-index lookups are the common case and rarely change, so restarts are rare."
-    }
-   ]
-  },
-  {
-   "title": "4 Disk-based storage and 5 Checkpointing",
-   "page": 6,
-   "summary": "Determinism forbids reordering transactions around a disk stall, so Calvin warms up records before the transaction is released to the scheduler. Checkpoints use a virtual point of consistency in the serial order, and recovery replays logged inputs from the last snapshot.",
-   "notes": [
-    {
-     "page": 6,
-     "quote": "move as much as possible of the heavy lifting to earlier in the transaction processing pipeline, before locks are acquired",
-     "kind": "key",
-     "note": "The same principle again. The sequencer delays a transaction that will hit disk and issues prefetches, so by the time locks are taken the data is in memory and disk latency does not lengthen the contention footprint."
-    },
-    {
-     "page": 6,
-     "quote": "as long as no more than 0.9% of transactions (90 out of 10,000) to disk",
-     "kind": "result",
-     "note": "On low-end disks throughput held until about 0.9% of transactions needed disk, at which point the disk's random access limit became the bottleneck. Faster storage would raise the limit."
-    },
-    {
-     "page": 7,
-     "quote": "There is therefore a fundamental tradeoff between total transactional latency and contention when estimating for disk I/O latency",
-     "kind": "limitation",
-     "note": "If the delay is too short the transaction stalls holding locks, if too long every transaction waits and cold data piles up in memory. They tuned for 99% of prefetches to finish first, which needed 40 ms under very high contention."
-    },
-    {
-     "page": 7,
-     "quote": "only the transactional input is logged—there is no need to pay the overhead of physical REDO logging",
-     "kind": "key",
-     "note": "State is a pure function of the input sequence, so replaying the input log from a checkpoint rebuilds it. This is the practical payoff of determinism for recovery."
-    },
-    {
-     "page": 8,
-     "quote": "Calvin captures a snapshot with respect to a virtual point of consistency",
-     "kind": "method",
-     "note": "A position in the global order stands in for a quiesced database. Records keep a before and an after version around that point, so a background thread can write the before versions while new transactions continue."
-    }
-   ]
-  },
-  {
-   "title": "6 Performance and scalability",
-   "page": 8,
-   "summary": "On TPC-C New Order, Calvin reaches nearly half a million transactions per second on 100 EC2 nodes with 10 percent distributed transactions. A microbenchmark varies contention, and a model of two-phase commit shows how much worse a conventional design would be under hot-record contention.",
-   "notes": [
-    {
-     "page": 9,
-     "quote": "Our Calvin implementation is therefore able to achieve nearly half a million TPC-C transactions per second on a 100 node cluster",
-     "kind": "result",
-     "note": "About 5000 transactions per second per node, linear beyond 10 nodes. The Oracle record of 504,161 New Order per second ran on much higher-end hardware. At most 100 New Order transactions can run per partition because of district locks, so short lock times matter."
-    },
-    {
-     "page": 9,
-     "quote": "the sharp drop-off between one machine and two machines is a result of the CPU cost",
-     "kind": "result",
-     "note": "Per-node throughput falls from roughly 27,000 to 5,000 or less once transactions span machines: serialising read results, extra context switches and work at every participant. The curve then flattens, so cost is paid once and not per node."
-    },
-    {
-     "page": 10,
-     "quote": "Execution progress skew",
-     "kind": "limitation",
-     "note": "With high contention, a node that falls slightly behind forces peers waiting on its remote reads to stall behind conflicting transactions. More nodes make it likelier that someone lags, which is why per-node throughput keeps declining gently under contention index 0.01."
-    },
-    {
-     "page": 10,
-     "quote": "a system running 2PC at commit time can never execute more than",
-     "kind": "method",
-     "note": "A simple model: with contention index C at most 1/C transactions can run concurrently, so throughput is at most 1/(C times the 2PC duration). With 8 ms of lock holding, a conventional system collapses at high contention while Calvin's slowdown stays bounded."
-    },
-    {
-     "page": 11,
-     "quote": "the distributed commit protocol is a major factor behind the decision for most modern distributed system not to support ACID transactions",
-     "kind": "key",
-     "note": "The takeaway of Figure 6. The model flatters the conventional system by ignoring CPU, skew and remote reads, so the real gap is larger."
-    }
-   ]
-  },
-  {
-   "title": "7 Related work",
-   "page": 11,
-   "summary": "Calvin's active replication resembles H-Store and other serial-execution systems, but permits concurrency. Hyder and Calvin share a global log and optimistic validation, though Hyder logs effects and Calvin logs inputs. Megastore and Spinnaker use Paxos but replicate effects.",
-   "notes": [
-    {
-     "page": 11,
-     "quote": "Calvin only has to use Paxos to replicate transactional inputs",
-     "kind": "context",
-     "note": "A Paxos-based system that is not deterministic must replicate the results of transactions, which are bigger and must be ordered per record. Replicating inputs keeps the Paxos group off the transaction critical path.",
+     "note": "This is the idea that makes everything else possible, and it is state machine replication applied to a database. Replicating inputs costs the size of a request, not the size of its writes, and replicas need not agree on outcomes, only on order. Effect replication, as in Megastore or Spanner, sends every write through Paxos while locks are held. The cost is that inputs are only enough if execution is a pure function of input and prior state: no wall-clock reads, no random numbers, no external calls, and identical transaction code on every replica, including during replay after an upgrade.",
      "refs": [
+      "time-clocks-and-the-ordering-of-events-1978",
       "megastore-2011"
      ]
     },
     {
-     "page": 11,
-     "quote": "Calvin enables concurrent transactions while still ensuring logical equivalence to a given serial order",
-     "kind": "context",
-     "note": "Single-threaded deterministic designs avoid nondeterminism by running serially, losing throughput when a transaction stalls. Calvin keeps parallelism via deterministic locking.",
+     "page": 1,
+     "quote": "we use the term high availability in the common",
+     "kind": "definition",
+     "note": "The footnote matters for any CAP discussion. Calvin's high availability means failing over to another replica, not staying available in a minority partition. In Paxos mode a partitioned minority cannot sequence new batches, and in asynchronous mode a master failure needs the out-of-band agreement section 3.1 describes as complex. In Abadi's own PACELC terms (2012), Calvin is consistent under partition and, with Paxos replication, pays latency for consistency in normal operation. The claim of high availability should be read as 'replicated with failover', which is what most databases of the time also offered."
+    }
+   ]
+  },
+  {
+   "title": "1.1 to 1.3 The cost of distributed transactions, consistent replication, and agreement without contention",
+   "page": 2,
+   "summary": "System R*-style distributed transactions hold all locks across two-phase commit, which needs several round trips, so a few hot records involved in distributed transactions throttle the whole system; the paper calls lock-holding time the contention footprint. Batching commit decisions lowers CPU and network cost but not contention. Synchronous replication adds latency fundamental to agreement, but that latency need not reduce throughput if agreement happens outside the transaction. Calvin's approach is to agree on what to do before acquiring locks and then execute to completion without the possibility of a non-deterministic abort.",
+   "notes": [
+    {
+     "page": 2,
+     "quote": "the transaction's contention footprint",
+     "kind": "key",
+     "note": "This is the most reusable idea in the paper. On a single hot record, throughput is bounded by one over the time each transaction holds its lock on it, so anything inside that window, network round trips, log forces, replica acknowledgements, caps throughput directly. Two-phase commit puts at least two message delays and a forced log write into the window, and synchronous replication of effects adds a replica round trip at each participant. Calvin's design can be summarised as moving every one of those steps outside the window. The same lens explains why optimistic schemes suffer at high contention: they extend the footprint into wasted work and aborts."
+    },
+    {
+     "page": 2,
+     "quote": "this is intrinsically a latency cost only, and need not necessarily",
+     "kind": "critique",
+     "note": "True for throughput, and Figure 2 confirms it, but latency is what users and interactive applications see, and Calvin adds a floor to it: on average half a 10 ms epoch of batching, plus the sequencer's replication round, before a transaction even reaches the lock manager. Across regions that round was 100 ms or more in their own tests. A system that can afford to batch every transaction for tens of milliseconds is a throughput-bound system. The statement also understates how latency feeds back into contention for dependent transactions, since OLLP reconnaissance results age during that delay and restarts become more likely."
+    }
+   ]
+  },
+  {
+   "title": "2 Deterministic Database Systems",
+   "page": 2,
+   "summary": "Commit protocols exist because a participant might fail to commit. The paper splits the causes into non-deterministic events, such as node failure, and deterministic ones, such as transaction logic that aborts when stock would go negative. If replicas execute the same inputs in parallel, a failed node's work is done by its replica, so non-deterministic failures need not abort anything. Replicating inputs is enough only if every replica emulates the same serial order, which deterministic locking guarantees. Logic-driven aborts are handled by participants waiting for a one-way message from any node that could deterministically abort.",
+   "notes": [
+    {
+     "page": 3,
+     "quote": "There is no fundamental reason that a transaction must abort as",
+     "kind": "critique",
+     "note": "The taxonomy is clean, and it also removes deadlock, a non-deterministic abort cause in ordinary systems, since locks are acquired in one global order. What it leaves out is the poison input. If a transaction triggers a bug that crashes the executing process, every replica crashes on it, and recovery by replaying the input log crashes again. Effect-replicated systems usually lose one node to such a bug; input-replicated systems can lose all of them at once. State machine replication has the same exposure, and production systems add input validation, quarantine of failing commands and versioned code to handle it. Calvin does not discuss it."
+    },
+    {
+     "page": 3,
+     "quote": "node involved in a transaction waits for a one-way message from",
+     "kind": "critique",
+     "note": "This is where the claim of no commit protocol needs care. Calvin replaces the prepare and commit rounds with a one-way exchange: each participant sends its reads, or its abort-relevant checks, to the participants that will write. That is a single message delay rather than two round trips plus log forces, a real reduction, but it is inside the lock-holding window. Worse, the message is sent only when the remote node reaches that transaction in its own copy of the order. If that node is behind, the waiting node holds its locks until it catches up, which is the execution-progress skew that section 6.2 later finds dominates scaling."
+    },
+    {
+     "page": 3,
+     "quote": "the replica states are guaranteed not to appear",
+     "kind": "definition",
+     "note": "Determinism here is logical, not physical. Replicas agree on the value of every record after each transaction, but page layouts, memory addresses and internal data structure shapes can differ, because storage engines allocate and split independently. That is why Calvin can sit above an arbitrary key-value store. It also means replicas cannot be compared byte for byte to detect corruption, and a checkpoint taken on one replica is a logical snapshot rather than a physical image. Systems that need physical determinism, for example to verify replicas by hashing state, must constrain the storage layer as well."
+    }
+   ]
+  },
+  {
+   "title": "3 System Architecture",
+   "page": 3,
+   "summary": "Calvin separates a sequencing layer, which builds and replicates the global input order, a scheduling layer, which executes transactions concurrently while preserving equivalence to that order, and a storage layer with a CRUD interface. All three are partitioned across shared-nothing nodes. Separating transactions from storage means logging and locking must be purely logical, which rules out physiological logging and next-key locking for phantoms; the authors cite unbundling work by Lomet and colleagues as a related trend.",
+   "notes": [
+    {
+     "page": 3,
+     "quote": "decoupling makes it impossible to implement certain popular",
+     "kind": "critique",
+     "note": "The loss of next-key locking is more serious than the paper admits. Without a way to lock ranges or predicates, a transaction that scans a range can miss a row inserted concurrently, a phantom, so serializability holds only for transactions that touch named keys. Section 3.2 defers the fix (virtual resources locked logically, after Lomet and Mokbel) to future work. The headline claim of full ACID transactions is therefore true only for point-access stored procedures. TPC-C's Delivery and Stock-Level transactions, which scan ranges, are exactly the ones the evaluation leaves out.",
      "refs": [
-      "spanner-2012"
+      "aries-1992"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "3.1 Sequencer and replication",
+   "page": 4,
+   "summary": "Instead of a single echo-server sequencer, every node runs a sequencer that collects requests for a 10 ms epoch, replicates the batch, and sends each scheduler in its replica the parts it needs, tagged with node ID and epoch. Each scheduler interleaves all sequencers' batches round-robin to obtain the same global order. Replication is either asynchronous from a master replica, which has low latency but complex failover, or synchronous, with sequencers in a replication group agreeing on a combined batch through Paxos, implemented with ZooKeeper. Figure 2 shows cross-region Paxos adding latency without changing throughput.",
+   "notes": [
+    {
+     "page": 4,
+     "quote": "Calvin divides time into 10-millisecond epochs",
+     "kind": "critique",
+     "note": "Epochs give batching, which amortises replication, but they also couple every node's progress. A scheduler cannot process epoch e until it has received epoch e's batch from every sequencer in its replica, including empty batches. A slow, paused or failed sequencer therefore stalls the global order for everyone, and the paper does not say how a missing batch is detected or replaced. The epoch length is also a latency floor and a fixed tuning choice; later work on deterministic systems, and in-region consensus that now takes a few hundred microseconds, suggests much shorter batches are feasible."
+    },
+    {
+     "page": 4,
+     "quote": "in a deterministic, round-robin manner",
+     "kind": "key",
+     "note": "This is how Calvin avoids a central sequencer: there is no single place where the order is decided. Each scheduler builds the same total order locally from the same inputs by a fixed rule, much as Lamport's clocks break ties by process ID. Because epochs are globally numbered and a client is acknowledged only after its transaction executes, a transaction submitted after another completes lands in a later epoch, so real-time order is respected across epochs. Within an epoch the order is arbitrary, which is fine for concurrent transactions. The price is the all-to-all dependency described in the previous note.",
+     "refs": [
+      "time-clocks-and-the-ordering-of-events-1978"
+     ]
+    },
+    {
+     "page": 5,
+     "quote": "since this synchronization step does not extend contention",
+     "kind": "hindsight",
+     "note": "Figure 2 is the paper's proof that geo-replication is free for throughput, and it is right on that point. What it hides is that every transaction, even one whose data lives in a single region, pays the cross-region Paxos round before it can run. SLOG (Ren, Li and Abadi, VLDB 2019) addressed exactly this with home regions: single-home transactions are ordered locally and only multi-home ones need global coordination. Detock (SIGMOD 2023) went further and removed the global ordering step for multi-region transactions, resolving the resulting cycles deterministically. ZooKeeper as the Paxos layer was a prototype convenience, as the authors say.",
+     "refs": [
+      "detock-2023",
+      "zookeeper-2010"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "3.2 Scheduler and concurrency control, 3.2.1 Dependent transactions",
+   "page": 5,
+   "summary": "Each node's lock manager handles only local records and follows strict two-phase locking with two extra rules: lock requests are made in global order, by a single thread that requests all of a transaction's locks at once, and locks are granted in request order. Transactions are C++ functions with declared read and write sets. A worker then analyses the sets, performs local reads, sends them to active participants (nodes that write), collects remote reads, runs the logic and applies local writes; passive participants (read only) stop after sending. Transactions whose sets depend on data use OLLP: a cheap, unreplicated reconnaissance query discovers the set, and the real transaction restarts deterministically if the set has changed. The authors argue restarts are rare because secondary indexes are rarely on volatile fields.",
+   "notes": [
+    {
+     "page": 5,
+     "quote": "Calvin implements this by serializing all lock requests",
+     "kind": "hindsight",
+     "note": "One thread per node requesting every lock in order is the simplest way to make lock acquisition deterministic, and it became Calvin's measured bottleneck. Harding, Van Aken, Pavlo and Stonebraker ('An Evaluation of Distributed Concurrency Control', VLDB 2017) found Calvin strong under high contention but limited at low contention because this thread saturates before the workers do. Follow-on work from the same group attacked it directly: very lightweight locking (VLL, VLDB 2013) replaced the lock table with per-record counters, BOHM (VLDB 2015) used multiversioning to parallelise, and Caracal (SOSP 2021) built a parallel deterministic in-memory engine."
+    },
+    {
+     "page": 5,
+     "quote": "required to declare their full read/write",
+     "kind": "limitation",
+     "note": "This is the requirement that decided Calvin's fate in industry. Most application code runs interactive transactions: issue a query, look at the result in the application, decide the next statement, often through an ORM. None of that can declare its read and write set in advance, so Calvin needs every transaction written as a one-shot stored procedure. Ledgers, ticketing and game economies fit; typical web back ends do not. Later systems found ways around it: Aria (VLDB 2020) and Block-STM (2022) execute a batch speculatively and then validate deterministically, while Solana's runtime simply requires each transaction to list the accounts it touches, which is Calvin's rule exactly."
+    },
+    {
+     "page": 5,
+     "quote": "These nodes are called active participants in the transaction;",
+     "kind": "method",
+     "note": "Note what moves and what is duplicated. Reads are pushed to every node that writes, and every active participant runs the full transaction logic redundantly on the same inputs, applying only its own writes. That avoids a round of write forwarding and keeps each node's work deterministic, but CPU cost multiplies by the number of active participants and network cost grows with read-set size times active participants. For small, New Order-like transactions this is cheap. For a transaction that reads many records and writes on several partitions, it is expensive, and section 6.2's sharp drop from one machine to two is partly this cost."
+    },
+    {
+     "page": 6,
+     "quote": "is for dependent transactions to be preceded by an inexpensive,",
+     "kind": "critique",
+     "note": "The argument that restarts are rare rests on secondary indexes over slowly changing fields, which is fair for lookups by name or symbol. It fails for queue-like access: 'the oldest undelivered order', 'the next free seat', 'the lowest-priced item in stock' change with nearly every transaction that uses them, so under contention reconnaissance results go stale and transactions restart repeatedly. Each restart costs a full trip through sequencing, at least one epoch plus replication, so a hot dependent transaction can livelock rather than merely slow down. The paper claims Payment never restarts but then excludes Payment from its own TPC-C runs."
+    }
+   ]
+  },
+  {
+   "title": "4 Calvin with disk-based storage",
+   "page": 6,
+   "summary": "A deterministic system cannot let a transaction overtake one that is stalled on disk, because the order is fixed, so one stall blocks everything that conflicts with it, and transitively more. Calvin's answer follows its guiding principle of doing heavy work before locks are taken: the sequencer delays a transaction that might touch cold data and meanwhile asks storage to load it. Experiments show throughput unaffected up to 0.9% of transactions touching local disk, and unaffected with simulated remote memory. Two problems remain: predicting disk latency, where the authors use a 40 ms delay to cover 99% of fetches, and knowing globally which keys are in memory.",
+   "notes": [
+    {
+     "page": 6,
+     "quote": "move as much as possible of the heavy lifting to earlier in the",
+     "kind": "key",
+     "note": "This sentence states the design philosophy behind every part of Calvin: agreement, replication, OLLP reconnaissance and now disk I/O all happen before locks are acquired, trading latency for a shorter contention footprint. The key insight on this page is the cost of determinism it is answering: a conventional engine reorders around a stalled transaction, choosing a different but equivalent serial order, while Calvin has committed to one order in advance and must make stalls impossible instead. Every deterministic system since has had to answer the same question, and most answer it the same way, with prefetching or by keeping the working set in memory."
+    },
+    {
+     "page": 6,
+     "quote": "as long as no more than 0.9% of transactions",
+     "kind": "result",
+     "note": "Read this as a weak result about disk, not a strong one. The ceiling of 90 disk-touching transactions per second per machine comes from magnetic-disk random IOPS on 2012 EC2 instances, and covering 99% of fetches required a 40 ms artificial delay, four epochs of extra latency on those transactions. The second experiment, which shows no throughput loss at any cold fraction, used memory on another machine with injected delay, so it tests predictable latency rather than disk. With modern NVMe the latencies are hundreds of microseconds and far more predictable, which makes the scheme more plausible than it looked here, but the paper did not show it."
+    },
+    {
+     "page": 7,
+     "quote": "not a scalable solution. If global lists of hot keys are not tracked",
+     "kind": "critique",
+     "note": "For the sequencer to know whether to delay a transaction, it must know what every storage node in the replica has in memory, which amounts to a global cache directory updated as fast as caches change. The authors admit it does not scale and offer two fallbacks: delay every transaction (latency for all) or let schedulers decide deterministically for single-partition transactions only. Multi-partition transactions, the case Calvin exists for, are left as future work. In practice disk-based deterministic execution remained an open problem, and later deterministic systems mostly assumed in-memory data."
+    }
+   ]
+  },
+  {
+   "title": "5 Checkpointing",
+   "page": 7,
+   "summary": "Determinism gives two recovery advantages: clients can fail over to an active replica, and only inputs need logging, since replay from a checkpoint reproduces state. Calvin offers three checkpoint modes: freeze one replica and snapshot it, an asynchronous variant of Cao et al.'s Zig-Zag algorithm that keeps before and after versions around a virtual point of consistency in the global order, and an ordinary full scan when storage is multiversioned. Figure 3 shows modest throughput loss during a Zig-Zag checkpoint on one machine.",
+   "notes": [
+    {
+     "page": 7,
+     "quote": "only the transactional input is logged",
+     "kind": "critique",
+     "note": "Input or command logging makes normal operation cheap: one small record per transaction, replicated before execution, and no physical redo. The cost lands on recovery, which must re-execute every transaction since the last checkpoint at roughly the original speed, rather than reapplying physical changes. Malviya, Weisberg, Madden and Stonebraker ('Rethinking Main Memory OLTP Recovery', ICDE 2014) measured this trade-off in VoltDB: command logging gave higher runtime throughput but slower recovery than physical logging. Replay also requires exactly the code version that originally ran, so upgrading transaction logic means versioning it alongside the log."
+    },
+    {
+     "page": 8,
+     "quote": "snapshot with respect to a virtual point of consistency",
+     "kind": "key",
+     "note": "This is a neat consequence of having a global order: a consistent snapshot is just a position in the sequence, so no node has to quiesce and no coordination is needed to agree on the cut, unlike a Chandy-Lamport snapshot or a fuzzy checkpoint with redo. Every node switches to writing 'after' versions at the same logical point and checkpoints 'before' versions once all earlier transactions finish. The costs are memory for two versions of every record written during the checkpoint, and a dependency on the slowest node finishing its pre-point transactions. Figure 3 is from a single machine at low contention, so it does not show the distributed case."
+    }
+   ]
+  },
+  {
+   "title": "6 Performance and Scalability",
+   "page": 8,
+   "summary": "Experiments ran on up to 100 EC2 High-CPU Extra-Large instances. TPC-C, restricted to New Order with about 10% of transactions spanning two machines, reached about 5,000 transactions per second per node and roughly half a million in total, which the authors compare with Oracle's world record. A microbenchmark of 10-record transactions with tunable hot sets shows per-node throughput dropping from one to two machines because of multi-partition CPU cost, then declining further with scale because of execution-progress skew, more so at high contention. Against a modelled 2PC system holding locks for 8 ms, Calvin degrades far less as contention rises.",
+   "notes": [
+    {
+     "page": 8,
+     "quote": "we limited our TPC-C implementation",
+     "kind": "critique",
+     "note": "New Order is the best case for Calvin: its read and write sets follow directly from the input, it needs no reconnaissance, and it touches named keys only. Payment by customer last name needs OLLP, Delivery scans for the oldest undelivered order (both a dependent read and a range, so a phantom risk), and Stock-Level is a read-heavy range query. Those are exactly the transactions on which the design's limitations would show. The statement that the full mix would perform similarly is an expectation, not a measurement, and the same restriction applies to the world-record comparison."
+    },
+    {
+     "page": 9,
+     "quote": "It is notable that the present TPC-C",
+     "kind": "critique",
+     "note": "This comparison does not hold up. Oracle's 2010 record of about 30.2 million tpmC equals 504,161 New Orders per second, so the rate is comparable, but the TPC-C rules cap throughput at about 12.9 tpmC per warehouse, which forced Oracle to load roughly 2.4 million warehouses, run the full transaction mix with keying and think times, and persist everything to disk. Calvin ran 1,000 warehouses (10 per node), in memory, New Order only, with no think times. The data set differs by three orders of magnitude and the workload is a subset. Calvin's number is impressive as a microbenchmark, not as a TPC-C result."
+    },
+    {
+     "page": 10,
+     "quote": "it is clear that a slightly slow machine was added",
+     "kind": "result",
+     "note": "The diagnosis is inferred from the shape of the curve, not measured, but the underlying point is important and honestly stated. Because every node must execute in the same order and wait for remote reads from nodes that may be behind, the slowest node sets the pace within the contention window, and the chance that some node is slow grows with cluster size, as the 1 - (1 - k)^n argument shows. A conventional engine would reorder around a slow participant; Calvin cannot. On shared cloud hardware with noisy neighbours this sensitivity to stragglers is structural, and it is one reason later deterministic designs (Aria, Detock) loosen the global order."
+    },
+    {
+     "page": 10,
+     "quote": "a simple model of the contention-based slowdown that would",
+     "kind": "critique",
+     "note": "The 2PC comparison point is a formula, not a system: at most 1/(C times 8 ms) transactions per second. The authors call it a strong lower bound on slowdown, but the model also omits standard 2PC optimisations (releasing read locks at prepare, presumed abort, early lock release, optimistic validation) and assumes 8 ms of lock holding. Real comparisons came later. Harding et al. (VLDB 2017) implemented Calvin, two-phase locking variants, OCC, MVCC and timestamp ordering in one framework and found Calvin best under very high contention but behind the others at low contention, largely because of its single scheduler thread."
+    },
+    {
+     "page": 11,
+     "quote": "is a major factor behind the decision for most modern distributed",
+     "kind": "critique",
+     "note": "Claim (a) is not supported by the experiment, which compares Calvin with a model of 2PC, not with the reasons NoSQL designers gave. Those included availability during partitions, latency, operational simplicity and schema flexibility, as Dynamo's paper states. The subsequent history also cuts against it: Spanner, CockroachDB and YugabyteDB showed that 2PC over replicated shards is acceptable for most workloads once contention is low, and the industry returned to distributed transactions largely without determinism. Calvin's evidence supports the narrower claim that 2PC hurts badly under high contention, which is true and well shown.",
+     "refs": [
+      "dynamo-2007"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "7 Related Work, 8 Future Work, 9 Conclusions",
+   "page": 11,
+   "summary": "Related work covers serial-execution active replication (Pacitti, Whitney, H-Store, Jones et al.), which still needs 2PC because hardware failures can abort transactions; Hyder, which orders after-effects and validates them with a deterministic meld; Lomet et al.'s unbundled transaction services; and Megastore and Spinnaker, which replicate effects with Paxos. Future work admits that a failed node currently slows or halts its replica until it is recovered from a snapshot plus replay, and sketches redundant messaging within replica subgroups. The conclusion restates that determinism removes distributed commit protocols.",
+   "notes": [
+    {
+     "page": 11,
+     "quote": "Hyder's optimistic scheme is conceptually",
+     "kind": "context",
+     "note": "This comparison maps the design space neatly. Calvin orders inputs and executes after ordering; Hyder executes first and orders intentions (after-effects), validating each deterministically against the log; Spanner and most databases execute, then commit effects through a protocol. Later systems occupy points in between. FoundationDB executes optimistically and orders commit requests through a sequencer and resolvers. Aria and Block-STM execute a batch in parallel, then deterministically decide which results stand. Fauna, Calvin's commercial descendant, moved toward executing transactions before logging their read and write effects, which is closer to Hyder than to this paper.",
+     "refs": [
+      "foundationdb-2021"
+     ]
+    },
+    {
+     "page": 11,
+     "quote": "replica is apt to slow or halt until recovery is complete",
+     "kind": "critique",
+     "note": "Set this against the abstract's claim of no single point of failure. Within a replica, every node is a single point of failure for progress: other nodes depend on its remote reads, and the fixed order means they cannot skip its transactions, so one crash stalls the replica until that node is restored from a checkpoint and replayed. Availability comes only from failing clients over to a different replica. The subgroup redundancy sketched here would fix it at the cost of multiplying cross-partition traffic. The honest summary is that Calvin has no single point of failure across replicas and many within one."
+    },
+    {
+     "page": 11,
+     "quote": "not deterministic systems, both Megastore and Spinnaker must use",
+     "kind": "hindsight",
+     "note": "Spanner, published months later, made exactly this choice deliberately: replicate effects with Paxos and commit with 2PC across groups, because it wanted interactive SQL transactions and lock-free snapshot reads. Abadi later argued publicly that Calvin-style systems give the same guarantees with less contention, and Spanner's camp that they give up the programming model applications need. Industry largely sided with Spanner: CockroachDB, YugabyteDB and TiDB all replicate effects. FaunaDB built a commercial database on Calvin's ideas in the late 2010s, and its hosted service closed in 2025 for business rather than technical reasons.",
+     "refs": [
+      "spanner-2012",
+      "cockroachdb-2020"
      ]
     }
    ]
   }
  ],
+ "evaluation": "The evaluation measures throughput, not latency, on Amazon EC2 High-CPU Extra-Large instances (8 virtual cores, 7 GB) with up to 100 nodes, using two workloads.\n\n**TPC-C, New Order only.** Ten warehouses per node, with multi-warehouse orders (about 10%) always forced to a remote machine. Calvin sustains about 5,000 New Orders per second per node beyond 10 nodes and about 500,000 at 100 nodes, scaling close to linearly. The comparison with Oracle's world record is not meaningful: the TPC-C rules tie throughput to the number of warehouses (Oracle needed millions), require the full transaction mix with think times and durable storage, and are audited. Calvin's run used 1,000 in-memory warehouses and one transaction type.\n\n**Microbenchmark.** Ten-record transactions with one hot record per participating machine, varying the hot-set size (the contention index) and the fraction of multi-partition transactions. The numbers to keep: about 27,000 transactions per second on one machine for single-partition work, dropping by 5 to 7 times when transactions span machines, because of serialisation, context switches and redundant execution at each participant. Figure 5's further decline with cluster size is attributed to execution-progress skew, plausibly but without direct measurement.\n\n**Against 2PC.** Figure 6 compares Calvin with a formula for a 2PC system (lock hold of 8 ms), not an implementation. Calvin degrades far less at contention index 0.1 to 1. The direction is credible; the magnitude depends on the model's assumptions.\n\n**Replication.** Figure 2 shows that synchronous Paxos across three regions raises latency (by roughly the inter-region round trip) without changing throughput. This is the cleanest result in the paper.\n\nWhat is missing:\n- **Latency distributions** under load, including the batching floor and the effect of skew on tail latency.\n- **The full TPC-C mix**, and therefore OLLP restarts, range scans and phantoms.\n- **A real baseline**: no comparison with an implemented 2PC system, with VoltDB, or with an optimistic scheme.\n- **Failure behaviour**: no experiment with a node or sequencer failure, though section 8 admits a failure stalls a replica.\n- **Low-contention efficiency**: the single-threaded lock manager's ceiling, which Harding et al. (VLDB 2017) later found to be the limiting factor.\n\nThe claims that follow are that agreement before locking removes commit-time contention and that geo-replication of inputs is free for throughput. The claim of world-record-class TPC-C performance does not.",
+ "strengths": [
+  {
+   "point": "Precise diagnosis of 2PC's cost",
+   "detail": "The contention footprint names exactly why distributed transactions hurt under contention: agreement happens while locks are held. The framing is general enough to evaluate any commit protocol and is still the standard lens."
+  },
+  {
+   "point": "Agreement moved outside the transaction",
+   "detail": "Ordering and replication happen before locks are taken, so cross-region Paxos raises latency but leaves throughput unchanged, as Figure 2 shows. Few designs achieve synchronous geo-replication at no throughput cost."
+  },
+  {
+   "point": "No deadlocks and no non-deterministic aborts",
+   "detail": "Requesting locks in one global order makes deadlock impossible, and replication of inputs means node failures never abort transactions. This removes two sources of wasted work and tail latency in conventional systems."
+  },
+  {
+   "point": "Distributed sequencing",
+   "detail": "Every node sequences its own clients' requests and every scheduler derives the same total order locally, avoiding the single-node sequencer of the earlier prototype and of many shared-log systems."
+  },
+  {
+   "point": "Cheap logging and consistent checkpoints",
+   "detail": "Input logging is small and replicated before execution, and a position in the global order gives a consistent snapshot without quiescing. Both follow directly from determinism and are reusable ideas."
+  },
+  {
+   "point": "Honest about mechanisms that limit scaling",
+   "detail": "The paper explains execution-progress skew and the disk-prediction trade-off in detail rather than hiding them, which made it easy for later work to target exactly those weaknesses."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Read and write sets in advance",
+   "detail": "Transactions must be one-shot procedures with declared footprints, which excludes interactive SQL transactions and ORMs. OLLP helps for dependent reads but restarts badly on queue-like or frequently changing access paths."
+  },
+  {
+   "point": "Latency floor and global coupling",
+   "detail": "Every transaction waits for batching and replication before it runs, and every scheduler waits for every sequencer's batch each epoch. A slow sequencer or node stalls everyone, and within a replica each node is a single point of failure for progress."
+  },
+  {
+   "point": "Straggler sensitivity",
+   "detail": "Because execution order is fixed, a slow node cannot be bypassed and its lag propagates to every node waiting on its reads; the paper's own scaling curves show this. Later systems such as Aria and Detock loosen ordering partly for this reason."
+  },
+  {
+   "point": "Single-threaded lock manager",
+   "detail": "One thread per node requests all locks, which caps throughput at low contention. Independent evaluation (Harding et al., VLDB 2017) found it to be Calvin's main bottleneck; VLL, BOHM and Caracal replaced it."
+  },
+  {
+   "point": "No phantom protection",
+   "detail": "Logical key locking without range locks means serializability holds only for point accesses; range locking is left to future work. The full-ACID claim needs that qualification."
+  },
+  {
+   "point": "Favourable and partly modelled evaluation",
+   "detail": "TPC-C is reduced to New Order, the 2PC baseline is a formula, latency and failures are not measured, and the world-record comparison ignores TPC-C's scaling rules. The core idea survives, but the numbers overstate the case."
+  },
+  {
+   "point": "Disk-resident data unsolved",
+   "detail": "Prefetch with artificial delay needs latency prediction and a global view of what is cached, which the authors say does not scale, and multi-partition transactions are left as future work."
+  }
+ ],
+ "hindsight": "**In research, the idea won.** Calvin became the reference design for deterministic databases. The Yale and later Maryland groups extended it in several directions: lightweight locking (VLL, 2013), lazy evaluation of transactions (SIGMOD 2014), multiversion deterministic execution (BOHM, VLDB 2015), early write visibility (PWV, VLDB 2017) and a file system built on it (CalvinFS, FAST 2015). Abadi and Faleiro's 'An Overview of Deterministic Database Systems' (CACM 2018) summarises the line. Geo-distribution got its own successors: SLOG (VLDB 2019) gave each record a home region so single-home transactions avoid global ordering, and Detock (SIGMOD 2023) removed the global ordering step for multi-home transactions with deterministic deadlock resolution. Aria (VLDB 2020) and Caracal (SOSP 2021) dropped the requirement to declare read and write sets in advance, executing batches and then deciding deterministically which results stand.\n\n**In industry, mostly not.** The distributed SQL systems that succeeded, Spanner, CockroachDB, YugabyteDB and TiDB, replicate effects and run two-phase commit over consensus groups, because they support interactive transactions and standard SQL drivers. The independent comparison by Harding, Van Aken, Pavlo and Stonebraker (VLDB 2017) showed why the trade was acceptable: Calvin wins under very high contention but loses at low contention, which is where most real workloads sit. FaunaDB was the main commercial Calvin-derived database, launched in the late 2010s with a Calvin-inspired log and later moving toward executing transactions before logging their effects; Fauna announced in 2025 that it would shut its hosted service, for business reasons, and open-sourced its code.\n\n**Where the idea did take root** is outside conventional databases. Blockchains are deterministic replicated state machines by necessity, and parallel execution engines faced Calvin's problem directly: Solana's runtime requires each transaction to declare the accounts it reads and writes so it can schedule non-conflicting ones in parallel, which is Calvin's lock-ahead rule, while Aptos's Block-STM (2022) follows the Aria and BOHM route of speculative execution with deterministic validation. Event sourcing and command logging, as in VoltDB, use the same replicate-the-input idea.\n\n**What the paper got wrong or too narrow.** The claim that commit protocols are the main reason NoSQL dropped transactions proved too strong; once commit latency was hidden by fast in-region consensus and contention was low, 2PC was good enough. The disk-resident design was never made general. The 10 ms epoch looks long now that in-region consensus completes in hundreds of microseconds. The contention-footprint analysis, on the other hand, is still how people explain why hot keys and distributed transactions do not mix.",
+ "future": "If you rebuilt Calvin today, keep the parts that are clearly right: agree on order before taking locks, replicate inputs to a durable log, use the global order for consistent snapshots, and avoid deadlocks by ordered lock acquisition.\n\nChange the rest:\n- **Drop the up-front read/write set requirement** where possible, following Aria, Caracal and Block-STM: execute a batch speculatively in parallel, then deterministically validate and re-execute conflicts. Keep declared footprints as an optional fast path for stored procedures.\n- **Parallelise scheduling** with partitioned or lock-free structures so the lock manager is never the ceiling.\n- **Shrink and decouple epochs.** Sub-millisecond batches with modern in-region consensus, and no all-to-all wait: let missing batches be filled by a deterministic rule after a timeout, or order per partition as Detock does.\n- **Home regions** so local transactions never pay a global round trip, with deterministic handling of cross-region conflicts.\n- **Tolerate stragglers** by letting replicas of a slow node serve its remote reads, which the future-work section already sketches.\n- **Assume NVMe and large memory**, which makes prefetching predictable or unnecessary.\n- **Offer an interactive front end** that converts client sessions into deterministic procedures where it can, so applications are not forced into a new programming model.\n\nOpen problems remain: making deterministic execution work for interactive SQL without giving up its benefits, bounding tail latency in the presence of stragglers under a fixed order, and handling poison inputs that crash every replica at once.",
+ "refs": [
+  "spanner-2012",
+  "megastore-2011",
+  "detock-2023",
+  "zookeeper-2010",
+  "foundationdb-2021",
+  "cockroachdb-2020",
+  "dynamo-2007",
+  "time-clocks-and-the-ordering-of-events-1978",
+  "tidb-2020",
+  "aries-1992"
+ ],
  "terms": [
   {
    "term": "Contention footprint",
-   "meaning": "The total time a transaction holds its locks, including any commit protocol."
+   "meaning": "The total time a transaction holds its locks, including any commit protocol; on a hot record, throughput is bounded by its inverse."
+  },
+  {
+   "term": "Deterministic database",
+   "meaning": "A database guaranteed to produce the same logical state from the same ordered inputs, so replicas can stay consistent by replicating inputs alone."
   },
   {
    "term": "Sequencer",
-   "meaning": "The layer that collects transaction requests into 10 ms batches and replicates them, defining the global order."
+   "meaning": "Calvin's layer that collects transaction requests into 10 ms epoch batches on every node, replicates them, and forwards each scheduler the parts it needs."
+  },
+  {
+   "term": "Epoch",
+   "meaning": "A 10 ms interval numbered system-wide; every sequencer produces one batch per epoch, and schedulers interleave batches by epoch and node ID into the global order."
   },
   {
    "term": "Deterministic locking",
-   "meaning": "Granting locks in exactly the order transactions appear in the sequenced input, so all replicas behave identically."
+   "meaning": "Strict two-phase locking with locks requested in the global order and granted in request order, which yields equivalence to that order and cannot deadlock."
   },
   {
    "term": "Active and passive participants",
-   "meaning": "Nodes that store written records and run the logic, versus nodes that only supply read data."
+   "meaning": "Nodes that hold records a transaction writes (active, which run the transaction logic) or only reads (passive, which just send their reads)."
+  },
+  {
+   "term": "Dependent transaction",
+   "meaning": "A transaction whose read or write set depends on values it reads, for example a lookup through a secondary index."
   },
   {
    "term": "OLLP",
-   "meaning": "Optimistic Lock Location Prediction: a reconnaissance read finds a dependent transaction's access set, which is revalidated at execution."
+   "meaning": "Optimistic Lock Location Prediction: a cheap reconnaissance query predicts a dependent transaction's footprint, and the transaction restarts deterministically if the prediction is wrong at execution time."
+  },
+  {
+   "term": "Reconnaissance query",
+   "meaning": "A low-isolation, unreplicated read-only query run before sequencing to discover what a dependent transaction will touch."
+  },
+  {
+   "term": "Execution-progress skew",
+   "meaning": "Differences in how far each node has progressed through the global order; nodes waiting on remote reads from a lagging node stall, so throughput tracks the slowest node."
+  },
+  {
+   "term": "Contention index",
+   "meaning": "In the microbenchmark, the fraction of hot records each transaction locks per machine; 0.01 allows at most 100 concurrent transactions, 1 forces serial execution."
   },
   {
    "term": "Virtual point of consistency",
-   "meaning": "A chosen position in the global order at which a checkpoint is taken, without stopping the database."
+   "meaning": "A position in the global order used as a snapshot point, so a consistent checkpoint needs no quiescing."
+  },
+  {
+   "term": "Command (input) logging",
+   "meaning": "Logging transaction requests rather than their physical effects; recovery replays requests from a checkpoint."
   }
  ],
  "questions": [
-  "Why does determinism let Calvin drop two-phase commit? Which two kinds of abort does 2PC protect against, and how does Calvin handle each?",
-  "What does it mean to replicate inputs rather than effects, and why is that cheaper for Paxos but dependent on deterministic execution?",
-  "Why must transactions declare their read and write sets in advance, and how does OLLP handle those that cannot?",
-  "Why does throughput per node drop between one and two machines and then keep falling under high contention?",
-  "How does Calvin's prefetching delay trade latency for contention, and what happens if the delay is mispredicted in either direction?"
+  {
+   "q": "Why does Calvin not need two-phase commit?",
+   "a": "Two-phase commit exists because a participant might be unable to commit, from a crash, a deadlock or its own logic. In Calvin the order is fixed before execution, locks are acquired in that order so deadlock cannot happen, a crashed node's work is done by its replica or by replay, and logic-driven aborts are deterministic, so each participant can compute them. What remains is a one-way message from nodes that hold reads or abort conditions to nodes that write. The cost was paid up front by sequencing and by requiring declared read and write sets."
+  },
+  {
+   "q": "What is the contention footprint, and how does Calvin shrink it compared with a Spanner-style design?",
+   "a": "It is the time a transaction holds its locks. In Spanner-style systems it includes execution, the prepare round, Paxos replication of the prepare record at each participant, the commit round and, in Spanner, commit wait. Calvin does ordering and replication before locks are taken, so the footprint is local execution plus one message delay for remote reads. On a hot record that can mean an order of magnitude more throughput; on cold records the difference rarely matters, which is why Spanner's approach was acceptable for most workloads."
+  },
+  {
+   "q": "Why must Calvin know read and write sets in advance, and what do you do when you cannot?",
+   "a": "The scheduler requests all of a transaction's locks in global order before it runs, so it must know which keys to lock. For dependent transactions Calvin runs a reconnaissance query to predict the set, sequences the real transaction with that prediction, and restarts it deterministically if the set changed. That works when the access path changes rarely and fails under contention on queue-like data, where it can restart repeatedly. Newer designs such as Aria execute speculatively first and validate deterministically, avoiding the requirement."
+  },
+  {
+   "q": "Calvin claims geo-replication with Paxos costs no throughput. Is that right, and what does it cost?",
+   "a": "Throughput is unaffected because replication happens before locks are acquired, so it adds nothing to the contention footprint, and Figure 2 supports this. Latency rises by the cross-region consensus round for every transaction, even those whose data is local, which in the paper's setup was over 100 ms. SLOG and Detock exist largely to fix that, ordering single-region transactions locally and coordinating globally only when needed."
+  },
+  {
+   "q": "How does a deterministic system cope with a transaction that stalls on disk, and why is it harder than in a normal database?",
+   "a": "A normal engine can reorder around a stalled transaction, running later non-conflicting ones and finding a different equivalent serial order. Calvin has committed to one order, so a stall holding locks blocks every transaction behind it that conflicts, and transitively more. Calvin instead prefetches the data and delays scheduling by an estimated latency, which keeps disk time out of the contention footprint but adds latency and needs a global view of what is cached. The paper shows it only for a small fraction of disk-touching transactions."
+  },
+  {
+   "q": "Is the comparison to the TPC-C world record fair?",
+   "a": "No. The rates match (Oracle's 30.2 million tpmC is about 504,000 New Orders per second), but TPC-C limits throughput per warehouse, so Oracle had to run millions of warehouses with the full transaction mix, think times, durable storage and an audit. Calvin ran 1,000 in-memory warehouses with New Order only, the transaction that suits determinism best. It is a strong microbenchmark of distributed New Order throughput, not a TPC-C result."
+  },
+  {
+   "q": "What happens to a Calvin replica when one node fails or is slow?",
+   "a": "Other nodes in the replica need its remote reads to execute multi-partition transactions and cannot skip its place in the order, so they stall until it recovers by loading a checkpoint and replaying inputs. Slowness has the same effect in milder form, as execution-progress skew. Availability comes from clients failing over to another replica. So Calvin has no single point of failure across replicas but behaves like one within a replica, contrary to the abstract's framing."
+  },
+  {
+   "q": "Why did Spanner-style systems rather than Calvin-style systems dominate industry?",
+   "a": "Applications are written as interactive transactions through SQL drivers and ORMs, which cannot declare read and write sets in advance, and Spanner-style systems support that model directly. Most production workloads have low contention, where 2PC's longer lock hold costs little and Calvin's batching latency and single-threaded scheduler are a net loss, as Harding et al. measured. Calvin shines on high-contention, stored-procedure workloads, a real but smaller market."
+  },
+  {
+   "q": "What new failure mode does replicating inputs introduce, and how would you defend against it?",
+   "a": "A transaction that triggers a bug, crashing the process or corrupting state, does so identically on every replica, and replaying the log reproduces it, so one bad input can take down the whole system rather than one node. Defences include validating inputs before sequencing, running new or untrusted procedures in a sandbox with resource limits, quarantining an input that crashes executors and skipping it deterministically by recording a decision in the log, and versioning transaction code so replay uses the code that originally ran."
+  }
  ],
  "related": [
   {
    "id": "spanner-2012",
-   "why": "Reaches strong consistency across partitions the other way: locks, 2PC and synchronised clocks instead of a pre-agreed order."
+   "why": "The contemporary opposite design: replicate effects with Paxos and commit with two-phase commit, accepting a longer contention footprint for interactive transactions."
+  },
+  {
+   "id": "detock-2023",
+   "why": "A descendant that keeps deterministic execution and replicated inputs but drops the global ordering step for multi-region transactions."
   },
   {
    "id": "megastore-2011",
-   "why": "A Paxos-replicated system that replicates effects, contrasted with Calvin's input replication."
-  },
-  {
-   "id": "paxos-made-simple-2001",
-   "why": "The agreement protocol Calvin uses, through ZooKeeper, to order each epoch's batch."
+   "why": "Paxos replication of transaction effects within entity groups, which Calvin contrasts with replicating inputs."
   },
   {
    "id": "foundationdb-2021",
-   "why": "A later system that also orders transactions in advance through a sequencer, with optimistic concurrency instead of deterministic locks."
+   "why": "Also fixes each transaction's position in a serial order before conflict handling, but executes optimistically first and orders commit requests."
   },
   {
-   "id": "dynamo-2007",
-   "why": "Representative of the eventually consistent designs the paper contrasts itself with."
+   "id": "time-clocks-and-the-ordering-of-events-1978",
+   "why": "The origin of state machine replication by a totally ordered command stream, which Calvin applies to transactions."
   },
   {
-   "id": "percolator-2010",
-   "why": "Another approach to cross-partition transactions on top of a non-transactional store, using a timestamp oracle."
+   "id": "zookeeper-2010",
+   "why": "Used as Calvin's Paxos implementation for synchronous replication of input batches."
+  },
+  {
+   "id": "cockroachdb-2020",
+   "why": "A Spanner-style system that shows the effect-replication path industry chose instead of determinism."
   }
  ]
 }

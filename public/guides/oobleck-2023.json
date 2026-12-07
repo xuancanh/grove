@@ -1,235 +1,462 @@
 {
  "id": "oobleck-2023",
- "tldr": "Oobleck is a fault-tolerant framework for hybrid-parallel LLM training that survives node failures without restarting from a checkpoint. It precomputes pipeline templates for several node counts, runs at least f+1 pipelines from them so model state is replicated, and rebuilds pipelines from templates after a failure.",
- "why": "In large jobs failures are routine, and training is synchronous, so one dead GPU idles everyone. Elastic data-parallel systems exploit free replicas but do not extend to hybrid parallelism. The systems that do (Varuna with checkpoint restarts, Bamboo with redundant computation) pick one of two costs: slow recovery or permanent overhead. Oobleck aims for neither, with a recovery guarantee.",
+ "version": 2,
+ "tldr": "Oobleck keeps a hybrid-parallel training job running through node failures without a checkpoint restart. Before training it precomputes pipeline templates for a range of consecutive node counts, runs at least f + 1 data-parallel pipelines built from them so every layer has f + 1 live copies, and after a failure rebuilds the broken pipeline from a smaller template and copies the missing layers from a surviving replica. Verdict: the diagnosis (restart, not checkpoint writing, is what destroys goodput, and data-parallel replicas are redundancy you already paid for) is right, but the evidence comes from 30 single-GPU nodes at spot-market failure rates, and production systems recovered from replicas while keeping the topology fixed rather than reshaping pipelines.",
+ "why": "It is the clearest statement of the idea that a training job's own data-parallel replicas can serve as its checkpoint, an idea that later shows up in Google's Gemini training, ReCycle and PyTorch's torchft. It is also a good case study for interviews on recovery design: it makes the restart-versus-redundancy trade-off explicit, and its evaluation shows exactly which regime makes a recovery scheme look good.",
+ "context": "By 2022 large models were trained with **hybrid parallelism**: tensor parallelism inside a node, pipeline parallelism across nodes, and data parallelism across pipeline replicas, as in Megatron-LM and DeepSpeed. The resulting job is a rigid grid. Its size must be the product of the three degrees, every replica has the same shape, and the whole grid steps in lockstep. When one GPU dies, the stage it held disappears from its pipeline, the synchronous step cannot complete, and every other GPU waits. Public training logs from 2022 made the cost visible: Meta's OPT-175B logbook recorded more than 100 hardware failures and restarts over about two months on 992 A100s, and BigScience's BLOOM and LAION's OpenCLIP runs described similar losses. On spot instances, which academic groups used to afford large runs, preemptions arrived every few minutes.\n\nThe tools that existed split along a trade-off. **Elastic data-parallel systems** (TorchElastic, Horovod Elastic, Pollux, CoDDL) simply drop a worker and continue, because every data-parallel worker holds the whole model; but they assume the model fits on one GPU. For hybrid parallelism there were two answers. **Varuna** (EuroSys 2022) checkpoints, restarts, and re-plans a new grid for the surviving GPUs (job morphing); it costs little when failures are rare and collapses when they are frequent, because every restart reloads the checkpoint and the new grid may leave GPUs idle. **Bamboo** (NSDI 2023) computes each pipeline stage redundantly on the next node so a failure can be absorbed without a restart; it pays in memory and throughput all the time, and still restarts when two adjacent nodes fail. A third option, a pool of standby GPUs that replace a failed machine so the grid keeps its shape, is mentioned in passing and set aside.\n\nInsu Jang, Zhenning Yang, Zhen Zhang, Xin Jin and Mosharaf Chowdhury (Michigan, AWS, Peking University) bet that the grid itself was the problem. If pipelines did not need to be identical, a job could keep using every surviving node after any failure, and the copies of each layer already held by the other data-parallel replicas would make a restart unnecessary. The hard part is doing this without solving a fresh parallelisation problem at failure time, so they moved the search into a planning phase that runs once, and made recovery a lookup in a precomputed table plus a network copy. The paper appeared at SOSP 2023, alongside GEMINI, which attacked the same restart cost from the opposite side: keep the grid, make the checkpoint fast.",
  "contributions": [
-  "Pipeline templates: precomputed pipeline specifications for different node counts, logically equivalent but physically heterogeneous",
-  "A planning algorithm that picks template node counts so any number of remaining nodes can be fully used, using the Frobenius coin problem",
-  "A fault tolerance guarantee: training continues without restart for up to f simultaneous failures",
-  "Dynamic reconfiguration through reinstantiation, node borrowing and merging, with proportional batch redistribution",
-  "An implementation on PyTorch with up to 29.6 times higher throughput than Varuna and Bamboo"
+  "Pipeline templates: precomputed pipeline specifications (node count, stage count, layer-to-GPU mapping) for a range of consecutive node counts, computed once by a divide-and-conquer search that minimises 1F1B iteration time.",
+  "A coverage argument, framed as the Frobenius coin problem, that some combination of templates can use every surviving node whenever at least (f + 1) times the smallest template size remain.",
+  "Heterogeneous data parallelism: at least f + 1 pipelines of different shapes trained together, with the global batch split by an integer optimisation so pipelines finish together, and gradients synchronised per layer because stage boundaries differ.",
+  "Restart-free recovery: rebuild, borrow nodes for, or merge broken pipelines using the templates, then copy the lost layers from surviving replicas over the network.",
+  "An evaluation against Varuna and Bamboo on 30 A40 GPUs with GPT-3-style models up to 6.7B parameters, under injected failures and replayed EC2 and GCP spot traces, showing gains of up to 29.6 times at a failure every 10 minutes."
  ],
  "sections": [
   {
-   "title": "1 Introduction",
+   "title": "Abstract and 1 Introduction",
    "page": 1,
-   "summary": "States the problem of failures amplified by synchronous training, why existing hybrid-parallel fault tolerance picks one of two extremes, and introduces pipeline templates as the way out.",
+   "summary": "The introduction argues that failures grow with job size and duration, that synchronous training multiplies each failure's cost across all GPUs, and that existing fault tolerance for hybrid parallelism adds redundancy (spares, checkpoints, redundant computation) instead of using the redundancy data parallelism already provides. It then names pipeline templates as the core idea: logically equivalent but physically different pipelines, planned once, from which any surviving set of nodes can be rebuilt. The promise is fast recovery with no overhead in the failure-free case, and a proof that no node is ever left idle after f or fewer failures.",
    "notes": [
     {
      "page": 1,
-     "quote": "Model state redundancy in data-parallel training is the only form of",
+     "quote": "redundancy, because each worker already has a copy of the",
      "kind": "key",
-     "note": "Data parallel workers already hold copies of the model, which is free redundancy. Oobleck builds the same redundancy into hybrid parallelism by running several pipeline replicas, instead of paying for extra computation or checkpoints."
-    },
-    {
-     "page": 2,
-     "quote": "Essentially, they consider overhead during training",
-     "kind": "context",
-     "note": "Prior systems trade run-time overhead against recovery time, choosing one extreme depending on the failure rate. Oobleck tries to avoid the trade-off.",
+     "note": "This is the paper's whole bet, and it depends on a property that large-model training was already giving up. With plain data parallelism every replica holds parameters, gradients and optimizer state in full. ZeRO and FSDP shard those states across the data-parallel ranks precisely to remove that duplication, and Megatron's distributed optimizer shards the Adam state, which is three quarters of the bytes. Under full sharding there is no second copy to recover from. Oobleck works because each of its pipelines is a full replica, sharded only inside a stage. Later systems that kept this idea, such as torchft's replica groups over HSDP, keep the same two-level arrangement deliberately: shard within a group, replicate across groups.",
      "refs": [
-      "gemini-2023"
+      "zero-2020",
+      "pytorch-fsdp-2023"
      ]
     },
     {
      "page": 2,
-     "quote": "instantiates at least",
-     "kind": "method",
-     "note": "With a tolerance of f failures it runs at least f+1 heterogeneous pipelines, each holding a full model replica. The global batch is split in proportion to each pipeline's speed so they finish together."
+     "quote": "vs. overhead to recover from failure(s), and choose one of",
+     "kind": "hindsight",
+     "note": "The framing offers two extremes, pay during training (Bamboo) or pay at recovery (Varuna), and positions Oobleck between them. Production chose a third point the paper dismisses on page 1: keep a pool of warm standby machines, keep the grid fixed, and make the restart cheap with in-memory or peer-memory checkpoints. MegaScale (2024), Llama 3's training (2024) and ByteRobust (2025) all do some version of this, and GEMINI, published at the same SOSP, made the restore fast. A fixed topology keeps performance tuning, debugging and numerics identical before and after a failure, which turned out to matter more to operators than the few percent of GPUs a spare pool costs.",
+     "refs": [
+      "megascale-2024",
+      "byterobust-2025",
+      "gemini-2023",
+      "llama-3-infrastructure-2024"
+     ]
     }
    ]
   },
   {
-   "title": "2 Background and motivation",
+   "title": "2 Background and Motivation",
    "page": 2,
-   "summary": "Reviews hybrid parallelism and measures where Varuna and Bamboo lose time at different failure rates.",
+   "summary": "Hybrid parallelism is introduced in a paragraph: pipeline parallelism pays bubbles as it gets deeper, tensor parallelism pays all-reduces on the critical path, so practice combines them with data parallelism. Section 2.2 describes the two fault-tolerance approaches for hybrid jobs, checkpoint-and-reconfigure (Varuna) and redundant computation (Bamboo). Section 2.3 uses Figure 1 to show both failing: Varuna loses most of its time to restarts when failures are frequent and leaves GPUs idle because a failure breaks its grid; Bamboo pays for redundant computation all the time and runs out of memory on the 6.7B model.",
    "notes": [
     {
      "page": 2,
-     "quote": "Because of the synchronous nature of distributed",
+     "quote": "Meta AI team suffered approximately 100+ hardware failures",
      "kind": "context",
-     "note": "A single failure's cost is multiplied across all GPUs that wait. OPT-175B saw 100+ hardware failures and 100+ major restarts."
+     "note": "Keep the scale of this anecdote in mind when reading the evaluation. OPT-175B ran on 992 A100s for roughly two months, so 100 failures is about one every 14 hours for the whole job, or around one per 14,000 GPU-hours. Llama 3 later reported 419 unexpected interruptions in 54 days on 16,384 H100s, which is about one per 50,000 GPU-hours. Those are the dedicated-cluster rates the paper cites as motivation. The rates it evaluates are set per job on 30 GPUs, so they are far higher per GPU, as the note on section 7.2 works out.",
+     "refs": [
+      "llama-3-infrastructure-2024"
+     ]
     },
     {
      "page": 3,
-     "quote": "Varuna’s hybrid parallelism uses",
-     "kind": "limitation",
-     "note": "A grid of pipeline-by-data-parallel GPUs breaks when one GPU dies, leaving others idle. Also, restart overhead (loading a checkpoint) dominates as failures become frequent."
-    },
-    {
-     "page": 3,
-     "quote": "its forward RC",
-     "kind": "limitation",
-     "note": "Bamboo's redundant computation lowers throughput even with no failures, can run out of memory on large models, and still needs a restart if two adjacent nodes fail."
+     "quote": "a grid topology; one GPU failure breaks the grid of GPUs,",
+     "kind": "critique",
+     "note": "This is the real motivation for heterogeneous pipelines, and its cost depends on how many replicas the job has. A homogeneous grid that loses one GPU can at worst idle the rest of that GPU's pipeline, which is one data-parallel replica's worth of hardware. With 4 replicas that is a quarter of the cluster; with 128 replicas, typical of a large pre-training job, it is under 1 percent. So the throughput that heterogeneity recovers is large in the small, few-replica setups the paper evaluates and small at frontier scale, where the remaining cost is the restart, not the idle GPUs."
     }
    ]
   },
   {
-   "title": "3 Oobleck overview",
+   "title": "3 Oobleck Overview",
    "page": 3,
-   "summary": "Separates planning from execution. Pipeline templates are produced once; the execution engine reinstantiates from them on failure. A guarantee of recovery without restart for up to f failures follows.",
+   "summary": "Section 3 defines a pipeline template as the specification of one pipeline for a given node count, and separates planning (generating templates, once) from execution (instantiating pipelines from them, at start and after every change). Section 3.2 states the guarantee: with f + 1 replicas of every stage, any f failures leave at least one copy of each layer, and many more failures can be survived if they happen to hit different stages (Figure 2). Section 3.3 and Figure 3 name the components: a template generator, an execution engine with a pipeline instantiator, a batch distributor and a node change monitor. The lifecycle ends with a checkpoint and exit when fewer than f + 1 pipelines can be maintained.",
    "notes": [
     {
-     "page": 3,
-     "quote": "Decoupling “planning” (pipeline template generation) from “execution”",
-     "kind": "key",
-     "note": "Searching for a new optimal configuration after each failure would be slow. By computing templates ahead, recovery is table lookup plus copying missing layers."
+     "page": 4,
+     "quote": "case, because if three failures take out all three replicas of",
+     "kind": "critique",
+     "note": "The guarantee counts failures as if they were independent and placed anywhere, but real failures are correlated by placement. A top-of-rack switch, a power distribution unit or a host with several GPUs can take out many nodes at once. If replicas of the same stage sit under the same switch, one event exceeds f for that stage even though only one component failed. The paper never discusses mapping stage replicas across failure domains, which is the first thing a production deployment would need: spread each stage's f + 1 copies across racks, as replicated storage systems spread chunk replicas. The evaluation's one-GPU nodes on one switch cannot show the problem."
     },
     {
      "page": 4,
-     "quote": "We can tolerate at most two simultaneous node failures in the worst case",
-     "kind": "method",
-     "note": "With f+1 replicas of every stage, f failures can never remove all copies of a stage. In practice failures scatter, so more than f can often be survived if one full copy of the model remains."
+     "quote": "never change during the entire training.",
+     "kind": "limitation",
+     "note": "Fixed templates bake in more than node counts. They encode profiled per-layer forward and backward times, a microbatch size, the GPU type and the intra-node GPU count. Any of these can change during a long run: curricula that raise sequence length, a move to a different batch schedule, or a replacement node of a newer generation. Templates also stop at the initial cluster size N, so nodes that join beyond N, which the spot traces include, cannot raise the job above its starting shape. Replanning is possible in principle, but the paper treats planning as a once-only cost and reports it that way in Table 3."
+    },
+    {
+     "page": 4,
+     "quote": "Oobleck stores the progress, informs the user,",
+     "kind": "critique",
+     "note": "This sentence admits that Oobleck still needs checkpoints: for correlated failures beyond f, for software crashes that hit every replica at once, and for the commonest restart cause in the OPT and BLOOM logs that the paper cites, loss spikes that require rolling back to an earlier state. Replicas cannot help with any of these, since every replica holds the same bad state. Yet the evaluation charges Varuna for synchronous checkpoints every 10 iterations and charges Oobleck for none. A fair comparison would give Oobleck the checkpoint cadence a real run needs and give Varuna an asynchronous checkpointer."
     }
    ]
   },
   {
-   "title": "4 Planning algorithm",
-   "page": 4,
-   "summary": "Chooses how many templates and how many nodes each uses, partitions the model into stages for each, then at run time chooses the best combination of templates for the live nodes and sets batch sizes.",
+   "title": "4.1 Generating Pipeline Templates",
+   "page": 5,
+   "summary": "Planning first picks the node counts the templates will have, then finds the best stage layout for each. Node counts are chosen as consecutive integers from the smallest pipeline that fits in memory (n0) up to N minus f times n0, and the Frobenius coin problem is used to argue that every surviving node count from (f + 1) times n0 to N can be written as a sum of template sizes. For each template, a divide-and-conquer search splits layers and GPUs together, models 1F1B iteration time as three terms (warm-up and drain, the slowest stage's steady phase, and the stages after it), and keeps the split with the lowest time. Each stage must sit inside one node, and memoisation lets the largest template's search fill caches that make smaller templates cheap.",
    "notes": [
     {
      "page": 5,
      "quote": "This can be formulated as the Frobenius problem",
-     "kind": "key",
-     "note": "The question is which template sizes let any larger node count be written as a sum of them. Using consecutive sizes starting at n0, with enough templates, makes every count above (f+1) n0 reachable, which is the guarantee."
+     "kind": "critique",
+     "note": "The number theory is more than the guarantee needs. Once templates exist for every size from n0 to N minus f times n0, any surviving count N' of at least (f + 1) times n0 can be covered directly: f pipelines of n0 nodes plus one pipeline of N' minus f times n0 nodes, which is always in range. The Frobenius argument matters only if you want fewer templates, and then n0 consecutive sizes from n0 to 2n0 minus 1 already cover every count above n0. The actual reason for the long range of templates is to have choices that run faster, not coverage. The proof also says nothing about whether the covering plan has good throughput."
     },
     {
-     "page": 7,
-     "quote": "We therefore enumerate all feasible pipeline sets",
+     "page": 6,
+     "quote": "should be in the same node",
      "kind": "method",
-     "note": "Several mixes of templates can use the same nodes, for example 13 nodes can be split in different ways. The engine enumerates them and chooses the one with the highest estimated throughput."
+     "note": "Two constraints interact here. A stage may not span nodes, so a template with n nodes needs at least n stages, and stages cannot outnumber layers. A template's node count is therefore capped by the layer count: 32 for the GPT-3 6.7B model used here, 96 for a 175B model. The paper's rule that the largest template has N minus f times n0 nodes cannot hold on a cluster of hundreds of nodes, and the deep templates near that cap would carry large bubbles anyway. At scale the coverage must come from many small pipelines, which is what the paper argues in section 7.4.1, though it is not what section 4.1.1 specifies."
     },
     {
-     "page": 7,
-     "quote": "It is crucial to assign work proportional to the amount of",
-     "kind": "method",
-     "note": "Heterogeneous pipelines run at different speeds. Giving each a batch share proportional to its speed avoids stragglers, since a synchronous step waits for the slowest."
+     "page": 6,
+     "quote": "prior observations that the pipeline bubble overhead is",
+     "kind": "critique",
+     "note": "The planner assumes each pipeline gets 4S microbatches, where S is its stage count, so that bubbles are negligible. At run time the number of microbatches per pipeline is set by the batch distributor, and with a fixed global batch spread over many pipelines it can be far smaller or larger than 4S, and it differs between the deep and shallow pipelines that coexist. The stage layout was optimised for a microbatch count the pipeline may never see. The effect is probably modest for the layouts chosen, but the cost model and the runtime are not closed into one optimisation, and the paper does not measure how far predicted and actual iteration times diverge."
     }
    ]
   },
   {
-   "title": "5 Dynamic reconfiguration",
-   "page": 8,
-   "summary": "After failures, Oobleck replaces damaged pipelines with new ones, using three escalating strategies, copies missing layers from healthy replicas and recomputes batch sizes.",
+   "title": "4.2 Pipeline Instantiation",
+   "page": 7,
+   "summary": "Given the templates and the current node count, instantiation enumerates every multiset of templates whose node counts sum exactly to the available nodes and that contains at least f + 1 pipelines, using the coin-change dynamic programme of Equation 5 (Figure 7). For each candidate it solves an integer optimisation (Equation 6) that assigns microbatch counts to pipelines so their batch times match, under a fixed global batch, and picks the candidate with the highest predicted throughput. If the batch cannot be split into integers, Oobleck suggests a nearby global batch size instead of changing it silently.",
    "notes": [
     {
-     "page": 8,
-     "quote": "Pipeline reinstantiation is done in three",
-     "kind": "method",
-     "note": "First try to instantiate a template that fits the survivors. If none fits, borrow nodes from other pipelines so the smallest template fits. If that fails too, merge pipelines. A proof shows a merged pipeline with at least n0 nodes always has a matching template."
+     "page": 7,
+     "quote": "We exploit dynamic programming for the coin change",
+     "kind": "critique",
+     "note": "Filling the table is cheap, but the output is a list of every feasible plan, and that list is the number of ways to partition N into allowed part sizes. For 13 nodes it is a handful. For a few hundred nodes and a few dozen template sizes it runs into millions or more, and Section 4.2.2 then solves an integer program for each one. This search runs at recovery time, on the critical path, after every failure, and the paper reports only the template planning time, not instantiation latency. A practical system would prune to plans that use mostly one template size, or precompute the plan for each N' in advance, which costs one table entry per node count."
     },
     {
      "page": 8,
-     "quote": "Provided that we have copies of the model states",
+     "quote": "Any integer nonlinear optimization solver can be",
+     "kind": "critique",
+     "note": "Two details deserve a second look. The objective minimises squared deviations of each pipeline's batch time from the mean, but a synchronous step waits for the slowest pipeline, so the quantity that matters is the maximum; a plan with low variance can still have one pipeline sticking out. And a mixed-integer nonlinear solver (MindtPy, per section 6) is heavy machinery for what is close to proportional allocation with rounding, which a greedy pass solves in microseconds. Neither choice is wrong, but both suggest the recovery path was not tuned for the latency it claims to win."
+    },
+    {
+     "page": 8,
+     "quote": "global batch size arbitrarily in such cases",
+     "kind": "definition",
+     "note": "Keeping the global batch fixed is what makes heterogeneous pipelines safe for convergence: the learning-rate schedule and optimiser hyperparameters stay valid, unlike elastic data-parallel systems that shrink the batch when workers leave. The subtle part the paper does not spell out is gradient weighting. Pipelines process different numbers of samples, so the cross-pipeline all-reduce must sum gradients and divide by the global batch, not average per-pipeline means, or samples in smaller pipelines count more. The paper's description of per-layer synchronisation is silent on this, so correctness rests on the implementation."
+    }
+   ]
+  },
+  {
+   "title": "5 Dynamic Reconfiguration",
+   "page": 8,
+   "summary": "When a node fails, its pipeline is replaced in three escalating steps (Figure 8): rebuild it from a smaller template if one fits the survivors, otherwise borrow nodes from other pipelines (which then rebuild themselves smaller), and as a last resort merge two pipelines into one larger pipeline. Appendix B argues that a template always exists for the merged size. The new pipelines then fetch the layers they are missing from replicas that still hold them, and the batch is redistributed with Equation 6. Training continues until fewer than (f + 1) times n0 nodes remain.",
+   "notes": [
+    {
+     "page": 8,
+     "quote": "reinstantiating pipelines, the nodes copy missing layers from",
+     "kind": "critique",
+     "note": "The copy is cheap in bytes: a stage's parameters and Adam state at 16 bytes per parameter is a few gigabytes for the models here, seconds over 200 Gb/s. Two harder questions go unanswered. First, consistency: if a node fails during the gradient all-reduce or optimiser step, some replicas may have applied step k and others not, and the layers copied into a new pipeline must all come from the same step. The paper says only that at most one iteration is lost. Second, rebuilding NCCL communicators for the new groups is the dominant cost of reconfiguration at scale, minutes on thousands of GPUs before 2024, and it is not measured."
+    },
+    {
+     "page": 8,
+     "quote": "case, Oobleck merges pipelines to create a bigger pipeline",
      "kind": "limitation",
-     "note": "Recovery without restart works until fewer than (f+1) n0 nodes remain. Below that, redundancy is gone and the job needs a different plan."
+     "note": "Borrowing and merging widen the blast radius of a single failure. A lost node can force two or three pipelines to be torn down and rebuilt, so a failure that cost one pipeline's progress now reshuffles several, and the borrowed nodes may sit far apart in the network, putting pipeline traffic across switches that were not meant to carry it. The template planner reasons about node counts only, never about which nodes, so these placement effects are invisible to its cost model. On the paper's flat 30-GPU cluster they do not matter; on a multi-tier fabric they would."
     }
    ]
   },
   {
    "title": "6 Implementation",
    "page": 9,
-   "summary": "Built on PyTorch, HuggingFace, DeepSpeed and Merak. Addresses gradient synchronisation across pipelines with different stage shapes and fast failure detection.",
+   "summary": "Oobleck is built in Python on PyTorch and Hugging Face Transformers, using Merak's torch.fx tracer to cut models into stages and DeepSpeed's pipeline engine to run them, with FSDP inside a stage instead of tensor parallelism. Because pipelines have different stage boundaries, gradients are all-reduced layer by layer among whichever nodes hold each layer (Figure 9), overlapped with computation. Failures are detected by a TCP connection from an agent on each node to a central process, since NCCL itself hangs until a timeout when a peer disappears.",
    "notes": [
     {
      "page": 9,
-     "quote": "stage-wise synchronization does not work",
-     "kind": "method",
-     "note": "Heterogeneous pipelines have different stage boundaries, so Oobleck synchronises gradients layer by layer, with different peers per layer, and overlaps the communication with computation."
+     "quote": "does not work. Oobleck instead breaks down stages into",
+     "kind": "critique",
+     "note": "Layer-wise synchronisation across pipelines with different boundaries means a separate communication group for each distinct set of layer owners, and many small all-reduces instead of one per stage. Both get worse with depth and replica count: a 96-layer model over a few hundred pipelines of several shapes could need dozens of communicators, all rebuilt after each reconfiguration. With FSDP inside stages it is worse still, because a layer sharded four ways in one pipeline and two ways in another must be resharded during the all-reduce. The evaluation's one-GPU nodes mean no layer is ever sharded, so none of this is exercised.",
+     "refs": [
+      "pytorch-fsdp-2023"
+     ]
     },
     {
      "page": 9,
-     "quote": "NCCL cannot detect unexpected communication channel",
-     "kind": "method",
-     "note": "NCCL hangs until a timer expires when a peer dies. A CPU process per node keeps a TCP connection to a central process, so a socket disconnect signals failure at once."
+     "quote": "failure immediately, we launch a CPU process on each node",
+     "kind": "hindsight",
+     "note": "A socket to a central process catches a node that dies cleanly, which is the easy case and the one spot preemption produces. The failures that dominated later production reports are harder: NCCL hangs with every process alive, GPUs that slow down, links that flap, and silent data corruption. MegaScale (2024), Llama 3 (2024), RSC reliability (2025) and ByteRobust (2025) each spend more effort on detecting and isolating the bad machine than on restoring state, because a fast recovery onto a node that is still faulty simply fails again. A single coordinator is also a single point of failure the paper does not address.",
+     "refs": [
+      "megascale-2024",
+      "rsc-reliability-2025",
+      "byterobust-2025"
+     ]
     }
    ]
   },
   {
-   "title": "7 Evaluation",
+   "title": "7.1-7.3 Evaluation: setup, controlled failures, spot traces",
    "page": 9,
-   "summary": "Compared with Varuna and Bamboo on GPT-3 variants under controlled failure rates and real spot instance traces, with ablations on planning cost and throughput loss sources.",
+   "summary": "The testbed is 30 A40 GPUs (one per node) on 200 Gb/s InfiniBand, plus a six-node MinIO object store on NVMe for Varuna's checkpoints. Models range from BERT-Large (340M) to GPT-3 6.7B, in TF32 on Wikitext. Section 7.2 injects failures at one per 6 hours, 1 hour and 10 minutes, without recovery, until half the nodes are gone, and reports average throughput (Table 2). Section 7.3 replays EC2 and GCP spot availability traces from Bamboo's repository for 12 hours on the same cluster, with node additions as well as removals and with preemption warnings available to all systems (Figure 10).",
    "notes": [
+    {
+     "page": 9,
+     "quote": "Neither of them supports 3D parallelism; hence, Oobleck",
+     "kind": "critique",
+     "note": "This sentence quietly removes the hardest part of the design from the evaluation. With one GPU per node, a stage is one GPU, there is no intra-node sharding, and heterogeneity is only in pipeline depth. The constraints that make the problem hard at scale (eight GPUs per node bound by NVLink, tensor or FSDP groups that must be resharded when pipelines change shape, and communication groups that cross nodes) never appear. Every number in Tables 2 to 4 is therefore about pipeline-only training of models that fit in a few dozen 48 GB GPUs, and says little about a 70B model on 8-GPU servers."
+    },
+    {
+     "page": 9,
+     "quote": "For Varuna, we periodically perform synchronous check-",
+     "kind": "critique",
+     "note": "A synchronous checkpoint every 10 iterations is far more frequent than Young's formula would set for a 6-hour mean time between failures, and it blocks training while it writes. That choice drags Varuna below Oobleck even at the lowest failure rate: on BERT-Large Varuna reaches 259.6 samples per second at one failure per 6 hours against Oobleck's 287.1, and Table 4 shows most of that gap disappears when checkpoint writing is free. Asynchronous checkpointing (CheckFreq, 2021) already existed. The fair statement is that Oobleck beats checkpoint-and-restart when restarts are frequent, not that it costs nothing compared with it."
+    },
+    {
+     "page": 10,
+     "quote": "every 10 minutes (high rate) to cover a wide spectrum of",
+     "kind": "result",
+     "note": "Convert these rates per GPU before trusting the headline. At Llama 3's dedicated-cluster rate, about one interruption per 50,000 GPU-hours, a 30-GPU job would fail roughly every 70 days. The paper's low rate, one failure per 6 hours on 30 GPUs, is already about 280 times that, and one per 10 minutes is about 10,000 times it, a spot-market regime. Both are legitimate settings for spot instances, which is what Varuna and Bamboo target. But the 29.6 times speedup and the Varuna collapse both come from the 10-minute column; at 6 hours the three systems are within a few percent on most models.",
+     "refs": [
+      "llama-3-infrastructure-2024",
+      "rsc-reliability-2025"
+     ]
+    },
     {
      "page": 10,
      "quote": "Oobleck outperforms or matches other",
      "kind": "result",
-     "note": "From one failure every six hours to one every ten minutes, Oobleck matches or beats both baselines. Bamboo is consistently low because of redundant computation and runs out of memory on large models."
+     "note": "Read Table 2 by column, not by its best ratio. At one failure per 6 hours Oobleck is slightly slower than Varuna on GPT-2 (85.6 against 86.4 samples per second) and GPT-3 Medium (29.3 against 29.5), so the failure-free cost of heterogeneous pipelines is around 1 percent. The 29.6 times figure is 3.55 against 0.12 samples per second for GPT-3 6.7B at 10 minutes, a ratio over a baseline that has nearly stopped. The informative number is Oobleck's own degradation: from 4.33 to 3.55 samples per second, an 18 percent loss when failures arrive every 10 minutes and the cluster shrinks to half."
     },
     {
      "page": 10,
-     "quote": "the higher overhead",
-     "kind": "result",
-     "note": "Varuna is close to Oobleck for small models or rare failures, but for GPT3-6.7B with frequent failures checkpoint save and load cost drops its throughput by up to 29.6x relative to Oobleck."
+     "quote": "emption events happen every 7.7 minutes and 10.3 minutes,",
+     "kind": "critique",
+     "note": "The spot experiments replay availability traces on the authors' own InfiniBand cluster rather than running on spot instances. That removes the costs that dominate real spot training: minutes to boot a replacement VM, pull the container and join the job; cloud networking far slower than 200 Gb/s InfiniBand (Bamboo's original runs had 10 Gb/s); and storage that is S3, not local NVMe. Joins in the replay are therefore close to instant. All three systems also get preemption warnings, which the paper itself notes do not exist for ordinary hardware failures, so this section evaluates a friendlier world than either spot or dedicated clusters."
+    }
+   ]
+  },
+  {
+   "title": "7.4 Ablation Study",
+   "page": 11,
+   "summary": "Table 3 reports planning time for one template across layer counts (24 to 96), node counts (8 to 24) and GPUs per node (1 to 8), from under a second to about 3,300 seconds, and argues this is under 0.1 percent of a 100-day run. Figure 11 breaks wall-clock time into effective training, redundant computation, checkpointing, reconfiguration, idle GPUs and fallbacks. Table 4 removes Varuna's checkpoint-writing cost entirely and checkpoints every 2 iterations, and Varuna still loses badly at high failure rates because restart and checkpoint loading remain on the critical path.",
+   "notes": [
+    {
+     "page": 11,
+     "quote": "Even if more GPUs are used for",
+     "kind": "critique",
+     "note": "This claim conflicts with section 4.1.1, which sets the largest template at N minus f times n0 nodes, a size that grows with the cluster. If templates really grow with N, Table 3 shows why that is a problem: one 24-node, 8-GPU template for a 96-layer model already takes 3,298 seconds, with complexity cubic in layers and linear in nodes. If instead templates are capped at small sizes, which is what this paragraph implies and what the layer-count limit forces, then the design is simply many small pipelines, and the paper should say so and show the cost of a shallow-pipeline-only plan at large data-parallel degree."
     },
     {
      "page": 12,
-     "quote": "Oobleck can achieve effective throughput of at least",
+     "quote": "lose at most one iteration. Varuna suffers significantly from",
      "kind": "result",
-     "note": "Varuna can waste up to 95 percent of wall-clock time on fallback and restart in the harshest case, while Oobleck keeps at least 75 percent of its no-failure throughput."
+     "note": "Losing one iteration sounds cheap, but at this scale an iteration is long. GPT-3 6.7B with a global batch of 1,024 at about 4.3 samples per second takes roughly four minutes per step, so a failure loses on average two minutes of work before any reconfiguration starts. With a failure every 10 minutes that alone explains most of the 24 percent of time Figure 11 shows Oobleck not training. The lesson cuts both ways: recovery itself is fast, but restart-free recovery cannot recover work in flight, and long steps at small scale make in-flight loss the dominant term."
     },
     {
-     "page": 11,
-     "quote": "the planning overhead is marginal",
-     "kind": "result",
-     "note": "Planning a template takes under 0.1 percent of a months-long training run, and templates stay small even at thousands of GPUs because more pipelines are instantiated rather than larger ones."
+     "page": 12,
+     "quote": "Although Varuna could increase its",
+     "kind": "hindsight",
+     "note": "Table 4 is the paper's most durable result. Even with free checkpoint writes, Varuna at 10-minute failures delivers 0.36 samples per second on GPT-3 6.7B against Oobleck's 3.55, because framework initialisation and checkpoint loading cannot overlap with training. That diagnosis, that restart latency rather than checkpoint cost decides goodput at high failure rates, is what the field acted on. GEMINI (2023) restored from peer CPU memory, ByteCheckpoint (2025) made loading resharding-aware and parallel, and ByteRobust (2025) kept warm standby processes so a restart skips initialisation. Google's Gemini report (2023) went further in Oobleck's own direction and recovered directly from an intact in-memory model replica.",
+     "refs": [
+      "gemini-2023",
+      "bytecheckpoint-2025",
+      "byterobust-2025"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "8 Related Works and Appendices A-B",
+   "page": 12,
+   "summary": "Related work groups elastic data-parallel systems (Horovod Elastic, TorchElastic, CoDDL, Aryl, Pollux), spot-instance training (Varuna, Bamboo) and large-model training systems, and treats the last group as orthogonal. Appendix A proves template coverage using a closed form for the Frobenius number of an arithmetic sequence, and Appendix B argues that whenever pipelines must be merged, a template of the merged size exists.",
+   "notes": [
+    {
+     "page": 12,
+     "quote": "However, they do not provide fault tolerance out-of-the-",
+     "kind": "context",
+     "note": "Calling large-model training systems orthogonal sidesteps the most relevant baseline. The obvious alternative to Oobleck is not Varuna's checkpoint-and-replan but what Megatron-style deployments already did: keep the grid, swap in a spare node, and reload a checkpoint, ideally from fast or in-memory storage. GEMINI at the same conference and CheckFreq (2021) show that checkpoint cost can be made small. Comparing against restart-on-spare with an asynchronous checkpointer would have shown where Oobleck's advantage really lies: in avoiding the restart's fixed initialisation cost, and in not needing spare capacity.",
+     "refs": [
+      "gemini-2023",
+      "megatron-lm-at-scale-2021"
+     ]
     }
    ]
   }
  ],
+ "evaluation": "The evaluation runs on 30 NVIDIA A40 GPUs, one per node, connected by 200 Gb/s InfiniBand, with a six-node MinIO store on NVMe for Varuna's checkpoints. Models are BERT-Large, GPT-2 Medium, GPT-3 Medium, GPT-3 2.7B and GPT-3 6.7B in TF32. Baselines are Varuna (checkpoint and re-plan) and Bamboo (redundant computation). Two experiments drive the conclusions: injected failures at fixed rates with the cluster shrinking from 30 to 15 nodes (Table 2), and 12-hour replays of EC2 and GCP spot availability traces with preemption warnings (Figure 10).\n\nThe numbers to keep are these. At one failure per 6 hours Oobleck and Varuna are within about 1 percent on GPT-2 and GPT-3 Medium, which bounds the failure-free cost of heterogeneous pipelines. At one per 10 minutes Oobleck loses about 18 percent on GPT-3 6.7B (4.33 to 3.55 samples per second) while Varuna drops to 0.12, which is where 29.6 times comes from. Figure 11 shows Oobleck training 76 percent of wall time on that model at 10-minute failures, and Table 4 shows Varuna stays far behind even with free checkpoint writes, isolating restart latency as the cause.\n\nWhat is missing matters more than what is shown:\n\n- **No tensor or intra-node parallelism.** One GPU per node, chosen so baselines can run, means the hardest part of heterogeneous reconfiguration, resharding intra-stage groups, is never tested.\n- **Scale.** Thirty GPUs and models up to 6.7B. Communicator rebuilds, layer-wise all-reduce fan-out, instantiation search and placement across a multi-tier fabric are all scale-dependent and unmeasured.\n- **Failure model.** Clean fail-stop node loss at spot-market rates, roughly 280 to 10,000 times dedicated-cluster per-GPU rates. No hangs, slow nodes, correlated rack failures or silent corruption.\n- **Baselines.** Varuna checkpoints synchronously every 10 iterations; no asynchronous checkpointer, no restart-on-spare, no GEMINI-style in-memory restore. The surprising inversion of Bamboo's own Varuna comparison shows how sensitive these results are to setup.\n- **Recovery latency.** There is no table of seconds per reconfiguration split into detection, instantiation search, communicator setup and layer copy; Figure 11's reconfiguration slice is the only view.\n- **Convergence.** No loss curves show that training with uneven per-pipeline batches matches the failure-free run.\n\nThe claims follow for the setting tested: small clusters, frequent clean failures, pipeline-only parallelism. The general claim of fast recovery for large models is not shown.",
+ "strengths": [
+  {
+   "point": "Correct diagnosis of where goodput goes",
+   "detail": "Table 4 isolates restart latency, not checkpoint writing, as the term that collapses throughput when failures are frequent. That finding anticipated the production work of 2024 and 2025, which focused on fast restore and warm standbys rather than cheaper checkpoint writes."
+  },
+  {
+   "point": "Recovery is a lookup, not a search",
+   "detail": "Separating template planning from instantiation moves the expensive parallelisation search out of the failure path. The same split is the right shape for any recovery system: precompute the configurations for N minus k nodes before you need them."
+  },
+  {
+   "point": "Uses redundancy the job already has",
+   "detail": "Data-parallel replicas are a copy of the model that exists anyway, so Oobleck adds no memory or compute in the failure-free case, unlike Bamboo's redundant computation. The near-identical 6-hour numbers against Varuna confirm the overhead is around 1 percent."
+  },
+  {
+   "point": "Keeps the global batch and hyperparameters fixed",
+   "detail": "Redistributing microbatches instead of shrinking the batch keeps the optimisation problem unchanged across failures, which elastic data-parallel systems did not. It is the property that makes heterogeneous training acceptable to people who care about reproducible convergence."
+  },
+  {
+   "point": "Explicit, checkable guarantee",
+   "detail": "Stating tolerance as f simultaneous failures with f + 1 replicas gives operators a parameter to set and reason about, where Bamboo's tolerance depends on which nodes fail."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Evaluated without tensor or intra-node parallelism",
+   "detail": "Every node has one GPU, so stages are single GPUs and nothing is ever resharded. The configurations used for large models, 8-GPU nodes with tensor or FSDP groups inside them, are exactly where changing pipeline shapes is hardest, and they are untested."
+  },
+  {
+   "point": "Free redundancy disappears under sharded data parallelism",
+   "detail": "ZeRO-3, FSDP and Megatron's distributed optimizer shard model state across data-parallel ranks, removing the second copy Oobleck recovers from. Later designs such as torchft keep replication only across groups (HSDP), which costs memory the paper does not account for."
+  },
+  {
+   "point": "Fail-stop only, independent failures only",
+   "detail": "Detection is a TCP socket to a central process, which catches clean node loss but not NCCL hangs, slow GPUs or silent corruption, the failures that production reports found hardest. The f-failure guarantee also assumes failures are spread independently, ignoring rack and switch failure domains."
+  },
+  {
+   "point": "Headline numbers come from a collapsed baseline",
+   "detail": "29.6 times is 3.55 against 0.12 samples per second, at failure rates thousands of times higher per GPU than dedicated clusters. At 6-hour failures the systems are close, and the baseline's synchronous checkpoint every 10 iterations penalises it further."
+  },
+  {
+   "point": "Recovery-path costs at scale are unmeasured",
+   "detail": "Instantiation enumerates every partition of the surviving nodes and solves an integer program for each, layer-wise gradient sync needs many communication groups, and NCCL communicators must be rebuilt. None of these is timed, and all grow with cluster size."
+  },
+  {
+   "point": "Topology-blind planning",
+   "detail": "Templates reason about node counts only. Borrowing and merging can produce pipelines whose nodes sit under different switches, and stage replicas can share a failure domain; neither enters the cost model or the guarantee."
+  },
+  {
+   "point": "Checkpoints are still needed and not charged",
+   "detail": "Loss-spike rollbacks, software crashes and correlated failures beyond f still require checkpoints, and Oobleck exits to one when replicas run out. The comparison charges Varuna for frequent synchronous checkpoints and Oobleck for none."
+  }
+ ],
+ "hindsight": "The paper's central observation held up: at high failure rates the restart, not the checkpoint write, is what destroys goodput, and the cheapest place to recover from is state the job already replicates. What did not spread is the mechanism. No large production training system that has published its design reshapes pipelines around failures. MegaScale (NSDI 2024), Llama 3 (2024), TPUv4 resiliency (NSDI 2024) and ByteRobust (SOSP 2025) all keep the parallel topology fixed and replace the failed machine, from a pool of warm standbys or, on TPUs, by rewiring optical circuit switches around a bad cube. Their reasons are operational: a fixed topology keeps performance identical before and after a failure, keeps collective communication groups static, makes straggler and regression analysis possible, and keeps numerics reproducible. A few percent of idle spare capacity is a small price at 10,000 GPUs, where one broken grid replica is under 1 percent of the job anyway.\n\nThe replica-as-checkpoint idea did reach production, in a simpler form. Google's Gemini 1.0 report (2023) describes keeping redundant in-memory copies of model state and recovering directly from an intact replica instead of reloading from storage. PyTorch's **torchft** (2024 to 2025) builds per-step fault tolerance on replica groups under HSDP: a failed group drops out of the all-reduce, the others continue, and a recovering group fetches state from a live peer, which is Oobleck's recovery path without heterogeneous pipelines. GEMINI (SOSP 2023), published alongside Oobleck, took the checkpoint route and stored snapshots in peer CPU memory, which gives most of the restart-avoidance benefit while keeping the grid.\n\nAmong research successors, **ReCycle** (SOSP 2024) is the most direct response. It also uses data-parallel peers as the redundancy, but instead of rebuilding pipelines it reroutes a failed stage's microbatches to the same stage in other replicas, filling their pipeline bubbles, so no reconfiguration or state copy is needed. It compares itself directly with Oobleck and Bamboo, and its argument is that reshaping pipelines and copying state is avoidable work when peers can absorb the lost stage. **Parcae** (NSDI 2024) attacked the spot-instance version of the problem by predicting preemptions and adapting parallelism proactively to maximise what it calls liveput.\n\nWhat industry learned that the paper did not anticipate is that detection and isolation dominate. RSC reliability (HPCA 2025) and ByteRobust show that a large share of lost time goes to hangs, slow nodes and repeat-offender machines, failures that a socket heartbeat cannot see. A recovery scheme that is fast on clean node death but cannot find a silently slow GPU solves the smaller half of the problem. The paper's claim that templates stay small as clusters grow, and its omission of sharded data parallelism, also look narrower now that ZeRO-style sharding is the default.",
+ "future": "Keep the planning-execution split and the insistence on a fixed global batch. Precomputing configurations for every plausible surviving node count is cheap insurance, and recovery should be a table lookup.\n\nChange the unit of reconfiguration. Fix tensor and expert parallelism inside a node or NVLink domain, keep pipeline stages homogeneous, and let only the data-parallel degree vary, as torchft does with replica groups. That removes resharding and per-layer communication groups, keeps the communicator set small and static, and still uses replicas as the restore source. Combine it with a small pool of warm spares so the common single-node failure is handled by replacement in seconds, and fall back to dropping a replica group only when spares run out.\n\nMake placement and detection first-class. Spread each stage's replicas across racks and power domains so f counts independent failure domains, not nodes. Pair recovery with the detection work that later systems showed matters most: per-rank timing to find slow GPUs, collective-level hang detection, and quarantine of repeat offenders.\n\nRestore from peer memory, checked for consistency. Copy state only from replicas that have committed the same step, and keep in-memory snapshots on peers for the failures replicas cannot cover, such as software bugs and loss spikes. ReCycle's idea of absorbing a failed stage's work in other replicas' bubbles is a useful short-term bridge until a replacement node arrives.\n\nOpen problems remain: recovery for mixture-of-experts models where expert placement is uneven, fault tolerance across datacentres when one job spans sites, and evidence at thousands of GPUs, under realistic failure rates, that heterogeneous reconfiguration beats spares on cost.",
+ "refs": [
+  "gemini-2023",
+  "megascale-2024",
+  "byterobust-2025",
+  "bytecheckpoint-2025",
+  "llama-3-infrastructure-2024",
+  "rsc-reliability-2025",
+  "tpuv4-resiliency-2024",
+  "zero-2020",
+  "pytorch-fsdp-2023",
+  "megatron-lm-at-scale-2021",
+  "gpipe-2019"
+ ],
  "terms": [
   {
    "term": "Hybrid parallelism",
-   "meaning": "Combining data, pipeline and tensor parallelism to train a model that is too large for one GPU."
+   "meaning": "Combining data parallelism with model parallelism (pipeline and tensor) so a model too large for one GPU can be trained at scale; the job forms a grid of data-parallel degree times pipeline depth times tensor width."
   },
   {
    "term": "Pipeline template",
-   "meaning": "A precomputed specification of how many nodes a pipeline uses, how many stages it has, and which layers map to which GPUs."
+   "meaning": "A precomputed specification of one pipeline for a given node count: number of stages, layer ranges per stage and GPU-to-stage mapping, chosen to minimise estimated iteration time."
   },
   {
-   "term": "f",
-   "meaning": "The number of simultaneous failures Oobleck guarantees it can survive without a restart; at least f+1 pipelines are run."
+   "term": "Fault tolerance threshold f",
+   "meaning": "The number of simultaneous node failures Oobleck guarantees to survive without a restart, enforced by running at least f + 1 pipeline replicas so every layer has f + 1 copies."
+  },
+  {
+   "term": "n0",
+   "meaning": "The smallest node count of any template, set by the memory needed to hold the model in one pipeline; (f + 1) times n0 is the fewest nodes the job can run on."
   },
   {
    "term": "Frobenius number",
-   "meaning": "The largest integer that cannot be written as a non-negative combination of given integers, used to pick template sizes."
+   "meaning": "The largest integer that cannot be written as a non-negative combination of a given set of integers; Oobleck uses it to argue that any surviving node count can be covered exactly by template sizes."
+  },
+  {
+   "term": "Heterogeneous pipelines",
+   "meaning": "Data-parallel replicas of the same model with different depths and stage boundaries, trained together by giving each a share of the global batch matched to its speed."
   },
   {
    "term": "Batch distribution",
-   "meaning": "Splitting the global batch across heterogeneous pipelines in proportion to their compute speed."
+   "meaning": "Assigning microbatch counts to pipelines, under a fixed global batch, so that all pipelines finish their share at about the same time; solved as an integer programme."
+  },
+  {
+   "term": "Pipeline reinstantiation",
+   "meaning": "Replacing a pipeline that lost nodes with one built from a smaller template, borrowing nodes from other pipelines, or merging pipelines, followed by copying missing layers from replicas."
+  },
+  {
+   "term": "1F1B",
+   "meaning": "The one-forward-one-backward pipeline schedule from PipeDream, which alternates forward and backward microbatches in steady state to bound activation memory; Oobleck's cost model splits its critical path into three terms."
+  },
+  {
+   "term": "Job morphing",
+   "meaning": "Varuna's approach to failures: restart from the latest checkpoint and choose a new parallel configuration for the GPUs that remain."
+  },
+  {
+   "term": "Redundant computation",
+   "meaning": "Bamboo's approach: each node also computes the next stage's work so it can take over immediately if that node fails, at a constant cost in memory and throughput."
+  },
+  {
+   "term": "Fallback",
+   "meaning": "Work lost because a failure interrupted it: for Varuna everything since the last checkpoint, for Oobleck and Bamboo at most the iteration in progress."
   }
  ],
  "questions": [
-  "Why is decoupling planning from execution what makes Oobleck's recovery fast?",
-  "How does running f+1 pipelines turn failures of up to f nodes into a copy operation rather than a restart?",
-  "Why does the Frobenius problem appear in choosing pipeline template sizes, and what condition do the template node counts need to meet?",
-  "What are the three steps of pipeline reinstantiation, and when is each needed?",
-  "Why do Varuna and Bamboo each fall behind, and under which failure rates does each hurt most?"
+  {
+   "q": "Why does Oobleck need templates for consecutive node counts, and is the Frobenius argument necessary?",
+   "a": "Consecutive sizes guarantee that any surviving node count above (f + 1) times n0 can be split exactly into pipelines, so no node idles. But with every size from n0 to N minus f times n0 available, coverage is immediate: f pipelines of n0 plus one of the remainder. The Frobenius bound is only needed to show that a short run of n0 consecutive sizes suffices. The long template range buys choice among faster plans, not coverage, and it is capped in practice by the layer count because a stage cannot span nodes."
+  },
+  {
+   "q": "What does f + 1 replicas guarantee, and what can still force a restart?",
+   "a": "It guarantees that any f node failures leave at least one live copy of every layer, so state can be copied rather than reloaded. It does not cover correlated failures that remove more than f copies of one stage, such as a switch or power domain holding several replicas, nor software crashes or loss spikes that corrupt every replica alike. Those still need checkpoints, and Oobleck exits to one when fewer than f + 1 pipelines fit. A production design would place each stage's replicas in different failure domains so f counts independent events."
+  },
+  {
+   "q": "Compare Oobleck with restarting on warm spares. When does each win?",
+   "a": "Spares keep the topology fixed, so performance, communication groups and numerics are unchanged; they cost idle GPUs and a restart, which GEMINI-style in-memory checkpoints and warm standby processes reduce to minutes or less. Oobleck uses every GPU and avoids the restart, but changes pipeline shapes, rebuilds communicators and complicates debugging. At low failure rates and large replica counts, spares win on simplicity at a cost of a few percent of capacity. At very high failure rates with no spare capacity, as on spot instances, Oobleck's approach wins."
+  },
+  {
+   "q": "The paper reports up to 29.6 times better throughput. How would you read that number?",
+   "a": "It is 3.55 against 0.12 samples per second for GPT-3 6.7B at one failure per 10 minutes on 30 GPUs, a ratio over a baseline that has almost stopped making progress. Per GPU that failure rate is about 10,000 times what Llama 3 saw. At one failure per 6 hours the systems are within a few percent. The informative numbers are Oobleck's own loss, about 18 percent at the highest rate, and the failure-free overhead, about 1 percent."
+  },
+  {
+   "q": "Does Oobleck's approach still work if you train with ZeRO-3 or FSDP across data-parallel ranks?",
+   "a": "Not directly. Full sharding spreads one copy of the model state across the data-parallel group, so there is no second copy to restore from, and losing a rank loses its shard. Oobleck shards only within a stage and keeps whole replicas across pipelines. To combine both you need hybrid sharding: shard within a replica group and replicate across groups, which is what torchft does with HSDP. That costs the memory of extra copies, which is the price of restart-free recovery."
+  },
+  {
+   "q": "What would you measure first if asked to deploy Oobleck on 4,096 GPUs?",
+   "a": "The end-to-end latency of a single-node failure split into detection, plan search, communicator setup, state copy and batch redistribution, since each grows with scale and none is reported. Then throughput after several reconfigurations with 8-GPU nodes and tensor parallelism inside them, against the failure-free grid. Then convergence: loss curves under uneven per-pipeline batches compared with the baseline run. Finally, behaviour under hangs and slow nodes, which a socket heartbeat cannot see."
+  },
+  {
+   "q": "Why is the failure-free overhead close to zero, and where could hidden overhead appear?",
+   "a": "Oobleck uses the data-parallel replicas the job would have anyway and adds no redundant computation, so in steady state it runs like a normal pipeline-parallel job; Table 2 at 6 hours confirms about 1 percent. Hidden costs appear once pipelines become heterogeneous: per-layer gradient all-reduces across different peer sets with smaller messages, shallower or deeper pipelines than optimal, and batch imbalance because the solver minimises variance rather than the slowest pipeline's time."
+  },
+  {
+   "q": "What consistency problem must restart-free recovery solve that the paper does not discuss?",
+   "a": "When a node fails during the gradient all-reduce or optimiser step, replicas may disagree on whether step k was applied. The layers copied into a rebuilt pipeline must all come from replicas at the same committed step, or the model silently mixes versions. A sound design treats the optimiser step as a commit point, for example by having survivors agree on the last completed step before any copy, which is what torchft's quorum per step provides."
+  }
  ],
  "related": [
   {
    "id": "gemini-2023",
-   "why": "Another SOSP 2023 answer to training failures: fast in-memory checkpoints instead of replicated pipelines."
-  },
-  {
-   "id": "megascale-2024",
-   "why": "Production-scale training with fault detection and recovery tooling."
-  },
-  {
-   "id": "megatron-lm-at-scale-2021",
-   "why": "The hybrid parallel layout (data, pipeline and tensor) that Oobleck's templates arrange."
-  },
-  {
-   "id": "gpipe-2019",
-   "why": "The pipeline parallelism that each template specialises."
-  },
-  {
-   "id": "stragglers-2025",
-   "why": "Studies slow nodes in synchronous training, the cost Oobleck's batch distribution avoids."
+   "why": "Same conference, same problem: GEMINI keeps the grid and makes restarts cheap with checkpoints in peer CPU memory, the route production took."
   },
   {
    "id": "byterobust-2025",
-   "why": "A later production system for failure handling in large training jobs."
+   "why": "Production counterpart: warm standbys, fixed topology and heavy investment in detection rather than reshaping pipelines."
+  },
+  {
+   "id": "megascale-2024",
+   "why": "Shows how a 10,000-GPU fleet handles failures with heartbeats, self-checks and fast checkpoint restarts on replacement nodes."
+  },
+  {
+   "id": "rsc-reliability-2025",
+   "why": "Supplies the dedicated-cluster failure rates that put Oobleck's spot-market evaluation in perspective, and shows detection matters as much as recovery."
+  },
+  {
+   "id": "llama-3-infrastructure-2024",
+   "why": "The best-known public interruption count (419 in 54 days on 16,384 GPUs) and an example of restart-based recovery at scale."
+  },
+  {
+   "id": "zero-2020",
+   "why": "ZeRO's sharding removes the data-parallel redundancy that Oobleck recovers from, the tension any replica-based recovery must resolve."
+  },
+  {
+   "id": "pytorch-fsdp-2023",
+   "why": "Oobleck uses FSDP inside a stage; FSDP's hybrid sharding mode is how later systems keep whole replicas across groups."
+  },
+  {
+   "id": "gpipe-2019",
+   "why": "Pipeline parallelism and bubble costs underpin the template cost model and the trade-off between deep and shallow pipelines."
   }
  ]
 }

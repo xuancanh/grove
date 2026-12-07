@@ -1,273 +1,481 @@
 {
  "id": "garbage-first-garbage-collection-2004",
- "tldr": "Garbage-First (G1) splits the heap into equal-sized regions, tracks the pointers into every region with remembered sets, marks the heap concurrently to learn how much live data each region holds, and then collects the regions with the most garbage for the least cost, choosing as many as fit in a user-set pause budget. The result is a server collector that aims at a soft real-time pause goal while compacting.",
- "why": "Java server programs had large heaps, many threads and soft latency needs. Collectors of the time forced a choice: stop-the-world collectors paused for a time that grew with the heap, concurrent mark-sweep collectors fragmented memory and could not compact without long pauses, and hard real-time collectors paid heavy overhead per object. G1 shows how to compact incrementally and bound pauses by choosing how much to collect each time, and it later became the default collector in the JVM.",
+ "version": 2,
+ "tldr": "Garbage-First splits the Java heap into equal-sized regions, keeps a remembered set per region of every incoming pointer from other regions, and so can collect any subset of regions in a stop-the-world, parallel copying pause. Concurrent SATB marking supplies per-region liveness, and a learned linear cost model picks the regions with the most garbage per predicted millisecond that fit a user's pause goal. On two server benchmarks it meets soft real-time goals far better than ParNew plus CMS at a 3 to 10% throughput cost. Verdict: the right architecture for a general-purpose server collector, which became HotSpot's default in 2017, but its remembered sets, barriers and stop-the-world evacuation turned out to be the costs that a decade of engineering and the concurrent compactors (ZGC, Shenandoah) had to address.",
+ "why": "G1 is the default collector in every modern JVM, so its regions, mixed collections, pause goals, humongous objects and evacuation failures are what Java engineers tune and debug in production. The paper is also the clearest statement of a design pattern that reaches well beyond garbage collection: incremental work over independently collectable units, chosen greedily by benefit per predicted cost under a latency budget.",
+ "context": "In the early 2000s Java was moving into large server applications: application servers, telecom call processing and trading systems running on 8 to 64 processor SPARC and x86 machines with heaps of hundreds of megabytes to a few gigabytes. These programs allocated quickly, kept a lot of live data and had soft latency limits; a telephone call that took more than half a second to set up was a lost customer. HotSpot offered two families of collector. The **parallel collectors** stopped the world for both young and old generations; throughput was excellent, but an old-generation collection paused for time proportional to live data, often seconds. **ParNew plus CMS** (Printezis and Detlefs, ISMM 2000) paired a parallel copying young generation with a mostly concurrent mark-sweep old generation. Its pauses were usually short, but it did not compact: the old generation fragmented, allocation went through free lists, promotion could fail, and the recovery was a single-threaded, stop-the-world full collection that could take tens of seconds on a large heap. CMS's final remark pause, which rescanned dirty cards and roots, could also stretch to hundreds of milliseconds.\n\nResearch offered pieces of a better design. Hudson and Moss's **Mature Object Space** or **Train** algorithm (1992) collected a large old generation incrementally in fixed-size cars, but its one-way remembered sets imposed a fixed collection order and it struggled with large cyclic structures; HotSpot shipped it as an incremental option and then dropped it. Lang and Dupont (1987) and Ben-Yitzhak and colleagues (2002) compacted one chosen area per marking cycle. **Hard real-time** collectors, IBM's Metronome (Bacon, Cheng and Rajan, POPL 2003) and Cheng and Blelloch's (PLDI 2001), bounded pauses by making copying interruptible at object granularity, paying with Brooks-style forwarding words and read barriers on every access. The oldest-first literature (Stefanovic, Clinger and others) had questioned whether the generational hypothesis said anything useful about long-lived objects.\n\nThe G1 team at Sun Labs (Detlefs, Flood, Heller and Printezis, several of whom had built CMS and the parallel young collector) bet on a middle course. Make the unit of collection a fixed-size region, maintain enough remembered-set information that any region can be evacuated at any time, keep whole-heap marking concurrent so no pause depends on heap size, and do all object movement in short stop-the-world pauses whose duration is predicted and controlled. Give up hard guarantees, which cost throughput and space, in exchange for meeting a user's pause goal with high probability. The whole system is driven by heuristics informed by measurement, an unusual stance for a GC paper of that era.",
  "contributions": [
-  "A region-based heap where any set of regions can be evacuated, supported by remembered sets that record pointers from all regions.",
-  "Concurrent snapshot-at-the-beginning marking that gives completeness and per-region live-data counts.",
-  "A cost model and efficiency ranking that choose a collection set to fit the pause budget and maximise garbage reclaimed per unit time.",
-  "A scheduler that tracks recent pauses so a soft real-time goal of x ms in any y ms time slice holds with high probability.",
-  "Generational and pure modes, parallel evacuation, and measurements on SPECjbb and telco against the production CMS collector."
+  "A region-based heap in which every region has a remembered set of incoming pointers from all other regions, so any set of regions can be collected without a fixed order.",
+  "A filtered post-write barrier with per-thread card logs and a concurrent refinement thread that keeps remembered sets current outside pauses.",
+  "SATB concurrent marking with top-at-mark-start pointers and per-region live-byte counts, giving completeness and the garbage-per-region data that orders collection.",
+  "A linear, online-calibrated cost model for evacuation pauses that selects a collection set to fit a pause-time bound with a tunable confidence margin.",
+  "A pause scheduler over a sliding window that delays collections to keep GC time within x ms of any y ms slice, plus heuristics for when to switch between fully young and partially young pauses and when to start marking.",
+  "An evaluation against ParNew plus CMS showing far better goal compliance and much shorter marking pauses, at a modest throughput cost."
  ],
  "sections": [
   {
    "title": "1 Introduction",
    "page": 1,
-   "summary": "G1 targets server programs on multiprocessors with large heaps and soft real-time needs. Users state a goal of at most x ms of collection in any y ms slice, and the collector tries to meet it with high probability while keeping throughput.",
+   "summary": "Server Java applications need throughput and bounded, though soft, pause times. Since lower pauses cost throughput, G1 lets the user state a goal of at most x ms of collection in any y ms slice and tries to stay as close to that budget as possible without overshooting. The heap is divided into regions like the Train's cars, but remembered sets record pointers from all regions, so any regions can be chosen. SATB marking gives completeness and per-region liveness, and a cost model selects regions that fit the pause bound. The authors explicitly trade hard real-time guarantees for throughput and footprint.",
    "notes": [
     {
      "page": 1,
-     "quote": "By making this goal explicit, the collector can try to keep collection pauses as small and infrequent",
+     "quote": "their desire that collection consume no more than x ms of",
      "kind": "key",
-     "note": "Pause-time is an input to the collector, not an outcome. Making it explicit lets G1 trade throughput against latency only as far as the application needs."
+     "note": "This goal is a minimum mutator utilisation target in disguise: it bounds both pause length and pause density, which is what a latency-sensitive service actually needs. Production G1 kept both knobs, MaxGCPauseMillis (default 200 ms) and GCPauseIntervalMillis, but in practice almost everyone sets only the pause target and the interval is rarely tuned. Notice what the goal omits: CPU consumed by concurrent threads and barrier overhead in the mutator. That omission is defensible on a dedicated 8-way machine and much less so in a container with two CPUs."
     },
     {
      "page": 1,
-     "quote": "Recording all references allows an arbitrary set of heap regions to be chosen",
+     "quote": "erences allows an arbitrary set of heap regions to be chosen",
      "kind": "key",
-     "note": "Unlike the Train algorithm's one-way remembered sets, G1's record pointers from all regions, so it can collect any regions in any order. That freedom is what lets it pick the best ones."
+     "note": "This is the design's central bet. The Train recorded only pointers from older to younger cars, which is cheap but forces collection in a fixed order, and a large structure spanning many cars could keep being pushed back. Recording pointers from every region frees the collector to pick by profitability, which is what makes garbage-first ordering and pause prediction possible. The price is that every cross-region pointer store anywhere in the heap must be tracked, and the remembered sets can be large: section 4.6 reports them at 20 to 29% of a 1 GB SPECjbb heap."
     },
     {
      "page": 1,
-     "quote": "regions that have little",
-     "kind": "definition",
-     "note": "The name comes from this: concurrent marking counts live data per region, and regions with the most garbage per unit of collection cost are collected first."
-    },
-    {
-     "page": 1,
-     "quote": "Our belief is that abandoning hard real-time guarantees for this softer best-",
-     "kind": "limitation",
-     "note": "G1 is explicitly not a hard real-time collector. Giving up guarantees avoids the per-object overhead of those collectors, which is a bet that most applications want soft goals."
+     "quote": "heap regions. The collector has a reasonably accurate model",
+     "kind": "context",
+     "note": "Compare the granularity choice with Metronome. Hard real-time collectors make copying interruptible per object, which needs a forwarding word in every object header and a read barrier on every load, a constant tax. G1 instead makes the region the atomic unit and relies on prediction to keep each pause short. That avoids the per-access costs but means a single region with surprising survivors or a huge remembered set can blow a pause. A decade later ZGC and Shenandoah went back to per-object concurrency with load barriers, accepting the tax to decouple pause time from live data."
     }
    ]
   },
   {
-   "title": "2.1-2.3 Heap layout, remembered sets and evacuation",
+   "title": "2.1 Heap Layout/Heap Regions/Allocation",
    "page": 2,
-   "summary": "The heap is equal-sized regions with bump allocation and thread-local buffers. Write barriers feed a card-based remembered set per region, kept up to date by a concurrent thread. Evacuation pauses copy live objects out of a chosen set of regions in parallel.",
+   "summary": "The heap is a set of equal-sized contiguous regions, 1 MB by default. Mutators carve thread-local allocation buffers out of the current allocation region with a compare-and-swap and then bump-allocate privately. Free regions sit on a linked list. Objects larger than three-quarters of a region are humongous and get dedicated runs of contiguous regions that hold nothing else.",
    "notes": [
     {
      "page": 2,
-     "quote": "Objects whose size exceeds 3 / 4 of the heap region size, however, are termed",
-     "kind": "definition",
-     "note": "Humongous objects get their own contiguous regions, since copying them would be wasteful. The paper leaves their complications out."
-    },
+     "quote": "Humongous objects complicate the system in various ways.",
+     "kind": "critique",
+     "note": "This footnote waves away what became one of G1's most persistent production problems. A humongous object occupies whole regions, so a 1.1 MB array on 1 MB regions wastes nearly a region of tail space, and such objects were for years allocated straight into the old generation and reclaimed only after marking. Applications with many large buffers saw premature marking cycles, fragmentation that defeated contiguous allocation, and full collections. Fixes came piecemeal: eager reclaim of dead humongous regions (JDK 8u60), heap-size-based region sizing from 1 to 32 MB, and later larger maximum region sizes."
+    }
+   ]
+  },
+  {
+   "title": "2.2 Remembered Set Maintenance",
+   "page": 2,
+   "summary": "Each region's remembered set is a set of 512-byte cards that may contain pointers into it, stored as per-GC-thread hash tables. A post-write barrier filters stores within one region and null stores, then dirties the card of the written object and logs it in a thread-local buffer. A single concurrent refinement thread drains filled buffers, scans each logged card and inserts it into the remembered sets of regions it points to. Cards dirtied more than a few times are deferred to a hot queue scanned once at the next pause, trading concurrent work for pause work. If refinement falls behind, mutators process their own buffers.",
+   "notes": [
     {
      "page": 2,
      "quote": "This barrier uses a filtering technique mentioned briefly by",
      "kind": "method",
-     "note": "The write barrier XORs the two addresses and shifts to test whether source and target are in the same region, and also skips null stores. Same-region pointers need no record, which filters most writes."
+     "note": "The exclusive-or and shift is a neat trick: two addresses are in the same region exactly when they agree in every bit above the region size, so a few register instructions decide whether the store matters. Table 4 shows it is the single most effective filter, removing 37 to 40% of pointer writes, and null filtering removes another 30 to 37%. What the inline filter cannot avoid is the out-of-line path for the remaining writes, a card table read and a possible enqueue, which is far heavier than the single unconditional card mark of CMS or the parallel collectors."
     },
     {
      "page": 2,
-     "quote": "Some cards are hot:",
-     "kind": "method",
-     "note": "Cards written to repeatedly are deferred to the next pause instead of being reprocessed constantly. A second table counts dirtying and a hot queue holds the hottest."
+     "quote": "On non-sequentially consistent architectures memory",
+     "kind": "hindsight",
+     "note": "This footnote hides one of G1's lasting throughput costs. Because refinement threads clean cards concurrently with mutators writing to them, the barrier must order the pointer store before re-reading the card, which on x86 and Arm needs a StoreLoad fence on the slow path. Production G1 paid that fence for years, and it is a main reason G1's barrier costs more than the parallel collector's. Recent JDK work (around 2025) restructured refinement around a second card table swapped at safepoints specifically to remove this synchronisation from the barrier."
     },
     {
      "page": 2,
-     "quote": "Evacuation pauses exist to allow compaction: object movement",
+     "quote": "buffers perform the remembered set processing themselves.",
      "kind": "key",
-     "note": "Moving objects must look atomic to the program. Doing that concurrently is costly, so G1 moves objects only during short stop-the-world pauses, keeping them small by evacuating only part of the heap."
-    },
-    {
-     "page": 3,
-     "quote": "GC threads compete to claim",
-     "kind": "method",
-     "note": "Threads claim tasks (scan log buffers, scan remembered sets, copy objects), install forwarding pointers to decide who copies an object, and balance load by work stealing."
+     "note": "This is back-pressure, and it is easy to miss. If the application writes cross-region pointers faster than one refinement thread can absorb, the cost moves into the mutator threads that produce the writes, so latency appears as slower application code rather than as GC pauses. The paper's soft real-time accounting does not see it. Production G1 later used several refinement threads with activation thresholds tuned against a target for pending cards, and the throttling behaviour remained a source of puzzling latency in write-heavy services."
     }
    ]
   },
   {
-   "title": "2.4-2.7 Generational mode, marking and popular objects",
+   "title": "2.3 Evacuation Pauses",
+   "page": 2,
+   "summary": "At chosen points the mutators stop and G1 evacuates a collection set: it copies all live objects out of those regions into free regions and frees the originals. Moving objects only while the world is stopped avoids the cost of making relocation appear atomic to concurrently running mutators. The pause is parallel: GC threads claim tasks (draining logs, scanning remembered sets and roots, copying), copy into thread-local GC allocation buffers, race to install forwarding pointers and balance load by work stealing. Pointers from objects that marking proved dead are not followed.",
+   "notes": [
+    {
+     "page": 2,
+     "quote": "must appear atomic to mutators. This atomicity is costly",
+     "kind": "hindsight",
+     "note": "This is the decision that set G1's latency floor. Because relocation happens only in pauses, pause length scales with the live bytes in the collection set plus remembered-set and root scanning, so G1 can shrink pauses by collecting less, but cannot go much below about ten milliseconds on large, busy heaps. The successors that removed this floor paid exactly the atomicity cost the authors avoided: Azul's Pauseless (VEE 2005) and C4 (ISMM 2011) with a read barrier, Shenandoah (Flood and colleagues, 2016) with forwarding and load-reference barriers, and ZGC (JDK 11, 2018) with coloured pointers."
+    }
+   ]
+  },
+  {
+   "title": "2.4 Generational Garbage-First",
    "page": 3,
-   "summary": "Young regions are always collected and need no remembered set processing. Concurrent snapshot-at-the-beginning marking finds garbage and counts live bytes. Popular objects are optionally segregated to shrink remembered sets.",
+   "summary": "G1 can exploit the generational hypothesis without a fixed young generation. A region becomes young when it is used for mutator allocation, which commits it to the next collection set. In exchange, writes into young regions need no remembered-set tracking, since young objects are always scanned when evacuated. Generational mode is the default and the only mode evaluated. Pauses are fully young (only young regions) or partially young (young plus chosen old regions).",
    "notes": [
     {
      "page": 3,
      "quote": "We can heuristically designate a region as young when it is",
-     "kind": "method",
-     "note": "A region becomes young when it is chosen for allocation and is then committed to the next collection set. In return remembered sets need not track writes into young regions, so most writes cost nothing extra."
-    },
-    {
-     "page": 3,
-     "quote": "We use a form of snapshot-at-the-beginning concurrent",
-     "kind": "definition",
-     "note": "SATB marking finds all garbage that existed when marking started. Objects allocated during marking count as live and are not traced, which makes marking cheap."
-    },
-    {
-     "page": 4,
-     "quote": "ing requires mutator threads to record the values of pointer",
-     "kind": "method",
-     "note": "A barrier logs the old value of a pointer before it is overwritten, so no object in the starting snapshot is lost. It is skipped when marking is off or the old value is null."
-    },
-    {
-     "page": 4,
-     "quote": "The purpose of the stop-world final marking pause",
-     "kind": "method",
-     "note": "A short pause drains the remaining log buffers, since threads own partly filled buffers. It need not trace from roots again because they were marked at the start."
-    },
-    {
-     "page": 5,
-     "quote": "Finally, the cleanup phase sorts the heap regions by ex-",
      "kind": "key",
-     "note": "Efficiency is the garbage reclaimable divided by the estimated cost, including the remembered set scan. A region with little live data but a huge remembered set may rank low."
-    },
-    {
-     "page": 5,
-     "quote": "A popular object is one that is referenced from many lo-",
-     "kind": "method",
-     "note": "Popular objects are moved once to a reserved prefix of regions that are never collected, so they need no remembered sets. The feature is optional and off in most experiments."
+     "note": "Generations here are a labelling of regions, not a fixed address range, which is why young size can change from pause to pause as the pause predictor dictates. The real benefit is in the barrier: the most frequently written objects are new ones, and making young regions always collected removes most remembered-set work. Production G1 went further and dropped the pure garbage-first mode entirely, so G1 is always generational. The partially young pause became the mixed collection, the term every G1 log uses today."
     }
    ]
   },
   {
-   "title": "3 Heuristics",
+   "title": "2.5 Concurrent Marking",
+   "page": 3,
+   "summary": "SATB marking traces the object graph as it was at the start of marking, so it finds all objects that were garbage then. Objects allocated during marking are treated as live without tracing, using a per-region top-at-mark-start pointer instead of bitmap writes. Two bitmaps alternate roles so a completed marking stays usable while the next runs. The initial mark rides on a young pause, a pre-write barrier logs overwritten pointer values while marking runs, a final mark drains logs in parallel, and a cleanup pause finishes live-byte counting, frees fully empty regions and sorts regions by efficiency.",
+   "notes": [
+    {
+     "page": 3,
+     "quote": "greatly decreases concurrent marking costs, especially in a",
+     "kind": "method",
+     "note": "SATB versus incremental update is the key marking choice. CMS used incremental update: it tracks new pointers stored during marking, so at the end it must rescan everything modified, which made its remark pause long and unpredictable. SATB logs the old value before an overwrite, so nothing reachable at the snapshot is lost, and the final pause only drains buffers. The cost is floating garbage: objects that die during marking survive until the next cycle, and new allocations are all considered live. For a collector that marks rarely and wants short pauses, that is a good trade, and Table 2 shows the effect."
+    }
+   ]
+  },
+  {
+   "title": "2.6 Evacuation Pauses and Marking",
    "page": 5,
-   "summary": "Users give a heap bound and a soft real-time goal. The collector predicts pause cost, picks the collection set, schedules pauses within the time-slice limit and decides when to start evacuating and marking.",
+   "summary": "Evacuation never copies an object the last completed marking proved dead, and remembered-set entries from dead objects are ignored, which lets G1 reclaim dead cross-region structures without tracing from them. Evacuating an object during marking must preserve its mark state in both the previous and next markings, which the authors call subtle and omit. Evacuation pauses may run while the marking stack is non-empty, with the stack treated as a root source, so marking never delays a needed pause.",
+   "notes": [
+    {
+     "page": 5,
+     "quote": "It turns out that this is quite subtle and tricky.",
+     "kind": "critique",
+     "note": "This is the correctness core of the whole collector, the interaction between moving objects and an in-progress snapshot marking, and it is left out for space. Without it the reader cannot verify that marking stays sound when pauses move marked and unmarked objects, update TAMS values and relocate stack entries. That is a real gap for a paper introducing a concurrent algorithm. Production G1 has since had occasional bugs in exactly this area, and the later shift to rebuilding remembered sets during marking (around JDK 11) added more interactions of the same kind."
+    }
+   ]
+  },
+  {
+   "title": "2.7 Popular Object Handling",
+   "page": 5,
+   "summary": "An object referenced from many places inflates the remembered set of its region. G1 reserves a prefix of regions for popular objects, which are never collected and so need no remembered sets. When a region's remembered set passes a threshold, a popularity pause builds approximate reference counts and moves objects over a per-object threshold into the prefix; if none qualify, the region threshold doubles. The barrier's null check is replaced with a comparison against the prefix boundary, filtering both nulls and popular targets. The mechanism is off in the main experiments and may be superseded.",
+   "notes": [
+    {
+     "page": 5,
+     "quote": "We reserve a small prefix of the heap regions to contain",
+     "kind": "hindsight",
+     "note": "Popularity handling never shipped. Production G1 dealt with large remembered sets differently: coarsening (per-region entries degrade from card lists to bitmaps to a single bit meaning scan the whole region), and from around JDK 11 maintaining remembered sets only for old regions selected as collection candidates and rebuilding them during marking, so most old regions carry none. Recent JDKs let groups of candidate regions that will be collected together share a remembered set, close in spirit to the equivalence classes the authors sketch in section 4.6."
+    }
+   ]
+  },
+  {
+   "title": "3.1 User Inputs",
+   "page": 5,
+   "summary": "The user supplies a maximum heap size and a soft real-time goal, a time slice and a maximum stop-the-world GC time within it, plus a flag choosing generational mode. Only stop-the-world pauses count against the goal. The authors argue that on large multiprocessors concurrent collection is an evenly spread tax, and that soft real-time customers set their requirements by benchmarking, which already includes that tax.",
+   "notes": [
+    {
+     "page": 5,
+     "quote": "take into account the stop-world pauses and ignore any con-",
+     "kind": "critique",
+     "note": "The argument holds on an otherwise idle 8-way server and fails in the settings G1 now mostly runs in. In a container limited to one or two CPUs, refinement and marking threads compete directly with request threads, so a collector can meet its pause goal while the application's tail latency degrades. Because the goal ignores this, users cannot express the trade they actually care about. Later work on GC cost accounting (Blackburn's group, 2022) showed concurrent collectors' total CPU cost is often much higher than pause times suggest."
+    }
+   ]
+  },
+  {
+   "title": "3.2 Satisfying a Soft Real-Time Goal",
+   "page": 6,
+   "summary": "Meeting the goal means each pause must fit the bound and pauses must not cluster within a slice. For fully young pauses, the number of young regions is set from historically averaged fixed and per-region costs. For partially young and pure modes, a linear model predicts pause cost from a fixed term, dirty cards still to refine, remembered-set size and live bytes per region; parameters are learned online, padded by a user-specified number of standard deviations. Live bytes come from the last marking (an upper bound) or from tracked survival rates. A queue of recent pauses answers how long a pause can start now and when a given pause can start, and the collector delays work, growing the heap if allowed, to respect the slice.",
    "notes": [
     {
      "page": 6,
-     "quote": "Garbage-First is not a hard real-",
-     "kind": "limitation",
-     "note": "The goal is met with high probability, not certainty, and only stop-the-world pauses count, since concurrent work is seen as an evenly spread tax."
+     "quote": "We have a model for the cost of an evacuation pause that",
+     "kind": "key",
+     "note": "The model is deliberately simple: a fixed cost, a cost per dirty card still to refine, and per region a cost per remembered-set entry and per live byte. Its strength is that every input can be measured cheaply at the start of a pause and the coefficients are learned on the running machine. Its weakness is linearity and independence: it ignores cache effects, contention between GC threads, object graph shape and the cost of deep reference chains. The confidence padding (1 standard deviation in the experiments) trades throughput for fewer overshoots, a knob that survives as G1ConfidencePercent."
     },
     {
      "page": 6,
-     "quote": "In the latter cases, we model the cost of an evacuation",
-     "kind": "method",
-     "note": "Pause cost is a fixed part, a dirty card scanning part, and per region terms for remembered set scanning and live bytes copied. Parameters are estimated from past pauses, with a confidence setting that adds standard deviations."
-    },
-    {
-     "page": 6,
-     "quote": "This scheduling is achieved by maintaining a queue of",
-     "kind": "method",
-     "note": "A queue of recent pause start and stop times answers how long a pause can be started now and when a pause of a given length can next start. This keeps GC time within any time slice."
-    },
-    {
-     "page": 7,
-     "quote": "First, in all modes we choose a fraction h of the total",
-     "kind": "method",
-     "note": "A hard margin reserves to-space for copying, so a pause is forced at the hard limit even if it breaks the goal. A soft margin triggers concurrent marking early enough to finish before that."
-    },
-    {
-     "page": 7,
-     "quote": "A generational execution starts in fully-young mode.",
-     "kind": "method",
-     "note": "After a marking cycle the collector moves to partially-young pauses that add attractive old regions, and returns to fully young once their efficiency falls to that of young-only pauses."
+     "quote": "An important property of our algorithm is that as",
+     "kind": "critique",
+     "note": "Delaying collection is how G1 protects the time slice, but every delay is paid in memory: the heap grows to absorb allocation until the next pause is allowed. That makes the goal an exchange rate between latency and footprint, and once the heap reaches its maximum the hard margin forces a pause regardless of the goal. In practice production G1 relies mainly on resizing the young generation per pause, and users set heap size by trial. The paper does not measure how much extra footprint goal compliance costs."
     }
    ]
   },
   {
-   "title": "4 Performance evaluation",
+   "title": "3.3 to 3.5 Collection Set Choice and Initiation",
+   "page": 6,
+   "summary": "Old regions are considered in order of estimated garbage over estimated cost, so a mostly empty region with a huge remembered set can rank low. The initial ranking from cleanup is approximate because remembered sets grow, so a prefix is re-sorted at each pause. Selection stops when the pause bound or available space would be exceeded, with a mechanism for evacuation failure. A hard margin of free space forces a pause; a soft margin above it starts concurrent marking. G1 begins in fully young mode, switches to partially young after marking to harvest attractive old regions, and returns when their efficiency falls to that of young collections. In pure mode, marking restarts when cumulative efficiency of the mark-and-collect sequence peaks.",
+   "notes": [
+    {
+     "page": 7,
+     "quote": "nism for handling evacuation failure when necessary.",
+     "kind": "hindsight",
+     "note": "Evacuation failure, when survivors do not fit in free regions, appears in G1 logs as to-space exhausted and was one of its most feared events: objects that could not move must stay in place with self-forwarding pointers, and the pause stretches. The usual sequel was a full collection, which in production G1 was single-threaded until JDK 10 (JEP 307). The paper's hard margin became G1ReservePercent. Later the in-place handling became a feature: region pinning in JDK 22 (JEP 423) reuses it to keep objects in JNI critical regions from moving."
+    },
+    {
+     "page": 7,
+     "quote": "presently a constant, but will be calculated dynamically in",
+     "kind": "hindsight",
+     "note": "The soft margin became InitiatingHeapOccupancyPercent, a static 45% threshold that operators tuned by hand for years: too low and G1 marks constantly, too high and marking finishes too late, mixed collections cannot keep up and a full collection follows. JDK 9 added adaptive IHOP, which predicts marking duration and allocation rate to start marking just in time, delivering the dynamic calculation this sentence promised thirteen years later. Getting marking start time right turned out to matter more for avoiding full collections than the region-selection details."
+    }
+   ]
+  },
+  {
+   "title": "4 Performance Evaluation and 4.1 Benchmarks",
    "page": 7,
-   "summary": "G1 was built into HotSpot and run on an 8-way UltraSPARC against the production parallel-young plus CMS collector on SPECjbb and a telco benchmark.",
+   "summary": "G1 runs in a pre-release HotSpot 1.5 using the client JIT, on a Sun V880 with eight 750 MHz UltraSPARC III processors under Solaris 10, against ParNew plus CMS. The workloads are SPECjbb with 8 warehouses (about 165 MB live) and telco, a commercial call-processing benchmark with a 500 ms setup limit (about 100 MB live). All runs use 8 GC threads and a 1-sigma confidence. SPECjvm98 is excluded as single-threaded with small heaps, and no stop-the-world old collector is run because telco times out under long pauses.",
+   "notes": [
+    {
+     "page": 7,
+     "quote": "We use the “client” Java system; it was easier to modify the",
+     "kind": "critique",
+     "note": "Using the client compiler simplifies emitting the new barriers but distorts the throughput comparison. Client-compiled code is slower, so the fixed cost of G1's heavier write barriers is a smaller share of total time than it would be under the optimising server compiler that production servers used. The reported 3 to 10% gap to CMS is therefore probably an underestimate for real deployments. Barrier overhead was the cost later studies singled out as G1's main throughput penalty against the parallel collector."
+    },
+    {
+     "page": 7,
+     "quote": "SPECjvm98 benchmark suite. The Garbage-First collector",
+     "kind": "critique",
+     "note": "Two benchmarks, both chosen to fit the target, with live data of 100 to 165 MB and heaps up to 1 GB. That is reasonable for a first paper but leaves the claim of a server collector for large memories untested at the heap sizes where G1's design choices matter most: remembered-set footprint and scan cost grow with heap size and pointer density, and region count grows with heap size. G1's later reputation, both its successes and its tuning headaches, came from multi-gigabyte heaps that this evaluation never touches."
+    }
+   ]
+  },
+  {
+   "title": "4.2 Compliance with the Soft Real-time Goal",
+   "page": 8,
+   "summary": "The authors reject MMU curves as too worst-case and instead report, for each goal and heap size, the share of time slices that violate the goal, the average size of violations and the worst excess, quantised to 1 ms from a single run. Telco violates its goal in under 0.7% of slices in every configuration. SPECjbb stays under 5%, mostly around 2%, but the tight 100/200 goal performs badly, with worst-slice excess of 63 to 100%. CMS, given a young size tuned to fit one goal, violates far more often and always has a worst slice at 100%, from its remark pauses and, on SPECjbb's smaller heaps, from serial full collections.",
    "notes": [
     {
      "page": 8,
-     "quote": "Considering the Garbage-First configurations, we see that",
-     "kind": "result",
-     "note": "On telco, the goal is violated in under 0.5 per cent of time slices in most cases. SPECjbb stays under 5 per cent, mostly around 2 per cent. CMS has far worse violations, from its final marking phase and full collections."
+     "quote": "constraints. However, its inherently worst-case nature fails",
+     "kind": "context",
+     "note": "This choice of metric tells you what kind of collector G1 is. Cheng and Blelloch's minimum mutator utilisation captures the worst window, the property a hard real-time system must guarantee. G1's three statistics describe how often and by how much the goal is missed, the right questions for a soft goal. They are sensible, but note the costs: results come from a single run per configuration, quantised to 1 ms, so the variance between runs is unknown, and a small V% can still hide a terrible worst slice, as the 100/200 SPECjbb row shows."
     },
     {
-     "page": 9,
-     "quote": "Comparing the SPECjbb results of Garbage-First and CMS we see",
+     "page": 8,
+     "quote": "goal is violated in less than 0.5% of time slices, in most cases,",
      "kind": "result",
-     "note": "CMS has 5 to 10 per cent higher throughput on SPECjbb and 3 to 4 per cent on telco. The authors say many customers would trade this for predictable pauses."
-    },
-    {
-     "page": 9,
-     "quote": "The results show that",
-     "kind": "result",
-     "note": "Maximum final marking pauses are 25 ms for G1 and 935 ms for CMS on SPECjbb, and 49 ms against 382 ms on telco, showing the benefit of SATB marking."
-    },
-    {
-     "page": 10,
-     "quote": "Clearly, however, the SPECjbb results represent a signifi-",
-     "kind": "limitation",
-     "note": "Remembered sets take about as much space as the live data in SPECjbb, at 20 to 29 per cent of the heap. Popular object handling helps telco a lot but not SPECjbb, which motivates the region constraint idea they describe."
+     "note": "Read Table 1 by columns, not just rows. V% is the fraction of slices over budget, avgV% is how badly they miss and wV% is the worst slice. For telco G1 rarely misses and by little; for SPECjbb tighter goals fail more, and the 100/200 goal is plainly unachievable on that heap. The CMS rows are not a like-for-like comparison: CMS cannot take a goal, so the authors tuned its young generation to one G1 setting and scored it against that goal. The 100% worst-slice entries come from remark and full collections, which is exactly the weakness G1 was built to fix."
     }
    ]
   },
   {
-   "title": "5-6 Related work and conclusions",
+   "title": "4.3 Throughput/GC Overhead and 4.4 Parallel Scaling",
+   "page": 8,
+   "summary": "On SPECjbb CMS falls back to full collections at 640 MB and below, while G1 does so only at 384 MB; at larger heaps G1's throughput is steady and depends on the GC time allowed, not the slice length. CMS is still 5 to 10% faster on SPECjbb and 3 to 4% faster on telco. Maximum final marking pauses are 25 ms and 49 ms for G1 against 935 ms and 382 ms for CMS. Fully young pauses, measured with a fixed young size, scale appreciably but not linearly to 8 processors.",
+   "notes": [
+    {
+     "page": 9,
+     "quote": "that CMS is ahead, by between 5% and 10%.",
+     "kind": "result",
+     "note": "The authors state the throughput cost plainly and then argue that customers will pay it for predictability, a product judgement rather than a measured result. History largely agreed: G1 replaced CMS as the default in JDK 9 and CMS was removed in JDK 14. But the gap never fully closed against throughput-oriented collectors. Studies through the 2010s and 2020s consistently found G1 slower than the parallel collector on batch workloads, mainly from the heavier barriers and concurrent refinement, which is why the parallel collector is still the recommended choice for pure throughput jobs."
+    },
+    {
+     "page": 9,
+     "quote": "the SATB marking algorithm is quite effective at reducing",
+     "kind": "result",
+     "note": "Table 2 is the cleanest win in the paper: 25 ms against 935 ms on SPECjbb and 49 ms against 382 ms on telco. The difference is structural, not tuning. CMS's incremental-update remark must rescan dirty cards and roots, so its length depends on how much the application wrote during marking. G1's SATB remark only drains logged old values, in parallel. These are maximums across all configurations, which is the right statistic here, since a remark pause is a worst-case event per marking cycle."
+    }
+   ]
+  },
+  {
+   "title": "4.5 Space Overhead and 4.6 Remembered Set Overhead/Popularity",
+   "page": 9,
+   "summary": "Fixed overheads are modest: about 0.2% for each card table, about 3% for the two marking bitmaps, 8 MB for the marking stack. Remembered sets are the problem. On SPECjbb with a 1 GB heap they take 205 MB with popularity handling and 289 MB without, close to the live data size, because many medium-lived objects point into long-lived regions. Telco's fall from 20 MB to under 5 MB shows popularity handling can work. The authors sketch a constraint scheme where heavily cross-referencing regions are collected together as an equivalence class. Barrier filtering removes most writes before the slow path, but the authors could not find a trustworthy way to measure barrier cost.",
+   "notes": [
+    {
+     "page": 10,
+     "quote": "Clearly, however, the SPECjbb results represent a signifi-",
+     "kind": "critique",
+     "note": "This is the most important negative result in the paper and the authors deserve credit for showing it. A remembered-set footprint of 20 to 29% of the heap, roughly the size of the live data, undercuts the footprint argument against copying and hard real-time collectors. It is a property of the design: bidirectional remembered sets cost memory proportional to cross-region pointers, and ordinary object graphs have many. Remembered-set footprint remained G1's main memory overhead for over a decade, driving the coarsening scheme, the candidate-only remembered sets from around JDK 11 and the container rework around JDK 18."
+    },
+    {
+     "page": 10,
+     "quote": "We were not able to develop an experimental methodol-",
+     "kind": "critique",
+     "note": "This admission matters because barrier cost is where G1's throughput gap mostly comes from. G1 adds a pre-write barrier during marking and a post-write barrier that runs on every reference store, both much heavier than a plain card mark. Without a measurement, the paper cannot separate barrier overhead from pause and refinement overhead in the 3 to 10% gap. Later work did measure it: Blackburn's group compared barrier costs across collectors (ISMM 2012 and later), and HotSpot engineers repeatedly optimised the G1 barrier, most recently by moving barrier expansion later in compilation (JDK 24, JEP 475)."
+    }
+   ]
+  },
+  {
+   "title": "5 Related Work",
    "page": 10,
-   "summary": "G1 borrows from incremental, concurrent and oldest-first collectors, and differs from the Train algorithm and Metronome mainly in choice of regions and in not giving hard guarantees.",
+   "summary": "G1 assembles ideas from incremental and replicating copying collectors, mostly concurrent marking (including the authors' own CMS work), parallel evacuation and oldest-first collection. Against the Train it adds concurrent marking for completeness, bidirectional remembered sets and marking-guided region choice. Against Lang and Dupont and Ben-Yitzhak and colleagues, it compacts in many small steps and uses liveness and pause goals. Against Mark-Copy, it is parallel and concurrent with free collection order. Against Metronome, it avoids the forwarding word and read barrier by accepting soft rather than hard real-time behaviour.",
+   "notes": [
+    {
+     "page": 10,
+     "quote": "differs from the Train algorithm in using concurrent mark-",
+     "kind": "context",
+     "note": "The Train is the right ancestor to compare with, because HotSpot had shipped it as the incremental collector option and abandoned it. Its weaknesses were exactly the ones G1 targets: no completeness guarantee without carefully moving whole structures from train to train, a fixed collection order from one-way remembered sets, and no notion of which car was worth collecting. G1 keeps the idea of independently collectable units and replaces the clever ordering argument with brute force: global concurrent marking plus full remembered sets."
+    },
+    {
+     "page": 11,
+     "quote": "nique). Garbage-First avoids these space and time costs; we",
+     "kind": "hindsight",
+     "note": "The Brooks forwarding pointer and read barrier that G1 avoided came back, notably through one of G1's own authors. Christine Flood led Shenandoah at Red Hat (PPPJ 2016), which added a Brooks-style forwarding word to every object so evacuation could run concurrently with the application, then dropped the extra word in Shenandoah 2.0 (JDK 13) by storing forwarding in the header. ZGC used coloured pointers and load barriers instead. Both accepted the access-path tax G1 rejected, because by the late 2010s heaps of hundreds of gigabytes made stop-the-world evacuation the dominant latency problem."
+    }
+   ]
+  },
+  {
+   "title": "6 Conclusions and Future Work",
+   "page": 11,
+   "summary": "The authors claim three contributions: a high-performance server collector that compacts enough to avoid fine-grained free lists entirely, efficiency-ordered region selection driven by marking data that fits a pause goal, and a pause scheduler more flexible than Metronome's because it allows several pauses of different lengths per slice. Future work includes cheaper barriers and remembered sets, static barrier elimination, further tuning and use of escape analysis.",
    "notes": [
     {
      "page": 11,
-     "quote": "Garbage-First avoids these space and time costs; we",
-     "kind": "context",
-     "note": "Metronome copies in tiny interruptible steps using forwarding pointer words and read barriers. G1 pays for remembered sets instead and drops hard guarantees."
-    },
-    {
-     "page": 11,
-     "quote": "It is the first high-performance server-style collector",
-     "kind": "key",
-     "note": "G1 compacts enough to avoid free lists for allocation, which removes most fragmentation and simplifies allocation to a pointer bump."
-    },
-    {
-     "page": 11,
-     "quote": "It tries to schedule future pauses so that they do not",
-     "kind": "context",
-     "note": "Unlike Metronome, G1 can fit several pauses of different lengths within a time slice, which gives more flexibility."
+     "quote": "that compacts sufficiently to completely avoid the use",
+     "kind": "hindsight",
+     "note": "This claim aged best. Avoiding free-list allocation removed CMS's characteristic failure, fragmentation that eventually forced a long serial compaction, and gave G1 fast bump-pointer allocation everywhere. Region-based compacting heaps became the norm for server runtimes: .NET moved its GC to regions in .NET 7 (2022), and Immix (2008) and LXR (PLDI 2022) explored the same space with mark-region designs that compact opportunistically. The list of future work is also accurate: barriers and remembered sets are what G1's maintainers spent the next twenty years improving.",
+     "refs": [
+      "immix-a-mark-region-garbage-collector-with-space-2008"
+     ]
     }
    ]
   }
+ ],
+ "evaluation": "The evaluation measures goal compliance, throughput, marking pause length, parallel scaling of young pauses and space overhead, on one machine: a Sun V880 with eight 750 MHz UltraSPARC III processors running Solaris 10 and a pre-release HotSpot 1.5 with the client JIT. The only baseline is ParNew plus CMS, which was the right production competitor. Two workloads are used, SPECjbb (8 warehouses, about 165 MB live) and telco (about 100 MB live), with heaps from 384 MB to 1 GB.\n\n**How to read the key results.** Table 1 is the core. G1 meets its goals in all but a few percent of time slices, except where the goal is plainly unrealistic (100 ms in 200 ms on SPECjbb). CMS's worst slices are always over budget by the full allowed mutator time, driven by remark and full collections. Table 2 shows the structural advantage of SATB: maximum final mark pauses of 25 to 49 ms against 382 to 935 ms. Figures 3 and 4 give the price, 5 to 10% throughput on SPECjbb and 3 to 4% on telco. Table 3 is the warning sign: remembered sets consume 20 to 29% of a 1 GB SPECjbb heap.\n\n**What is missing or weak.**\n\n- **Scale.** Heaps up to 1 GB on 8 processors; the design targets large memories, but no multi-gigabyte heaps, where remembered-set and region-count effects dominate.\n- **Baselines.** No parallel stop-the-world collector for throughput reference (excluded because telco times out), no Train, no hard real-time collector.\n- **Variance.** Compliance tables come from a single run per configuration; telco throughput varies enough that 15 runs are averaged.\n- **Concurrent cost.** CPU consumed by refinement and marking threads is excluded from the goal and not reported, and barrier cost is explicitly unmeasured.\n- **Failure modes.** Evacuation failure, humongous allocation and full collections are mentioned but not characterised; footprint cost of delaying pauses is not reported.\n- **Compiler.** The client JIT makes barrier overhead look smaller than it would under the server compiler.\n- **Pause distribution.** No pause histograms or percentiles, only violation statistics against goals.\n\nThe claims that follow from the data: G1 meets soft goals much better than CMS on these workloads, its marking pauses are short, and the throughput cost is single-digit percent. The claim that it is ready for large memories does not yet follow; the remembered-set numbers point the other way.",
+ "strengths": [
+  {
+   "point": "Collection order decoupled from heap structure",
+   "detail": "Bidirectional remembered sets plus concurrent marking let G1 collect any regions in any order, so it can pick by profitability and fit pauses to a budget. This removed the Train's ordering constraints and CMS's need for a serial compacting fallback in normal operation."
+  },
+  {
+   "point": "Pause time as a controlled quantity",
+   "detail": "A cheap linear model with online calibration and a confidence margin turns pause length into something the collector predicts and controls. That user-facing goal, MaxGCPauseMillis, is why G1 could become a default: most users set one number instead of tuning generation sizes."
+  },
+  {
+   "point": "SATB marking with short pauses",
+   "detail": "Piggy-backing initial mark on a young pause and draining logs in parallel at final mark gives marking pauses an order of magnitude shorter than CMS's, as Table 2 shows. TAMS pointers avoid slowing allocation during marking."
+  },
+  {
+   "point": "Compaction everywhere",
+   "detail": "Because every reclaimed region is evacuated, G1 allocates only by bumping pointers and never fragments in the CMS sense. This removed the long serial full collections that made CMS operationally dangerous."
+  },
+  {
+   "point": "Honest reporting of costs",
+   "detail": "The paper states the throughput loss, shows remembered sets near the size of live data on SPECjbb, admits barrier cost could not be measured and flags humongous objects and the evacuation-marking interaction as unresolved. That candour made it a good roadmap for the work that followed."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Remembered-set footprint and cost",
+   "detail": "Recording every cross-region pointer costs memory proportional to pointer density: 20 to 29% of a 1 GB SPECjbb heap. HotSpot spent years on coarsening, candidate-only remembered sets (around JDK 11) and container reworks (around JDK 18) to tame it."
+  },
+  {
+   "point": "Heavy write barriers",
+   "detail": "A filtered post-write barrier with a slow path that may need a StoreLoad fence, plus a pre-write barrier during marking, costs more than a plain card mark on every reference store. This is the main source of G1's lasting throughput gap to the parallel collector and was unmeasured in the paper."
+  },
+  {
+   "point": "Stop-the-world evacuation sets a latency floor",
+   "detail": "Pause length still scales with live bytes copied and remembered-set and root scanning, so very large or allocation-heavy heaps cannot get sub-millisecond pauses. ZGC (JDK 15 production) and Shenandoah removed the floor with concurrent relocation and load barriers."
+  },
+  {
+   "point": "Concurrent overhead outside the goal",
+   "detail": "Refinement and marking CPU, plus mutator back-pressure when refinement falls behind, are invisible to the pause goal. In small containers this cost competes with the application and the goal no longer describes user-visible latency."
+  },
+  {
+   "point": "Unexamined failure modes",
+   "detail": "Humongous objects, evacuation failure and full collections are footnotes or one-liners, yet in production they caused the worst G1 incidents. Full collections stayed single-threaded until JDK 10."
+  },
+  {
+   "point": "Static tuning constants",
+   "detail": "The hard and soft margins are constants the authors say should be dynamic. The soft margin became InitiatingHeapOccupancyPercent, which operators tuned by hand until adaptive IHOP arrived in JDK 9."
+  },
+  {
+   "point": "Narrow evaluation",
+   "detail": "Two benchmarks, sub-gigabyte heaps, single runs for compliance, the client JIT and only CMS as a baseline. The results establish feasibility, not the general-purpose default status G1 later took."
+  }
+ ],
+ "hindsight": "G1 took a long road from paper to default. It appeared as an experimental collector in JDK 6u14 (2009), became supported in JDK 7u4 (2012) and replaced the parallel collector as HotSpot's default in JDK 9 (2017, JEP 248). CMS was deprecated in the same release and removed in JDK 14. The core architecture survived intact: equal-sized regions, per-region remembered sets fed by a filtered post-write barrier and concurrent refinement, SATB marking, young regions always collected, mixed collections of old regions ranked by garbage per cost, and a pause target.\n\nMuch of the rest changed. **Pure garbage-first mode** and **popularity pauses** were dropped; G1 is always generational. **Remembered sets** were reorganised repeatedly: coarsening levels, then from around JDK 11 maintaining them only for old regions chosen as collection candidates and rebuilding them during marking, then a new container representation around JDK 18, and recently shared sets for groups of regions collected together. **Full collections** became parallel in JDK 10 (JEP 307). **Marking start** became adaptive in JDK 9. **Mixed collections** became abortable in JDK 12 (JEP 344), and G1 learned to return memory promptly to the operating system in JDK 12 (JEP 346), which mattered once it ran in containers. **Humongous** handling needed eager reclaim and larger region sizes. **Barriers** were reworked repeatedly, most recently to remove synchronisation from the post-write barrier. Region pinning (JDK 22) reused evacuation-failure handling.\n\nAt the low-latency end G1 was superseded by **concurrent compactors**. Azul's Pauseless (2005) and C4 (2011) showed that read barriers make concurrent relocation practical; **Shenandoah** (Red Hat, led by G1 co-author Christine Flood, 2016) and **ZGC** (Oracle, experimental in JDK 11, production in JDK 15, generational in JDK 21) brought it to OpenJDK, with pauses near or below a millisecond regardless of heap size and a throughput and memory cost. G1 settled into the role it was designed for: the general-purpose compromise between throughput and latency.\n\nThe broader idea spread: region-based compacting heaps are standard in server runtimes (.NET regions in .NET 7). Research kept probing the trade-offs. Immix (2008) showed mark-region collection can be fast and space efficient; LXR (PLDI 2022) combined reference counting with Immix and reported lower tail latency than G1, Shenandoah and ZGC on several workloads at better throughput, a reminder that G1's choices are not the only good ones.\n\nWhat the paper did not anticipate: heaps of tens to hundreds of gigabytes, where remembered-set footprint and stop-the-world evacuation dominate; containers with tiny CPU quotas, where concurrent work is not a free tax; and how much of a collector's real-world quality depends on its handling of edge cases (humongous objects, evacuation failure, marking start) rather than the steady-state algorithm.",
+ "future": "Rebuilt today, I would keep the region heap, liveness-ordered mixed collections and a pause target, because these give a good default for the large middle of server workloads. I would change four things.\n\nFirst, offer **concurrent relocation** as a mode rather than a separate collector. The load-barrier techniques of ZGC and Shenandoah are mature, and a collector that can switch between stop-the-world evacuation for throughput and concurrent evacuation for latency would serve both ends without asking users to choose a different GC.\n\nSecond, express goals in **CPU budget as well as pause time**. Containers make concurrent GC threads a direct cost to the application, so the user should be able to say how much CPU collection may use, and the collector should account for refinement, marking and barrier work, not just pauses.\n\nThird, rethink **remembered sets** around collection groups from the start: decide which regions will be collected together and track only pointers into those groups, the equivalence-class idea from section 4.6. Combine with cheaper barriers that avoid fences, using epoch-based card table swaps.\n\nFourth, design for **hardware realities**: NUMA-aware region placement and GC thread affinity for multi-socket machines, heaps of hundreds of gigabytes, and possibly tiered memory (CXL-attached), where cold old regions could live on slower memory and the cost model would need a per-tier term.\n\nOpen problems remain. Pause prediction under bursty allocation and phase changes is still heuristic. Large objects still fit poorly in fixed regions. And there is no consensus on the best end-to-end metric for a collector; pause percentiles, MMU, CPU cost and footprint all pull in different directions.",
+ "refs": [
+  "immix-a-mark-region-garbage-collector-with-space-2008",
+  "a-unified-theory-of-garbage-collection-2004",
+  "the-tail-at-scale-2013"
  ],
  "terms": [
   {
    "term": "Heap region",
-   "meaning": "An equal-sized contiguous piece of the heap, the unit of allocation, marking statistics and evacuation."
+   "meaning": "A fixed-size contiguous block of the heap (1 MB by default in the paper) that is the unit of allocation and collection."
   },
   {
    "term": "Remembered set",
-   "meaning": "For each region, the cards that may hold pointers into it, maintained by a write barrier and a concurrent thread."
+   "meaning": "Per-region set of cards that may hold pointers into the region from other regions, used as roots when the region is evacuated."
   },
   {
-   "term": "Evacuation pause",
-   "meaning": "A stop-the-world pause that copies live objects out of a chosen collection set into free regions."
+   "term": "Card table",
+   "meaning": "One byte per 512-byte card of heap, dirtied by the write barrier to record that a card may contain an interesting pointer."
   },
   {
-   "term": "SATB marking",
-   "meaning": "Snapshot-at-the-beginning marking: finds everything reachable when marking began, using a barrier that logs overwritten pointers."
+   "term": "Concurrent refinement",
+   "meaning": "Background processing of logged dirty cards that scans them and inserts them into the remembered sets of the regions they point to."
   },
   {
    "term": "Collection set",
-   "meaning": "The set of regions chosen for evacuation in a given pause."
+   "meaning": "The regions chosen for a given evacuation pause: all young regions plus, in partially young pauses, selected old regions."
+  },
+  {
+   "term": "Evacuation pause",
+   "meaning": "A stop-the-world, parallel pause that copies live objects out of the collection set and frees those regions."
+  },
+  {
+   "term": "Fully young / partially young pause",
+   "meaning": "A pause collecting only young regions, versus one that also adds old regions ranked by efficiency; the latter is today's mixed collection."
+  },
+  {
+   "term": "SATB marking",
+   "meaning": "Snapshot-at-the-beginning marking: logs the old value of overwritten pointers so every object reachable when marking started is marked, at the cost of floating garbage."
   },
   {
    "term": "TAMS",
-   "meaning": "Top at mark start: per-region boundary above which objects were allocated during marking and count as live."
+   "meaning": "Top at mark start: a per-region pointer recorded at the start of marking; objects above it were allocated during marking and are implicitly live."
+  },
+  {
+   "term": "GC efficiency",
+   "meaning": "Estimated reclaimable bytes in a region divided by the estimated cost of collecting it, the ordering behind the name Garbage-First."
+  },
+  {
+   "term": "Soft real-time goal",
+   "meaning": "At most x ms of stop-the-world GC in any y ms slice, to be met with high probability rather than guaranteed."
+  },
+  {
+   "term": "Confidence parameter",
+   "meaning": "Number of standard deviations added to learned cost coefficients to make pause predictions conservative."
+  },
+  {
+   "term": "Humongous object",
+   "meaning": "An object larger than three-quarters of a region, placed in dedicated contiguous regions."
+  },
+  {
+   "term": "Hard and soft margins",
+   "meaning": "Reserved free fractions of the heap: reaching the hard limit forces a pause; passing the soft limit starts concurrent marking."
+  },
+  {
+   "term": "Evacuation failure",
+   "meaning": "Running out of free regions while copying survivors, leaving objects in place and usually lengthening the pause or forcing a full collection."
   }
  ],
  "questions": [
-  "Why do G1's remembered sets record pointers from all regions, and what does it cost compared to one-way remembered sets?",
-  "Why does SATB marking need a write barrier on overwritten values, and why can objects allocated during marking skip tracing?",
-  "How does G1 decide which regions to put in the collection set, and what happens when a region's remembered set grows?",
-  "How does the pause scheduling queue let G1 meet a goal of x ms in any y ms time slice?",
-  "Why do the results show CMS with higher throughput but worse pause behaviour, and what trade-off do the authors choose?"
+  {
+   "q": "Why does G1 record pointers into each region from all other regions, and what does it cost?",
+   "a": "So that any subset of regions can be collected in any order: the remembered set of each collection-set region supplies all external roots. The Train's one-way sets were cheaper but forced a fixed order, which prevents choosing regions by profitability or fitting pauses to a budget. The cost is a barrier on every cross-region store, concurrent refinement CPU and memory: on SPECjbb remembered sets reached 20 to 29% of a 1 GB heap. Production G1 later kept full remembered sets only for regions likely to be collected."
+  },
+  {
+   "q": "Why can a region with very little live data be a poor choice for the collection set?",
+   "a": "Collection cost is not just copying live bytes; the collector must also scan every card in the region's remembered set to find pointers into it. A nearly empty region that many other regions point to can cost more to collect than a half-full region with few incoming pointers. G1's efficiency metric divides garbage by predicted cost, including the remembered-set term, so such a region ranks low. This is the precise meaning of garbage-first."
+  },
+  {
+   "q": "SATB or incremental update: which marking did G1 choose, why, and what is the cost?",
+   "a": "SATB, which logs the old value of each overwritten pointer during marking so everything reachable at the start is marked. Its final pause only drains those logs, giving remark pauses of tens of milliseconds against hundreds for CMS's incremental-update remark, which must rescan modified cards and roots. The costs are floating garbage, since objects that die during marking and all new allocations survive the cycle, and an extra pre-write barrier while marking is active."
+  },
+  {
+   "q": "How does G1 predict pause time, and where does the prediction fail?",
+   "a": "It uses a linear model: a fixed cost, a cost per dirty card still to refine, and per region a cost per remembered-set card and per live byte, with coefficients learned online and padded by a confidence margin. Inputs come from marking (live bytes, an upper bound) and survival rates for young regions. It fails when survivors exceed estimates, when remembered sets grow between ranking and collection, or when cache and contention effects break linearity. The worst case, running out of to-space, causes evacuation failure and potentially a full collection."
+  },
+  {
+   "q": "G1 meets pause goals well but is 3 to 10% slower than CMS. Where does the throughput go?",
+   "a": "Mainly into barriers and concurrent work. Every reference store runs a filtered post-write barrier whose slow path dirties and logs a card, and while marking a pre-write barrier logs old values. Refinement threads scan logged cards, and marking runs concurrently. Pauses are also shorter and more frequent, with fixed costs each time. The paper could not measure barrier cost; the client JIT likely understated it, and later work found barriers the dominant gap to the parallel collector."
+  },
+  {
+   "q": "Why do ZGC and Shenandoah exist if G1 already bounds pauses?",
+   "a": "G1 bounds pauses by collecting less, but evacuation is still stop-the-world, so pause length scales with live data copied plus root and remembered-set scanning. On heaps of tens or hundreds of gigabytes, or with high survival, that floor is tens of milliseconds or more. ZGC and Shenandoah relocate objects concurrently using load barriers, so pauses are near a millisecond regardless of heap size. They pay with a read-side barrier and generally lower throughput or higher memory, which is the trade G1's authors explicitly declined."
+  },
+  {
+   "q": "What does the paper's soft real-time goal leave out, and why does that matter in containers?",
+   "a": "It counts only stop-the-world time. Concurrent refinement and marking consume CPU, and if refinement falls behind, mutator threads do the work themselves. On a dedicated 8-way machine that is a small even tax, but in a container with one or two CPUs it competes with request handling and can raise tail latency while every pause meets its target. A better goal would include a CPU budget for all collection work."
+  },
+  {
+   "q": "What production problems did the paper underweight, and how were they fixed?",
+   "a": "Humongous objects wasted region tails and filled the old generation early; fixed partly by eager reclaim and larger regions. Evacuation failure led to single-threaded full collections until JDK 10 made them parallel. Marking start was a static occupancy threshold, made adaptive in JDK 9. Remembered-set memory was repeatedly reduced by coarsening and by candidate-only remembered sets. Each was mentioned in a footnote or a future-work line in the paper."
+  },
+  {
+   "q": "How would you design the collection-set choice if you could change one thing?",
+   "a": "Decide collection groups first and maintain remembered sets only for pointers into each group, so regions that point heavily at each other are collected together and need no mutual tracking. This is the equivalence-class idea from the paper's section 4.6, and it shrinks remembered sets and their scan cost at the price of less freedom in choosing regions. Production G1 moved in this direction with candidate-only and shared remembered sets for groups of old regions."
+  }
  ],
  "related": [
   {
-   "id": "a-unified-theory-of-garbage-collection-2004",
-   "why": "A framework that places tracing, reference counting and hybrids like this in one picture."
-  },
-  {
    "id": "immix-a-mark-region-garbage-collector-with-space-2008",
-   "why": "Another region-based collector, which combines marking with opportunistic copying for space efficiency."
+   "why": "A mark-region alternative that compacts opportunistically within fine-grained blocks rather than evacuating whole regions, and the base of LXR, a later low-latency challenger to G1."
   },
   {
-   "id": "a-brief-history-of-just-in-time-2003",
-   "why": "Context on the managed runtimes, such as HotSpot, in which these collectors are used."
+   "id": "a-unified-theory-of-garbage-collection-2004",
+   "why": "Same-year framework that explains remembered sets and write barriers as a form of reference counting over region boundaries, the lens for G1's remembered-set costs."
   },
   {
    "id": "the-tail-at-scale-2013",
-   "why": "Explains why pause time and tail latency matter for server applications."
-  },
-  {
-   "id": "arc-a-self-tuning-low-overhead-replacement-cache-2003",
-   "why": "Another example of self-tuning policy driven by measured costs."
+   "why": "Explains why the occasional long pause in a single server dominates fleet-wide tail latency, the motivation for pause goals."
   }
  ]
 }

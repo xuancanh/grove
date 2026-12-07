@@ -1,240 +1,451 @@
 {
  "id": "gemini-2023",
- "tldr": "Gemini speeds up recovery from failures in large-model training by checkpointing to the CPU memory of the GPU machines every iteration, instead of to slow remote storage. Two ideas make it work: a replica placement scheme that maximises the chance a checkpoint survives, and a traffic schedule that hides checkpoint transfers in idle network gaps.",
- "why": "Big training jobs fail often: OPT-175B saw about 110 failures in two months. Existing systems write checkpoints to remote persistent storage whose bandwidth is low, so they checkpoint rarely (BLOOM every three hours) and lose hours of work per failure, plus slow retrieval. Because synchronous training makes every machine roll back together, that cost scales with cluster size. Gemini moves the checkpoint to a much faster tier.",
+ "version": 2,
+ "tldr": "GEMINI (SOSP 2023, Rice and AWS) makes failure recovery in large-model training fast by checkpointing every iteration into CPU memory, both on the local machine and on peer machines, instead of every few hours to remote storage. Two mechanisms make that work: a group placement of replicas, proved optimal, that maximises the chance some copy survives a failure, and a scheduler that splits checkpoint traffic into small chunks and slots them into idle gaps in the training network so iterations do not slow down. Verdict: the right idea, now standard practice, but the headline 13 times gain covers only lost progress and retrieval, which the paper's own measurements show is a small part of the 7 to 12 minutes a failure actually costs.",
+ "why": "Checkpointing to peer memory is now part of every serious large-scale training stack, and GEMINI is the paper that framed it for accelerators, with a clean placement argument and a concrete answer to interference. For interviews it is the standard starting point for 'how often should a large job checkpoint, and where to?', and its evaluation is a good exercise in separating what a metric includes from what end-to-end downtime contains.",
+ "context": "In 2022 and 2023 the public record of large training runs was a record of failures. Meta's OPT-175B logbook described more than a hundred restarts in about two months on 992 A100s; BigScience trained BLOOM on 384 A100s for three and a half months and checkpointed every three hours. Synchronous data, tensor and pipeline parallelism mean that one failed GPU halts the whole job and sends every rank back to the last complete checkpoint, so each failure costs the time since that checkpoint plus the time to reload it. Both were bounded by remote persistent storage: checkpoints of hundreds of gigabytes to several terabytes, written to a shared file system or object store over links much slower than the training network.\n\nPrior work attacked parts of this. CheckFreq (FAST 2021) split checkpointing into a quick snapshot to host memory and an asynchronous persist, and tuned frequency online, but still recovered from remote storage. Check-N-Run (NSDI 2022) compressed recommendation-model checkpoints. DeepSpeed and PyTorch offered save utilities, with asynchronous variants appearing. Systems for preemptible instances, Varuna and Bamboo, handled churn through elasticity and redundant computation. In HPC, multi-level checkpointing (diskless checkpointing in the 1990s, LLNL's Scalable Checkpoint/Restart library in 2010) had long kept copies in partner nodes' memory. None of the ML systems combined very frequent in-memory copies with protection against losing whole machines.\n\nZhuang Wang (Rice University, interning at AWS) and colleagues at AWS observed three things about cloud GPU instances. Host DRAM is large relative to HBM (1,152 GB against 320 GB on a p4d.24xlarge), so a few full copies of a machine's training state fit. The training network, 400 Gbps of EFA per p4d, is far faster than the 20 Gbps they measured to FSx. And under **ZeRO-3**, where parameters are gathered layer by layer, that network sits idle for part of every iteration while GPUs compute.\n\nThe bet: checkpoint every iteration into CPU memory, locally (for software failures, where the machine survives) and on peer machines (for hardware failures, where it does not); keep the slow remote checkpoint only for durability and other uses; and hide replication traffic in the network's idle time. Two questions follow and structure the paper: where to put replicas so a failure rarely destroys every copy, and how to move gigabytes per GPU per iteration without slowing training.",
  "contributions": [
-  "The first system to use CPU-memory checkpoints across machines for failure recovery in large-model training",
-  "A checkpoint placement strategy (group, with ring for leftovers) proved optimal when machines divide evenly by replicas and near-optimal otherwise",
-  "A traffic-interleaving scheduler that partitions checkpoints and sends them in profiled idle network spans",
-  "A failure recovery design with worker agents, a root agent, a key-value store and a cloud operator that separates software from hardware failures",
-  "An evaluation on up to 16 GPU instances showing under 1 percent throughput impact, per-iteration checkpointing and more than 13x faster recovery"
+  "A decoupled, hierarchical checkpoint design: recovery checkpoints in local and remote CPU memory every iteration, checkpoints for other purposes in remote persistent storage on a slow schedule.",
+  "A mixed placement strategy (groups of m machines that replicate to each other, with a ring for leftovers) proved optimal for recovery probability when m divides N and near-optimal otherwise.",
+  "A traffic-interleaving scheme that profiles network idle time during the first iterations, partitions checkpoints into chunks that fit those gaps, and pipelines GPU-to-GPU receives with GPU-to-CPU copies through small sub-buffers.",
+  "A recovery path that distinguishes software failures (restore from local memory) from hardware failures (replace the machine, fetch its state from a group peer), coordinated through etcd and cloud auto-scaling.",
+  "An evaluation on 16 p4d instances showing per-iteration checkpointing with no measurable slowdown, checkpoint time up to 250 times shorter, and more than 13 times less wasted time per failure than a remote-storage baseline, plus a simulation to 1,000 instances."
  ],
  "sections": [
   {
    "title": "1 Introduction",
    "page": 1,
-   "summary": "Frames the failure problem at large scale and states the idea of checkpointing to CPU memory with two challenges: availability after machine loss, and interference with training traffic.",
+   "summary": "Argues that failures are frequent in large-model training (OPT reports about two a day) and that checkpointing to bandwidth-limited remote storage makes each one expensive: rare checkpoints mean lost hours, and slow retrieval adds minutes. Because training is synchronous, all ranks must roll back together. GEMINI's answer is to checkpoint into CPU memory using the training network, which raises two challenges the paper addresses: guaranteeing a usable copy survives failures, and preventing checkpoint traffic from slowing training. Scope is static, synchronous training; elastic and asynchronous training are excluded.",
    "notes": [
     {
      "page": 1,
-     "quote": "According to the report from OPT-175B training",
+     "quote": "For example, OPT model training reports a failure",
      "kind": "context",
-     "note": "About 178,000 GPU hours went to failures, and failures can slow training by up to 43 percent. This is the cost the paper tries to remove.",
+     "note": "The OPT-175B logbook is the paper's main evidence on failure rates, and it was the best public source in 2023: 992 A100s for about two months, with over a hundred restarts from hardware faults, hangs and loss divergence. Failure counts grow roughly linearly with machine count, so a job ten times larger sees about ten times as many interruptions. Later reports quantified this far better: Llama 3 saw 419 unexpected interruptions in 54 days on 16,384 GPUs, and Meta's RSC study measured mean time to failure falling as one over job size. Each of those numbers strengthens GEMINI's case for cheap, frequent checkpoints.",
      "refs": [
+      "llama-3-infrastructure-2024",
       "rsc-reliability-2025"
      ]
     },
     {
      "page": 2,
-     "quote": "synchronized method to guarantee model quality",
-     "kind": "key",
-     "note": "In synchronous training one failed machine cannot be dropped, so every machine must roll back to the same checkpoint. Recovery time depends on the slowest retrieval of the whole job."
-    },
-    {
-     "page": 2,
-     "quote": "It guarantees a 100% failure recovery and always",
-     "kind": "method",
-     "note": "A hierarchy of local CPU memory, remote CPU memory and remote persistent storage means the system always has some checkpoint and uses the fastest available one."
+     "quote": "infeasible to only drop the training progress of the failed",
+     "kind": "hindsight",
+     "note": "Synchronous training forces a global rollback: one failed rank invalidates the step for everyone, so every rank must restore the same iteration. That is why recovery speed matters so much and why GEMINI needs consistent checkpoints across machines rather than per-machine ones. Later work relaxed the assumption in limited ways. PyTorch's torchft (2025) lets a data-parallel replica group drop out of a step and rejoin while the others continue, and Oobleck (SOSP 2023) reconfigures pipelines around lost nodes without a full restart. Asynchronous and elastic training remain rare for frontier pre-training, so the paper's scoping was right.",
+     "refs": [
+      "oobleck-2023"
+     ]
     }
    ]
   },
   {
    "title": "2 Motivation",
    "page": 2,
-   "summary": "Measures wasted time under existing practice and shows why CPU memory is the right place for failure-recovery checkpoints, along with the two challenges that follow.",
+   "summary": "Defines the metric: average wasted time per failure equals checkpoint time plus half the checkpoint interval plus retrieval time, with the interval no shorter than one iteration or one checkpoint. Minimising it means checkpointing as often as every iteration, which remote storage cannot sustain: checkpointing MT-NLG at 20 Gbps takes 42 minutes, for 105 minutes of average waste. Table 1 shows cloud GPU instances have two to four times more CPU memory than GPU memory, enough to hold checkpoints, and the training network is much faster than storage. The section closes with the two challenges: checkpoint availability after failures, and interference with training traffic.",
    "notes": [
     {
      "page": 3,
-     "quote": "It is infeasible to arbitrarily increase the checkpoint frequency",
-     "kind": "limitation",
-     "note": "Writing MT-NLG's state to remote storage at 20 Gbps takes 42 minutes, giving an average wasted time of 105 minutes per failure. Checkpoint frequency is capped by storage bandwidth."
+     "quote": "We define wasted time as the sum of the time spent on",
+     "kind": "key",
+     "note": "The metric counts only what checkpointing controls: checkpoint time, on average half an interval of lost progress, and retrieval. With the interval bounded below by one iteration, it makes per-iteration checkpointing optimal whenever taking a checkpoint does not stall training. Classical theory (Young 1974, Daly 2006) instead gives an interval of the square root of twice the checkpoint cost times the mean time between failures, because there every checkpoint stalls the job whether or not a failure occurs. GEMINI's interleaving drives that stall toward zero, which is why its optimum collapses to every iteration. The averaging assumes failures land uniformly within an interval."
     },
     {
      "page": 3,
-     "quote": "We observe that the CPU memory in GPU machines is sufficient",
-     "kind": "key",
-     "note": "GPU hosts have far more CPU memory than GPU memory. The network between GPU machines is also much faster than the link to remote storage, so there is both room and bandwidth."
+     "quote": "Table 1. The CPU memory size is much larger than the GPU",
+     "kind": "critique",
+     "note": "The table supports the opportunity for 2023 cloud instances: a p4d has 1,152 GB of DRAM for 320 GB of HBM, about 3.6 times. GEMINI needs room for several copies, two buffers for the node's own state (completed and in progress) plus the replicas it holds for peers, and under ZeRO-3 model state can approach the full HBM. The ratio is shrinking. GCP's a2 instances were already at 2 times, and a GB200 superchip pairs up to 480 GB of CPU memory with about 370 GB of HBM, roughly 1.3 times. Host memory also serves data loaders, pinned buffers and optimiser offload, so it is a budget to plan, not free space."
     },
+    {
+     "page": 3,
+     "quote": "We exclude the overheads to fix failures and replace machines in the wasted",
+     "kind": "critique",
+     "note": "This footnote quietly removes most of the recovery cost from the headline metric. The paper's own measurements in Section 7.3 show about 15 seconds to detect a failure, 162 seconds to serialise in-memory checkpoints into files PyTorch can load, over four minutes of restart warm-up, and 4 to 7 minutes to obtain a replacement instance: about 7 minutes per software failure and 12 per hardware failure. Lost progress and retrieval, which GEMINI shrinks to about a minute and a half, are a minority of that. A 13 times cut in wasted time is real for the part it measures but far from a 13 times cut in downtime."
+    },
+    {
+     "page": 3,
+     "quote": "ample, it takes 42 minutes to checkpoint the model states",
+     "kind": "critique",
+     "note": "The 42-minute example sets remote storage at 20 Gbps, about 2.5 GB/s, implying a checkpoint of roughly 6 TB for the 530B-parameter MT-NLG, plausible at about 12 bytes per parameter. But 2.5 GB/s is a weak store for a cluster training a 530B model. Production parallel file systems delivered hundreds of GB/s to several TB/s: Meta's Tectonic sustained about 2 TB/s for Llama 3, and DeepSeek's 3FS 8 TB/s, at which the same checkpoint takes a few seconds. The claim that remote storage is inherently too slow depends on this choice; the defensible version is that the storage bandwidth one job can get is often far below its training network's.",
+     "refs": [
+      "tectonic-2021",
+      "llama-3-infrastructure-2024",
+      "fire-flyer-ai-hpc-2024"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "3 System Architecture of Gemini",
+   "page": 4,
+   "summary": "Two modules. The checkpoint creation module, a worker agent per machine, writes each machine's state to local CPU memory and to peers' CPU memory according to the placement plan, and schedules that traffic; checkpoints for other purposes go to remote storage under user control. The failure recovery module consists of the worker agents, a root agent that reads machine health from a distributed key-value store (etcd), and a cloud operator that replaces failed machines. Retrieval tries local memory first, then a peer, then remote storage. The root agent is itself replaced via leader election if its machine fails.",
+   "notes": [
     {
      "page": 4,
-     "quote": "To address this concern, Gemini decouples",
-     "kind": "method",
-     "note": "CPU memory holds only the latest recovery checkpoints. Checkpoints kept for debugging or transfer learning still go to remote storage, so one design does not need to serve both purposes."
-    }
-   ]
-  },
-  {
-   "title": "3 System architecture",
-   "page": 4,
-   "summary": "A checkpoint creation module decides where checkpoints go. A failure recovery module with worker agents, a root agent, a distributed key-value store and a cloud operator detects failures and restarts training.",
-   "notes": [
-    {
-     "page": 5,
-     "quote": "Worker agents also periodically check the root machine’s",
-     "kind": "method",
-     "note": "Agents report health through a key-value store. If the root machine goes quiet, another worker is promoted using the store's leader election, so the controller is not a single point of failure."
-    }
-   ]
-  },
-  {
-   "title": "4 Checkpoint placement to CPU memory",
-   "page": 5,
-   "summary": "Given N machines and m replicas, where should replicas go to maximise the probability that a checkpoint survives simultaneous machine loss? Group placement when m divides N, a mixed group and ring placement otherwise.",
-   "notes": [
-    {
-     "page": 5,
-     "quote": "the checkpoint placement strategy, i.e., where to store the checkpoint repli-",
+     "quote": "points for failure recovery in CPU memory, while storing",
      "kind": "key",
-     "note": "More replicas help but cost memory and network. The paper shows that, for a fixed number of replicas, how they are spread across machines also changes the survival probability."
+     "note": "Separating recovery checkpoints from durable ones is the conceptual move that makes the rest possible. A recovery checkpoint only has to survive until the next one replaces it, so it can live in volatile memory, be overwritten every iteration and skip conversion into a portable file format. Checkpoints for evaluation, fine-tuning or long-term rollback keep going to remote storage on a slow schedule, every three hours in the evaluation. The weakness is the gap between tiers: if a whole placement group dies, recovery falls back to a checkpoint up to three hours old. Later systems close that gap by draining host-memory snapshots to persistent storage asynchronously every few minutes."
     },
     {
      "page": 5,
-     "quote": "The N machines are divided into",
-     "kind": "method",
-     "note": "In group placement each machine sends its checkpoint to the other m-1 machines of its group and keeps one local copy. Data is lost only if every machine of one group fails at once. The leftover machines get a ring, which is why the bound is near-optimal instead of exact."
+     "quote": "The root agent periodically checks the",
+     "kind": "critique",
+     "note": "Failure handling is a root agent watching heartbeats in etcd, plus whatever the cloud provider's tools detect. Heartbeats catch dead processes and machines quickly (15 seconds in the paper's test), but the failures that dominate lost time in production are harder: collective-communication hangs where every process is alive, slow nodes, and silent data corruption. MegaScale (2024) and ByteRobust (2025) devote most of their design to detecting and localising those, because a fast restore onto a still-faulty machine just fails again. GEMINI's contribution is orthogonal to detection, and its recovery numbers assume detection is solved.",
+     "refs": [
+      "megascale-2024",
+      "byterobust-2025"
+     ]
     }
    ]
   },
   {
-   "title": "5 Minimizing training interference",
+   "title": "4 Checkpoint Placement to CPU Memory",
+   "page": 5,
+   "summary": "Formulates placement as maximising the probability that, after k machines fail simultaneously, every machine's state still exists in some surviving CPU memory, given N machines and m replicas. The mixed strategy splits machines into groups of m that replicate to each other, adding leftover machines to a ring with the last group when m does not divide N. Theorem 1 proves the group layout optimal when m divides N and bounds the gap otherwise; Corollary 1 gives the recovery probability, 93.3% for N = 16, m = 2, k = 2. Each machine always keeps one copy locally, which serves software failures and saves a network transfer.",
+   "notes": [
+    {
+     "page": 5,
+     "quote": "strategy because it exhibits a greater likelihood of recovering",
+     "kind": "key",
+     "note": "The placement argument in one picture: with two replicas, pairs lose data only if both members of a pair fail, while a ring loses data if any two adjacent machines fail. For N machines and replication m, groups expose N/m fatal sets of m machines and a ring exposes N. It is the same reasoning as copysets (Cidon and colleagues, USENIX ATC 2013), which showed that scattering replicas randomly makes almost any simultaneous multi-node failure lose something, and that confining replicas to a few fixed sets minimises the chance. The cost is recovery parallelism: a replacement machine can fetch only from its group peers, not from many sources at once."
+    },
+    {
+     "page": 6,
+     "quote": "the probability is 93.3% and it increases with",
+     "kind": "result",
+     "note": "The 93.3% is straightforward counting: 16 machines in 8 pairs, and a random choice of 2 failed machines hits a whole pair in 8 of 120 cases, a 6.7% chance of loss; for three failures it is 112 of 560, giving 80%. The model assumes failed machines are chosen uniformly and independently. Real simultaneous failures are often correlated: a top-of-rack switch, a power distribution unit or a bad firmware push takes out neighbours together, and assigning consecutive machine numbers to groups, as Algorithm 1 does, could easily put rack neighbours in the same group. Groups should span failure domains, which later systems such as ByteRobust do when choosing backup peers.",
+     "refs": [
+      "byterobust-2025"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "5 Minimizing Training Interference",
    "page": 6,
-   "summary": "Checkpoint traffic shares the network with training traffic. Gemini profiles the idle network gaps in an iteration and partitions the checkpoint so the pieces fit inside them.",
+   "summary": "Observes that ZeRO-3 training leaves the network idle during parts of each iteration and proposes filling those gaps with checkpoint traffic. Checkpoints travel GPU to GPU through the same communication library as training traffic, so both can be ordered at the application layer, then the receiver copies them to CPU memory. Two problems arise: a remote GPU has no room for a multi-gigabyte checkpoint, so checkpoints are cut into chunks that fit a small reserved buffer; and the receiver's GPU-to-CPU copy, about as fast as the network, would stall the next chunk, so the buffer is split into sub-buffers and copies are pipelined with receives. Algorithm 2 sizes chunks to the idle spans measured during 20 profiling iterations.",
    "notes": [
     {
      "page": 6,
-     "quote": "Fortunately, we observe that the network",
-     "kind": "key",
-     "note": "Collective communication leaves natural idle spans while computation runs. Sending checkpoint data in those gaps hides its cost; sending it at the start of an iteration blocks training."
+     "quote": "has idle timespans overlapped with computation and this",
+     "kind": "critique",
+     "note": "Everything in this section rests on this observation, and it holds best in exactly the setting tested. ZeRO-3 with long iterations leaves gaps between parameter all-gathers and gradient reduce-scatters while GPUs compute, and Figure 8 shows idle time remaining even after checkpoint traffic is added. Better-tuned training removes those gaps on purpose: aggressive prefetching in FSDP, tensor and sequence parallelism with communication on the critical path, and MoE all-to-all can keep the network busy most of the iteration. As training becomes more communication-bound, the free window GEMINI fills shrinks and checkpoint traffic starts to compete.",
+     "refs": [
+      "zero-2020",
+      "pytorch-fsdp-2023"
+     ]
+    },
+    {
+     "page": 7,
+     "quote": "This design allows scheduling training traffic and",
+     "kind": "method",
+     "note": "The choice is to send checkpoint chunks GPU to GPU through NCCL, in the same streams as training collectives, rather than copying to local host memory and sending host to host. That lets GEMINI place chunks precisely in profiled gaps without network quality-of-service controls, which cloud tenants rarely get. The costs are a reserved GPU buffer on the receiver, a GPU-to-CPU copy there that runs at about the same 400 Gbps as the network (per the footnote), and SM time for the extra NCCL kernels, which the paper does not measure. A host-to-host RDMA path after a local copy would avoid GPU memory but compete for the same NIC without the scheduling hooks."
     },
     {
      "page": 8,
-     "quote": "Gemini uses a checkpoint partition algorithm illustrated",
-     "kind": "method",
-     "note": "The algorithm splits the checkpoint into pieces sized to the profiled gaps and to a small reserved pool of GPU buffers, using a cost model with a startup term and a bandwidth term for each transfer."
+     "quote": "Finish checkpointing within an iteration. However, it is",
+     "kind": "limitation",
+     "note": "When a checkpoint does not fit into the profiled gaps, the remainder is pushed into the last window, which delays the optimiser update and lengthens the iteration; the fallback is to checkpoint less often. That is a sensible escape hatch, but it makes the 'every iteration, no overhead' claim conditional on the ratio of checkpoint bytes to idle network time. Per-GPU checkpoint size grows with parameters per GPU (9.4 GB for GPT-2 100B across 128 GPUs), while idle time shrinks as iterations get faster, so faster hardware pushes systems into this branch."
     },
     {
      "page": 8,
-     "quote": "Gemini adopts online profiling for the first several iterations",
-     "kind": "method",
-     "note": "The first 20 iterations run without checkpointing to record when communication happens. The timeline is nearly constant across iterations, so one profile suffices."
+     "quote": "The normalized standard deviation of the measurements is",
+     "kind": "critique",
+     "note": "Profiling 20 iterations once and reusing the timeline assumes every iteration communicates at the same moments. That holds for dense models with fixed sequence lengths, the paper's workloads, but not for variable-length batches, sequence packing, MoE routing that changes all-to-all volumes per step, or pipelines with stragglers. The OSDI 2025 stragglers study found sequence-length imbalance a major source of per-step variation in production jobs. A scheduler reacting to live network state, or a lower-priority traffic class where the fabric offers one, would tolerate that better than a static plan with a fixed safety margin.",
+     "refs": [
+      "stragglers-2025"
+     ]
     }
    ]
   },
   {
-   "title": "6 Resuming training from failures",
+   "title": "6 Resuming Training from Failures",
    "page": 9,
-   "summary": "Software failures leave CPU memory intact so every machine restarts from its local checkpoint. Hardware failures replace machines and fetch replicas from surviving group members, or fall back to remote storage if a whole group is lost.",
+   "summary": "Splits failures into software failures (bugs, bad data; the machine survives) and hardware failures (GPU, network or machine loss). For software failures every machine restores from its local CPU copy. For hardware failures the root agent asks the cloud to replace failed machines; replacements take over the failed machines' ranks and fetch state from a surviving group peer, and only if a whole group died does everyone fall back to remote storage, because checkpoints from different iterations cannot be mixed. Optional standby machines avoid waiting on the cloud for replacements, and detection relies on cloud tools plus heartbeats.",
    "notes": [
     {
-     "page": 9,
-     "quote": "Existing checkpointing solutions",
-     "kind": "context",
-     "note": "Prior systems treat software and hardware failures the same and always read from remote storage. Distinguishing them lets the common software case recover from local memory in seconds."
+     "page": 10,
+     "quote": "In practice, the majority of failures during large",
+     "kind": "critique",
+     "note": "This claim, resting on the BLOOM and OPT logs, carries the group-placement design, and it was reasonable for 2023 public data. Larger studies paint a more mixed picture. Llama 3's 54-day run on 16,384 GPUs had 419 unexpected interruptions, about 78% attributed to hardware, including network switch and cable faults that can remove several hosts at once. Meta's RSC study found failure rates at which several nodes failing within one recovery window becomes routine at 16K GPUs. With two replicas and correlated failures, fallback to the three-hourly remote checkpoint would happen more often than the 6.7% figure suggests.",
+     "refs": [
+      "llama-3-infrastructure-2024",
+      "rsc-reliability-2025"
+     ]
     },
     {
-     "page": 9,
-     "quote": "Case 2: In this case, machines must retrieve checkpoints",
-     "kind": "limitation",
-     "note": "If every machine in a placement group fails at once, the system falls back to remote storage for all machines to keep a consistent state. With 16 instances and two replaced this happens 6.7 percent of the time, and Gemini then degrades to the baseline."
+     "page": 10,
+     "quote": "can pre-allocate a few standby machines",
+     "kind": "hindsight",
+     "note": "Standby machines turned out to matter more than the paper's emphasis suggests. Its own measurement puts instance replacement on AWS at 4 to 7 minutes, the largest single item in hardware-failure recovery, and cloud capacity for eight-GPU instances is often not available on demand at all. Production training stacks now keep warm spares that are already health-checked and loaded with the job's container, and ByteRobust's warm standbys are a central part of its recovery time. The cost of a few idle machines is small next to a large job stalled for minutes on every hardware failure.",
+     "refs": [
+      "byterobust-2025"
+     ]
     }
    ]
   },
   {
    "title": "7 Evaluation",
    "page": 10,
-   "summary": "Built on DeepSpeed with ZeRO-3 and tested on A100 and V100 instances with models up to 100B parameters, against a strawman (every three hours) and a high-frequency storage baseline.",
+   "summary": "Implemented on DeepSpeed with ZeRO-3 and etcd, evaluated on 16 p4d.24xlarge (128 A100 40GB, 400 Gbps EFA) and 16 p3dn.24xlarge (V100, 100 Gbps) instances with GPT-2, BERT and RoBERTa models from 10B to 100B parameters, against Strawman (remote checkpoint every three hours) and HighFreq (remote checkpoint as often as 20 Gbps FSx allows). GEMINI checkpoints every iteration without changing iteration time, takes under 3 seconds per checkpoint against a 62-second iteration, and cuts average wasted time per failure by more than 13 times when recovery from memory succeeds. Section 7.3 reports the full failure timeline and simulates up to 1,000 instances; Section 7.4 ablates the interleaving design.",
    "notes": [
     {
+     "page": 10,
+     "quote": "and it represents the best we can do with remote storage",
+     "kind": "critique",
+     "note": "HighFreq is called the best a remote-storage design can do, yet it blocks training on torch.save() serialisation for about 81 seconds every nine iterations, which Section 7.3 says costs 14.5% of time even with no failures. A two-stage design, snapshot to host memory in a second or two and persist asynchronously, removes that stall; CheckFreq (FAST 2021), which this paper cites, had already published it, and MegaScale (2024) later used the same pattern. Against that baseline the steady-state gap closes, and GEMINI's remaining advantage is retrieval time and lost progress, a smaller margin than 13 times.",
+     "refs": [
+      "megascale-2024"
+     ]
+    },
+    {
      "page": 11,
-     "quote": "Gemini does not affect the training iteration times",
+     "quote": "time is less than three seconds. In these cases, Gemini can",
      "kind": "result",
-     "note": "Checkpointing every iteration leaves iteration time unchanged for GPT-2, RoBERTa and BERT at 100B, because the network idle time is enough to carry the checkpoint traffic."
+     "note": "Read Figure 10 as three regimes. Software failures restore from local memory, so wasted time is about 1.5 iterations, roughly 93 seconds at a 62-second iteration. One replaced machine, or two in different groups, adds a peer fetch of under three seconds. Two failures in the same group fall back to the three-hourly remote checkpoint, and GEMINI is then no better than Strawman. The 13 times figure compares the first two regimes with HighFreq's fixed cost; it is an average-case claim that depends on failures being mostly single and independent."
     },
     {
      "page": 12,
-     "quote": "different network bandwidths and different numbers of in-",
-     "kind": "result",
-     "note": "Checkpoint time falls as instances are added, since aggregate network bandwidth grows, while storage bandwidth stays fixed. With 16 instances the reduction is 65x at 100 Gbps and over 250x at 400 Gbps."
+     "quote": "GPT-2 100B with 16 p4d.24xlarge is 62 seconds",
+     "kind": "critique",
+     "note": "A 62-second iteration is what makes per-iteration checkpointing easy, and it is long. If each iteration is one micro-batch of 8 sequences of 512 tokens per GPU, the job processes about 0.5M tokens per step, which by the usual 6 FLOPs per parameter per token implies roughly 13 to 17% of A100 peak; even allowing for gradient accumulation, this is a configuration with plenty of slack. Well-tuned runs of 2024 had iterations of a few seconds at 40% or more utilisation, leaving less idle network time and requiring checkpoints about fifteen times as often to meet a per-iteration goal."
     },
     {
-     "page": 11,
-     "quote": "reduce the average wasted time by more than 13",
+     "page": 12,
+     "quote": "aggregated bandwidth of 6.4Tbps theoretically.",
+     "kind": "hindsight",
+     "note": "6.4 Tbps is 800 GB/s of aggregate storage bandwidth, presented as out of reach. By 2024 it was not, at least for well-funded clusters: Llama 3's Tectonic deployment sustained 2 TB/s with 7 TB/s peaks, and DeepSeek's 3FS reached 8 TB/s from 180 nodes, enough for Fire-Flyer to checkpoint to storage every five minutes with no peer-memory tier. The more durable argument for GEMINI is locality and isolation rather than raw bandwidth: peer memory is close, private to the job, does not share a storage cluster with data loading and other jobs, and grows with the training job instead of with a separate storage budget.",
+     "refs": [
+      "tectonic-2021",
+      "llama-3-infrastructure-2024",
+      "fire-flyer-ai-hpc-2024"
+     ]
+    },
+    {
+     "page": 13,
+     "quote": "162 seconds to finish the serialization of two checkpoint",
+     "kind": "critique",
+     "note": "This is an implementation artefact that costs more than everything GEMINI saves. The in-memory checkpoints are raw tensors, so on failure every surviving node serialises them with torch.save() before PyTorch can reload them, 162 seconds for two replicas. Keeping the in-memory copy in a loadable layout, or restoring tensors from host memory straight into the restarted process, would remove the step, and later in-memory designs restore without a file round trip. It also shows the prototype's scope: GEMINI speeds up the checkpoint path but leaves the restart path as stock DeepSpeed."
+    },
+    {
+     "page": 13,
+     "quote": "around 7 minutes for software failures and 12 minutes for",
      "kind": "result",
-     "note": "Average wasted time falls by more than 13x compared with the high-frequency storage baseline, when recovery can be done from CPU memory."
+     "note": "This is the paper's honest bottom line and worth quoting in any discussion of the 13 times claim: seven minutes per software failure and twelve per hardware failure, of which GEMINI's own target (lost progress plus retrieval) is about a minute and a half. At OPT's rate of roughly two failures a day these overheads are minor; at Llama 3's rate of one interruption every three hours on 16K GPUs, twelve minutes each adds up to several percent of the run. The remaining time sits in detection, serialisation, warm-up and replacement, which is where ByteRobust, in-process restart tooling and warm-standby designs later concentrated.",
+     "refs": [
+      "byterobust-2025",
+      "llama-3-infrastructure-2024"
+     ]
+    },
+    {
+     "page": 13,
+     "quote": "with 1000 instances, the effective training time",
+     "kind": "result",
+     "note": "The 1,000-instance result is a simulation, not a measurement. It takes OPT's 1.5% of instances failing per day (15 failures a day at 1,000 instances), treats every failure as a software failure on the grounds that standbys make hardware failures similar, and reuses the overheads measured on 16 instances. Each assumption is optimistic at scale: restart warm-up and collective initialisation grow with job size, correlated failures defeat two-replica groups, and standbys must actually be available. The 91% effective training time ratio is therefore an upper bound, though the qualitative conclusion, that remote-only checkpointing collapses at scale, is sound."
     }
    ]
   },
   {
-   "title": "8 Related work and 9 Conclusion",
+   "title": "8 Related Work and 9 Conclusion",
    "page": 14,
-   "summary": "Compares with checkpoint systems that overlap with training or use faster storage, and with elastic and asynchronous training, which Gemini does not cover.",
+   "summary": "Positions GEMINI against framework checkpointing (user-managed), DeepFreeze and CheckFreq (asynchronous or adaptive but bound to remote storage), Check-N-Run (lossy compression), Gandiva (migration checkpoints assuming healthy machines), diskless checkpointing and FTC-Charm++ from HPC, data placement systems such as CRUSH, communication schedulers such as ByteScheduler, and spot-instance systems Bamboo and Varuna. The conclusion restates the 13 times result and names extension to other parallelism strategies and to Trainium as future work.",
    "notes": [
     {
-     "page": 2,
-     "quote": "It targets static and synchronous training with fixed computation",
-     "kind": "limitation",
-     "note": "Elastic and asynchronous training are out of scope, and tests are on NVIDIA GPUs only. Later large-scale studies report failure patterns that still need careful training infrastructure.",
-     "refs": [
-      "bytecheckpoint-2025",
-      "byterobust-2025"
-     ]
+     "page": 14,
+     "quote": "Diskless checkpointing [59] stores checkpoints in CPU mem-",
+     "kind": "context",
+     "note": "GEMINI's claim to be first holds only for ML training; the underlying ideas are decades old in HPC. Diskless checkpointing (Plank and colleagues, 1998) kept checkpoints in memory protected by parity; FTC-Charm++ (2004) kept double in-memory checkpoints on buddy processors; LLNL's Scalable Checkpoint/Restart library (2010) made multi-level checkpointing standard, with partner and XOR copies in node-local storage and periodic flushes to the parallel file system. GEMINI's contribution is fitting that pattern to accelerator training: GPU memory as the source, a placement analysis for replicas, and scheduling copies into the gaps between collectives."
+    },
+    {
+     "page": 14,
+     "quote": "we believe the proposed design is applicable to other paral-",
+     "kind": "hindsight",
+     "note": "Other parallelism strategies change the problem more than this sentence suggests. Under ZeRO-3 across all GPUs, each rank holds a unique shard, so redundancy must be manufactured by copying. With data parallelism, or hybrid sharding where several replicas hold the same shard, the redundancy already sits in GPU memory, so a failed rank's state can be fetched from a data-parallel peer. Just-In-Time Checkpointing (EuroSys 2024) builds on that, taking the checkpoint only after a failure. Google's Gemini model report (December 2023), unrelated despite the name, described recovering from intact in-memory replicas instead of persistent checkpoints and credited it with raising goodput from 85% to 97%."
     }
    ]
   }
+ ],
+ "evaluation": "**Setup.** Sixteen p4d.24xlarge instances (128 A100 40 GB, 400 Gbps EFA) and sixteen p3dn.24xlarge (V100, 100 Gbps), DeepSpeed 0.7.3 with ZeRO-3, GPT-2, BERT and RoBERTa variants from 10B to 100B parameters at sequence length 512, micro-batch 8 and activation recomputation. Remote storage is FSx at 20 Gbps aggregate. Baselines are Strawman (checkpoint every three hours, as BLOOM did) and HighFreq (checkpoint as often as remote bandwidth allows, every nine iterations here).\n\n**Headline numbers.** Per-iteration checkpointing with no measurable change in iteration time over 50 iterations (Figures 7 and 13); checkpoint time under 3 seconds against a 62-second iteration; checkpoint time up to 250 times shorter than the baselines; checkpoint frequency 8 times HighFreq's; average wasted time per failure more than 13 times lower than HighFreq's whenever recovery from memory succeeds. The ablation in Figure 16 is useful: blocking checkpoints add 10.1% to iteration time, naive interleaving runs out of GPU memory, interleaving without pipelining adds 3.5%, and the full design adds nothing measurable.\n\n**How to read them.** The wasted-time metric excludes detection, serialisation, restart warm-up and replacement by definition, and the paper's own timeline puts those at 7 to 12 minutes per failure, against about 1.5 minutes left by GEMINI. The 13 times is a statement about the checkpoint-controlled part of recovery. HighFreq blocks on serialisation and is not the two-stage asynchronous design CheckFreq had published. Twenty Gbps is low remote bandwidth for clusters training 100B-scale models. A 62-second iteration reflects a low-utilisation configuration with ample idle network time.\n\n**What is missing.** Real failures: every failure is injected, and the 1,000-instance result is a simulation assuming independent failures at OPT's rate and constant overheads. Correlated failures, other parallelism strategies (tensor, pipeline, MoE), variable iteration timelines, host-memory pressure, and the SM cost of extra NCCL traffic are not evaluated. Fifty iterations is a short run to support a zero-overhead claim.\n\n**Do the claims follow?** The mechanism claims are well supported: placement probability follows from the proof, and interference-free interleaving is shown in the tested regime. The system-level claim, much faster failure recovery, holds for the slice of recovery time GEMINI targets and needs the caveat that end-to-end recovery is dominated by other steps.",
+ "strengths": [
+  {
+   "point": "Decouples recovery checkpoints from durable ones",
+   "detail": "Recognising that a recovery checkpoint only needs to outlive the next one lets it live in volatile memory and be taken every iteration, while durability stays on a slow remote schedule. That framing is now the standard way to think about checkpoint tiers."
+  },
+  {
+   "point": "A placement analysis with a proof",
+   "detail": "The group strategy, its optimality theorem and the recovery-probability formula give a precise, checkable answer to where replicas should go, and the 93.3% and 80% figures follow from simple counting. It is the copyset argument applied to training state."
+  },
+  {
+   "point": "Interference treated as a first-class problem",
+   "detail": "Rather than assuming spare bandwidth, the paper profiles idle windows, sizes chunks to them and pipelines receives with host copies, and the ablation quantifies each step (10.1% blocking cost, out-of-memory for naive interleaving, 3.5% without pipelining, zero with it)."
+  },
+  {
+   "point": "An honest end-to-end timeline",
+   "detail": "Figure 14 and Section 7.3 report detection, serialisation, warm-up and replacement times that undercut the headline metric. Few papers publish the numbers that limit their own claims, and these became the agenda for later recovery work."
+  },
+  {
+   "point": "Built on standard parts",
+   "detail": "DeepSpeed, NCCL, etcd and cloud auto-scaling groups mean the design can be adopted without new infrastructure, which helps explain how quickly peer-memory checkpointing spread."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Headline metric leaves out most of recovery",
+   "detail": "Wasted time excludes detection, serialisation, warm-up and replacement, which the paper measures at 7 to 12 minutes per failure. Effective training time depends on all of it, so the 13 times gain overstates the benefit to goodput."
+  },
+  {
+   "point": "Weak baselines",
+   "detail": "Remote storage at 20 Gbps and a baseline that blocks on torch.save() inflate the gap. A two-stage asynchronous checkpoint to a well-provisioned parallel file system, published earlier as CheckFreq and used later by MegaScale, is the comparison that matters."
+  },
+  {
+   "point": "Small scale, simulated large scale",
+   "detail": "Measurements use 16 instances; 1,000 instances are simulated with independent failures at OPT's rate and constant overheads. Correlated failures, which defeat two-replica groups, are not modelled, and later fleet data show they are common."
+  },
+  {
+   "point": "One parallelism strategy and a forgiving regime",
+   "detail": "Only ZeRO-3 is evaluated, at iteration times of about a minute with plenty of idle network. Tensor, pipeline and expert parallelism change both the state layout and the idle windows, and faster iterations shrink the gaps GEMINI fills."
+  },
+  {
+   "point": "Host memory treated as spare",
+   "detail": "The design holds several full copies in DRAM, competing with data loaders, pinned buffers and optimiser offload, and the memory ratio is falling on newer platforms. The paper does not measure memory pressure or its effect on training."
+  },
+  {
+   "point": "Static profiling of a dynamic timeline",
+   "detail": "Idle windows are measured once over 20 iterations. Variable sequence lengths, MoE routing and stragglers make per-step communication vary, and the paper does not test how the schedule behaves when its plan is wrong."
+  }
+ ],
+ "hindsight": "**The idea became standard practice.** Within two years, keeping recent training state in host memory, replicating it to peers and persisting asynchronously became the default design for large-scale training. PyTorch's distributed checkpointing gained asynchronous saves in 2024, and NVIDIA's resiliency tooling for Megatron added node-local checkpoints with replication to peers. ByteDance's ByteCheckpoint (NSDI 2025) built a unified, reshardable checkpoint system with in-memory stages, and ByteRobust (SOSP 2025) keeps in-memory checkpoints with backups placed outside the machine groups it may evict together, a direct answer to GEMINI's correlated-failure gap. Google's Gemini model report (December 2023) described recovering from in-memory replicas instead of persistent checkpoints, raising goodput from 85% to 97%.\n\n**Redundancy that already exists.** Just-In-Time Checkpointing (EuroSys 2024) showed that with data parallelism a failed rank's state is already present on replica peers, so a checkpoint can be taken after the failure. Oobleck (SOSP 2023) and PyTorch's torchft (2025) use replicas to avoid full restarts. These reduce the need for explicit copies when the data-parallel degree is at least two and make placement a property of the parallel layout.\n\n**The bottleneck moved.** Once checkpoints cost seconds, recovery time is dominated by detection, rescheduling, process restart and warm-up, as GEMINI's own Figure 14 showed. MegaScale, Llama 3, ByteRobust and Meta's RSC reliability study put their effort there: heartbeat and hang detection, stack-trace aggregation, warm standbys, in-place restarts and removal of repeatedly failing nodes. Per-iteration checkpointing as a goal aged less well; a snapshot to memory every few steps and to storage every half hour or so became the common recipe.\n\n**Storage got faster.** The claim that persistent storage cannot reach 6.4 Tbps was outrun by purpose-built systems: Tectonic at 2 TB/s for Llama 3 and DeepSeek's 3FS at 8 TB/s. Fire-Flyer checkpoints to storage every five minutes without peer memory, a credible alternative when the file system is built for it, though peer memory still wins on isolation and cost per job.\n\n**Assumptions that did not hold.** Failures at 16K-GPU scale are not mostly independent single-machine events, host memory is no longer abundant on Grace-based superchips, and iterations take seconds rather than a minute, so the idle network windows GEMINI relies on are smaller.",
+ "future": "Today I would build GEMINI as a feature of the checkpoint library rather than a separate system, with clear tiers: GPU state snapshotted to pinned host memory every few steps; replicated to peers chosen in different racks and power domains; drained asynchronously to a parallel file system or object store every several minutes; and stored in a reshardable format so recovery onto a different topology needs no conversion. Where the data-parallel degree is two or more, I would use existing replicas instead of making new ones, as Just-In-Time Checkpointing does, and fall back to explicit peer copies only for unique shards.\n\nFor transport I would prefer a separate low-priority traffic class, or host-initiated RDMA from pinned memory, over profiling idle windows, because modern jobs have variable timelines and fewer gaps. I would budget host memory explicitly, since Grace-class nodes have little spare DRAM, and delta-encode or compress replicas if needed.\n\nMost of the effort should go to the rest of recovery: hang and silent-corruption detection, warm standbys, in-process restart that keeps CUDA contexts and communicators alive, and loading directly from memory with no serialisation step. Measure the result as effective training time ratio on real failure traces, correlated ones included.\n\nOpen problems remain: recovery for MoE models, where losing a node can remove the only copy of some experts' optimiser state; partial recovery that lets healthy replicas keep training; and keeping recovery time flat as jobs approach 100,000 GPUs, where communicator initialisation alone can take minutes.",
+ "refs": [
+  "zero-2020",
+  "bytecheckpoint-2025",
+  "byterobust-2025",
+  "oobleck-2023",
+  "megascale-2024",
+  "llama-3-infrastructure-2024",
+  "rsc-reliability-2025",
+  "tectonic-2021",
+  "fire-flyer-ai-hpc-2024"
  ],
  "terms": [
   {
    "term": "Wasted time",
-   "meaning": "The lost computation after a failure: training done since the last checkpoint plus the time to retrieve it and restart."
+   "meaning": "The paper's metric per failure: checkpoint time plus, on average, half the checkpoint interval of lost progress plus retrieval time; it deliberately excludes detection, restart and machine replacement."
   },
   {
-   "term": "Checkpoint replica",
-   "meaning": "A copy of a machine's model state held in CPU memory, locally or on another machine."
+   "term": "Checkpoint frequency",
+   "meaning": "How often state is saved for recovery; bounded above by one per iteration and by how long a checkpoint takes to complete."
   },
   {
-   "term": "Placement group",
-   "meaning": "A set of m machines that hold each other's checkpoint replicas."
+   "term": "Software and hardware failures",
+   "meaning": "GEMINI's recovery split: software failures leave machines usable, so each restores from local memory; hardware failures need machine replacement and a fetch from a peer."
   },
   {
-   "term": "Training traffic",
-   "meaning": "Communication needed for the model computation, such as gradient synchronisation and parameter fetching."
+   "term": "Group placement",
+   "meaning": "Machines are partitioned into groups of m, and each sends its checkpoint to every other member; state is lost only if a whole group fails."
   },
   {
-   "term": "Traffic interleaving",
-   "meaning": "Fitting checkpoint transfers into idle spans of the network so training is not delayed."
+   "term": "Ring placement",
+   "meaning": "Each machine sends its checkpoint to the next m minus 1 machines in a ring; state is lost if any m consecutive machines fail, which is more likely than losing a whole group."
+  },
+  {
+   "term": "Mixed placement",
+   "meaning": "Group placement for most machines plus a ring for the remainder when the number of machines is not divisible by m."
+  },
+  {
+   "term": "Network idle timespan",
+   "meaning": "A window during an iteration when no training communication is in flight, measured by profiling and filled with checkpoint chunks."
+  },
+  {
+   "term": "Checkpoint partitioning",
+   "meaning": "Splitting a checkpoint into chunks no larger than a GPU sub-buffer and no longer to send than the idle window they are assigned to."
+  },
+  {
+   "term": "Sub-buffer pipelining",
+   "meaning": "Splitting the reserved 128 MB GPU buffer into four 32 MB parts so one chunk can be received while another is being copied to CPU memory."
+  },
+  {
+   "term": "Root agent",
+   "meaning": "The coordinator that reads machine health from etcd, triggers replacements through the cloud's auto-scaling group and tells replacements where to fetch state."
+  },
+  {
+   "term": "Standby machine",
+   "meaning": "A pre-allocated spare instance that takes over a failed machine's rank immediately instead of waiting minutes for the cloud to provide one."
+  },
+  {
+   "term": "Effective training time ratio",
+   "meaning": "The fraction of wall-clock time spent making progress that is kept, used in the paper's scaling simulation; also called goodput."
+  },
+  {
+   "term": "ZeRO-3",
+   "meaning": "DeepSpeed's fully sharded data parallelism: parameters, gradients and optimiser state are split across all GPUs and gathered layer by layer, so each rank's checkpoint shard is unique."
   }
  ],
  "questions": [
-  "Why does synchronous training make slow checkpoint retrieval so costly, and how does that shape Gemini's goals?",
-  "For a fixed number of replicas, why does placement matter, and what failure pattern defeats the group strategy?",
-  "How does profiling the network idle time let Gemini checkpoint every iteration without slowing training?",
-  "How do software and hardware failures follow different recovery paths, and when does Gemini fall back to remote storage?",
-  "What explains why Gemini's checkpoint time shrinks as more instances are added, while the baselines do not improve?"
+  {
+   "q": "Derive GEMINI's wasted-time formula. What does it leave out, and does that matter?",
+   "a": "If failures land uniformly between checkpoints taken at frequency f, a failure loses on average half an interval, 1/(2f), plus the time to finish a checkpoint and to retrieve one. It omits detection, re-scheduling or replacing machines, serialisation and restart warm-up, which the paper itself measures at 7 to 12 minutes per failure. It matters because goodput depends on total downtime; once lost progress is a minute or two, further gains must come from those omitted steps."
+  },
+  {
+   "q": "Why is group placement better than ring placement for the same number of replicas?",
+   "a": "With groups of m, state is lost only when all m members of one group fail, and there are N/m such fatal sets. With a ring, state is lost whenever any m consecutive machines fail, and there are N such windows. So for the same storage and network cost, groups have m times fewer fatal combinations; for 16 machines and two replicas, two random failures lose data 6.7% of the time with groups. The trade-off is that a replacement can only fetch from its few group peers."
+  },
+  {
+   "q": "What breaks group placement in production, and how would you fix it?",
+   "a": "Correlated failures: a top-of-rack switch, power feed or bad firmware push can take out several machines that happen to share a group, and numbering machines consecutively makes that likely. Fix it by forming groups across failure domains (different racks, switches, power), raising m for very large jobs, draining snapshots to persistent storage every few minutes so a group loss costs minutes rather than hours, and, as ByteRobust does, choosing backup peers outside sets of machines likely to be evicted together."
+  },
+  {
+   "q": "Why profile network idle time rather than send checkpoints on a lower-priority traffic class?",
+   "a": "Cloud tenants such as AWS EFA users usually cannot configure switch quality of service, and collectives are scheduled by the application, so scheduling checkpoint chunks at the same layer works anywhere. The cost is brittleness: the plan assumes a stable timeline, which fails with variable sequence lengths, MoE routing or stragglers. On an owned fabric with traffic classes, or with InfiniBand virtual lanes as Fire-Flyer uses, a low-priority class is simpler and adapts automatically."
+  },
+  {
+   "q": "Is a 13 times reduction in wasted time a 13 times improvement in goodput?",
+   "a": "No. Goodput loses detection, serialisation, warm-up and replacement time on every failure, plus any steady-state checkpoint overhead. In the paper's own test, GEMINI leaves about 1.5 minutes of wasted time inside a 7 to 12 minute recovery. The gain in effective training time is real, and large at high failure rates, but it is closer to a few percentage points at realistic rates than to a 13-fold change."
+  },
+  {
+   "q": "With 3D parallelism and a data-parallel degree of 2 or more, do you still need GEMINI's peer copies?",
+   "a": "Less so. Each tensor- and pipeline-parallel shard already exists on its data-parallel replicas, so a failed rank's parameters can be copied from a peer after the failure, which is the basis of Just-In-Time Checkpointing. Optimiser state may still be unique if it is sharded across data-parallel ranks (ZeRO-1 or ZeRO-2), so you need copies of those shards or a recent snapshot. GEMINI's explicit replication matters most under full sharding, where every rank's state is unique."
+  },
+  {
+   "q": "How much host memory does GEMINI need, and when does that become a problem?",
+   "a": "Per machine, roughly two copies of its own state (completed and in progress) plus the same for each peer it protects, so about 2m times the node's share of model and optimiser state. On a p4d that fits comfortably in 1,152 GB. It becomes a problem on platforms with little DRAM per GPU, such as Grace-based superchips at about 1.3 times HBM, or when host memory is also used for optimiser offload, KV caches or large data-loader buffers; then you reduce m, delta-encode, or rely on existing data-parallel replicas."
+  },
+  {
+   "q": "Your job loses 12 minutes per hardware failure even with GEMINI. Where would you attack next?",
+   "a": "Replacement first: keep health-checked warm spares so a failed machine is swapped in seconds, not the 4 to 7 minutes AWS took. Then remove serialisation by restoring tensors directly from host memory into the restarted processes, and cut warm-up with in-process restart that preserves CUDA contexts and communicators. Finally speed detection for hangs, which heartbeats miss, with collective timeouts and stack-trace aggregation, as MegaScale and ByteRobust do."
+  }
  ],
  "related": [
   {
-   "id": "bytecheckpoint-2025",
-   "why": "A later production checkpointing system that tackles the same storage bottleneck at larger scale."
+   "id": "oobleck-2023",
+   "why": "A same-conference alternative that recovers by reconfiguring pipeline replicas instead of restoring checkpoints."
   },
   {
-   "id": "oobleck-2023",
-   "why": "Another SOSP 2023 system for resilient training, using pipeline templates instead of fast checkpoints."
+   "id": "bytecheckpoint-2025",
+   "why": "A production checkpoint system that adds what GEMINI lacks: resharding across parallelism changes and asynchronous persistence at scale."
+  },
+  {
+   "id": "byterobust-2025",
+   "why": "Keeps in-memory checkpoints with peer backups chosen to avoid correlated eviction, and attacks the detection and restart time GEMINI leaves untouched."
   },
   {
    "id": "megascale-2024",
-   "why": "Reports failure handling and diagnosis in production training at over ten thousand GPUs."
+   "why": "Uses two-stage checkpoints to host memory with asynchronous upload, the stronger baseline GEMINI did not compare against."
   },
   {
    "id": "rsc-reliability-2025",
-   "why": "Measures failure rates in large AI clusters, the data that motivates frequent checkpoints."
-  },
-  {
-   "id": "zero-2020",
-   "why": "The ZeRO sharding that Gemini builds on and whose communication leaves the idle spans it exploits."
+   "why": "Supplies the failure-rate arithmetic that shows how quickly recovery overheads grow with job size."
   },
   {
    "id": "llama-3-infrastructure-2024",
-   "why": "Describes failure frequency and recovery practice during a real large training run."
+   "why": "Its interruption taxonomy shows how often failures occur at 16K GPUs and how many are hardware faults that can be correlated."
+  },
+  {
+   "id": "fire-flyer-ai-hpc-2024",
+   "why": "Takes the opposite route: a file system fast enough to checkpoint every five minutes without a peer-memory tier."
+  },
+  {
+   "id": "zero-2020",
+   "why": "The sharding scheme GEMINI was built and evaluated on, which makes every rank's checkpoint unique."
   }
  ]
 }

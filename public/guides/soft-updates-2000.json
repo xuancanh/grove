@@ -1,241 +1,443 @@
 {
  "id": "soft-updates-2000",
- "tldr": "Soft updates lets a file system keep metadata updates in the write-back cache and still leave the disk consistent after a crash. It tracks dependencies per pointer, and when a block must be written while some of its updates are not yet safe, it temporarily undoes those updates in the copy sent to disk and redoes them afterwards.",
- "why": "Classic FFS wrote metadata synchronously to preserve ordering, which ran at disk speed, and many systems ignored some orderings and relied on a slow fsck after crashes. Write-ahead logging and NVRAM were alternatives but needed new on-disk structures or hardware. Soft updates showed that ordering can be enforced in memory at fine granularity, with no format change, and it was adopted in FreeBSD, NetBSD and OpenBSD.",
+ "version": 2,
+ "tldr": "Soft updates lets the BSD Fast File System write all metadata lazily, in any order, while keeping the on-disk image consistent after any crash. It records ordering dependencies in memory per pointer or field rather than per block, and when a block must be written before its dependencies are met it rolls the unsafe changes back in the outgoing copy and reapplies them afterwards. The result runs within a few percent of a no-ordering file system, removes most synchronous writes, and leaves only leaked blocks and inodes after a crash, so the disk mounts in under a second and fsck runs later in the background. Verdict: correct and fast, with the cleanest statement of the ordering rules in the literature, but too intricate to extend, which is why journaling and copy-on-write won.",
+ "why": "The three ordering rules in section 2 are the reference definition of what any crash-consistent metadata scheme must guarantee, and they reappear in journaling, copy-on-write, persistent-memory file systems and the 2024 SquirrelFS work. The paper is also the standard case study for the journaling versus soft updates question and for a recurring engineering lesson: a mechanism that is elegant in a research prototype can become a maintenance burden in production.",
+ "context": "Through the 1980s and early 1990s UNIX file systems kept metadata recoverable with **synchronous writes in a careful order**. FFS (1984) wrote the new inode before the directory entry that named it, and the directory change before the freed inode, each write waiting on a disk that took 10 to 20 ms per random access. Metadata-heavy work such as untarring, compiling, removing trees or running a mail spool therefore ran at disk speed while processors kept getting faster, a gap Ousterhout pointed out in 1990. Many implementations quietly skipped some orderings to claw back speed, which is why freshly allocated blocks often exposed other users' deleted data and why fsck had to rebuild free maps after every crash. Linux's ext2 (1993) took the other extreme: asynchronous metadata and a full fsck after every crash.\n\nThe alternatives each had a price. **Write-ahead logging**, from Cedar (Hagmann 1987) through Episode, IBM's JFS, VxFS and SGI's XFS, makes groups of updates atomic but writes metadata twice and needs a log on disk. **Shadow paging**, as in LFS (1991) and NetApp's WAFL (1994), changes the whole layout. **NVRAM** (eNVy, the Rio file cache) makes ordering cheap but costs money and ties recovery to one box. Ganger and Patt's own **scheduler-enforced ordering** (OSDI 1994) passed ordering constraints to the disk queue but could not delay writes, because a scheduler cannot order requests it has not yet seen. Tracking dependencies **between whole buffers** fails because ordinary operations create cycles: a create and a delete in the same directory make the inode block and the directory block depend on each other.\n\nSoft updates first appeared in Ganger and Patt's 1994 work and an SVR4 prototype. This TOCS article reports the production implementation by Kirk McKusick in 4.4BSD FFS, shipped in FreeBSD, NetBSD, OpenBSD and BSD/OS, together with the lessons that only appeared in production. The authors' bet is that integrity can be made almost free without changing the on-disk format, adding a log or buying hardware, if the in-memory bookkeeping is fine-grained enough that every dirty block can always be written in some safe form. The cost they accept, though the paper understates it, is a large amount of intricate code that must understand every metadata structure in detail.",
  "contributions": [
-  "Per-pointer dependency tracking with undo and redo at write time, so cyclic block-level dependencies never block progress.",
-  "Delayed writes for almost all metadata operations, giving results within a few percent of a file system with no ordering at all.",
-  "Rules for the four FFS structural changes (block allocation, deallocation, link addition and link removal) that keep the on-disk state always safe to mount.",
-  "Recovery in under a second, with fsck demoted to an optional background job that reclaims leaked resources.",
-  "A comparison with write-ahead logging in the same file system, showing a 4 to 19% advantage for soft updates."
+  "A precise statement of the metadata update problem as three ordering rules: initialise before pointing, nullify all old pointers before reuse, and set a new pointer before resetting the last old one.",
+  "Per-pointer dependency tracking with undo and redo at write time, so any dirty block can be written at any moment in a consistent form and block-level dependency cycles never arise.",
+  "Deferred updates for frees, which make deletes nearly free in the foreground and guarantee freed resources are not reused before old pointers are gone on disk.",
+  "A production implementation in 4.4BSD FFS with lessons on fsync, unmount, memory bounding, useless write-backs and fsck behaviour that the research prototype did not reveal.",
+  "Evidence that soft updates performs within a few percent of an unordered file system, beats a prototype write-ahead logging FFS by 4 to 19 percent, and cuts recovery from minutes to 0.35 seconds by making fsck optional and backgroundable."
  ],
  "sections": [
   {
-   "title": "1 Introduction and 2 The metadata update problem",
+   "title": "1 Introduction",
    "page": 2,
-   "summary": "Operations such as file creation touch several metadata structures that must reach disk in a safe order. The paper states three ordering rules and reviews synchronous writes, NVRAM, atomic updates, scheduler-enforced ordering and inter-buffer dependencies, then lists what an ideal solution would offer.",
+   "summary": "The introduction defines what consistency means for a file system after a crash: no dangling pointers, no resources owned twice, and no live resources without a pointer. It argues that growing memories and the widening gap between processors and disks make write-back caching of metadata essential, because metadata updates are small, local and frequently repeated. Soft updates is introduced as a way to sequence fine-grained updates inside write-back cache blocks, tracking dependencies per pointer and rolling back still-dependent updates when a block is written.",
    "notes": [
     {
      "page": 2,
-     "quote": "the on-disk image of the file system must have no",
+     "quote": "consistent enough to deterministically reconstruct a coherent file system",
      "kind": "definition",
-     "note": "The on-disk image must hold three invariants: no pointers to uninitialised space, no resource owned twice, and no live resource without a pointer. Preserving them means ordering writes to small metadata objects."
-    },
-    {
-     "page": 4,
-     "quote": "The ordering constraints map",
-     "kind": "key",
-     "note": "Three rules: initialise before pointing at it, nullify old pointers before reuse, and write the new pointer before removing the old one. Every soft updates mechanism enforces one of these."
-    },
-    {
-     "page": 4,
-     "quote": "For example, many file systems do not initialize a newly allocated disk block",
-     "kind": "context",
-     "note": "Synchronous ordering was so slow that implementations skipped some of it. Skipping initialisation leaks old deleted data to new files, a security hole as well as an integrity one.",
+     "note": "Consistency here means the metadata graph is well formed, not that any particular operation survived. That distinction is easy to miss: soft updates promises that a crash never leaves a pointer to garbage or a block owned by two files, but says nothing about whether the last 30 seconds of creates, renames or writes reached disk. Applications that need durability still must call fsync, and the 2014 study All File Systems Are Not Created Equal showed how often applications assume orderings and persistence that no file system promised.",
      "refs": [
+      "all-file-systems-are-not-created-equal-2014"
+     ]
+    },
+    {
+     "page": 2,
+     "quote": "dependencies on a per-pointer basis and allows blocks to be written in any",
+     "kind": "key",
+     "note": "This sentence is the whole idea. Metadata blocks pack many independent objects (32 or more inodes per block, dozens of entries per directory block), so block-level dependency graphs constantly form cycles that can only be broken by a synchronous write. Recording dependencies per field keeps unrelated updates unrelated, and rolling back the unsatisfied ones at write time means any block can be written immediately in some safe version. The price is that the file system must know how to undo every kind of field change, which is where the complexity comes from."
+    }
+   ]
+  },
+  {
+   "title": "2 The Metadata Update Problem",
+   "page": 3,
+   "summary": "Creating, deleting and renaming files each touch several metadata structures, and a crash between those writes can corrupt the file system unless they reach disk in a specific order. The section reduces the requirements to three rules and reviews prior answers: synchronous writes (slow, so implementations cut corners), NVRAM (fast but costly and hardware-bound), atomic updates through logging or shadow paging (format changes and extra writes), scheduler-enforced ordering (no delayed writes) and inter-buffer dependencies (cycles force synchronous writes). It closes with an ideal: applications never wait for disk, the fewest possible writes, little memory, and an unconstrained write scheduler.",
+   "notes": [
+    {
+     "page": 4,
+     "quote": "Never point to a structure before it has been initialized",
+     "kind": "key",
+     "note": "The three rules are the paper's most durable contribution and apply to every crash-consistency design, not only soft updates. A journal satisfies them by making the whole group atomic; copy-on-write satisfies them because new structures are written before the single root pointer switch that makes them reachable; soft updates satisfies them by ordering individual pointer writes. When you analyse any metadata scheme, including a persistent-memory file system or a key-value store's manifest, checking each operation against these three rules is the fastest way to find a crash bug.",
+     "refs": [
+      "the-zettabyte-file-system-2003",
+      "squirrelfs-2024"
+     ]
+    },
+    {
+     "page": 4,
+     "quote": "Never reset the last pointer to a live resource before a new pointer has",
+     "kind": "critique",
+     "note": "Rule three is the one that makes rename hard. Writing the new name first means that after a crash both names may exist and the link count must already have been raised to cover them, so the on-disk state is consistent only because the link count over-counts. Rename touches up to two directories, an inode and possibly a replaced target, and in FreeBSD it was among the longest-lived sources of soft-updates bugs. The rules tell you what must hold, not how to sequence a multi-object operation, and that gap is where implementations struggle."
+    },
+    {
+     "page": 4,
+     "quote": "example, many file systems do not initialize a newly allocated disk block",
+     "kind": "context",
+     "note": "This is a security hole, not only an integrity one: after a crash, a file can contain blocks from another user's deleted file. Linux ext3's default ordered mode (2001) closed it by forcing data blocks to disk before the metadata that points to them is committed, and ext4's delayed allocation in 2009 then produced the opposite symptom, zero-length files after a crash, when applications skipped fsync before rename. Soft updates closes the hole by default at a measured cost of about 2 percent."
+    },
+    {
+     "page": 5,
+     "quote": "are the cost of NVRAM and the fact that it is only a",
+     "kind": "hindsight",
+     "note": "The paper treats NVRAM as an exotic alternative, but storage appliances had already standardised on it: NetApp's WAFL logged operations to battery-backed NVRAM from 1994 and wrote consistent snapshots lazily. Battery-backed RAID controllers later did the same for ordinary servers. When byte-addressable persistent memory arrived (Intel Optane, 2019 to 2022), ordering became cheap enough that soft updates could be done synchronously, which is exactly the design SquirrelFS (OSDI 2024) adopted.",
+     "refs": [
+      "squirrelfs-2024"
+     ]
+    },
+    {
+     "page": 5,
+     "quote": "in exploring implementations that do not require changes to the on-disk",
+     "kind": "critique",
+     "note": "The argument that soft updates avoids an on-disk format change is weaker than it sounds. Linux ext3 added a journal to ext2 in 1999 to 2001 as an ordinary hidden file, left the rest of the format alone, and could still be mounted as ext2 after a clean unmount. So format compatibility was not unique to soft updates. The real difference is where the complexity lives: a journal records block images or logical records generically, while soft updates must encode the semantics of every metadata field in rollback code."
+    },
+    {
+     "page": 5,
+     "quote": "sequencing is required, since a disk request scheduler cannot enforce an",
+     "kind": "hindsight",
+     "note": "Ordering inside the storage device kept coming back. Linux implemented write barriers in the block layer through the 2000s, then removed them in 2010 in favour of explicit cache flushes and FUA writes, leaving ordering to the file system. Later research reopened the question: OptFS (SOSP 2013) separated ordering from durability with osync, and BarrierFS (FAST 2018) pushed order-preserving writes into flash storage. NVMe itself promises no ordering between outstanding commands, so every modern design either waits for completions or uses flushes, the cost soft updates was built to avoid."
+    },
+    {
+     "page": 6,
+     "quote": "small window of vulnerability for new data",
+     "kind": "critique",
+     "note": "Accepting a 30-second loss window is reasonable for a workstation and wrong for many servers, and the paper's own mail-server data shows it: the MTA still issued over 100,000 synchronous writes a day under soft updates, because mail software calls fsync for every message. For fsync-heavy workloads such as databases and mail, the ideal in this section does not hold, and the fsync path is exactly where section 3.5 shows soft updates is most expensive. Journaling handles that case with one sequential log write and group commit."
+    }
+   ]
+  },
+  {
+   "title": "3.1 Overview",
+   "page": 7,
+   "summary": "The authors first tried a dynamically managed DAG of dirty blocks and found it unworkable because of cycles and aging, which they compare to false sharing. Soft updates instead keeps before and after versions for each individual update with a list of updates it depends on. Any dirty block can be written at any time: unsatisfied updates are undone in the copy, the block is locked while it is in flight, and the updates are redone when the write completes. Some dependencies are handled instead by deferring the in-memory change itself, which is safe only for frees, and completion work that might block runs in a background process.",
+   "notes": [
+    {
+     "page": 7,
+     "quote": "multiprocessor caches, these difficulties relate to the granularity of the",
+     "kind": "key",
+     "note": "The false-sharing analogy is exact and worth remembering. Two independent operations become dependent only because their data happen to share a block, just as two variables on one cache line contend without any real data sharing. The fix in both cases is to track at the granularity of the real objects. Figure 1 is the canonical example: creating A and removing B in one directory make the inode block and directory block depend on each other at block level, yet they are two independent chains at field level."
+    },
+    {
+     "page": 7,
+     "quote": "dirty block can be written to disk at any time, as long as any updates",
+     "kind": "method",
+     "note": "Roll back and roll forward has costs the overview does not dwell on. The written block stays dirty and must be written again once dependencies clear, which section 3.5 measures as 10 to 20 percent useless writes. The in-memory buffer is locked for the duration of the I/O because it temporarily holds the old state, so any process touching a hot directory or inode block waits for a disk write. And every field type needs undo and redo code that exactly inverts the change, a large surface for subtle bugs."
+    },
+    {
+     "page": 8,
+     "quote": "update approach is only safe when freeing file system resources, since",
+     "kind": "method",
+     "note": "Deferring frees is why deletes are so fast under soft updates and also the source of its most visible user complaint. After removing a large tree, the space does not reappear until the directory blocks reach disk and background work runs, so df lags and a nearly full disk can return ENOSPC even though files were just removed. FreeBSD later added code to force dependency processing when space runs low. The paper's section 3.4 acknowledges the semantic change but not the operational one."
+    }
+   ]
+  },
+  {
+   "title": "3.2 Soft Updates in the 4.4BSD Fast File System",
+   "page": 10,
+   "summary": "Almost every synchronous and asynchronous metadata write in FFS becomes a delayed write, except for explicit fsync or O_SYNC and mount or unmount. Four structural changes need ordering: block allocation (block initialised and bitmap written before the pointer), block deallocation (pointer cleared on disk before the block is freed in memory), link addition (inode and inode bitmap written before the directory entry) and link removal (directory entry cleared on disk before the link count drops). Each is implemented either by undo and redo on one field (block pointer and file size, or the directory entry's inode number) or by deferring the in-memory change.",
+   "notes": [
+    {
+     "page": 10,
+     "quote": "guaranteeing initialization of new allocations is the default",
+     "kind": "result",
+     "note": "This footnote holds one of the paper's best results. Guaranteeing that a newly allocated block is written before any pointer to it costs a synchronous file system half its create throughput, so no FFS had done it, but under soft updates it costs around 2 percent and at most 8 percent. Cheap ordering lets the file system offer a stronger guarantee than its predecessors, the point the authors make about integrity and security. The experiments all include this guarantee, so the comparison with No Order slightly favours No Order."
+    },
+    {
+     "page": 11,
+     "quote": "since nullifying this field is sufficient to identify the entry",
+     "kind": "critique",
+     "note": "The rollback design depends on FFS format details: an inode number of zero marks an unused directory entry, and a null block pointer with a reduced file size is a valid older state. Each rollback is a hand-crafted inverse that relies on such a sentinel. A file system with different structures, such as B-tree directories, extents, extended attributes or reference-counted shared blocks, needs new dependency types and new inverses for each. This is why soft updates never spread beyond the BSD FFS family, and why its code grew far beyond the prototype."
+    }
+   ]
+  },
+  {
+   "title": "3.3 File System Recovery and 3.4 Semantics",
+   "page": 12,
+   "summary": "Because all three rules are enforced, the only inconsistencies a crash can leave are leaks: free blocks and inodes missing from the free maps, and link counts that are too high. These are safe to live with, so the file system mounts immediately after recomputing the summary counts from the bitmaps, and fsck runs later, possibly in the background. Semantics change too: under conventional FFS a delete was permanent on return, while under soft updates neither creates nor deletes are permanent until written, and freed space reappears only after the pointer reset reaches disk.",
+   "notes": [
+    {
+     "page": 12,
+     "quote": "safely mounted and used immediately after a system failure",
+     "kind": "hindsight",
+     "note": "Immediate mount was a big availability gain on 1990s disks, but the deferred cleanup did not scale with them. Background fsck, built on FFS snapshots that McKusick added around 2002, still scans all in-use inodes and competes with the workload for I/O, and on multi-terabyte volumes it could run for hours. FreeBSD 9 (2012) added soft updates journaling (SU+J), a small intent log that records only the leak-producing operations so recovery replays it in seconds. Adding a journal to remove soft updates' last remaining scan tells you which design was more economical."
+    },
+    {
+     "page": 13,
+     "quote": "Software locking schemes that use lock files may encounter surprises",
+     "kind": "critique",
+     "note": "This footnote is the first sign of a problem that grew for two decades: applications relied on behaviour of a particular file system that POSIX never promised. Under conventional FFS a create returned after the inode was on disk, so lock files and mail spools seemed durable; under soft updates they are not until the syncer runs. The same pattern recurred with ext4's delayed allocation in 2009 and was documented systematically by the 2014 ALICE study. Durability of a namespace operation requires fsync of the file and its directory, whatever the file system.",
+     "refs": [
+      "all-file-systems-are-not-created-equal-2014"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "3.5 Implementation Complexity and Lessons Learned",
+   "page": 13,
+   "summary": "The prototype was small and quick to write, but the move into 4.4BSD exposed harder problems. fsync must flush not only the file's blocks in dependency order but every unwritten directory entry naming the file, back to the root. Unmount needs repeated flush and background passes to quiesce. Dependency memory grows without bound during big tree removals and must be throttled. 10 to 20 percent of writes were useless because blocks were redirtied by rollback, halved by reordering the syncer and changing cache reclamation. fsck had to learn that unreferenced inodes under soft updates are partial deletes, not lost files.",
+   "notes": [
+    {
+     "page": 13,
+     "quote": "The original soft updates implementation consisted of 1800 lines",
+     "kind": "critique",
+     "note": "The 1,800-line figure describes the research prototype, not the production code, and it badly understates the real cost. FreeBSD's ffs_softdep.c grew to well over ten thousand lines, with intricate locking, dozens of dependency structure types and special cases for snapshots, quotas, extended attributes and later journaling. Most of this section is a list of places where the simple model met reality. Valerie Aurora's 2009 LWN article Soft updates, hard problems summarised the consensus: few people besides McKusick could safely change the code, and that is a real engineering cost."
+    },
+    {
+     "page": 13,
+     "quote": "It also requires that any unwritten directory entries that reference",
+     "kind": "key",
+     "note": "This is soft updates' structural weakness. Its strength is never waiting, but fsync must wait, and under soft updates it has to discover and flush a chain of dependencies through bitmaps, indirect blocks, the inode and every uncommitted directory up to the root, each step issuing writes and waiting. A journal makes the same promise with one sequential log append that can be shared by many concurrent fsyncs through group commit. As databases, mail servers and later SQLite on phones made fsync the dominant metadata operation, this asymmetry decided the contest. FastCommit (USENIX ATC 2024) is still optimising the journal's version of this path.",
+     "refs": [
+      "fastcommit-2024"
+     ]
+    },
+    {
+     "page": 15,
+     "quote": "code can get arbitrarily far ahead of the on-disk state",
+     "kind": "critique",
+     "note": "Unbounded dependency memory is the classic hazard of any write-back scheme, and the fix here is ordinary backpressure: cap the structures and let new removals proceed only as old ones retire. That makes the cap a tuning parameter whose right value depends on memory size and disk speed, and when hit, removal falls to disk speed, still about 20 times better than synchronous FFS. The paper gives no data on how often production systems hit the cap or how latency behaves when they do."
+    },
+    {
+     "page": 15,
+     "quote": "immediately redirtied by the required roll-back",
+     "kind": "result",
+     "note": "Ten to twenty percent of writes doing no useful work is the measurable cost of rollback, and it depends heavily on write order: the stock syncer issued all of a file's writes at once, so dependent blocks went out before the blocks they depended on. Writing independent blocks first and avoiding dependent blocks in cache reclamation cut the waste to under a quarter of its original level. The lesson is that soft updates is not order-free in practice: performance depends on a scheduler that understands the dependency graph."
+    }
+   ]
+  },
+  {
+   "title": "4.1 Experimental Setup and 4.2 Microbenchmarks",
+   "page": 16,
+   "summary": "Three versions of FreeBSD 4.0 FFS are compared: No Order (delayed writes with no ordering, the claimed upper bound), Conventional (synchronous ordered metadata) and Soft Updates, on a 300 MHz Pentium II with 128 MB of RAM and 4.5 GB 7200 rpm SCSI disks. Microbenchmarks create, read and delete 32 MB of data in files from 2 KB to 4 MB. Soft Updates tracks No Order on creates, beats it on deletes by deferring work, and cuts disk writes per small file from about 3.1 to 1.1 by coalescing metadata updates.",
+   "notes": [
+    {
+     "page": 16,
+     "quote": "represents an upper bound on the FreeBSD FFS performance that can be",
+     "kind": "critique",
+     "note": "No Order is an upper bound only for mechanisms that keep FFS's layout and in-place updates. A log-structured or copy-on-write design can turn many small metadata writes into one sequential write and beat it, and journaling with a separate log device or NVRAM changes the picture too. Being within a few percent of No Order shows that soft updates adds almost no overhead to FFS; it does not show that soft updates is the fastest way to protect metadata, which is how the abstract is often read.",
+     "refs": [
+      "the-design-and-implementation-of-a-log-structure-1992",
       "a-fast-file-system-for-unix-1984"
      ]
     },
     {
-     "page": 6,
-     "quote": "Tracking dependencies among buffers is straightforward, but this",
-     "kind": "limitation",
-     "note": "Block-level dependency tracking fails because ordinary operations create cycles. A create needs the inode block before the directory block, while a delete in the same directory needs the reverse, so the system falls back to a synchronous write."
-    },
-    {
-     "page": 6,
-     "quote": "In many environments, users are willing to compromise immedi-",
-     "kind": "key",
-     "note": "The design trades immediate durability for speed: consistency is non-negotiable, but a short window of lost recent data (say 30 seconds) is accepted, the same as for file data."
-    }
-   ]
-  },
-  {
-   "title": "3.1 Overview of the mechanism",
-   "page": 7,
-   "summary": "Instead of a graph of dirty blocks, soft updates keeps before and after versions of each individual update and a list of updates it depends on. A block can be written at any time if its unsafe updates are rolled back first, and then restored once the write completes.",
-   "notes": [
-    {
-     "page": 7,
-     "quote": "When we began this work, we envisioned a dynamically managed DAG",
-     "kind": "context",
-     "note": "The first design failed because of granularity, like false sharing in processor caches. A block holds many inodes and directory entries, so unrelated updates in one block create cycles and starve each other."
-    },
-    {
-     "page": 7,
-     "quote": "With soft updates, dependency information is maintained at a very fine",
-     "kind": "key",
-     "note": "Tracking per field makes the dependency graph acyclic, since independent chains stay independent. Any write is possible at any moment because the unsafe parts are undone in the copy being written."
-    },
-    {
-     "page": 7,
-     "quote": "During the disk write, the block is locked to prevent applications from seeing the",
-     "kind": "method",
-     "note": "Applications always see the newest in-memory block, and the disk only ever sees a consistent one. The lock is held only for the write so the rolled-back state is never visible."
-    },
-    {
-     "page": 8,
-     "quote": "update approach is only safe when freeing file system resources,",
-     "kind": "method",
-     "note": "For freeing resources, it is cheaper to postpone the in-memory change than to roll it back, because users cannot be shown stale data. A block is marked free only after the cleared pointer reaches disk."
-    }
-   ]
-  },
-  {
-   "title": "3.2 to 3.4 Soft updates in 4.4BSD FFS, recovery and semantics",
-   "page": 10,
-   "summary": "In FFS there are four operations that need sequencing. The implementation replaces nearly all synchronous metadata writes with delayed ones, and after a crash the file system can be mounted at once, with only harmless leaks left.",
-   "notes": [
-    {
-     "page": 10,
-     "quote": "In FFS-based file systems, there are four main structural changes that",
-     "kind": "method",
-     "note": "Block allocation, deallocation, link addition and link removal. Allocation and link addition use undo and redo on a pointer, while deallocation and link removal defer the in-memory change until the cleared pointer is on disk."
-    },
-    {
-     "page": 11,
-     "quote": "Block Deallocation. A deallocated disk block must not be reused before",
-     "kind": "method",
-     "note": "A freed block is not marked free in memory until the inode block with the reset pointer has been written, so a crash cannot leave one block owned by two files."
-    },
-    {
-     "page": 12,
-     "quote": "Unused blocks may not appear in the free space maps.",
-     "kind": "limitation",
-     "note": "After a crash the disk can have unused blocks missing from the free map, unreferenced inodes, and link counts that are too high. All are leaks, never corruption, so fsck can run later in the background."
-    },
-    {
-     "page": 13,
-     "quote": "It is important to note that soft updates does not significantly increase",
-     "kind": "key",
-     "note": "Soft updates does not make operations durable on return. It gives metadata the same write-back delay as data, with consistency preserved."
-    }
-   ]
-  },
-  {
-   "title": "3.5 Implementation complexity and lessons learned",
-   "page": 13,
-   "summary": "The original code was 1800 lines and needed no on-disk changes, but moving to a production kernel exposed awkward cases: fsync, unmount, dependency memory, useless write-backs and fsck behaviour.",
-   "notes": [
-    {
-     "page": 13,
-     "quote": "The original soft updates implementation consisted of 1800 lines of com-",
-     "kind": "result",
-     "note": "A small, mostly mechanical change touching only the file system and buffer cache, and no change to on-disk structures. This low cost helps adoption."
-    },
-    {
-     "page": 13,
-     "quote": "The task of completing",
-     "kind": "limitation",
-     "note": "An fsync must also flush bitmaps, indirect blocks, and every directory up to the root that holds an uncommitted name. Most remaining synchronous writes come from here."
-    },
-    {
-     "page": 15,
-     "quote": "In steady-state, the soft updates remove",
-     "kind": "result",
-     "note": "Memory for dependency records is capped. Even throttled, removing a tree needs about one disk write per ten files against at least two per file for conventional FFS."
-    },
-    {
-     "page": 15,
-     "quote": "While soft updates allows blocks to be written",
-     "kind": "limitation",
-     "note": "10 to 20% of writes hit blocks with pending dependencies and were redirtied by the roll-back. Ordering write-backs by dependency, and avoiding dependent blocks in cache eviction, removed most of these."
-    }
-   ]
-  },
-  {
-   "title": "4 Performance evaluation",
-   "page": 16,
-   "summary": "Three FreeBSD FFS variants are compared: No Order (an unsafe upper bound), Conventional (synchronous) and Soft Updates, plus a logging variant. Micro and macro benchmarks, a production mail server and crash tests are used.",
-   "notes": [
-    {
      "page": 17,
-     "quote": "Intuitively, we expect to find",
-     "kind": "method",
-     "note": "No Order is an upper bound on any scheme that changes only how metadata integrity is handled. Soft updates is judged by how close it gets. For reads there is no ordering, so all three should match."
+     "quote": "systems equipped with a 300MHz Pentium II processor, 128MB of main",
+     "kind": "critique",
+     "note": "Two things about this platform matter for reading the results. Each benchmark touches 32 MB on a 128 MB machine, so the whole working set fits in the buffer cache and delayed writes can absorb everything, the best case for any write-back scheme. And the paper never states whether the drives' volatile write caches were enabled. Soft updates' guarantees assume writes complete in the order the driver sees them complete; a drive that acknowledges from a volatile cache and reorders breaks that unless the file system issues flushes, a problem that later dogged IDE and SATA deployments of every ordering-based file system."
     },
     {
      "page": 20,
-     "quote": "Thus, Soft Updates both eliminates",
+     "quote": "involve approximately 1.1 disk writes per file",
      "kind": "result",
-     "note": "For small creates, soft updates uses about 1.1 disk writes per file, against 3.1 for Conventional with two synchronous ones. The saving comes from coalescing many metadata changes into one block write."
-    },
+     "note": "This figure explains where the speed comes from. Conventional FFS needs about 3.1 writes per small file, two of them synchronous; soft updates needs about 1.1, essentially the data write plus a shared fraction of one metadata write, because many creates' inode, bitmap and directory updates coalesce into the same blocks before the syncer writes them. The gain is therefore mostly fewer writes, not merely asynchronous ones, and it shrinks as files grow and data writes dominate, which the figures show beyond 64 KB."
+    }
+   ]
+  },
+  {
+   "title": "4.3 Overall System Performance",
+   "page": 20,
+   "summary": "On Sdet, a software-development script benchmark, Soft Updates stays within 3 percent of No Order and is 6 times faster than Conventional with one script and more than 8 times faster with several. On Postmark, a small-file mail and news workload, Soft Updates reaches 170 transactions per second against 165 for No Order and 45 for Conventional. A production mail server at BSDI saw writes per day drop by about 70 percent and synchronous writes by more than 90 percent over two 30-day periods.",
+   "notes": [
     {
-     "page": 20,
-     "quote": "As expected, the overall results are that",
-     "kind": "result",
-     "note": "On Sdet, soft updates is within 3% of No Order and 6 to 8 times faster than Conventional. Postmark shows 170 versus 45 transactions per second."
+     "page": 21,
+     "quote": "Soft Updates outperforms No Order by 3% because it pushes",
+     "kind": "critique",
+     "note": "Beating the claimed upper bound is a sign of what the benchmark does not measure. Soft updates returns from unlink before freeing anything, and the deferred work runs in the syncer after the timed interval or concurrently with spare disk time. Postmark's score therefore does not charge for that background work. On a sustained delete-heavy load that never lets the background catch up, the advantage turns into the memory throttling described in section 3.5."
     },
     {
      "page": 22,
-     "quote": "With soft updates, the write",
-     "kind": "result",
-     "note": "A production mail server's write rate fell from over 40 to 12 per second, tripling capacity. This is good evidence the benchmarks are not artificial."
-    },
+     "quote": "requires 70% fewer writes, which triples the mail handling capacity of the",
+     "kind": "critique",
+     "note": "The field data is persuasive but not controlled. The two 30-day periods had different loads, the authors admit they lack load data, and tripled capacity is inferred from the write count rather than measured. The more telling number is in Table II: synchronous writes fell from about 1.9 million to 118,000 a day but did not vanish, because the mail software's own fsyncs remain. That residue is the part of the workload where soft updates offers least, and it is the part journaling handles well."
+    }
+   ]
+  },
+  {
+   "title": "4.4 Recovery Time and 4.5 Comparison with Write-Ahead Logging",
+   "page": 22,
+   "summary": "Mounting after a crash takes 0.35 seconds under soft updates regardless of how full the disk is, against 5 seconds empty and 150 seconds at 76 percent full for fsck under Conventional. Twenty-five halt-button crashes left only unclaimed free space under soft updates, while Conventional and No Order needed offline repair in 96 percent of trials and No Order had unresolvable inconsistencies in 30 percent. A prototype write-ahead logging FFS sharing the same hooks is 4 to 19 percent slower than soft updates on Sdet and 9 percent slower on Postmark, losing ground at high concurrency as log writes compete with foreground I/O.",
+   "notes": [
     {
-     "page": 22,
-     "quote": "can be mounted after a system failure in 0.35",
-     "kind": "result",
-     "note": "Recovery after a crash takes 0.35 seconds at any fullness, against 150 seconds of fsck on a 76% full disk. Crash tests found only leaked space, while the unordered system needed offline repair in 96% of trials."
+     "page": 23,
+     "quote": "simulated unpredictable system failures by hitting the",
+     "kind": "critique",
+     "note": "Twenty-five manual crashes is a sanity check, not evidence of correctness, and the authors say as much. Crash points cluster wherever the system spends time, the disk's own reordering is not exercised, and rare paths such as rename over an existing file under memory pressure are unlikely to be hit. Systematic crash-state exploration came later: eXplode (OSDI 2006) and CrashMonkey (OSDI 2018) found bugs in mature file systems by enumerating crash states, and SquirrelFS (OSDI 2024) moved ordering checks into the type system. The No Order datum, unresolvable damage in 30 percent of crashes, is the most useful number here.",
+     "refs": [
+      "squirrelfs-2024"
+     ]
     },
     {
      "page": 23,
-     "quote": "The results indicate that the extra disk I/O required for write-ahead logging",
-     "kind": "result",
-     "note": "A logging version of the same FFS is 4 to 19% slower because the log adds writes, and it competes for the disk at high concurrency. Logging still has an advantage in not leaking resources."
+     "quote": "FreeBSD FFS modified to use prototype write-ahead logging software",
+     "kind": "critique",
+     "note": "The logging comparison is the paper's weakest. Logging-FFS is a prototype attached to the same hooks soft updates uses, with its log on the same disk as the data, so its extra writes compete directly with foreground I/O, which is why it falls behind at high concurrency. The fuller study by Seltzer and colleagues in the same year (USENIX ATC 2000) found asynchronous journaling and soft updates broadly comparable, each winning on different workloads, and journaling recovers without any scan. Production journals then improved a lot, for example XFS's delayed logging in 2010, while soft updates' cost stayed in code complexity."
     }
    ]
   }
  ],
- "terms": [
+ "evaluation": "The evaluation compares three versions of FreeBSD 4.0 FFS that differ only in how metadata is ordered: **No Order** (everything delayed, no ordering, unsafe), **Conventional** (synchronous ordered writes) and **Soft Updates**, plus a prototype **Logging-FFS** in section 4.5. Hardware is a 300 MHz Pentium II, 128 MB of RAM and a dedicated 4.5 GB 7200 rpm SCSI drive. Workloads are Seltzer's create, read and delete microbenchmarks over 32 MB, the SPEC Sdet development benchmark, Postmark, 30 days of a production mail server in each mode, recovery timing and 25 hard crashes.\n\n**What matters.** Figure 6 and the 1.1 versus 3.1 writes per file explain the mechanism: soft updates wins mostly by coalescing metadata updates into fewer writes, not merely by making them asynchronous. Sdet (within 3 percent of No Order, 6 to 8 times Conventional) and Postmark (170 versus 165 versus 45 transactions per second) show the gain carries over to mixed workloads. The recovery table shows fsck time growing with fullness while soft-updates mount time does not.\n\n**How to read the comparison with No Order.** Being within a few percent of No Order means the ordering machinery adds almost nothing to FFS. It does not mean soft updates beats other designs, since No Order is FFS's bound, not the bound for LFS or copy-on-write. Where Soft Updates beats No Order (deletes, Postmark) it is because work moved outside the timed window.\n\n**What is missing.** There is no fsync-heavy benchmark, though section 3.5 says fsync generates most remaining synchronous writes, and the mail server's residual 118,000 synchronous writes a day show it matters. There is no measurement of background fsck cost, memory overhead under load beyond one anecdote (about 300 KB per 1,000 vnodes), latency, or behaviour when the dependency memory cap is hit. Write-cache settings on the drives are not stated, so the ordering guarantees' dependence on hardware is untested. The datasets fit in RAM.\n\n**The logging comparison** uses a prototype journal on the same disk, built on the soft-updates hooks; the contemporaneous Seltzer et al. study (USENIX ATC 2000) found the two approaches comparable when journaling is asynchronous. The 4 to 19 percent margin is real for this pairing but does not generalise to well-engineered journals.\n\n**Correctness evidence** is 25 manual crashes. That supports the claim that the implementation is not grossly wrong, and the No Order failures (30 percent unrepairable) show why ordering matters, but it is far from the systematic crash testing later work showed was needed.",
+ "strengths": [
   {
-   "term": "Update dependency",
-   "meaning": "A requirement that one metadata write reach disk before another, such as the inode before its directory entry."
+   "point": "The three ordering rules",
+   "detail": "Section 2 gives the clearest statement of what crash-consistent metadata requires, and it is design-agnostic: journaling, shadow paging and persistent-memory file systems all satisfy the same three rules by different means. Twenty-five years later they are still the checklist people use, and SquirrelFS encodes them directly in types."
   },
   {
-   "term": "Roll-back and roll-forward",
-   "meaning": "Undoing updates whose dependencies are not yet on disk in the copy being written, then reapplying them in memory after the write."
+   "point": "Fine-grained tracking with rollback is a real insight",
+   "detail": "Seeing that block-level cycles are an artefact of packing, like false sharing, and removing them by tracking per field and undoing at write time is a general technique. Featherstitch (SOSP 2007) built a general dependency system on it, and the idea of writing a safe older version of a dirty object recurs in buffer managers and replication."
+  },
+  {
+   "point": "Large, honest performance gains",
+   "detail": "Removing nearly all synchronous metadata writes gives 2 to 20 times on metadata-heavy workloads, with consistent results across microbenchmarks, Sdet, Postmark and a production mail server. Coefficients of variation are reported and are small."
+  },
+  {
+   "point": "Stronger guarantees at lower cost",
+   "detail": "Initialising new blocks before exposing them, which no synchronous FFS could afford, costs about 2 percent here, and trustworthy bitmaps make the remaining fsck cheaper. The paper shows that cheap ordering buys integrity, not only speed."
+  },
+  {
+   "point": "Candid production lessons",
+   "detail": "Section 3.5 documents what went wrong moving from prototype to product: fsync, unmount, memory growth, useless writes and fsck semantics. That candour is why the paper is still the best primary source on the costs of the approach."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Complexity is understated",
+   "detail": "The 1,800-line prototype figure frames the approach as simple, but the production code grew to well over ten thousand lines and needed new dependency types for each feature. This complexity, not performance, is why Linux chose journaling and why NetBSD and later OpenBSD dropped soft updates."
+  },
+  {
+   "point": "fsync is the weak path and is not benchmarked",
+   "detail": "Flushing a dependency chain through bitmaps, indirect blocks, the inode and every uncommitted directory to the root is inherently slower than one journal append with group commit. As fsync-heavy workloads came to dominate, journaling's advantage there decided the contest, and the paper measures none of it."
+  },
+  {
+   "point": "Weak comparison with journaling",
+   "detail": "The logging baseline is a prototype on the same disk built on soft updates' own hooks. Seltzer et al. (2000) found the two comparable when journaling is asynchronous, and journals improved steadily afterwards."
+  },
+  {
+   "point": "Hardware ordering assumptions are implicit",
+   "detail": "Soft updates relies on a write completing only when it is durable. Drives with volatile write caches that acknowledge early and reorder break that unless the file system issues cache flushes, and the paper neither states the cache settings nor discusses barriers. Every ordering-based file system faced this, but soft updates issues many small ordered writes, so it is more exposed."
+  },
+  {
+   "point": "Recovery cost is deferred, not removed",
+   "detail": "Leaks must eventually be reclaimed by a background fsck that scans all in-use inodes, which scales with disk size and competes for I/O. FreeBSD's SU+J (2012) added a journal to remove that scan, conceding that a small log is the cheaper answer."
+  },
+  {
+   "point": "Semantic surprises",
+   "detail": "Creates and deletes are not durable on return and freed space reappears late, which broke lock-file conventions and confused users watching df. These are allowed by POSIX, but the paper treats them as footnotes."
+  },
+  {
+   "point": "Thin correctness evidence",
+   "detail": "Twenty-five manual crashes cannot validate a mechanism with this many corner cases. Later crash-testing tools found bugs in mature file systems that such testing would miss."
+  }
+ ],
+ "hindsight": "**Adoption.** Soft updates became the default for UFS on FreeBSD and was used for years in NetBSD, OpenBSD and BSD/OS. McKusick built FFS snapshots on it (around 2002), which in turn made background fsck possible. FreeBSD 9 (2012) added **SU+J**, a small intent journal recording only the operations that could leak blocks or inodes, so recovery no longer needs a scan. NetBSD replaced soft updates with its WAPBL journal in the early 2010s, and OpenBSD later disabled it as well. Outside the BSDs, no major file system adopted it.\n\n**Why journaling won.** Linux went to journaling with ext3 (2001), ReiserFS, JFS and XFS, then ext4, and to copy-on-write with Btrfs. Seltzer et al. (USENIX ATC 2000), published alongside this article, found asynchronous journaling and soft updates comparable in speed, so performance did not decide it. Journals are generic: they log blocks or logical records without knowing each structure's semantics, so adding extents, B-tree directories, extended attributes or reflinks costs little extra. They implement fsync with one sequential append and group commit, and they recover by replay without a scan. Valerie Aurora's LWN article Soft updates, hard problems (2009) is the common summary: the technique works, but very few people can maintain it.\n\n**What carried forward.** The three rules are universal. Featherstitch (Frost et al., SOSP 2007) generalised soft-updates dependencies into patches and patchgroups that applications could use. The Wisconsin group's NoFS (FAST 2012) and OptFS (SOSP 2013) explored consistency with fewer flushes, separating ordering from durability, which is the distinction soft updates first exploited. Copy-on-write file systems (ZFS 2003, Btrfs) achieve rule-compliant ordering with one root pointer switch per transaction group.\n\n**The 2024 revival.** On persistent memory, where a store and a cache-line flush cost hundreds of nanoseconds, there is no reason to delay writes, and **synchronous** soft updates becomes simple: each operation orders its own stores and finishes before returning, with no rollback, no dependency graph and no background work. SquirrelFS (OSDI 2024) did exactly that and encoded the ordering rules in Rust typestate so the compiler rejects wrong orders. That design shows that the complexity of soft updates came from combining fine-grained ordering with delayed write-back, not from ordering itself.\n\n**Claims that turned out too narrow.** The paper presents soft updates as generally applicable to any file system that uses ordered synchronous writes. In practice it stayed tied to FFS's on-disk sentinels and structures. And the near-free cost of integrity held for workloads that do not fsync, which became a shrinking share of what file systems are asked to do.",
+ "future": "**Keep** the rules and the insight about granularity: dependencies should be tracked at the level of real objects, not the blocks they happen to share. Keep the idea that cheap ordering can buy stronger guarantees, such as always initialising new blocks.\n\n**Change** the mechanism to suit current hardware. On NVMe SSDs random writes are cheap and command ordering is not guaranteed, so delayed write-back with rollback buys less than it did on 7200 rpm disks and costs flushes anyway. A modern design would use a small logical journal or copy-on-write for multi-object atomicity and fsync, and reserve fine-grained ordering for byte-addressable media where it can be synchronous, as SquirrelFS does. Make fsync the first-class path: per-file or per-inode logging (as in FastCommit or NOVA) beats walking a dependency chain.\n\n**Generate or check the dependency code** rather than writing it by hand. Encode ordering in types (typestate, as in SquirrelFS), derive rollback functions from declarative descriptions of metadata layouts, and test with systematic crash-state exploration (CrashMonkey-style) in CI rather than manual crashes.\n\n**Open problems**: verifying ordering in the presence of concurrency and caching across the whole stack; offering applications cheap ordering without durability (osync-style) through a portable interface; and keeping crash-consistency mechanisms simple enough that more than one engineer can maintain them, which in the end mattered more than the 4 to 19 percent.",
+ "refs": [
+  "a-fast-file-system-for-unix-1984",
+  "the-design-and-implementation-of-a-log-structure-1992",
+  "the-zettabyte-file-system-2003",
+  "btrfs-the-linux-b-tree-filesystem-2013",
+  "squirrelfs-2024",
+  "all-file-systems-are-not-created-equal-2014",
+  "fastcommit-2024",
+  "nova-2016"
+ ],
+ "terms": [
+  {
+   "term": "Metadata update problem",
+   "meaning": "Keeping inodes, directories, free maps and block pointers recoverable when one logical operation updates several of them and a crash can interrupt the sequence."
+  },
+  {
+   "term": "Update dependency",
+   "meaning": "A requirement that one metadata update reach disk before another, for example the initialised inode before the directory entry that names it."
+  },
+  {
+   "term": "Three ordering rules",
+   "meaning": "Never point to an uninitialised structure; never reuse a resource before all old pointers are nullified; never reset the last pointer to a live resource before a new one is set."
+  },
+  {
+   "term": "Undo and redo (rollback)",
+   "meaning": "Temporarily reverting unsatisfied updates in a block while it is written, so disk sees a safe older version, then restoring them in memory when the write completes."
   },
   {
    "term": "Deferred update",
-   "meaning": "Postponing an in-memory change, usually freeing a resource, until the writes it depends on complete."
+   "meaning": "Postponing an in-memory change, such as freeing a block or decrementing a link count, until the writes it depends on are on disk; safe only for frees."
+  },
+  {
+   "term": "Dependency cycle",
+   "meaning": "Two blocks that each contain an update depending on the other, which block-level ordering cannot resolve without a synchronous write; per-field tracking removes them."
   },
   {
    "term": "No Order",
-   "meaning": "The unsafe baseline that ignores ordering and uses delayed writes for all metadata, giving an upper bound on speed."
+   "meaning": "FFS mounted to delay all metadata writes with no ordering; fast and unsafe, used as the performance upper bound for FFS."
   },
   {
-   "term": "Syncer daemon",
-   "meaning": "The background process that periodically flushes dirty blocks, also used here to process dependency completions."
+   "term": "Background fsck",
+   "meaning": "Running the consistency checker on a mounted file system, using a snapshot, to reclaim leaked blocks and inodes and fix over-counted links after a crash."
+  },
+  {
+   "term": "Leak",
+   "meaning": "A block or inode marked allocated that nothing points to; the only inconsistency soft updates allows after a crash, harmless except for wasted space."
+  },
+  {
+   "term": "Useless write-back",
+   "meaning": "A disk write of a block whose rolled-back state leaves it dirty, so it must be written again; 10 to 20 percent of writes before scheduling fixes."
+  },
+  {
+   "term": "SU+J",
+   "meaning": "Soft updates journaling, added in FreeBSD 9: a small intent log of leak-producing operations that removes the need for any post-crash scan."
+  },
+  {
+   "term": "Write-ahead logging (journaling)",
+   "meaning": "Recording metadata changes in a log before applying them in place, so a group of updates becomes atomic and recovery replays the log."
   }
  ],
  "questions": [
-  "Why do block-level dependencies produce cycles, and how does per-pointer tracking with undo and redo avoid them?",
-  "What does a crash leave behind under soft updates, why are those leftovers harmless, and why does that remove the need to run fsck before mounting?",
-  "Why are allocation and link addition handled by roll-back while deallocation and link removal handled by deferral?",
-  "Compare soft updates with write-ahead logging in the same file system. Which costs does each add, and what does each leave unprotected?",
-  "What does soft updates change about durability when a system call returns, and why is that acceptable?"
+  {
+   "q": "State the three ordering rules and show how creating a file and deleting a file each obey them.",
+   "a": "Never point to an uninitialised structure, never reuse a resource before all pointers to it are nullified, and never remove the last pointer to a live resource before a new one exists. Creating a file must write the initialised inode (and inode bitmap) before the directory entry, by rule one. Deleting must write the cleared directory entry before the inode's link count drops and the inode is freed for reuse, by rule two. Rename uses rule three: write the new name before removing the old, with the link count raised so a crash leaves two valid names rather than none."
+  },
+  {
+   "q": "Why must soft updates track dependencies per pointer rather than per block?",
+   "a": "Because blocks pack many unrelated objects, ordinary operations create cycles at block level. Creating file A and removing file B in one directory makes the inode block depend on the directory block and vice versa, and a cycle can only be broken by a synchronous write. At field level these are two independent chains with no cycle. Rollback then lets either block be written at any time with the unsatisfied update temporarily undone. It is the same reason false sharing is solved by tracking at object granularity rather than cache-line granularity."
+  },
+  {
+   "q": "Journaling or soft updates: which would you choose for a new file system today, and why?",
+   "a": "Journaling or copy-on-write. Performance was roughly a draw in the 2000 comparisons, so the decision rests on other things. A journal is generic, so new metadata types cost little; fsync is one sequential append with group commit, while soft updates must flush a dependency chain to the root; and recovery is a log replay with no scan, while soft updates needed background fsck until FreeBSD added a journal anyway. Soft updates' complexity concentrated knowledge in very few people. I would reconsider fine-grained ordering only on byte-addressable persistent memory, where it can be synchronous and simple."
+  },
+  {
+   "q": "Soft updates beats the No Order upper bound on deletes and Postmark. What does that tell you about the benchmark?",
+   "a": "That the timed interval does not include all the work. Soft updates returns from unlink after nullifying the in-memory entry and defers freeing blocks and inodes to the syncer, so the expensive part happens after or alongside the measurement, while No Order frees in the foreground. Under a sustained delete-heavy load the background cannot keep up, dependency memory hits its cap and removal slows to disk speed. A fair benchmark would run long enough to reach steady state or charge background I/O."
+  },
+  {
+   "q": "What hardware assumption does soft updates make, and how can it be violated?",
+   "a": "It assumes a write is durable when the driver reports completion, so ordering can be enforced by waiting for completions. A drive with a volatile write cache acknowledges early and may write blocks to media in any order, so a power loss can leave a directory entry on disk without its inode, violating rule one. The fix is cache flushes or FUA writes at ordering points, which reintroduces some of the synchronous cost. The paper does not state cache settings; this exposure affected every ordering-based file system on IDE and SATA drives."
+  },
+  {
+   "q": "Why is fsync expensive under soft updates compared with a journal?",
+   "a": "fsync must make the file durable and reachable, so soft updates has to flush, in dependency order, the inode and block bitmaps, data blocks, indirect blocks from first to third level, the inode, and every directory containing an uncommitted name for the file, recursively to the root, waiting at each stage. A journal writes the changed metadata as one sequential log record, and concurrent fsyncs share a commit. The paper itself says fsync generates most of the remaining synchronous writes, and its mail server still issued over 100,000 synchronous writes a day."
+  },
+  {
+   "q": "Soft updates mounts in 0.35 seconds after a crash. What is the catch?",
+   "a": "The inconsistencies are deferred, not eliminated: leaked blocks and inodes and over-counted links remain until a background fsck scans every in-use inode, using a snapshot, while the system runs. That scan grows with the file system and competes with user I/O, and on multi-terabyte volumes it took hours. Until it finishes, space is lost. FreeBSD's SU+J added a small journal of leak-producing operations to make recovery fast without a scan, which is an admission that a log was the cheaper answer to this part of the problem."
+  },
+  {
+   "q": "Why did SquirrelFS (2024) choose soft updates when the file-system world had abandoned it?",
+   "a": "Because the complexity came from combining fine-grained ordering with delayed write-back on disks: rollback, redo, dependency graphs, background work and memory bounding. On persistent memory each update is a store plus a cache-line flush and fence, costing hundreds of nanoseconds, so the file system can complete each operation's ordered writes synchronously before returning. That removes rollback and the dependency graph entirely, leaving only the three rules, which SquirrelFS enforces through Rust typestate so wrong orders fail to compile. The rules aged well; the delayed-write machinery did not."
+  }
  ],
  "related": [
   {
    "id": "a-fast-file-system-for-unix-1984",
-   "why": "The file system whose synchronous metadata writes and fsck recovery soft updates removes."
+   "why": "The file system soft updates modifies; its synchronous ordered metadata writes are the Conventional baseline."
   },
   {
    "id": "the-design-and-implementation-of-a-log-structure-1992",
-   "why": "Another way to avoid synchronous metadata writes, by writing everything to a log."
+   "why": "The shadow-paging alternative that avoids ordering in place by writing everything to a log, one of the approaches section 2 sets aside."
   },
   {
-   "id": "aries-1992",
-   "why": "Database-style write-ahead logging, the main alternative that the paper benchmarks against."
+   "id": "the-zettabyte-file-system-2003",
+   "why": "Copy-on-write satisfies the same three rules with a single root pointer switch per transaction group, the design that, with journaling, displaced soft updates."
+  },
+  {
+   "id": "squirrelfs-2024",
+   "why": "Revives soft updates synchronously on persistent memory and has the Rust compiler enforce the ordering rules."
   },
   {
    "id": "all-file-systems-are-not-created-equal-2014",
-   "why": "Studies which update orderings real file systems actually provide, the property soft updates is built to guarantee."
+   "why": "Shows how applications depend on ordering and persistence behaviour file systems never promised, the problem soft updates' lock-file footnote hints at."
+  },
+  {
+   "id": "fastcommit-2024",
+   "why": "A modern attack on the fsync cost of journaling, the path on which soft updates was structurally weakest."
   },
   {
    "id": "btrfs-the-linux-b-tree-filesystem-2013",
-   "why": "A later design that gets consistency from copy-on-write rather than ordering."
+   "why": "Linux's copy-on-write answer to metadata consistency, showing the generic mechanisms that won over per-structure dependency tracking."
   }
  ]
 }

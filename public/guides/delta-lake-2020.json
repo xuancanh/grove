@@ -1,339 +1,496 @@
 {
  "id": "delta-lake-2020",
- "tldr": "Delta Lake gives a directory of Parquet files on S3-style storage ACID transactions by keeping an ordered transaction log of JSON files next to the data. A commit is the atomic creation of the next numbered log file, and the log is periodically compacted into a Parquet checkpoint so that metadata lookups stay fast.",
- "why": "Data lakes stored tables as bare Parquet objects. Object stores have no multi-object atomicity, only eventual consistency for listings, and slow LIST calls, so crashed jobs left corrupt tables and queries over thousands of partitions spent longer listing files than reading them. The alternative, a closed warehouse with its own metadata service, gave transactions but locked data into one engine. Delta Lake showed that the metadata can live in the object store itself, which became the basis of the open table format ecosystem and the lakehouse idea.",
+ "version": 2,
+ "tldr": "Delta Lake turns a directory of Parquet files on a cloud object store into a transactional table by adding a log of numbered JSON commits, each listing files added and removed with per-file statistics, compacted every ten commits into a Parquet checkpoint. The one idea that makes it work is that the log, not the directory listing, defines the table, and a commit is the atomic creation of the next log object, so optimistic concurrency needs only put-if-absent from the store and no running service. Time travel, MERGE, streaming sources and sinks, Z-order clustering and caching all follow from immutable files plus an ordered log. Verdict: the design became the template for open table formats, but the paper underplays the S3 coordination gap, the weak points of its isolation and commit-rate story, and how much of the claimed performance comes from Databricks' engine rather than the format.",
+ "why": "Open table formats (Delta, Iceberg, Hudi) are now the default way to store analytical data on object storage, and every cloud warehouse reads at least one of them. Any design question about ACID on S3, lakehouse architecture, streaming into tables, GDPR deletes on a data lake or metadata at scale comes back to the mechanism in this paper. It is also a clear case study in building transactions from a single atomic primitive, and in what you give up when you refuse to run a metadata service.",
+ "context": "By the late 2010s the standard data lake was Hive-style: Parquet or ORC files in directories named by partition values (date=2020-01-01/), with the Hive Metastore, a MySQL or PostgreSQL database, recording which partitions existed. On HDFS this mostly worked, because HDFS has atomic rename: a job wrote to a temporary directory and renamed it into place. Cloud object stores broke those assumptions. S3 has no rename, so Hadoop's output committers emulated it by copying and deleting each object, which was slow and not atomic. Its LIST operation returns 1,000 keys per call at tens to hundreds of milliseconds each and was eventually consistent, so a reader might not see files a writer had just produced. Reading Parquet footers to get statistics cost one high-latency request per file.\n\nThe result was fragile tables. A failed job left partial output that readers then saw, concurrent writers corrupted each other, updates and deletes (needed for GDPR from 2018) meant rewriting partitions with no isolation, and planning a query over a table with hundreds of thousands of files could take longer than running it. Databricks reports that in 2014 to 2016 about half its support escalations came from these problems.\n\nSeveral partial fixes existed. Netflix's S3 committers and Hadoop's S3Guard (which kept a consistent listing in DynamoDB) patched individual failure modes. Hive ACID added transactional delta files tracked in the Metastore, which became a bottleneck at millions of partitions. Snowflake (2016) solved everything inside a closed system: data on S3 in a proprietary format and metadata in FoundationDB, so only Snowflake's engine could read the tables. Brantner et al. had shown in 2008 that a database could be built on S3 with care, and two other open projects with similar goals were starting at the same time: Hudi at Uber in 2016 and Iceberg at Netflix in 2017.\n\nThe bet the Databricks team made was to keep the data open, as plain Parquet any engine can read, and to put all metadata in the object store too, as an append-only log of commits plus columnar checkpoints, so that no server has to run for the table to exist. Atomicity reduces to one operation the store must provide, creating the next log object only if it does not already exist, and everything else (snapshots, time travel, upserts, streaming offsets, layout optimisation) is built from immutable files and an ordered log. The approach went into production in 2017 and was open-sourced in 2019; this paper describes it after three years of use at exabyte scale, and coined the lakehouse framing that the CIDR 2021 paper developed.",
  "contributions": [
-  "A storage format of Parquet data objects plus a numbered transaction log with checkpoints, all in the object store",
-  "Optimistic concurrency protocols that give serializable writes using only an atomic put-if-absent, tolerating eventually consistent listings",
-  "Features built on the log: time travel, MERGE and DELETE, streaming ingest and tailing, compaction, Z-ordering, caching and audit logs",
-  "Evidence from customer use cases and benchmarks, including a table with a million partitions queried in 108 seconds against over an hour for Hive and Presto"
+  "A table format in which a log of numbered JSON commits in the object store, listing add and remove actions on immutable, GUID-named Parquet files, is the single source of truth for which files make up each version of the table.",
+  "Periodic Parquet checkpoints of the log that hold every live file with its statistics, so planning a query reads one columnar file instead of listing directories or reading thousands of Parquet footers.",
+  "An optimistic concurrency protocol that commits by atomically creating the next log object, implemented with put-if-absent, atomic rename or (on S3) a separate coordination service, giving serialisable writes and snapshot reads within one table.",
+  "Higher-level features derived from the log: time travel by version or timestamp, transactional MERGE, UPDATE and DELETE, exactly-once streaming writes through application transaction ids, log tailing for streaming reads, schema enforcement and audit history.",
+  "Layout optimisation without blocking readers: transactional compaction, Z-order clustering on several columns to make min/max skipping work, and safe local caching because all objects are immutable.",
+  "Experiments showing the metadata path at up to a million partitions, Z-order skipping on a synthetic network-flow table, TPC-DS performance and load overhead, plus a catalogue of production use cases."
  ],
  "sections": [
   {
-   "title": "1. Introduction",
+   "title": "Abstract and 1. Introduction",
    "page": 1,
-   "summary": "Object stores are cheap and separate compute from storage, but a table of Parquet objects has no atomic multi-object updates and slow metadata operations. The core idea is a write-ahead log kept in the object store that says which objects belong to the table.",
+   "summary": "The introduction states the problem: object stores are cheap and let compute scale separately from storage, but as key-value stores with no cross-key consistency and expensive metadata operations they make tables of many objects either inconsistent or slow. Multi-object updates are not atomic, a crashed job leaves the table corrupt, and reading per-file statistics from Parquet footers can take longer than the query. It backs the claim with Databricks' support experience and introduces the core idea on the next page.",
    "notes": [
     {
      "page": 1,
-     "quote": "because multi-object updates are not atomic, there is no isolation between queries",
+     "quote": "Reading such a footer on HDFS might take a few milliseconds, but",
      "kind": "key",
-     "note": "Updating several Parquet files one by one exposes partial results to readers, and a crash leaves the table half-changed with no rollback. This is the correctness problem Delta Lake exists to solve."
+     "note": "This is the performance half of the motivation and it is easy to miss behind the ACID headline. Min/max statistics already existed in every Parquet footer, but on an object store each footer costs a request with 5 to 10 ms or more of latency, so pruning a 100,000-file table by footers means 100,000 requests before reading any data. Moving the statistics into the log, and then into a columnar checkpoint, turns pruning into one scan of a single Parquet file. Iceberg reached the same conclusion with its manifest files. The transaction log is as much an index as a commit record."
     },
     {
      "page": 1,
-     "quote": "the latency of cloud object stores is so much higher that these data",
-     "kind": "key",
-     "note": "Reading a Parquet footer for min/max statistics costs milliseconds on HDFS but is slow on S3. With thousands of files, checking footers costs more than reading the data they would let you skip."
-    },
+     "quote": "(2014–2016), around half the support escalations we received were",
+     "kind": "critique",
+     "note": "The paper's strongest evidence for the problem, and later for the solution (support issues falling from half to nearly none, speedups up to 100 times), is anecdote from one vendor's customer base, with no counts, definitions or baselines. It is very likely directionally right, since anyone who ran Hive tables on S3 in that period saw these failures, but it is not measurement. The same pattern recurs in section 5, where use cases are described without numbers that could be checked. Read the paper as an experience report backed by targeted experiments, not as an evaluation of whether the format solves the problems it lists."
+    }
+   ]
+  },
+  {
+   "title": "1. Introduction (continued): the core idea and features",
+   "page": 2,
+   "summary": "The core idea is a write-ahead log stored in the object store itself that records which objects belong to the table, with the data kept as Parquet so existing readers can use it. The log carries statistics for faster planning, and transactions use optimistic concurrency against the store, so no server needs to run to maintain table state. On top of this come time travel, upserts and deletes, streaming writes and tailing reads, caching, automatic layout optimisation, schema evolution and audit logs. Figure 1 shows a pipeline of a message queue, a data lake and two warehouses replaced by Delta tables, and the text introduces the term lakehouse.",
+   "notes": [
     {
-     "page": 1,
-     "quote": "around half the support escalations we received were",
-     "kind": "result",
-     "note": "In 2014 to 2016 about half of Databricks support escalations were storage corruption, consistency or listing performance issues. This anecdote is the motivation, and the paper says Delta cut it to nearly none."
+     "page": 2,
+     "quote": "are part of a Delta table in an ACID manner, using a write-ahead log",
+     "kind": "key",
+     "note": "Everything rests on one level of indirection: the table is not the files in a directory but the set of files the log says were added and not removed. Because data files are never overwritten and the log is append-only, every object the protocol touches is immutable once written. That is what makes eventual consistency survivable: a reader that cannot yet see an object named in the log can simply wait and retry, because the object will never change. It also makes a commit cheap, since writing gigabytes of new data happens before the commit, and the commit itself is one small object."
     },
     {
      "page": 2,
-     "quote": "The core idea of Delta Lake is simple",
-     "kind": "key",
-     "note": "Keep the list of live objects in an ACID log stored as ordinary objects, and keep the data in plain Parquet so other engines can read it. No server needs to run between queries."
+     "quote": "details varying by cloud provider). This means that no servers need",
+     "kind": "hindsight",
+     "note": "The serverless claim has an asterisk the paper places in a parenthesis: on S3, the largest object store, Databricks needed a coordination service for commits, and the open-source connector offered only single-driver safety. The industry then went further in the opposite direction. Iceberg commits by swapping a metadata pointer in a catalog, and from 2024 Delta itself introduced catalog-coordinated commits, with Unity Catalog, Polaris and AWS Glue becoming the place where tables are found, governed and committed. A thin service turned out to be worth running for discovery, access control and multi-table transactions, even though the data path stays serverless.",
+     "refs": [
+      "biglake-bigquery-s-evolution-toward-a-multi-clou-2024"
+     ]
+    },
+    {
+     "page": 2,
+     "quote": "ported, so that jobs can treat a Delta table as a message bus.",
+     "kind": "critique",
+     "note": "Replacing Kafka with a table works for pipelines that tolerate seconds of latency and a modest commit rate per table, and section 7 admits millisecond latency is out of reach. Each micro-batch is a commit, so frequent small batches create small files and a long log that compaction must clean up. The industry converged from the other side: streaming systems now write their topics into lakehouse tables (Confluent's Tableflow in 2024, Redpanda's Iceberg topics and the Ursa engine in 2025), keeping a low-latency log for consumers and a table for analytics. The message bus survived; the duplication between bus and lake is what got removed.",
+     "refs": [
+      "kafka-2011",
+      "ursa-a-lakehouse-native-data-streaming-engine-fo-2025",
+      "structured-streaming-2018"
+     ]
     }
    ]
   },
   {
-   "title": "2. Motivation: object store characteristics",
+   "title": "2. Motivation: object store APIs, consistency and performance",
    "page": 3,
-   "summary": "Describes the API (key-value, whole-object writes, range reads, expensive LIST), consistency (eventual for listings, no cross-key atomicity), and performance (high latency, throughput needs parallelism). Compares three table approaches: directories of files, custom storage engines, and metadata in the object store.",
+   "summary": "Object stores offer buckets of immutable blobs with whole-object writes, byte-range reads, no cheap rename and an expensive LIST (1,000 keys per call). Consistency is per key and often eventual: S3 then gave read-after-write for new objects, except after a negative GET, and LIST was always eventually consistent. Each read costs 5 to 10 ms of latency before streaming at 50 to 100 MB/s, so reads must be large and parallel. The implications are to store data in columnar formats, make objects large but not too large, and avoid LIST. Section 2.4 begins the survey of existing approaches with Hive-style directories of files.",
    "notes": [
     {
      "page": 3,
-     "quote": "so it can take minutes to list a dataset with millions of objects",
-     "kind": "context",
-     "note": "S3 LIST returns 1000 keys per call at tens to hundreds of milliseconds each, so a naive sequential listing of millions of files takes minutes. This drives the design away from listing."
+     "quote": "LIST operations are always eventually consistent, meaning that a",
+     "kind": "hindsight",
+     "note": "Four months after this paper appeared, in December 2020, S3 became strongly consistent for all reads, writes and LIST operations at no extra cost, and Google Cloud Storage and Azure had already offered strong consistency. Much of the protocol's careful handling of missing objects and gaps in the log became unnecessary. What did not go away is the rest of the motivation: there is still no atomic operation across several keys, LIST is still slow and paginated, and per-request latency still makes footer-based planning expensive. Strong consistency fixed staleness, not transactions, which is why table formats kept growing after it."
     },
     {
      "page": 3,
-     "quote": "Make objects large, but not too large.",
-     "kind": "key",
-     "note": "Large objects give efficient sequential reads but must be rewritten in full to delete one user's rows. The table design has to sit between the two, which is why compaction and layout optimisation matter later."
-    },
-    {
-     "page": 4,
-     "quote": "Custom Storage Engines.",
-     "kind": "context",
-     "note": "Snowflake-style systems get consistency from a separate metadata service. The paper's objections are cost, an extra hop on every I/O, harder connectors for Spark or PyTorch, and lock-in to one provider.",
-     "refs": [
-      "snowflake-2016"
-     ]
-    },
-    {
-     "page": 4,
-     "quote": "Delta Lake’s approach is to store a",
-     "kind": "key",
-     "note": "The third approach keeps metadata in the object store and uses protocols over object operations for serializability. Hudi and Iceberg later took the same route, and the paper claims Delta was first, in 2016."
+     "quote": "2. Make objects large, but not too large. Large objects increase",
+     "kind": "critique",
+     "note": "This tension is the source of Delta's most expensive operation. Updates are copy-on-write: changing one row rewrites the whole file containing it, and OPTIMIZE aims for 1 GB files. A GDPR delete of one user whose rows are scattered across a large table can rewrite terabytes. The paper presents MERGE and DELETE as efficient, which they are compared with rewriting partitions by hand, but not compared with a store that can delete in place. Deletion vectors, added to Delta in 2023, mark deleted rows in a small bitmap file per data file and defer the rewrite to compaction, the merge-on-read approach Hudi had offered from the start."
     }
    ]
   },
   {
-   "title": "3.1 Storage format",
+   "title": "2.4 Existing approaches (continued)",
    "page": 4,
-   "summary": "A table is a directory of Parquet data objects and a _delta_log directory of zero-padded JSON log records with Parquet checkpoints. Each record is a list of actions: metaData, add, remove, protocol, commitInfo and txn.",
+   "summary": "Directories of files are open and need no extra service, but give no multi-object atomicity, suffer eventual consistency, plan slowly and lack versioning and audit. Closed custom engines such as Snowflake keep metadata in a strongly consistent service of their own, which solves consistency but forces every reader through the service, makes connectors harder and ties users to a vendor; Hive ACID's Metastore bottlenecks at millions of objects. Delta's third approach stores the log and metadata in the object store. Figure 2 shows the layout of a table, and the paper claims Delta was the first to use this design, ahead of Hudi and Iceberg.",
    "notes": [
     {
-     "page": 5,
-     "quote": "Each data object in Delta has a unique name, typically chosen by the writer by generating a GUID.",
-     "kind": "method",
-     "note": "Data files are never overwritten. A writer can upload files before committing, and the log alone decides which files are part of which version, so uncommitted files are harmless garbage."
-    },
-    {
-     "page": 5,
-     "quote": "Clients can thus search the log to find all add ed",
-     "kind": "method",
-     "note": "The current table is the set of added objects that have not been removed. An add also carries record counts and per-column min, max and null counts, so data skipping needs no footer reads."
-    },
-    {
-     "page": 5,
-     "quote": "Physical deletion of the data object can",
-     "kind": "method",
-     "note": "A remove only marks the object. Deleting it lazily after a retention period lets running readers finish on old snapshots, and it is what makes time travel possible."
-    },
-    {
-     "page": 5,
-     "quote": "Delta Lake allows applications to write a custom txn",
-     "kind": "method",
-     "note": "A streaming job records its input offset in the same atomic commit as the data it wrote. After a crash it reads the offset back, which gives exactly-once writes without a separate coordinator."
-    },
-    {
-     "page": 5,
-     "quote": "By default, our clients write checkpoints every 10 transactions.",
-     "kind": "method",
-     "note": "A checkpoint is a Parquet summary of the table state up to that log ID. Readers load the latest checkpoint and replay only newer JSON records, so metadata cost does not grow with table history."
-    }
-   ]
-  },
-  {
-   "title": "3.2 to 3.4 Access protocols and isolation",
-   "page": 6,
-   "summary": "Readers find the last checkpoint, list newer log files, replay them, prune using statistics and read the data. Writers read version r, upload new data, then atomically create log record r+1. The atomicity primitive differs by store, and writes are serializable while reads give snapshot isolation.",
-   "notes": [
-    {
-     "page": 6,
-     "quote": "a log record object, such",
-     "kind": "key",
-     "note": "The log record is the root: given the content of 00000N.json a client can find everything else and just wait for objects that are not yet visible. This is how eventual consistency is tolerated."
-    },
-    {
-     "page": 6,
-     "quote": "this LIST operation may return",
-     "kind": "method",
-     "note": "A listing with gaps is acceptable. The client takes the largest ID seen as the target version and waits for the missing ones. A stale _last_checkpoint file only costs speed."
-    },
-    {
-     "page": 6,
-     "quote": "Attempt to write the transaction’s log record into the r + 1",
-     "kind": "key",
-     "note": "This single put-if-absent is the commit point. If another writer created r+1 first, the attempt fails, and the client retries, often reusing the data objects it already uploaded. That is optimistic concurrency."
-    },
-    {
-     "page": 6,
-     "quote": "Amazon S3 does not have atomic “put if absent” or rename",
-     "kind": "limitation",
-     "note": "On S3, Databricks runs a small coordination service for log IDs, and the open source connector only guarantees safety within one Spark driver unless a custom LogStore is plugged in. S3 later gained strong consistency and conditional writes, which weakened this limitation."
-    },
-    {
-     "page": 7,
-     "quote": "Importantly, Delta Lake currently only supports transactions",
-     "kind": "limitation",
-     "note": "Each table has its own log, so a transaction cannot span tables. A shared log would fix that but increase commit contention."
-    },
-    {
-     "page": 7,
-     "quote": "limiting the write transaction rate to several trans-",
-     "kind": "limitation",
-     "note": "Each commit costs tens to hundreds of milliseconds, so a table accepts a few commits per second. That suits OLAP with large batched writes but would not suit OLTP."
-    }
-   ]
-  },
-  {
-   "title": "4. Higher-level features",
-   "page": 7,
-   "summary": "Immutable data and the log allow time travel, transactional UPSERT, DELETE and MERGE, streaming with compaction and tailing, OPTIMIZE and Z-ordering, SSD caching, audit logs, schema evolution and read-only connectors for other engines through manifest files.",
-   "notes": [
-    {
-     "page": 7,
-     "quote": "A client simply needs to read",
-     "kind": "method",
-     "note": "Time travel is reading an older log version. The paper's example repairs an overwrite by MERGE-ing a table against an earlier snapshot of itself.",
+     "page": 4,
+     "quote": "All I/O operations to a table need contact the metadata service,",
+     "kind": "critique",
+     "note": "The comparison with closed-world engines is fair about lock-in and about the Spark connector of the time, which streamed data through Snowflake's servers, but it leaves out what a metadata service buys. Snowflake's FoundationDB-backed catalogue supports multi-statement, multi-table transactions, commit rates far above several per second, fine-grained access control and instant metadata queries without reading checkpoints. Those are exactly the capabilities Delta later had to add through catalogs. The trade is real in both directions: openness and no service on one side, transactional power and governance on the other, and the market has settled on a thin catalog service over open files.",
      "refs": [
       "snowflake-2016"
      ]
     },
     {
-     "page": 7,
-     "quote": "We designed Delta Lake so that a table’s log can help both data producers and consumers",
-     "kind": "key",
-     "note": "Small objects give low write latency, background compaction fixes read speed, and the dataChange flag lets consumers ignore compactions. Together this lets a table stand in for a message bus at second-level latency."
-    },
-    {
-     "page": 8,
-     "quote": "Z-ordering will tend to make each data object contain a small range",
-     "kind": "method",
-     "note": "A Z-order curve interleaves several columns so rows close in all of them share files. Each file then has narrow min/max ranges per column and more files can be skipped. Directory partitioning explodes with many columns."
-    },
-    {
-     "page": 8,
-     "quote": "Caching is safe because data, log and checkpoint objects in Delta Lake tables",
-     "kind": "method",
-     "note": "Immutability again: a cached object cannot go stale, so SSD caching needs no invalidation protocol."
-    },
-    {
-     "page": 9,
-     "quote": "A symlink manifest file is a text file",
-     "kind": "method",
-     "note": "For engines without a Delta connector (Presto, Athena, Redshift, Snowflake), a manifest lists the files of a consistent snapshot in a format Hive-compatible readers already understand."
-    }
-   ]
-  },
-  {
-   "title": "5. Use cases",
-   "page": 9,
-   "summary": "Uses include ETL, warehousing and BI, compliance and reproducibility, a petabyte-scale security event platform, bioinformatics and image datasets for machine learning. A typical benefit is replacing a separate lake, queue and warehouse with one set of tables.",
-   "notes": [
-    {
-     "page": 9,
-     "quote": "Although Delta Lake clearly cannot replace all the functionality",
-     "kind": "limitation",
-     "note": "The paper does not claim a lakehouse replaces everything. It replaces some systems for some workloads, and it trades millisecond streaming and low-latency serving for simplicity."
-    },
-    {
-     "page": 10,
-     "quote": "Maintaining heavyweight index structures for these multi-petabyte datasets would be highly expensive",
+     "page": 4,
+     "quote": "Lake was the first system to use this design (starting in 2016), two",
      "kind": "context",
-     "note": "The security team used ZORDER BY with min/max skipping instead of indexes to query by source address, destination or time, which is the same pruning bet Snowflake made.",
-     "refs": [
-      "snowflake-2016"
-     ]
-    }
-   ]
-  },
-  {
-   "title": "6. Performance experiments",
-   "page": 10,
-   "summary": "Experiments show metadata scaling with many partitions, data skipping from Z-ordering, end-to-end TPC-DS speedup and no write overhead from statistics collection.",
-   "notes": [
-    {
-     "page": 11,
-     "quote": "However, Delta Lake takes 108 seconds even with 1 million partitions",
-     "kind": "result",
-     "note": "Hive took over an hour at 10,000 partitions and Presto at 100,000. Delta needs 108 s at a million partitions, and 17 s with the log cached, because it reads a columnar checkpoint instead of listing."
-    },
-    {
-     "page": 11,
-     "quote": "Z-ordering by all",
-     "kind": "result",
-     "note": "On four columns, a global sort skips 99% of files for the first column but 0% for the others. Z-ordering skips at least 43% on every column and 54% on average against 25%, and 93% in the 500 TB production case."
-    },
-    {
-     "page": 12,
-     "quote": "showing that statistics collection does not add a significant overhead",
-     "kind": "result",
-     "note": "Loading 400 GB of TPC-DS data into Delta took about as long as Parquet, so recording per-file statistics at write time is cheap."
-    }
-   ]
-  },
-  {
-   "title": "7. to 9. Limitations, related work, conclusion",
-   "page": 12,
-   "summary": "Limits are single-table transactions, object-store latency for streaming, and no secondary indexes. Related systems either need a front-end service (Aurora, Redshift, Hive ACID) or are Hudi and Iceberg, built concurrently.",
-   "notes": [
-    {
-     "page": 12,
-     "quote": "Third, Delta Lake does not currently support secondary indexes",
-     "kind": "limitation",
-     "note": "Only per-file min/max statistics exist, with a Bloom filter index prototyped. Skipping depends on data layout, which is why OPTIMIZE and Z-ordering are central."
-    },
-    {
-     "page": 12,
-     "quote": "this design is feasible here due to the nature of the workload that Delta Lake targets",
-     "kind": "key",
-     "note": "Optimistic concurrency over object storage works because OLAP has few, large transactions. An OLTP workload with many small conflicting commits would collapse under retries.",
-     "refs": [
-      "aurora-2018"
-     ]
-    },
-    {
-     "page": 12,
-     "quote": "The closest systems to Delta Lake’s design and goals are Apache Hudi",
-     "kind": "context",
-     "note": "Hudi and Iceberg define similar formats. The paper lists what Delta had at the time that they lacked, such as Z-ordering and multi-writer support, a comparison later work revisits.",
+     "note": "Priority here is contested and not very important; the three formats arrived within about a year of each other and differ in ways that matter more. Hudi (Uber, 2016) was built for upserts on change data, with a timeline of commits, record-level indexes and merge-on-read tables from the start. Iceberg (Netflix, 2017) uses a tree of metadata files and manifest lists with a catalog holding a pointer to the current metadata, and commits by compare-and-swap on that pointer; it was designed for multi-engine use and hidden partitioning. Delta's distinguishing choice is the flat ordered log. Jain et al. (CIDR 2023) compare the three designs and their performance.",
      "refs": [
       "analyzing-and-comparing-lakehouse-storage-system-2023"
      ]
     }
    ]
+  },
+  {
+   "title": "3.1 Storage Format: data objects, log actions and checkpoints",
+   "page": 5,
+   "summary": "Data lives in Parquet files, optionally in Hive-style partition directories, with GUID names chosen by the writer; which files belong to a version is decided only by the log. The log is a sequence of zero-padded JSON records, each an array of actions: metaData (schema, partition columns, format, configuration), add and remove (with statistics on add and a timestamp on remove), a dataChange flag, protocol version, commitInfo provenance and txn records holding an application id and version. Checkpoints every ten commits collapse redundant actions into a single Parquet file listing live files, tombstones still within retention, and the latest txn, protocol and metadata records.",
+   "notes": [
+    {
+     "page": 5,
+     "quote": "Each data object in Delta has a unique name, typically chosen by",
+     "kind": "method",
+     "note": "Unique names are what make the write path simple and parallel. Writers create data files before committing, in parallel across a cluster, with no risk of overwriting anything a reader might be using, and the commit is only a small log object naming them. Two costs follow. A transaction that fails after writing data, or loses a conflict and gives up, leaves orphan files that nothing references, which only VACUUM cleans up. And because identity is the file path, any row-level structure such as a deletion vector or row position is tied to that file and is rewritten whenever compaction replaces it."
+    },
+    {
+     "page": 5,
+     "quote": "the removal occurred. Physical deletion of the data object can",
+     "kind": "critique",
+     "note": "Lazy deletion is what makes snapshots and time travel cheap, and it collides with the compliance use case the paper promotes. After a DELETE for GDPR, the user's rows still exist in removed files until VACUUM physically deletes them after the retention period (seven days by default), and older log versions still reference them for time travel. A deletion is therefore complete only after a VACUUM, which also truncates time travel and can break queries or streams running longer than the retention window. Teams must set retention deliberately, trading recoverability against how quickly deleted data actually disappears."
+    },
+    {
+     "page": 5,
+     "quote": "set to false to indicate that this action, when combined with other",
+     "kind": "hindsight",
+     "note": "The dataChange flag solves the problem for compaction: a streaming reader that already consumed the small files can skip the commit that rewrites them into a large one. It does nothing for genuine changes. An UPDATE, DELETE or MERGE produces remove and add actions with dataChange true, and an append-only streaming reader cannot tell which rows changed, so it must fail or re-emit whole files. Delta added the Change Data Feed in 2021 to record row-level inserts, updates and deletes for downstream consumers, the feature that made Delta tables usable as sources for incremental pipelines over mutable data."
+    },
+    {
+     "page": 5,
+     "quote": "action with appId and version fields in their log record objects",
+     "kind": "key",
+     "note": "This is the mechanism behind exactly-once streaming writes, and it is a general pattern worth recognising: store the consumer's progress in the same atomic commit as its output. On restart, the stream reads the latest version recorded for its appId and skips batches already committed, so a replayed batch is not written twice. It requires that the batch for a given version is deterministic, or at least that any version committed is final, and that only one writer uses an appId. Kafka's transactional producers make the same move by committing consumer offsets inside the output transaction.",
+     "refs": [
+      "structured-streaming-2018",
+      "kafka-2011"
+     ]
+    },
+    {
+     "page": 5,
+     "quote": "By default, our clients write checkpoints every 10 transactions.",
+     "kind": "hindsight",
+     "note": "A checkpoint holds the full table state, so for a table with hundreds of millions of files (which section 6.1 says production tables reach) every checkpoint is a large file rewritten every ten commits, and every reader must load it before planning. The format had to evolve: multi-part checkpoints split the file, version 2 checkpoints (2023) move file actions into sidecar files that can be reused between checkpoints, and log compaction files summarise ranges of commits. Iceberg avoids the problem by design, since its manifest tree lets a commit rewrite only the manifests it changes. Metadata scale was the format's main structural weakness."
+    }
+   ]
+  },
+  {
+   "title": "3.2 Access Protocols: reading and writing",
+   "page": 6,
+   "summary": "A log record is the root of a table version: once a client has it, everything else can be fetched and waited for. Readers find a recent checkpoint through _last_checkpoint (which may be stale without harm), LIST newer log objects, rebuild the set of live files and their statistics, prune with the statistics and read the files, retrying objects that are not yet visible. Writers pick a recent version r, read what they need, write new data files with GUID names, and try to create log record r+1 atomically; if that fails they retry, possibly reusing the files already written. Checkpointing afterwards only affects performance. The atomic create is put-if-absent on GCS and Azure Blob, atomic rename on HDFS and ADLS, and on S3 a coordination service in Databricks deployments.",
+   "notes": [
+    {
+     "page": 6,
+     "quote": "can use the largest ID returned as a target table version to read",
+     "kind": "critique",
+     "note": "The protocol tolerates gaps in the listing, but on an eventually consistent store a LIST can also omit the newest commits altogether, and nothing tells the reader. The result is a valid but possibly stale snapshot, so a job started after another cluster committed may not see that commit. The paper patches the single-client case by caching the latest version per table so each client reads its own writes, which section 3.3 mentions, but there is no freshness guarantee across clients or clusters. That is snapshot isolation without recency, acceptable for batch analytics and surprising for pipelines that hand data between jobs. S3's 2020 move to strong consistency largely removed the issue."
+    },
+    {
+     "page": 6,
+     "quote": "transaction can be retried; depending on the query’s semantics,",
+     "kind": "critique",
+     "note": "This sentence hides the part of the protocol where correctness actually lives. When a writer loses the race for version r+1, it must decide whether its transaction is still valid given what the winner did: did the winner remove a file it read, add files matching a predicate it evaluated, or change the schema? Only then can it retry at r+2 without redoing work. The paper does not specify these rules. Implementations check concurrent adds, removes and metadata changes against the reader's predicates, often at partition or file granularity, which is why concurrent MERGE and OPTIMIZE jobs on the same partitions fail with conflict exceptions in practice."
+    },
+    {
+     "page": 6,
+     "quote": "operations. In Databricks service deployments, we use a sep-",
+     "kind": "critique",
+     "note": "On S3, which had neither put-if-absent nor atomic rename, the guarantee depended on where you ran Delta. Databricks used its own commit service; the open-source connector only serialised commits within one Spark driver. Two clusters writing the same S3 table could both write the same log object name, and because S3 PUT silently overwrites, one commit was lost without error. Many users discovered this the hard way. The open-source project added a DynamoDB-based log store in 2022, and in August 2024 S3 added conditional writes (If-None-Match), finally giving the primitive the protocol was designed around."
+    }
+   ]
+  },
+  {
+   "title": "3.3 Isolation Levels, 3.4 Transaction Rates and 4.1-4.2 Time Travel and MERGE",
+   "page": 7,
+   "summary": "Write transactions are claimed to be serialisable in log order; reads get snapshot isolation, or serialisability by doing a dummy write, and connectors cache the latest version so a client reads its own writes. Transactions are limited to one table. The commit rate is bounded by object-store write latency to several per second, which the authors find sufficient because streaming jobs batch many files per commit, with a faster custom log store suggested if needed. Time travel reads an older log version within a retention window, and MERGE, UPDATE and DELETE are implemented by replacing files through add and remove actions.",
+   "notes": [
+    {
+     "page": 7,
+     "quote": "that perform writes are serializable, leading to a serial schedule in",
+     "kind": "critique",
+     "note": "Serialisability holds only if the conflict check considers everything a transaction read, and that is expensive, so the production default is weaker. Databricks' default isolation level is WriteSerializable: writes are serialisable among themselves, but a transaction is allowed to commit when a concurrent blind append added rows its read predicate would have matched, so the result may not equal any serial order of the reads. Full Serializable is available as a table setting and produces more conflicts. The paper's single sentence glosses over a real choice between throughput and anomalies that users have to make per table."
+    },
+    {
+     "page": 7,
+     "quote": "Importantly, Delta Lake currently only supports transactions",
+     "kind": "hindsight",
+     "note": "Single-table transactions follow directly from one log per table, and they are the biggest functional gap against a warehouse. An ETL job that updates a fact table and its dimension cannot do so atomically, so pipelines must order writes and tolerate readers seeing one table updated and not the other. Putting several tables in one log, as the paper suggests, would serialise their commits. The industry's answer is to move the commit point into a catalog: Delta's coordinated or catalog-managed commits (previewed from 2024) and Iceberg's REST catalog both make multi-table and multi-statement transactions possible, at the cost of reintroducing a service.",
+     "refs": [
+      "extending-polaris-to-support-transactions-2024"
+     ]
+    },
+    {
+     "page": 7,
+     "quote": "to hundreds of milliseconds, limiting the write transaction rate to several trans-",
+     "kind": "critique",
+     "note": "Several commits per second per table is fine for batch ETL and a few streaming jobs, and the paper is right that most workloads fit. Two things are left out. First, optimistic concurrency degrades badly under contention: if many writers target the same table, each conflict wastes a round of work and retries add latency, and background OPTIMIZE competes with every writer. Second, the paper measures none of this: there is no experiment on commit latency, conflict rates or throughput with concurrent writers, although that is the part of the design most likely to limit it. Low-latency commit services in later catalog designs are the acknowledgement."
+    }
+   ]
+  },
+  {
+   "title": "4.3-4.6 Streaming, Layout Optimisation, Caching and Audit",
+   "page": 8,
+   "summary": "Streaming support rests on transactional compaction of small files (with dataChange false so consumers can skip it), exactly-once writes through txn actions, and log tailing by LISTing from the last seen version, giving pipelines with latency of seconds. OPTIMIZE compacts files towards 1 GB and computes missing statistics. Z-ordering reorders records along several columns so each file covers a small range of each, which makes min/max skipping work for selective queries on any of them. Caching on local NVMe is safe because data and log objects are immutable, and commitInfo records give an audit history.",
+   "notes": [
+    {
+     "page": 8,
+     "quote": "in Z-order [35] along a given set of attributes to achieve",
+     "kind": "hindsight",
+     "note": "Z-order addresses a real limit of min/max statistics: they only prune on columns the data is clustered by, and Delta collects them by default for just the first 32 columns. Interleaving the bits of several columns gives every one of them some locality. The costs are that locality falls quickly as columns are added, that skewed values need range-based mapping first, and that OPTIMIZE ZORDER rewrites the affected data in full and is not incremental. Databricks replaced it in 2023 to 2024 with liquid clustering, which uses Hilbert curves (better locality than Z-order) and clusters incrementally as data arrives, and drops the need to choose Hive-style partitions."
+    }
+   ]
+  },
+  {
+   "title": "4.7-4.8 Schema Evolution and Connectors; 5. Use Cases",
+   "page": 9,
+   "summary": "Schema changes are transactional and the log's schema history lets old files be read after columns are added, while writes are checked against the table schema. Spark has full read and write connectors; Hive, Presto, Athena, Redshift and Snowflake read Delta through symlink manifest files that list a snapshot's Parquet objects. Use cases include ETL directly on object storage, BI on lakehouse tables, compliance with MERGE and DELETE, and reproducible machine learning through time travel.",
+   "notes": [
+    {
+     "page": 9,
+     "quote": "that read from a partitioned table see a consistent snapshot of each",
+     "kind": "critique",
+     "note": "The connectors to other engines are weaker than the openness argument suggests. A symlink manifest lists the files of a snapshot, regenerated by a command or after each commit, and external engines read it as a plain Hive table: no statistics-based pruning, no time travel, no deletion handling, and for partitioned tables consistency only within each partition directory, so a query spanning partitions can mix versions. Only Spark got full Delta semantics. The gap was later closed by native readers in Trino and others, the Delta Kernel library (2023 onwards) for building connectors, and UniForm (2023), which writes Iceberg metadata for the same files so Iceberg readers can use them."
+    }
+   ]
+  },
+  {
+   "title": "5.2-5.4 Warehousing, Compliance and Specialised Use Cases",
+   "page": 10,
+   "summary": "Delta tables are presented as supporting warehouse-style BI through columnar storage, layout optimisation, min/max statistics and SSD caching, with Databricks building a new vectorised engine for this. Compliance uses MERGE and DELETE plus audit logs, and MLflow records table versions for reproducibility. A security event platform at a large technology company stores petabytes of network flows Z-ordered on several dimensions, bioinformatics workloads report speedups over plain Parquet, and media datasets are stored as binary records to avoid millions of tiny objects.",
+   "notes": [
+    {
+     "page": 10,
+     "quote": "Databricks has developed a new vectorized execution engine for BI",
+     "kind": "hindsight",
+     "note": "This aside is an admission that the format alone does not make a warehouse. The engine it refers to became Photon (SIGMOD 2022), a C++ vectorised engine inside Spark, built because JVM Spark was CPU-bound once Delta's pruning and caching had removed the I/O bottleneck. The Lakehouse paper (CIDR 2021) makes the same split explicit: open formats plus metadata layers handle management, while caching, auxiliary data and a fast engine are needed for performance. When someone credits the lakehouse with warehouse speed, the honest answer is that the speed comes from the engine and cache, and the format makes them safe to use.",
+     "refs": [
+      "photon-2022",
+      "lakehouse-2021"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "6. Performance Experiments: many partitions, Z-ordering and TPC-DS",
+   "page": 11,
+   "summary": "Three experiments motivate design choices. A 33-million-row table split into 1,000 to 1,000,000 partitions on S3 is summed on 16-node clusters: Hive and Presto on another vendor's service take over an hour at 10,000 and 100,000 partitions respectively, Databricks' parallel listing of Parquet takes 450 seconds at 100,000, and Delta takes 108 seconds at a million, or 17 seconds with the log cached. Z-ordering a synthetic 100-file network-flow table lets min/max statistics skip at least 43% of files for each of four columns, against near-total skipping on the first column and none on the others for a global sort. A TPC-DS power test at 1 TB compares Databricks with Delta and Parquet against another vendor's Spark and Presto.",
+   "notes": [
+    {
+     "page": 11,
+     "quote": "However, Delta Lake takes 108 seconds even with 1 million",
+     "kind": "result",
+     "note": "Read Figure 4 as a test of the metadata path, not of query engines. At a million partitions the table holds about 33 rows per partition, so the query is almost entirely file discovery and per-object overhead. Delta wins because it reads a checkpoint instead of issuing LIST calls, which is the design working as intended. Two caveats: the competing systems run on another vendor's service with unknown tuning, so engine and platform differences are mixed in, and 108 seconds to sum 33 million rows shows that a million tiny files remain slow even with perfect metadata, because each must still be opened. Compaction, not the log, is the fix for that."
+    },
+    {
+     "page": 11,
+     "quote": "four columns allows skipping at least 43% of the Parquet objects for",
+     "kind": "result",
+     "note": "Figure 5's numbers show the trade, not just the win. With a global sort, queries on source IP skip 99% of files and queries on the other three columns skip nothing; with Z-order on all four, every column skips 43% to 67%, so the average rises from 25% to 54% while the best column falls from 99% to 67%. The data is uniformly random over 100 files, which suits Z-order well, and the queries are single-column point lookups. Real data with skew and correlated columns behaves differently, and Z-order across four dimensions on 100 files is close to the regime where its locality is weakest. The 93% figure on a 500 TB production table is the more relevant number, and it is reported without detail."
+    },
+    {
+     "page": 11,
+     "quote": "provide a speedup over Parquet, primarily due to speeding up the",
+     "kind": "result",
+     "note": "The bars in Figure 6 are 0.93 hours for Databricks with Delta, 0.99 for Databricks with Parquet, 1.44 for the other vendor's Spark and 3.76 for its Presto. So the format contributes about 6% on TPC-DS, while the engine and platform account for the rest, which the authors attribute to Databricks Runtime optimisations. That is a useful, honest result: Delta's value on a standard benchmark with few files is correctness and management at almost no performance cost, not speed. The comparison with the third-party systems says little about Delta and should not be read as one."
+    }
+   ]
+  },
+  {
+   "title": "6.4 Write Performance, 7. Discussion and Limitations, 8. Related Work",
+   "page": 12,
+   "summary": "Loading 400 GB of TPC-DS store_sales takes about the same time into Delta as into Parquet, so collecting statistics adds little overhead. The discussion lists three limits: single-table transactions, streaming latency bounded by the object store, and no secondary indexes beyond min/max (a Bloom filter index was being prototyped). Related work contrasts Delta with cloud OLTP and OLAP systems that mediate access through front-end servers, with Hudi and Iceberg (claimed to lack Z-order, streaming sources, caching, warehouse connectors and, for Hudi, multiple writers), with Hive ACID and with HTAP designs that keep a separate write store.",
+   "notes": [
+    {
+     "page": 12,
+     "quote": "Apache Hudi only supports one writer at a time (but multiple read-",
+     "kind": "hindsight",
+     "note": "The competitive claims in this paragraph aged fastest. Hudi added optimistic concurrency for multiple writers in 2021, and Iceberg gained sort orders and clustering, incremental reads for streaming and connectors to Snowflake, Redshift, BigQuery and most engines. By 2024 Iceberg had the broadest engine support, Snowflake and AWS built products on it, and Databricks bought Tabular, the company founded by Iceberg's creators, in June 2024 and shipped UniForm so Delta tables can be read as Iceberg. The formats converged: Iceberg's version 3 spec adopted deletion vectors compatible with Delta's. The lasting contribution is the pattern, not the brand."
+    },
+    {
+     "page": 12,
+     "quote": "There is a long line of work to combine high-performance trans-",
+     "kind": "context",
+     "note": "The contrast with C-Store is instructive. C-Store and later HTAP systems put a write-optimised store in front of the read-optimised one so that small writes are cheap and become visible quickly. Delta deliberately has no write store: every commit writes Parquet files straight to object storage. That keeps the system serverless and simple, and moves the cost of small writes into small files, a longer log and background compaction, with latency of seconds. ClickHouse's asynchronous inserts and the newer streaming-into-table engines reintroduce a buffer for exactly this reason. Whether to run a write buffer is the central trade-off for low-latency ingest into lakehouse tables.",
+     "refs": [
+      "c-store-2005",
+      "clickhouse-2024"
+     ]
+    }
+   ]
   }
+ ],
+ "evaluation": "The evaluation is a set of experiments chosen to motivate features, not a test of the system's limits, and the paper says as much.\n\n**Metadata at scale (Figure 4).** On 16 i3.2xlarge nodes, a 33-million-row table with 1,000 to 1,000,000 partitions is summed. Hive and Presto on another vendor's service take over an hour at 10,000 and 100,000 partitions; Databricks' parallel S3 listing takes 450 seconds at 100,000; Delta takes 108 seconds at a million, or 17 seconds with the log on local SSD. This confirms that replacing LIST with a checkpoint scales, which is the design's purpose. The table is artificial (around 33 rows per partition), and the comparison mixes formats with engines and platforms.\n\n**Z-ordering (Figure 5).** On synthetic, uniformly random network flows stored as 100 Parquet files, a four-column global sort lets queries on the first column skip 99% of files and the rest none; Z-order skips 43% to 67% on every column, 54% on average against 25%. It shows the trade correctly but on the most favourable data; skewed, correlated real data and the cost of rewriting the table for Z-order are not measured. A 93% skip rate on a 500 TB production table is quoted without detail.\n\n**TPC-DS at 1 TB (Figure 6).** Databricks with Delta takes 0.93 hours, with Parquet 0.99, another vendor's Spark 1.44 and Presto 3.76. Delta itself is worth about 6%; the rest is the engine. That is a fair result for a storage format, and it should be read that way rather than as Delta beating Presto.\n\n**Load (Figure 7).** Writing 400 GB is as fast into Delta as into Parquet, so statistics are cheap. This is one bulk writer.\n\n**What is missing.** Nothing measures the concurrency protocol: commit latency, throughput with several writers, conflict and retry rates, or the S3 coordination service. Nothing measures streaming: small-file growth, log length, the latency of tailing, or the effect of OPTIMIZE running concurrently. MERGE, UPDATE and DELETE costs (the copy-on-write write amplification) are absent, as are checkpoint size and planning time on tables with hundreds of millions of files, time-travel cost, and comparisons with Hudi or Iceberg. Use cases in section 5 are described without numbers. The claims that follow from the evidence are narrow: log-based metadata makes planning scale and costs little on writes. The claims about ACID at scale, streaming and replacing warehouses rest on production experience reported as anecdote.",
+ "strengths": [
+  {
+   "point": "One atomic primitive, a complete protocol",
+   "detail": "Reducing table transactions to creating the next log object if absent, with all other objects immutable, is a minimal and portable design. It works on any store with put-if-absent or atomic rename, tolerates eventual consistency, and lets every engine implement reads with a small connector. Iceberg and Hudi use variations of the same idea."
+  },
+  {
+   "point": "Metadata as a columnar table",
+   "detail": "Storing file lists and per-file statistics in the log, and checkpointing them as Parquet, turns query planning into a scan of one file. Figure 4 shows the effect at a million partitions, and it is the reason a lakehouse table with hundreds of millions of files can be planned at all."
+  },
+  {
+   "point": "Open data, many engines",
+   "detail": "Data stays in plain Parquet, so any engine can read it, and the log protocol is simple enough to reimplement. This removed the lock-in of closed warehouses for the storage layer and set the expectation, now met by every major warehouse, that tables live in open formats on the customer's own storage."
+  },
+  {
+   "point": "Features fall out of immutability",
+   "detail": "Time travel, audit history, safe caching, non-blocking compaction and exactly-once streaming writes all follow from immutable files plus an ordered log, with little extra machinery. The txn action in particular is a clean, reusable pattern for idempotent sinks."
+  },
+  {
+   "point": "Grounded in production",
+   "detail": "The design was in use for three years at exabyte scale before publication, and the paper is candid about limits such as single-table transactions, seconds of latency and several commits per second. The problems it lists are the ones practitioners on S3 actually hit."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "S3 safety depended on a private service",
+   "detail": "On S3, without put-if-absent, only Databricks' commit service made concurrent writers safe; the open-source connector guarded a single driver, and two clusters could silently lose commits. The gap was closed only by a DynamoDB log store (2022) and S3 conditional writes (2024)."
+  },
+  {
+   "point": "Isolation and conflict rules under-specified",
+   "detail": "The paper claims serialisable writes but does not define how a losing writer checks for conflicts before retrying, and the production default is WriteSerializable, which permits some anomalies. Conflicts at partition or file granularity make concurrent MERGE and OPTIMIZE fail in practice."
+  },
+  {
+   "point": "Low commit rate and single-table scope",
+   "detail": "Commits cost an object-store write each, serialised per table, giving several per second, and there are no multi-table transactions. Pipelines updating related tables cannot do so atomically, and high-rate streaming must batch. Catalog-coordinated commits are the later fix."
+  },
+  {
+   "point": "Copy-on-write updates",
+   "detail": "Updating or deleting one row rewrites its whole file, up to 1 GB, so GDPR deletes and frequent MERGEs cause heavy write amplification. Deletion vectors (2023) moved Delta to merge-on-read for small changes, which Hudi had offered from the start."
+  },
+  {
+   "point": "Checkpoints do not scale gracefully",
+   "detail": "Each checkpoint rewrites the full table state, which for very large tables is a big file written every ten commits and read by every planner. Multi-part checkpoints, version 2 checkpoints with sidecars and log compaction were needed later; Iceberg's manifest tree avoids the problem."
+  },
+  {
+   "point": "Evaluation skips the hard parts",
+   "detail": "There are no experiments on concurrent writers, conflicts, streaming small files, MERGE costs or checkpoint planning time, and the comparative results mix engines and vendors. The TPC-DS result shows the format is worth about 6%; the larger gains belong to the engine."
+  },
+  {
+   "point": "Openness was partial at first",
+   "detail": "Engines other than Spark read Delta through symlink manifests with no pruning, no time travel and only per-partition consistency, and features such as Z-order and caching were Databricks-only. Real multi-engine support came later with native readers, Delta Kernel and UniForm."
+  }
+ ],
+ "hindsight": "The central design aged very well. A log of file-level actions with statistics, immutable data files, optimistic commits and periodic checkpoints is the shared architecture of Delta, Iceberg and Hudi, and open table formats became the default for analytical data on object storage. Jain et al., **Analyzing and Comparing Lakehouse Storage Systems** (CIDR 2023), compares the three and finds their differences matter mostly for metadata scaling and update-heavy workloads. Every major warehouse now reads open formats: Snowflake and BigQuery (BigLake, 2024) through Iceberg, Redshift and Athena through both, and Microsoft Fabric stores tables as Delta.\n\nWhat changed most is **where the commit happens**. S3 became strongly consistent in December 2020, removing the eventual-consistency handling. Open-source Delta added a DynamoDB log store in 2022 for multi-cluster writes on S3, and S3 added conditional writes in August 2024. More importantly, the field moved the commit point into catalogs. Iceberg always committed through a catalog pointer swap, its REST catalog specification made that portable, and Delta introduced coordinated or catalog-managed commits from 2024. Unity Catalog and Polaris were both open-sourced in 2024. Catalogs provide discovery, governance and the path to multi-table transactions, which is why the serverless purity of this paper did not survive. DuckLake (2025) goes further and keeps all table metadata in a SQL database.\n\nThe **format wars** ended in convergence rather than victory. Iceberg gained the broadest engine support; in June 2024 Databricks bought Tabular, founded by Iceberg's creators. Delta's UniForm writes Iceberg metadata alongside Delta's, Delta Kernel made connectors easier to build, and Iceberg's version 3 spec adopted deletion vectors compatible with Delta's.\n\nThe **limitations listed in this paper were each addressed**. Deletion vectors (2023) made small updates merge-on-read. The Change Data Feed (2021) handled streaming over mutable tables. Liquid clustering (2023 to 2024) replaced static partitioning and Z-order with incremental Hilbert-curve clustering. Version 2 checkpoints and log compaction attacked metadata scale. Bloom filter indexes shipped but remained a niche feature.\n\nThe **lakehouse** framing introduced on page 2, and argued in the CIDR 2021 Lakehouse paper, largely won, with a caveat the paper itself hints at: performance comes from engines and caches (Photon, Snowflake's and BigQuery's engines), not from the format. The claim that Delta could replace message buses was too broad; instead streaming systems began writing directly into lakehouse tables (Confluent Tableflow, Ursa), keeping a low-latency log for consumers.",
+ "future": "Redesigning Delta today, keep the essentials: immutable columnar data files in the customer's storage, an ordered log of file-level actions with statistics, snapshot reads from any engine, and optimistic concurrency. These are now an industry standard and have held up through large changes in object stores and engines.\n\nChange the commit and metadata path. Commit through a catalog or a store's conditional writes rather than relying on per-store tricks, so multi-table and multi-statement transactions and higher commit rates become possible, while data reads stay direct to storage. Keep hot metadata in a form that does not require rereading a full checkpoint: incremental manifests, sidecars, or a database as DuckLake proposes, with checkpoints as a cold, open fallback. Make deletion vectors and row-level change tracking the default so updates and deletes are cheap and downstream consumers see changes. Replace partitions and Z-order with automatic, incremental clustering. Specify conflict detection and isolation precisely in the protocol, so every engine implements the same semantics.\n\nFor streaming, accept that object stores give seconds of latency and design for it: a write buffer or streaming log in front of the table for low-latency consumers, and automatic compaction and log cleanup behind it.\n\nOpen problems remain. Multi-engine writes with consistent semantics across Spark, Trino, Flink and warehouses are still fragile in practice. Fine-grained access control on open files that any engine can read is unresolved, since anyone with storage credentials bypasses the catalog. GDPR-style hard deletes conflict with time travel and retention. And metadata at the scale of billions of files, with sub-second planning, is still an engineering challenge.",
+ "refs": [
+  "snowflake-2016",
+  "lakehouse-2021",
+  "photon-2022",
+  "analyzing-and-comparing-lakehouse-storage-system-2023",
+  "structured-streaming-2018",
+  "kafka-2011",
+  "ursa-a-lakehouse-native-data-streaming-engine-fo-2025",
+  "biglake-bigquery-s-evolution-toward-a-multi-clou-2024",
+  "extending-polaris-to-support-transactions-2024",
+  "c-store-2005",
+  "clickhouse-2024"
  ],
  "terms": [
   {
-   "term": "Delta log",
-   "meaning": "The _delta_log directory of numbered JSON commit files and Parquet checkpoints that define which data objects belong to each table version."
+   "term": "Transaction log (_delta_log)",
+   "meaning": "The ordered sequence of zero-padded JSON commit objects in the table's directory; replaying it from a checkpoint gives the set of live files for any version."
+  },
+  {
+   "term": "Action",
+   "meaning": "One entry in a commit: metaData, add, remove, protocol, commitInfo or txn. A commit is an array of actions applied atomically."
+  },
+  {
+   "term": "Add and remove",
+   "meaning": "Actions that put a data file into the table, with statistics, or take it out, with a timestamp; removed files stay on storage as tombstones until VACUUM."
   },
   {
    "term": "Checkpoint",
-   "meaning": "A Parquet file summarising the table state at a log version so readers need not replay the whole log."
+   "meaning": "A Parquet file, written every ten commits by default, that holds the reconciled table state up to a version so readers need not replay the whole log."
+  },
+  {
+   "term": "_last_checkpoint",
+   "meaning": "A small pointer file naming a recent checkpoint, used to start a LIST near the end of the log; it may be stale without affecting correctness."
   },
   {
    "term": "Put-if-absent",
-   "meaning": "An atomic create that fails if the object already exists; Delta uses it to ensure one writer wins each log version."
+   "meaning": "An atomic create that fails if the object exists; Delta's commit point is creating log record r+1 this way, or by atomic rename or a coordination service where the store lacks it."
   },
   {
-   "term": "Tombstone",
-   "meaning": "A remove record kept in the log until the underlying object is physically deleted after the retention period."
-  },
-  {
-   "term": "Z-order",
-   "meaning": "A space-filling curve ordering that clusters rows by several columns at once, improving min/max data skipping."
+   "term": "Optimistic concurrency control",
+   "meaning": "Writers proceed without locks, write data files, then try to commit; a writer that loses the race checks the winner's actions for conflicts and either retries at the next version or aborts."
   },
   {
    "term": "dataChange flag",
-   "meaning": "Marks log actions that only rearrange or compact data, so streaming readers can skip them."
+   "meaning": "A marker on add and remove actions saying the commit only rearranges existing data, such as compaction, so streaming readers can skip it."
+  },
+  {
+   "term": "txn action (appId, version)",
+   "meaning": "Application-defined progress stored atomically with a commit, used by streaming writers to skip batches already written and achieve exactly-once output."
+  },
+  {
+   "term": "Time travel",
+   "meaning": "Reading the table as of an older version or timestamp by replaying the log only up to that point, bounded by log and file retention."
+  },
+  {
+   "term": "VACUUM",
+   "meaning": "The operation that physically deletes data files removed from the table longer ago than the retention period, ending time travel to those versions."
+  },
+  {
+   "term": "Z-order",
+   "meaning": "A space-filling curve that interleaves the bits of several columns, used to sort data so each file covers narrow ranges of all chosen columns and min/max skipping works on each."
+  },
+  {
+   "term": "Symlink manifest",
+   "meaning": "A text file listing the Parquet files of a snapshot, used to expose Delta tables to Hive-compatible engines without full Delta support."
+  },
+  {
+   "term": "Lakehouse",
+   "meaning": "The paper's term for running warehouse-style management and queries directly on open-format tables in low-cost object storage, replacing a separate lake and warehouse."
   }
  ],
  "questions": [
-  "Why is creating the next log file with put-if-absent enough to get serializable writes, and what happens to the data objects a failed writer already uploaded?",
-  "How does the read protocol still give a correct snapshot when LIST results have gaps or _last_checkpoint is stale?",
-  "Why does Delta Lake keep metadata in the object store rather than in a service like Hive Metastore, and when would that choice be wrong?",
-  "Why does a global sort order help one column and Z-ordering help several? Use Figure 5.",
-  "What limits Delta's transaction rate, and why do the authors think it is acceptable for their workloads?"
+  {
+   "q": "Walk through a Delta write that races with another writer. What makes it safe?",
+   "a": "The writer reads the latest version r, writes its new Parquet files under fresh GUID names, then tries to create log record r+1 with put-if-absent. If another writer created r+1 first, the create fails; the writer reads the winner's actions and checks whether they conflict with what it read or plans to remove, for example a removed file it depended on or rows added that match its predicate. If not, it retries at r+2 reusing its data files; if so, it aborts. Safety comes from the single atomic create per version and from immutability: no file the reader might use is ever changed."
+  },
+  {
+   "q": "Why was S3 a special problem for Delta, and how was it resolved?",
+   "a": "S3 lacked both put-if-absent and atomic rename, so two writers could both PUT the same log object name and one commit would silently overwrite the other. Databricks ran a separate commit service; the open-source connector only serialised writes within one Spark driver, so multiple clusters writing one table were unsafe. In 2022 the project added a log store backed by DynamoDB conditional writes, and in August 2024 S3 itself added If-None-Match conditional writes. Separately, S3's December 2020 move to strong consistency removed the need to tolerate stale listings."
+  },
+  {
+   "q": "How does Delta compare with Iceberg at the commit point and in metadata layout?",
+   "a": "Delta commits by creating the next numbered log object; Iceberg commits by atomically swapping the catalog's pointer to a new metadata file. Delta's metadata is a flat log plus periodic full checkpoints, so large tables rewrite big checkpoints; Iceberg's is a tree of metadata file, manifest list and manifests, so a commit rewrites only changed manifests. Iceberg's catalog dependency was once seen as a drawback and is now the norm, since catalogs give discovery, governance and multi-table transactions. The two have converged, with Delta adding catalog-managed commits and Iceberg adopting deletion vectors."
+  },
+  {
+   "q": "A user deletes a customer's data from a Delta table for GDPR. When is it really gone?",
+   "a": "The DELETE commits remove actions for the affected files and adds rewritten files without those rows, or with deletion vectors, a small bitmap marking deleted rows. The old files remain in storage and are still reachable through time travel to earlier versions. The data is physically gone only after VACUUM deletes files removed longer ago than the retention period, seven days by default, and only if deletion vectors have been purged by rewriting files. A compliant process therefore runs DELETE, then a purge or OPTIMIZE if deletion vectors are used, then VACUUM, and accepts that time travel before that point is lost."
+  },
+  {
+   "q": "Delta claims serialisable writes. Is that what users get by default?",
+   "a": "Not quite. Writes are ordered by log version, but whether the result is serialisable depends on the conflict check, and Databricks' default level is WriteSerializable, which lets a transaction commit even if a concurrent blind append added rows its read would have seen. That can produce outcomes no serial order of the full transactions would, though writes among themselves are serialisable. Setting the table to Serializable checks more and conflicts more. Reads are snapshot isolation, and a serialisable read requires a dummy write. The paper's one-line claim glosses over this trade."
+  },
+  {
+   "q": "Could you replace Kafka with Delta tables, as the paper suggests?",
+   "a": "For pipelines that tolerate latency of seconds and a few commits per second per table, yes: writers commit micro-batches with txn actions for exactly-once, readers tail the log, and compaction marked with dataChange false keeps files large without confusing consumers. It fails for millisecond latency, for many independent producers committing to one table, for consumers that need per-record ordering or partitioned consumer groups, and for mutable tables without a change feed. In practice the reverse integration won: streams are written into lakehouse tables by the streaming platform while Kafka-style logs remain for low-latency consumers."
+  },
+  {
+   "q": "What does the TPC-DS experiment actually show about Delta?",
+   "a": "Databricks with Delta took 0.93 hours, with plain Parquet 0.99, another vendor's Spark 1.44 and Presto 3.76. So Delta itself improved this benchmark by about 6%, presumably from statistics and planning, while the large gaps come from the engine and platform. That is the right outcome for a storage format: it adds transactions and management at almost no cost. It does not show that Delta makes queries fast; the speed claims for the lakehouse depend on engines such as Photon and on caching."
+  },
+  {
+   "q": "Why does Delta need checkpoints, and what goes wrong on very large tables?",
+   "a": "Without checkpoints, a reader would replay every JSON commit since the table was created, and per-file statistics would be scattered across thousands of small objects. A checkpoint consolidates live files and statistics into one Parquet file, which is fast to scan and prune. But it contains the entire table state, so a table with hundreds of millions of files produces a very large checkpoint every ten commits, costing write bandwidth and slowing every reader's planning. Multi-part and version 2 checkpoints with reusable sidecar files, plus log compaction, were added to address this."
+  },
+  {
+   "q": "Delta has no write-optimised store, unlike C-Store or HTAP systems. What does that cost, and when would you add one?",
+   "a": "Every commit writes Parquet directly to object storage, so the system stays serverless and simple, but small frequent writes create small files, a long log and constant compaction, and visibility is bounded by object-store latency. For batch and micro-batch ingest this is fine. When you need sub-second freshness, many concurrent small writers or row-level upserts at high rate, add a buffer: a streaming log or row store that absorbs writes and flushes large files into the table, which is what ClickHouse's asynchronous inserts, Hudi's merge-on-read logs and streaming-to-table engines do."
+  }
  ],
  "related": [
   {
    "id": "lakehouse-2021",
-   "why": "Generalises Delta Lake's design into an argument that warehouses and lakes should merge into one open architecture."
-  },
-  {
-   "id": "snowflake-2016",
-   "why": "The closed-world alternative with a separate metadata service, and a source of ideas such as snapshots, cloning and pruning."
+   "why": "The follow-up argument that formats like Delta, plus caching and fast engines, can replace the two-tier lake and warehouse."
   },
   {
    "id": "analyzing-and-comparing-lakehouse-storage-system-2023",
-   "why": "Later evaluation comparing Delta Lake, Iceberg and Hudi."
+   "why": "A direct comparison of Delta, Iceberg and Hudi designs and performance, including metadata scaling and update handling."
+  },
+  {
+   "id": "snowflake-2016",
+   "why": "The closed-world alternative this paper argues against: proprietary storage on S3 with metadata in a transactional service."
   },
   {
    "id": "photon-2022",
-   "why": "The vectorised engine Databricks built to run SQL and BI over Delta tables."
+   "why": "Databricks' vectorised engine built to make queries on Delta tables fast, showing that the format alone does not deliver warehouse performance."
   },
   {
-   "id": "spark-sql-2015",
-   "why": "The engine Delta's main connector builds on."
+   "id": "structured-streaming-2018",
+   "why": "The Spark streaming engine whose exactly-once sink uses Delta's txn actions and whose sources tail the Delta log."
   },
   {
-   "id": "aurora-2018",
-   "why": "A cloud database with separate storage that requires a front-end service, the contrast the paper draws."
+   "id": "c-store-2005",
+   "why": "The write-store plus read-store design that Delta explicitly declines, trading low-latency small writes for a serverless storage layer."
   },
   {
-   "id": "biglake-bigquery-s-evolution-toward-a-multi-clou-2024",
-   "why": "Another approach to managing open-format tables on object storage from a warehouse."
+   "id": "extending-polaris-to-support-transactions-2024",
+   "why": "Microsoft's approach to transactions over lakehouse storage with a coordinating service, the direction catalog-managed commits took."
+  },
+  {
+   "id": "ursa-a-lakehouse-native-data-streaming-engine-fo-2025",
+   "why": "A streaming engine that writes Kafka-compatible topics directly into lakehouse tables, the reverse of Delta's claim to replace message buses."
   }
  ]
 }

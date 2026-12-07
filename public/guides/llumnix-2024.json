@@ -1,257 +1,446 @@
 {
  "id": "llumnix-2024",
- "tldr": "Llumnix is Alibaba's cluster-level scheduler for LLM serving that moves running requests between model instances, like an OS moving processes between CPU cores. Because the KV cache is append-only, it can copy a request's state while the request keeps generating, so a migration pauses it for only 20 to 30 ms. One scheduling rule based on virtual memory usage then handles load balancing, defragmentation, priorities and scale-in.",
- "why": "Most LLM serving work optimises a single instance. Across a fleet, requests are placed once and stay put, but their memory use grows unpredictably as they generate. That causes preemptions on busy instances, free memory scattered across many instances, so long prompts queue, and no way to give urgent requests more room. Copying or recomputing a long request's KV cache cost too much to fix these problems at runtime, so scheduling was limited to one-shot dispatching.",
+ "version": 2,
+ "tldr": "Llumnix is a cluster scheduling layer from Alibaba that sits above many vLLM instances and moves running requests, KV cache included, from one instance to another while they keep generating. Because a request's KV cache only ever grows at the end, it can be copied in rounds like a VM's memory with no dirty-page tracking, so the request pauses for about one decode step whatever its length. A single trick, inflating a request's 'virtual' memory usage, turns de-fragmentation, priorities and draining into ordinary load balancing. Verdict: a clean mechanism and a reusable policy idea, evaluated on hardware (24 GB A10s, 2K-context LLaMA-1) that makes the problem it solves as large as possible.",
+ "why": "It is the reference design for treating a fleet of LLM replicas as one schedulable pool rather than independent servers behind a load balancer, and it shows how to move live inference state cheaply. Anyone designing cross-replica routing, KV transfer, drain-on-upgrade or priority isolation for LLM serving will meet its ideas, and interviewers like it because it maps cleanly onto operating-system and VM-migration concepts.",
+ "context": "By late 2023 single-instance LLM serving had matured quickly. **Orca** (OSDI 2022) introduced iteration-level scheduling, so requests join and leave a running batch every step, and **vLLM** (SOSP 2023) paged the KV cache so memory is allocated block by block as tokens are generated. Together they made each GPU replica far more efficient, but they also made each replica's memory a moving target. A request's final footprint depends on an output length nobody knows at arrival, and when blocks run out vLLM evicts a running request and later recomputes or swaps its KV cache. Within one instance this is the price of high utilisation.\n\nAcross instances, almost nothing had changed since pre-LLM model serving. Ray Serve, Triton and DeepSpeed-MII dispatched by round robin or queue length, and research schedulers such as Clockwork, INFaaS (ATC 2021) and AlpaServe (OSDI 2023) assumed what was true for CNNs and BERT: a request is one forward pass with predictable cost and no state that outlives it. An LLM request instead lives for seconds to minutes, owns gigabytes of state that grows every step, and is bound for life to the replica that received it. Three problems follow, and the paper measures all three on vLLM: preemptions even at moderate average load, slowdowns as a batch fills, and free memory scattered across replicas so that a long prompt queues even though the cluster has room for it in total.\n\nThe classic packing versus spreading tension from cluster scheduling (Borg, Gandiva for training jobs) reappears in a sharper form. Spreading reduces preemptions but fragments free space; packing does the opposite; and because lengths are unknown, any one-shot dispatch decision will be wrong some of the time. The only general fix is to make placement revisable.\n\nThe authors, an Alibaba PAI team, bet on borrowing **VM live migration** (Clark et al., NSDI 2005, built on Xen) to make placement revisable. Their observation is that the KV cache is easier to migrate than VM memory, because old entries never change. If moving a request costs one decode step, the scheduler can rebalance continuously, and the remaining question is policy. Here they make a second bet: rather than separate policies for balancing, de-fragmentation, priorities and scaling, express every goal as a distortion of one load number and let a single balancing loop do the rest. The testbed, A10 GPUs in Alibaba Cloud VMs, reflects what a cloud team could get in 2023, and it also happens to be a configuration where memory pressure is acute.",
  "contributions": [
-  "A characterisation of LLM serving at cluster scale: unpredictable memory growth, preemption losses, interference between requests, fragmentation and missing priorities.",
-  "Live migration of requests with their KV cache, using multi-stage copy plus a handshake protocol, with near-constant downtime regardless of sequence length.",
-  "A two-level scheduling architecture: a global scheduler that sees only instance loads and per-instance llumlets that choose and migrate requests.",
-  "Virtual usage, a single mechanism that expresses defragmentation, prioritisation and instance draining as load balancing.",
-  "Results on 16 GPUs: up to 15 times lower P99 first-token latency, 1.5 times faster high-priority requests and 36% cost saving at similar tail latency."
+  "A measurement study on vLLM showing that per-replica scheduling causes preemptions (8% of requests at 62% average memory load), batch-size slowdowns of up to 2.6 times, and cluster-level external fragmentation that delays long prompts.",
+  "Live migration of a running request and its KV cache in pipelined stages that exploit the append-only cache, with a pre-allocate, abort and commit handshake for correctness under early completion, preemption and failure.",
+  "A two-level architecture in which a global scheduler sees only per-instance load and pairs source and destination instances, while per-instance llumlets choose and move requests.",
+  "The virtual usage abstraction and a freeness metric that fold de-fragmentation, two priority classes and instance draining into one load-balancing policy, plus auto-scaling on average freeness.",
+  "An evaluation on 16 A10 GPUs reporting 20 to 30 ms migration downtime, up to 15 times lower P99 first-token latency than a load-balancing baseline, 1.5 times faster high-priority requests and 36% fewer instances at equal P99 prefill latency."
  ],
  "sections": [
   {
-   "title": "1-2 Introduction and background",
+   "title": "1 Introduction",
    "page": 2,
-   "summary": "LLM requests vary widely in input, output and latency needs, and their resource use grows as they generate. This makes serving a dynamic multi-tenant problem much like an operating system. Background covers autoregressive decoding, continuous batching and paged KV cache allocation.",
+   "summary": "The paper argues that LLM serving differs from earlier model serving in two ways: requests are heterogeneous in length and urgency, and their execution is unpredictable because output length and memory growth are unknown. That makes a fleet of replicas look like a multi-core operating system running processes with growing working sets and different priorities. Existing engines optimise inside one instance, and cross-instance scheduling still uses generic dispatchers, which cannot deliver isolation, avoid fragmentation or honour priorities. The proposed answer is runtime rescheduling of requests across instances, made cheap by live migration and driven by one unified policy.",
    "notes": [
     {
      "page": 2,
-     "quote": "These characteristics make an LLM inherently a multi-",
-     "kind": "key",
-     "note": "Output length is unknown at arrival and memory grows token by token, so a one-time placement decision is made with incomplete information. The analogy to OS processes with dynamic working sets motivates runtime rescheduling."
+     "quote": "more similar to modern operating systems hosting processes",
+     "kind": "context",
+     "note": "The operating-system analogy is the paper's organising idea and the source of the name. It holds in one important way: a request is a long-lived entity with growing state, so the scheduler must be able to move it after placement, as an OS moves threads between cores. It breaks in another. A process's memory is the only copy of its state, whereas a request's KV cache is soft state that can always be rebuilt from its tokens. That is why recomputation is a real alternative to copying (ServerlessLLM, OSDI 2024, migrates tokens rather than KV), and why the copy-versus-recompute decision should depend on length and network speed.",
+     "refs": [
+      "serverlessllm-2024"
+     ]
     },
     {
      "page": 3,
-     "quote": "Memory contention incurs performance interference",
-     "kind": "definition",
-     "note": "The three problems are named: isolation (growth causes preemption and interference), fragmentation (spreading load fragments free space) and priorities (all requests treated equally). They conflict, which is why one-shot dispatch cannot satisfy them.",
-     "refs": [
-      "vllm-pagedattention-2023"
-     ]
-    },
-    {
-     "page": 4,
-     "quote": "Therefore, the system preempts certain running requests",
+     "quote": "the common practice today is still to use generic",
      "kind": "context",
-     "note": "With paged allocation, when a running batch needs new blocks and none are free, the engine evicts a request back to the queue, to be recomputed later. This is the preemption cost Llumnix tries to avoid.",
-     "refs": [
-      "orca-2022"
-     ]
+     "note": "This was accurate in 2023. Ray Serve and Triton offered round robin or least-outstanding-requests, and DeepSpeed-MII used round robin. None of them looked at KV usage, which is the resource that actually runs out. The gap is narrower than it looks, though: a dispatcher that counts KV blocks and queued demand gets most of the balancing benefit without any migration, which is what the paper's INFaaS++ baseline does. The interesting question the paper has to answer is what migration adds beyond a KV-aware dispatcher, and the honest answer in the evaluation is mostly de-fragmentation for long prompts."
     }
    ]
   },
   {
-   "title": "3 Motivation",
+   "title": "2 Background and 3 Motivation",
    "page": 4,
-   "summary": "Experiments with vLLM show that even at moderate load requests are preempted, requests interfere with each other, and free memory is fragmented across instances.",
+   "summary": "Background recaps autoregressive decoding, the prefill and decode phases, continuous batching and vLLM's on-demand block allocation, which raises batch size but means a running request can be preempted when blocks run out. Motivation then measures three effects on vLLM with A10 GPUs. At 62% average memory load on LLaMA-7B, 8% of requests are still preempted, and preemption accounts for 70% of the P99 request's per-token latency. Decode steps slow by up to 2.6 times as more tokens share a batch. With a spreading dispatcher across four instances, head-of-line requests queue while the cluster's total free memory could hold them. The section concludes that the missing dimension is interaction between instances.",
    "notes": [
     {
      "page": 5,
-     "quote": "Under such load, we still observe 8% of the requests being",
-     "kind": "result",
-     "note": "At about 62% average memory load, 8% of requests were preempted, P99 per-token latency was 3.8 times P50, and preemption loss made up 70% of the P99 request's delay, with 50 seconds lost for that request."
+     "quote": "experiences a total preemption loss of 50 seconds",
+     "kind": "critique",
+     "note": "Fifty seconds of loss for one request is mostly queueing after eviction, not recomputation, and it reflects vLLM's policy choices in 2023: recompute-style preemption, a preempted request rejoining a queue, and no reserve of free blocks sized for growth. Single-instance remedies exist (swap to host memory, a larger free-block watermark, admission that predicts growth, or preempting the newest rather than an arbitrary request), and the paper does not test any of them. Migration is one fix for preemption; the figure shows the problem is real, not that migration is the cheapest answer."
     },
     {
      "page": 5,
-     "quote": "such spreading will make the available memory of the cluster",
-     "kind": "key",
-     "note": "Spreading requests reduces preemption but leaves each instance with small free gaps. A new long prompt needs a large contiguous allocation at prefill, so it queues even though the cluster has enough free memory in total."
+     "quote": "The decode speed decreases with more requests and",
+     "kind": "critique",
+     "note": "Calling this interference is a framing choice. A decode step over more tokens takes longer because attention reads more KV and the GEMMs grow, but throughput per step rises; this is the normal batching trade, not contention between unrelated tenants. The framing matters because it justifies the priority mechanism later: protecting a high-priority request means holding its instance below full batch, which is a deliberate throughput sacrifice. Read Figure 4 as the latency cost of batching, and the 2.6 times gap as the range a latency-sensitive class can buy back by paying in capacity."
     },
     {
      "page": 5,
-     "quote": "However, existing systems cannot exploit such free",
+     "quote": "the prefill phase, which requires many blocks on an",
      "kind": "key",
-     "note": "The opportunity: once a request is placed it is tied to its instance, so spare space elsewhere is unusable. Moving running requests is the missing capability."
+     "note": "This is the subtle point that makes the paper more than load balancing. Paging removed fragmentation inside a GPU because decode allocates one block at a time, but a new prompt needs all of its KV blocks on one instance at once. Free space split across replicas is therefore useless to it, the same way free memory split across NUMA nodes is useless to one large allocation. Chunked prefill (Sarathi-Serve) does not remove this, because the whole prompt's KV must still end up resident on one instance. Only moving other requests away, or a design that holds one request's KV across instances, can.",
+     "refs": [
+      "sarathi-serve-2024"
+     ]
     }
    ]
   },
   {
-   "title": "4.1-4.2 Live migration",
+   "title": "4.1 Overview",
    "page": 6,
-   "summary": "A request's KV cache is copied in stages while the request continues decoding, then a short final stop copies the last few blocks. A handshake protocol keeps both sides consistent.",
+   "summary": "Llumnix keeps continuous batching and paged KV inside each instance and adds runtime rescheduling across instances for four goals: balancing load to cut preemptions and slowdowns, de-fragmenting to make room for queued prompts, isolating high-priority requests, and saturating or draining instances during scaling. Naive rescheduling by recomputing or blocking copy stalls a request for far longer than a decode step, and the stall grows with sequence length. The overview previews the three pieces that fix this: pipelined live migration, a two-level scheduler, and the virtual-usage policy.",
+   "notes": [
+    {
+     "page": 6,
+     "quote": "goals remain a tradeoff, Llumnix has a much larger space",
+     "kind": "key",
+     "note": "Balancing and de-fragmentation pull in opposite directions: one spreads requests, the other concentrates them to open a large hole. Without migration a dispatcher must pick a point on that trade once per request and live with it. With migration the choice becomes reversible, so the system can spread by default and pack on demand when a long prompt arrives. That reversibility, not migration speed alone, is the real contribution, and it is the same argument Gandiva (OSDI 2018) made for training jobs. The cost is network traffic and destination memory held during copies, which the paper measures only indirectly."
+    }
+   ]
+  },
+  {
+   "title": "4.2 Live Migration of LLM Requests",
+   "page": 6,
+   "summary": "Migration runs in stages while the request keeps decoding on the source. Stage 0 copies every KV block that exists when migration starts; each later stage copies only the blocks generated during the previous stage. Because copying is much faster than generation, the remainder shrinks to one iteration's worth, at which point the request is drained from the source batch, the last block is copied, and the request resumes on the destination. A handshake protects correctness: before each stage the destination must reserve blocks or abort, and after each stage the source checks whether the request finished or was preempted. Downtime is therefore roughly constant regardless of sequence length.",
    "notes": [
     {
      "page": 6,
      "quote": "the KV cache is append-only",
      "kind": "key",
-     "note": "Past tokens' KV entries never change, so copying them concurrently with new computation is safe. Unlike VM live migration, no dirty page tracking is needed."
+     "note": "This property is why the design is simple. VM pre-copy must track dirty pages and may never converge if the guest writes faster than the network copies; here earlier blocks never change, and new state arrives at one token per step, so convergence is guaranteed. The property is weaker than it looks in later systems. Speculative decoding writes KV for drafted tokens and then discards rejected ones, sliding-window and eviction schemes (StreamingLLM, H2O) delete old entries, and prefix-shared blocks are referenced by several requests. Each of these needs either a quiescent point or explicit versioning before copying.",
+     "refs": [
+      "specinfer-2024"
+     ]
     },
     {
      "page": 6,
-     "quote": "Therefore, Llumnix suspends the computation",
-     "kind": "method",
-     "note": "Stage 0 copies existing blocks while decoding continues, stage 1 copies what was generated meanwhile, and so on. Copying is much faster than computing, so the last stage only has one iteration's blocks. Downtime is independent of sequence length."
+     "quote": "the downtime for the request is only the",
+     "kind": "critique",
+     "note": "Constant downtime is not constant cost. Total bytes, copy duration and destination memory reserved during the copy all grow with length. A LLaMA-7B token is 512 KB of KV, so an 8K-token request is about 4 GB, roughly half a second at the testbed's 64 Gb/s. A 70B GQA model at 128K tokens holds about 40 GB per request, five seconds or more at that speed, during which both instances hold the blocks. The paper reports downtime and the decode slowdown on both ends, but not network utilisation, the double-occupied memory, or how often migrations abort under these conditions."
     },
     {
      "page": 7,
-     "quote": "troduces fine-grained coordination between the participating",
+     "quote": "the source instance issues a pre-allocate request with",
      "kind": "method",
-     "note": "Both instances keep serving, so the request might finish or run out of memory mid-migration. Before each stage the source asks the destination to pre-allocate blocks, and after each stage it checks the request is still running, aborting and releasing blocks if not."
+     "note": "The handshake is a small reservation protocol: reserve on the destination, copy, re-check that the request is still alive and not preempted, repeat, then commit and free the source. It is needed because both instances keep scheduling independently, so the destination's free memory and the request's own lifetime can change mid-copy. Two details matter. Reservation reduces the destination's usable capacity before the request arrives, so many concurrent migrations into one instance can trigger the very preemptions migration was meant to avoid. And commit is not replicated: if the destination dies after commit, the request is lost, as with any instance failure."
     }
    ]
   },
   {
-   "title": "4.3-4.4 Architecture and virtual usage policy",
+   "title": "4.3 Distributed Scheduling Architecture",
    "page": 7,
-   "summary": "A global scheduler works only with instance-level loads, while each instance's llumlet tracks its requests and runs migrations. A virtual usage rule turns different goals into one load balancing policy.",
+   "summary": "Continuous rescheduling means tracking every running request, which would overload a centralised scheduler. Llumnix splits the work. Each instance runs a llumlet (a local scheduler plus a migration coordinator) that computes the instance's load from its requests' virtual usages and reports it periodically. The global scheduler dispatches new requests, pairs overloaded and underloaded instances for migration and drives scaling, but never names individual requests; the source llumlet picks which requests to move. The global scheduler's work is therefore independent of the number of running requests.",
    "notes": [
     {
      "page": 7,
-     "quote": "The global scheduler does not directly track or schedule the run-",
-     "kind": "method",
-     "note": "The global scheduler never sees individual requests. It pairs overloaded and underloaded instances, and each llumlet picks which request to move. This keeps global work independent of request count and makes continuous rescheduling scalable."
-    },
+     "quote": "scheduler just pairs the source and destination instances, only",
+     "kind": "hindsight",
+     "note": "The narrow interface (instances report one number, the global scheduler pairs instances) is what keeps the scheduler cheap, in the tradition of two-level schedulers like Mesos and Sparrow. It also limits what the global scheduler can optimise. It cannot send a request to the replica that already holds its prefix, because it never sees per-request or per-block information. The systems that followed made the opposite choice: Mooncake's Conductor, SGLang's cache-aware router and NVIDIA Dynamo's KV router (2025) all export prefix hashes to the global level, because cache locality turned out to matter more than balancing memory alone.",
+     "refs": [
+      "mooncake-2025",
+      "sglang-2024",
+      "sparrow-2013"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "4.4 Dynamic Scheduling Policy",
+   "page": 8,
+   "summary": "The policy has three goals: lower prefill and decode latency, adapt to load through auto-scaling, and support two priority classes for scheduling order and execution isolation. Every goal is mapped onto load balancing by redefining a request's virtual memory usage. A normal request counts its physical usage; the head-of-line queued request counts its full demand; a high-priority request adds a profiled headroom; a fake request on a terminating instance counts as infinite. Each instance's freeness is free virtual memory divided by batch size, roughly the number of steps it can still run. New requests go to the freest instance, periodic migration pairs the least free with the most free, and scaling keeps average freeness within a band.",
+   "notes": [
     {
      "page": 8,
-     "quote": "to create free space on an instance, we just need to set the vir-",
+     "quote": "of certain requests to make the instance virtually",
      "kind": "key",
-     "note": "Defragmentation, priorities and draining all mean making room on an instance. Adding virtual load to an instance makes it look overloaded so the ordinary load balancer moves requests away."
+     "note": "This is the idea worth remembering beyond LLMs. Instead of writing four policies that fight each other, Llumnix writes one balancing loop and expresses every other goal by lying to it about load: a queued prompt makes its instance look full so others move away, a priority request inflates its own footprint, a draining instance becomes infinitely full. The same pattern appears in Kubernetes taints and in priority-based overcommit. Its limit is that conflicting goals are summed into one scalar, so trade-offs between them are implicit in the rules rather than tuned, and a new goal that is not about memory (cache locality, for example) does not fit."
     },
     {
      "page": 8,
-     "quote": "For the head-of-line queuing request",
-     "kind": "method",
-     "note": "A queued head-of-line request counts its full demand as virtual usage, so the instance appears loaded and migration frees contiguous space. High-priority requests get extra headroom, and a terminating instance gets a fake request with infinite usage so everything leaves."
+     "quote": "Llumnix currently uses a simple rule that directly uses its real",
+     "kind": "critique",
+     "note": "Only the head-of-line request contributes its demand, at full value. That biases the system strongly towards de-fragmentation, which the authors justify by noting that queueing dominates tail latency. Two risks follow that the evaluation does not probe. Requests behind the head of line are invisible, so a burst of long prompts on one instance looks like one demand. And a full-demand jump in virtual usage can trigger several migrations at once, which then reverse when the prompt starts; the thresholds give some hysteresis, but migration churn under bursty arrivals is never measured."
+    },
+    {
+     "page": 8,
+     "quote": "which is obtained through profiling",
+     "kind": "limitation",
+     "note": "The high-priority headroom is a static, offline-profiled number (1,600 tokens of load in the experiments), chosen so the batch stays below the point where decode visibly slows. It is specific to one model, GPU and length mix, and it only works because high-priority traffic is 10% of requests in the evaluation. If half the traffic were high priority, the headroom would consume a large share of capacity, and there is no mechanism for preempting normal requests in favour of high-priority ones. It is isolation by under-filling, which is honest but expensive at scale."
     },
     {
      "page": 9,
-     "quote": "Thus the metric suggests how many iterations the",
+     "quote": "we divide it by the batch size because it determines",
      "kind": "definition",
-     "note": "Freeness is free memory (after virtual usage) divided by batch size, roughly how many decode iterations the batch can continue. Negative values mark overloaded instances, and the same metric drives dispatch, migration and auto-scaling."
+     "note": "Freeness is free memory divided by batch size, read as how many more steps the instance can run before it must preempt. It assumes every running request grows by one token per step and none finishes, which is the worst case. A batch full of requests about to finish looks as cramped as one full of requests that will run for minutes, and a large chunked prefill consumes many blocks in one step. The metric is a sensible proxy for preemption risk without length prediction; output-length predictors, if accurate, would let it account for memory that is about to be freed."
+    },
+    {
+     "page": 9,
+     "quote": "The llumlet prefers the requests with lower priorities",
+     "kind": "method",
+     "note": "Preferring short sequences minimises bytes moved and downtime risk, but it also frees the least memory per migration, so de-fragmenting room for a long prompt may take several moves. The requests that actually cause preemption on a busy instance are the long-running ones whose KV keeps growing, and those are the ones least likely to be chosen. A cost-benefit rule (memory freed per byte copied, weighted by expected remaining length) would be the natural refinement. The paper also does not say what happens if the only candidates are high-priority requests on an overloaded instance."
+    },
+    {
+     "page": 9,
+     "quote": "chooses the instance with fewest running requests for termination",
+     "kind": "hindsight",
+     "note": "Draining an instance by migrating its requests away, rather than waiting for them to finish or killing them, turned out to be the most durable use of the mechanism. Long reasoning and agent sessions can run for many minutes, so waiting out a drain during scale-in, rolling upgrades or spot reclamation is costly. SpotServe (ASPLOS 2024) used KV migration for exactly the spot case. In everyday balancing, by contrast, larger GPUs, GQA models and KV-aware dispatch made mid-request migration a rarer need than the paper suggests."
     }
    ]
   },
   {
    "title": "5 Implementation",
    "page": 9,
-   "summary": "Llumnix is a 3,300-line Python layer over vLLM using Ray actors. It uses Gloo to send KV blocks, fuses blocks into one buffer, and falls back to a bypass mode if the global scheduler fails.",
+   "summary": "Llumnix is about 3,300 lines of Python, built as a library around vLLM with instances and frontends as Ray actors; frontends relay generated tokens so a migrated request's stream continues. KV transfer uses Gloo send and receive through host memory on a separate CUDA stream, because running NCCL concurrently with inference was unsafe. vLLM's many small per-layer blocks are fused into one contiguous host buffer before sending. If the global scheduler fails, frontends dispatch directly and migration is disabled; an instance failure aborts its requests and any migrations involving it.",
    "notes": [
     {
      "page": 9,
-     "quote": "of NCCL are known to be unsafe [45]. The pipelined migra-",
-     "kind": "limitation",
-     "note": "NCCL is faster but unsafe to call concurrently with inference collectives, so migration uses Gloo through CPU memory on a separate CUDA stream. Pipelined migration hides the slower path."
-    },
-    {
-     "page": 9,
-     "quote": "Block fusion. vLLM stores the KV cache in non-contiguous",
-     "kind": "method",
-     "note": "vLLM stores KV cache in many small non-contiguous blocks. Copying them into one contiguous buffer before sending avoids thousands of small messages."
+     "quote": "of NCCL are known to be unsafe",
+     "kind": "hindsight",
+     "note": "Staging KV through host memory with Gloo was a pragmatic workaround for NCCL's problems with concurrent communicators in 2023, and the block-fusion step exists because vLLM's layout splits one token range into a block per layer. Both costs disappeared as KV movement became a first-class problem in disaggregated serving. Mooncake's Transfer Engine, NVIDIA's NIXL (2025) and UCX-based connectors move paged KV directly between GPUs over RDMA, and engines now expose KV connector interfaces. A migration layer written today would use those and avoid the two extra PCIe copies.",
+     "refs": [
+      "mooncake-2025",
+      "distserve-2024"
+     ]
     },
     {
      "page": 10,
-     "quote": "When the global scheduler fails, Llumnix temporarily falls back to a",
-     "kind": "method",
-     "note": "On global scheduler failure, frontends dispatch with simple rules and migration is disabled, so serving continues with lower quality scheduling. Instance failures abort only affected requests."
+     "quote": "Llumnix temporarily falls back to a",
+     "kind": "limitation",
+     "note": "Graceful degradation of the control plane is well designed: losing the global scheduler costs only optimisation, not availability. The data plane is less protected. A failed instance aborts its requests outright even though migration has just built the machinery to copy KV elsewhere; periodic background replication of long-running requests' KV would turn the same mechanism into failover. The paper does not discuss frontend failure either, and the frontend is what holds the user's stream."
     }
    ]
   },
   {
    "title": "6 Evaluation",
    "page": 10,
-   "summary": "On a 16-GPU A10 cluster, Llumnix is compared with round-robin and INFaaS++ using real and synthetic traces. Tests cover migration cost, tail latency, fragmentation, priorities, auto-scaling and scheduler scalability.",
+   "summary": "Experiments run on 16 A10 GPUs (24 GB) in four Alibaba Cloud VMs with 64 Gb/s networking, serving LLaMA-7B on one GPU or LLaMA-30B on four with tensor parallelism, all on vLLM. Traces have 10,000 requests with Poisson or Gamma arrivals and lengths from ShareGPT, BurstGPT or generated power-law distributions capped at 6K tokens. Migration downtime stays at 20 to 30 ms against blocking copy or recompute that grows with length. Against INFaaS++, Llumnix cuts P99 prefill latency by up to 15 times and P99 decode by up to 2 times, mainly by de-fragmenting and avoiding preemptions; priorities speed high-priority requests 1.2 to 1.5 times; auto-scaling saves up to 36% of instances at equal P99 prefill latency; a simulated 64-instance test shows the distributed scheduler avoids the stalls of a centralised one.",
    "notes": [
     {
-     "page": 11,
-     "quote": "the downtime of migration is nearly",
-     "kind": "result",
-     "note": "Downtime stays about 20 to 30 ms for sequences from 256 to 8k tokens, shorter than one decode step. Recompute or blocking copy reaches up to 111 times that, and recomputing an 8k sequence on LLaMA-30B takes 3.5 s. Migration slows running batches by up to 1%."
+     "page": 10,
+     "quote": "LLaMA with a maximum sequence length of 2k, but",
+     "kind": "critique",
+     "note": "All results come from original LLaMA with full multi-head attention and 2K context on 24 GB GPUs. That is close to the worst case for memory pressure: LLaMA-7B needs 512 KB of KV per token and the A10 holds only 13,616 tokens after weights. Grouped-query attention cuts KV per token by eight times on LLaMA-2-70B and LLaMA-3, and 80 GB or larger GPUs multiply capacity again, so the same traffic preempts far less and fragments less. The authors assert that their results carry over to longer contexts; the paper does not test it."
+    },
+    {
+     "page": 10,
+     "quote": "queuing delays within a few tens of seconds",
+     "kind": "critique",
+     "note": "The load range is chosen relative to Llumnix itself: P50 sees almost no queueing and P99 sees tens of seconds of queueing when Llumnix is running. That is a heavily overloaded regime for an interactive service, and it is exactly where queueing amplifies small capacity differences into very large tail ratios. The 15 times P99 prefill gain is real under these conditions, but it comes from operating near saturation; at loads a production team would actually target, the gap to a good KV-aware dispatcher would be much smaller."
+    },
+    {
+     "page": 10,
+     "quote": "an optimized version of INFaaS",
+     "kind": "critique",
+     "note": "The main baseline is the authors' adaptation of a 2021 dispatcher, improved to balance on GPU memory and to count queued demand. It is a reasonable straw man for dispatch-only balancing, and the round-robin baseline is so weak it is dropped after two traces. Missing are the comparisons a sceptical reader wants: vLLM with swap-based preemption and a free-block reserve, admission control that defers long prompts until an instance has room, and a dispatcher that reserves space for predicted growth. Each attacks the same symptoms without moving state."
     },
     {
      "page": 11,
-     "quote": "Llumnix achieves significant gains in prefill latency over",
+     "quote": "takes two stages, which is the minimum. This is because the",
      "kind": "result",
-     "note": "Against round-robin, mean prefill latency improves up to 26.6 times because round-robin can place requests on already overloaded instances. Round-robin was dropped from later tests as it did far worse."
+     "note": "Two stages means stage 0 copies everything and the second stage copies the few blocks generated meanwhile, which is the best case for pre-copy. A rough check agrees: an 8K LLaMA-7B request is about 4 GB, which takes under a second at the testbed's bandwidth, during which a decode step of 30 to 60 ms produces a block or two of new tokens. With much longer contexts or slower links, stage 0 lengthens and more stages are needed, but convergence still holds because the generation rate is fixed at one token per step."
+    },
+    {
+     "page": 11,
+     "quote": "the average fraction of time span with ongoing",
+     "kind": "result",
+     "note": "About 10% of each instance's time involves an active migration, which the authors use to argue that the 1% per-step overhead is diluted further. Read the other way, it says migration is frequent: on 16 instances there is almost always one under way. The bandwidth those migrations consume is not reported. On a 64 Gb/s VM network that also carries frontend traffic this was evidently affordable, but with tens of gigabytes per long-context request it would compete with prefill/decode KV transfer in a disaggregated cluster."
     },
     {
      "page": 12,
      "quote": "The average values during this period are 0.7% and 7.9%",
      "kind": "result",
-     "note": "Fragmented memory averaged 0.7% with Llumnix against 7.9% with INFaaS++, a 92% reduction. Against INFaaS++, P99 prefill is up to 14.8 times better on synthetic traces."
+     "note": "Fragmentation here uses the authors' own metric: free memory that could have admitted queued head-of-line requests if it were not split across instances, as a share of total cluster memory. Recovering about 7% of cluster memory sounds modest, yet it explains a large tail gain, because the requests blocked by fragmentation are long prompts that would otherwise wait for several others to finish. The figure covers one trace at one rate during a busy window, so treat it as an illustration of mechanism rather than a general fragmentation rate."
     },
     {
      "page": 13,
-     "quote": "Llumnix increases the mean request, prefill, and decode",
-     "kind": "result",
-     "note": "With 10% of requests marked high priority, mean latency for them improves 1.2 to 1.5 times, while normal requests lose at most 4.5% to 13% depending on the metric. Dynamic headroom beats static reservation."
+     "quote": "by up to 4.5%, 13%, and 2%, respectively",
+     "kind": "critique",
+     "note": "Normal requests lose little because high-priority traffic is only 10% of requests, arrivals use the Short-Short length mix, and the cluster has room to shuffle. The result shows the mechanism works; it does not show the cost curve. As the high-priority share or the load rises, the headroom reserved for priority requests takes capacity from everyone else, and with two classes and no preemption across them there is no way to protect the important traffic when the cluster is full. A fairness scheduler such as VTC addresses the per-tenant version of this problem from a different angle.",
+     "refs": [
+      "fairness-in-serving-llms-2024"
+     ]
     },
     {
      "page": 14,
-     "quote": "Llumnix achieves similar P99",
-     "kind": "result",
-     "note": "For the same P99 prefill latency (about 5 s), Llumnix uses 36% fewer instance-hours than INFaaS++ because migration lets it fill new instances and drain old ones faster."
-    },
+     "quote": "we replace the real GPU execution in vLLM with a simple",
+     "kind": "critique",
+     "note": "The scalability study replaces inference with sleeps and compares against a centralised scheduler built by extending vLLM's per-instance scheduler to all requests, which is the design the paper set out to avoid. It shows the two-level split removes synchronisation stalls, which is plausible. It does not exercise migration at scale: no real KV traffic, no contention between concurrent migrations, no network topology. The cost-saving result (36% fewer instances at about 5 s P99 prefill) is similarly a single point on the Long-Long trace."
+    }
+   ]
+  },
+  {
+   "title": "7 Related Work and 8 Conclusion",
+   "page": 14,
+   "summary": "Related work places Llumnix beside single-instance engines and kernels (Orca, vLLM, FlashAttention, FastServe), DNN serving schedulers (Clipper, Clockwork, INFaaS, AlpaServe, DeepSpeed-MII), the packing-versus-spreading literature, and migration in Gandiva and VM live migration. The authors note that INFaaS also schedules across model variants, which they leave to future work, and that combining cross-instance scheduling with preemptive or fair local scheduling is open. The conclusion restates the vision of serving LLMs like Unix: isolation, priorities and context switching, implemented by migration.",
+   "notes": [
     {
-     "page": 14,
-     "quote": "As shown in Figure 16, with increasing request rates, the",
-     "kind": "result",
-     "note": "A centralised scheduler tracking every request adds stalls up to 40 ms per iteration at 64 instances (1.7 times slowdown). Llumnix's llumlet design stays near zero."
+     "page": 15,
+     "quote": "The migration approach in Llumnix is inspired by virtual",
+     "kind": "context",
+     "note": "Clark et al. (NSDI 2005) introduced iterative pre-copy for Xen guests: copy all memory while the VM runs, re-copy pages dirtied meanwhile, then pause briefly for the rest. Their difficulty was write-heavy workloads whose dirty rate approaches network bandwidth, which forces a long final pause. Llumnix is that algorithm with the hard part removed, because a request's dirty rate is one token per step and nothing old is rewritten. Knowing the lineage also suggests the alternatives the paper skips: post-copy (move execution first and pull KV on demand) would cut total time at the cost of slower first steps on the destination.",
+     "refs": [
+      "xen-and-the-art-of-virtualization-2003"
+     ]
     }
    ]
   }
  ],
+ "evaluation": "The evaluation answers three questions: is migration cheap, does rescheduling improve latency over dispatch-only balancing, and do priorities and scaling work. The hardware is 16 NVIDIA A10 GPUs (24 GB, PCIe 4.0) in four Alibaba Cloud VMs with 64 Gb/s networking; models are LLaMA-7B on one GPU and LLaMA-30B on four with tensor parallelism; the engine is vLLM throughout. Traces have 10,000 requests, Poisson or Gamma arrivals, and lengths from ShareGPT (GPT-4), BurstGPT or generated power-law mixes capped at 6K tokens.\n\nThe numbers to keep: 20 to 30 ms migration downtime regardless of length, up to 111 times below recompute or blocking copy (Figure 10), and at most 1% decode slowdown on involved instances; up to 15 times lower P99 and 7.7 times lower mean prefill latency than INFaaS++ on generated traces, and up to 2 times lower P99 decode latency; preemption loss down 70% on average; fragmentation 7.9% versus 0.7% in one busy window; high-priority requests 1.2 to 1.5 times faster with normal requests at most 4.5% slower on average; 36% fewer instances at about 5 s P99 prefill. Read Figure 11 by where each curve bends upward as rate increases; the large ratios sit at the right edge of each plot, near saturation.\n\nWhat the evidence supports: on memory-starved GPUs with multi-head-attention models, migration is cheap and removes most of the tail caused by cluster-level fragmentation and preemption.\n\nWhat is missing or weak:\n- **Memory-rich settings.** No 80 GB GPUs, no GQA model, no context beyond 2K. These shrink the problem the paper solves.\n- **Stronger single-instance baselines.** No swap-based preemption, reserve-based admission or growth-aware dispatch.\n- **Operating point.** Loads are chosen so that P99 queueing reaches tens of seconds under Llumnix, an overloaded regime where tail ratios inflate.\n- **Migration cost at scale.** Network utilisation, concurrent migrations, abort rates and churn are not reported; the 64-instance test uses sleeps.\n- **User-facing metrics.** Decode latency is averaged per request, which hides the stalls the paper says matter; no time-between-tokens percentiles are shown.\n- **Cost.** Instance counts stand in for cost; network and host-memory costs of migration are not counted.\n\nThe claims follow for the tested regime. The generalisation to newer models and hardware is asserted rather than shown.",
+ "strengths": [
+  {
+   "point": "A mechanism that fits the data structure",
+   "detail": "The append-only KV cache makes pre-copy migration converge in two stages, so downtime is one decode step whatever the length. The design takes a known technique and removes its hardest part by noticing a property of the workload, and Figure 10 confirms the effect directly."
+  },
+  {
+   "point": "One policy for several goals",
+   "detail": "Virtual usage turns de-fragmentation, priority isolation and draining into load balancing, so there is one control loop to reason about instead of four interacting ones. The idea transfers to any scheduler juggling placement goals with a single load signal."
+  },
+  {
+   "point": "Correctness handled explicitly",
+   "detail": "The pre-allocate, abort and commit handshake covers requests that finish or are preempted mid-migration and failures on either side. Many research prototypes skip these cases; here they are part of the design."
+  },
+  {
+   "point": "Scales the control plane sensibly",
+   "detail": "Keeping the global scheduler instance-oriented makes its cost independent of the number of running requests, and the fallback to direct dispatch means the scheduler is not a single point of failure for availability."
+  },
+  {
+   "point": "Practical integration",
+   "detail": "It wraps an unmodified-in-spirit vLLM with a few thousand lines of Python on Ray and was released as open source, so others could test the ideas on their own traffic."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Testbed maximises the problem",
+   "detail": "24 GB A10s with 2K-context multi-head-attention models leave very little KV room, so preemptions and fragmentation are frequent. With GQA, FP8 KV and 80 GB or larger GPUs the same traffic preempts far less, and the paper does not measure how much of the gain survives."
+  },
+  {
+   "point": "Baselines attack symptoms weakly",
+   "detail": "INFaaS++ is an adapted pre-LLM dispatcher and round robin is a straw man. Single-instance fixes such as swap-based preemption, a free-block reserve or growth-aware admission are not compared, so the marginal value of migration over cheaper measures is unclear."
+  },
+  {
+   "point": "Migration cost is under-reported",
+   "detail": "Downtime is constant but bytes moved, copy duration and double-held memory scale with length. Network utilisation, concurrent migrations and abort rates are not reported, and the scalability test replaces GPUs with sleeps."
+  },
+  {
+   "point": "Blind to cache locality",
+   "detail": "The global scheduler sees one load number per instance, so it cannot route requests to replicas holding their prefix or migrate towards one. Later cluster schedulers (Mooncake, SGLang's router, Dynamo) made locality the primary signal."
+  },
+  {
+   "point": "Static, coarse priorities",
+   "detail": "Two classes, a profiled headroom per model and no preemption across classes. Isolation is bought by under-filling instances, which becomes expensive if the protected share grows."
+  },
+  {
+   "point": "Single model, homogeneous replicas",
+   "detail": "Multi-model pools, adapters and heterogeneous GPUs are left to future work. Alibaba's own Aegaeon (SOSP 2025) later tackled multi-model pooling with token-level preemption instead of migration."
+  }
+ ],
+ "hindsight": "The paper's broad argument, that LLM replicas must be scheduled as one pool because a request's cost is unknown at placement, won. Its specific instrument, mid-request migration, became a niche tool.\n\nWhat aged well:\n- **Cluster-level, state-aware scheduling.** By 2025 every serious serving stack had a global router that looks at KV state: SGLang's cache-aware router, NVIDIA Dynamo's KV router (March 2025), the llm-d project and the Kubernetes Gateway API inference extension (2025), and Mooncake's Conductor. They route by prefix locality and KV pressure rather than round robin.\n- **Moving KV between GPUs as routine.** Disaggregated prefill and decode (DistServe and Splitwise in 2024, Mooncake, DeepSeek's 2025 inference system) move every request's KV once, from the prefill to the decode pool. The transfer engines built for that (Mooncake Transfer Engine, NIXL) are exactly what a migration layer needs, so migration is now much cheaper to implement than it was with Gloo through host memory.\n- **Virtual usage as a policy trick.** Encoding goals as distortions of a load metric is a reusable pattern and shows up in later routers that add queue length or prefix-miss cost to a single score.\n- **Draining live sessions.** Moving requests off an instance for scale-in, upgrades or spot reclamation stays valuable, more so as agent and reasoning sessions get longer.\n\nWhat did not:\n- **Preemption as the central pain.** Grouped-query and multi-head latent attention, FP8 KV, and GPUs with 80 to 192 GB of HBM raised per-replica capacity several times over, and better admission inside engines made preemption rarer. The motivation figures from 24 GB A10s now overstate the problem.\n- **Migration as the first tool.** When preemption does happen, recompute from tokens is often good enough for short requests (ServerlessLLM's token-based migration made the same point at OSDI 2024), and for long ones the better move is usually to avoid the situation through admission and placement.\n- **Locality-blind global scheduling.** Prefix caching (SGLang, vLLM's automatic prefix caching, Mooncake's pooled cache) made where the KV already lives the most valuable scheduling signal, and Llumnix's instance-only interface cannot express it.\n\nAlibaba itself continued along the OS analogy with Aegaeon (SOSP 2025), which multiplexes many models per GPU with token-level preemption and scaling; the shared lesson is that scheduling at token granularity, not request granularity, is where the operating-system view pays off.",
+ "future": "Keep the two-level architecture, the append-only migration protocol and the idea of encoding goals in one load signal. Change the inputs and the defaults.\n\n- **Make locality the first signal.** Report prefix hashes or a summary (a Bloom filter of block hashes) per instance, and score candidates by estimated recompute saved minus queueing, as Mooncake does. Migrate towards replicas that already hold part of the request's prefix.\n- **Use GPU-direct transfer.** Move paged KV over RDMA with NIXL or a Mooncake-style engine, and choose copy or recompute per request from length, bandwidth and destination load.\n- **Treat migration as the last resort.** Put growth-aware admission, output-length estimates and disaggregated placement first, and keep migration for draining, rare imbalance and long-lived sessions.\n- **Extend virtual usage to heterogeneous pools.** Account for which model or adapter weights are resident, for different GPU types, and for prefill versus decode roles, so one policy covers multi-model and disaggregated fleets.\n- **Replace static headroom with SLO feedback.** Set per-class headroom from measured time-between-tokens rather than an offline profile, and allow preemption across classes when the cluster is full.\n\nOpen problems remain: migration and failover for KV that is compressed, evicted or shared across requests; stability of migration-heavy control loops under bursty traffic; and how to price the network and host-memory cost of moving state against the latency it saves.",
+ "refs": [
+  "orca-2022",
+  "vllm-pagedattention-2023",
+  "xen-and-the-art-of-virtualization-2003",
+  "borg-2015",
+  "serverlessllm-2024",
+  "distserve-2024",
+  "splitwise-2024",
+  "mooncake-2025",
+  "sglang-2024",
+  "aegaeon-2025"
+ ],
  "terms": [
   {
    "term": "Live migration",
-   "meaning": "Moving a running request and its KV cache to another instance while it continues decoding, with only a brief pause."
+   "meaning": "Moving a running request and its KV cache from one model instance to another while it keeps generating on the source, pausing it only for the final small copy."
+  },
+  {
+   "term": "Downtime",
+   "meaning": "The interval during which the migrated request is neither decoding on the source nor on the destination; in Llumnix, the copy of the last iteration's KV."
+  },
+  {
+   "term": "Append-only KV cache",
+   "meaning": "The property that earlier tokens' keys and values never change during decoding, so already-copied blocks never need re-sending."
   },
   {
    "term": "Llumlet",
-   "meaning": "The per-instance component that computes load, chooses requests to migrate and coordinates the copy."
+   "meaning": "The per-instance agent made of a local scheduler, which computes load and picks requests to migrate, and a migration coordinator, which runs the copy protocol."
   },
   {
    "term": "Virtual usage",
-   "meaning": "A request's memory usage as seen by the scheduler, adjusted for queuing demand, priority headroom or draining, so one balancing rule serves several goals."
+   "meaning": "A request's memory usage as the scheduler sees it, possibly inflated above physical usage to express queued demand, priority headroom or draining."
   },
   {
    "term": "Freeness",
-   "meaning": "Free memory minus virtual usage, divided by batch size: how many more iterations the instance can run."
+   "meaning": "Total memory minus the sum of virtual usages, divided by batch size; an estimate of how many more decode steps an instance can run before running out of memory."
   },
   {
-   "term": "Preemption",
-   "meaning": "Evicting a running request to free KV memory, forcing it to queue and recompute later."
+   "term": "Head-of-line request",
+   "meaning": "The first queued request on an instance, whose full memory demand is counted as virtual usage so the policy makes room for it."
   },
   {
-   "term": "Fragmentation (external)",
-   "meaning": "Free memory spread across instances so no single instance can fit a large prompt."
+   "term": "External fragmentation (cluster-level)",
+   "meaning": "Free KV memory split across instances so that no single instance can hold a new prompt, even though the cluster total could."
+  },
+  {
+   "term": "Preemption loss",
+   "meaning": "Extra latency a request suffers after eviction for lack of memory, including requeueing and recomputing its KV cache."
+  },
+  {
+   "term": "Execution priority",
+   "meaning": "Protection of a request's decode speed by keeping its instance below a profiled load, as opposed to scheduling priority, which only affects queue order."
+  },
+  {
+   "term": "INFaaS++",
+   "meaning": "The paper's main baseline: the INFaaS dispatcher adapted to balance on GPU memory load including queued demand, with load-aware scaling but no migration."
+  },
+  {
+   "term": "Block fusion",
+   "meaning": "Copying many small per-layer KV blocks into one contiguous host buffer so they can be sent as a single message."
   }
  ],
  "questions": [
-  "Why does the append-only KV cache make live migration much simpler than VM live migration?",
-  "Why is downtime nearly independent of sequence length, and what does the final stage actually copy?",
-  "How does virtual usage let one load balancing policy implement defragmentation, priorities and scale-in?",
-  "Why does the global scheduler only see instance loads rather than every request?",
-  "Why do load balancing and defragmentation conflict at dispatch time, and how does migration relax that conflict?"
+  {
+   "q": "Why can Llumnix migrate a request without dirty-page tracking, and when would that stop being true?",
+   "a": "Keys and values for earlier tokens are never rewritten during decoding, so each stage only needs to copy blocks created since the previous stage, and convergence is guaranteed because the generation rate is one token per step. This breaks when KV is mutated or deleted: speculative decoding writes and then discards drafted tokens' KV, sliding-window or eviction schemes drop old entries, and compression may rewrite blocks. Shared prefix blocks also complicate ownership. Each case needs a quiescent point or versioned blocks before copying."
+  },
+  {
+   "q": "What does migration give you that a good KV-aware dispatcher cannot?",
+   "a": "A dispatcher decides once with unknown output lengths, so it cannot react when requests grow more than expected. Migration lets the system respond to actual growth and, more importantly, open a contiguous hole for a long prompt by moving smaller requests away, which no placement decision for the new request can do. The evaluation's largest gains over INFaaS++ come from that de-fragmentation of P99 prefill, while decode gains are smaller. Under light load or with memory-rich GPUs, the dispatcher captures most of the benefit."
+  },
+  {
+   "q": "When is recomputing the KV cache on the destination better than copying it?",
+   "a": "Recompute costs prefill compute proportional to length (quadratic in the attention part) and stalls the request unless overlapped, while copying costs bandwidth proportional to KV bytes. For short requests, slow networks or idle destination GPUs, recompute can be faster and needs no transfer path. For long contexts on large models, copying wins: Llumnix measured 3.5 s to recompute an 8K LLaMA-30B context. ServerlessLLM's token-based migration shows a hybrid: recompute on the destination from tokens while the source keeps decoding, then switch."
+  },
+  {
+   "q": "How does virtual usage encode priorities and draining, and what is the weakness of that approach?",
+   "a": "A high-priority request adds a profiled headroom to its usage, so its instance looks fuller and the balancer moves normal requests away; a terminating instance gets a fake request of infinite usage, so everything migrates off. The strength is one control loop instead of several conflicting policies. The weakness is that every goal must be expressed as memory, so goals such as cache locality or tenant fairness do not fit, and trade-offs between goals are fixed by the rules rather than tuned against SLOs."
+  },
+  {
+   "q": "Why is the global scheduler designed to ignore individual requests, and what does that cost?",
+   "a": "Tracking and rescheduling every running request centrally would make scheduling work grow with load, and the paper's simulated 64-instance test shows a centralised scheduler adding up to 40 ms of stall per iteration. Reporting one number per instance keeps the global loop cheap and lets llumlets choose requests locally. The cost is that the global scheduler cannot see prefix locality or per-request remaining length, so it cannot route a request to the replica that already holds its cache, which later systems found to be the most valuable signal."
+  },
+  {
+   "q": "Would you expect Llumnix's gains to hold on H100s serving LLaMA-3-70B with 8K contexts?",
+   "a": "Smaller gains for balancing, possibly similar for de-fragmentation of very long prompts. GQA cuts KV per token by eight times and 80 GB GPUs hold far more tokens, so preemptions at a given request rate drop sharply. Fragmentation still matters when a 100K-token prompt arrives, because it needs many gigabytes on one replica. Migration bytes per request grow with context, so with 64 Gb/s networking migrations would take seconds; with RDMA they would remain cheap. I would expect the 15 times P99 ratio to shrink a lot at production loads."
+  },
+  {
+   "q": "What would you measure that the paper does not?",
+   "a": "Time-between-tokens percentiles per request, since averaging decode latency hides the stalls migration is supposed to prevent. Network bytes and utilisation from migration, concurrent migrations per instance, abort rates and churn under bursty arrivals. Results at a realistic operating point (for example, P99 time to first token under two seconds) rather than near saturation. Comparisons with swap-based preemption and growth-aware admission. And at least one modern GQA model on 80 GB GPUs to show how much of the problem remains."
+  },
+  {
+   "q": "How do Llumnix and prefill/decode disaggregation relate?",
+   "a": "Both decouple a request from the replica it started on. Disaggregation moves every request once, at a fixed point (after prefill), to a pool chosen for its next phase, which gives the scheduler a natural moment to pick a destination without mid-stream copying. Llumnix moves selected requests at arbitrary points to fix imbalance. Once a cluster has a fast KV transfer path for disaggregation, Llumnix-style migration between decode instances becomes cheap to add, which is a reasonable way to combine them: disaggregate by default, migrate for rebalancing and draining."
+  }
  ],
  "related": [
   {
    "id": "vllm-pagedattention-2023",
-   "why": "The engine Llumnix builds on, whose block-based KV cache makes migration by blocks natural."
+   "why": "The engine underneath: paged KV allocation creates the preemption and fragmentation behaviour Llumnix manages, and the block layout is what it migrates."
   },
   {
    "id": "orca-2022",
-   "why": "Continuous batching, the per-instance scheduling that Llumnix leaves unchanged."
+   "why": "Iteration-level scheduling inside one instance, which Llumnix inherits and extends to scheduling across instances."
   },
   {
-   "id": "sarathi-serve-2024",
-   "why": "Improves scheduling inside one instance, complementary to Llumnix's cross-instance rescheduling."
-  },
-  {
-   "id": "splitwise-2024",
-   "why": "Also moves KV cache between machines, but between prefill and decode pools rather than for rebalancing."
-  },
-  {
-   "id": "distserve-2024",
-   "why": "Prefill and decode disaggregation, another use of KV cache transfer."
+   "id": "serverlessllm-2024",
+   "why": "Concurrent OSDI 2024 work that migrates running inference by sending tokens and recomputing on the destination instead of copying KV."
   },
   {
    "id": "mooncake-2025",
-   "why": "A KV cache centric serving architecture that treats the cache as a cluster-level resource."
+   "why": "A global scheduler that routes by prefix locality and SLO predictions, the direction cluster scheduling took instead of memory-only balancing."
+  },
+  {
+   "id": "distserve-2024",
+   "why": "Prefill/decode disaggregation moves each request's KV once by design, competing with and enabling mid-request migration."
   },
   {
    "id": "aegaeon-2025",
-   "why": "Cluster-level scheduling for serving many models, a different dynamic resource problem."
+   "why": "Later Alibaba work that pools many models per GPU with token-level preemption, the multi-model extension Llumnix left open."
+  },
+  {
+   "id": "xen-and-the-art-of-virtualization-2003",
+   "why": "The Xen line of work produced the pre-copy live migration technique that Llumnix adapts to KV caches."
+  },
+  {
+   "id": "sglang-2024",
+   "why": "Its cache-aware routing and radix prefix cache made locality the key cross-replica signal that Llumnix's interface cannot express."
   }
  ]
 }
