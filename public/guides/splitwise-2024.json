@@ -1,45 +1,65 @@
 {
  "id": "splitwise-2024",
- "tldr": "Splitwise runs the two phases of LLM inference, prompt processing and token generation, on separate pools of machines and ships the KV cache between them over InfiniBand. Because the phases need different hardware, each pool can be sized, powered and even bought differently.",
- "why": "Serving LLMs on a single machine mixes a compute-bound phase with a memory-bound one, so batching is poor and tail latency is unpredictable. GPU generations are getting much more compute but little more memory bandwidth, so the memory-bound phase wastes the newest and most expensive GPUs. Splitwise showed, using production Azure traces, that phase splitting gives more throughput per dollar and per watt, and it helped start the prefill/decode disaggregation trend.",
+ "version": 2,
+ "tldr": "Splitwise characterises LLM inference on Azure production traces, finds that the prompt (prefill) phase is compute- and power-hungry while the token (decode) phase is bound by memory and barely uses the GPU's compute or power budget, and splits the two phases onto separate machine pools. The KV cache is streamed from prompt to token machine layer by layer over InfiniBand while prefill runs, a mixed pool absorbs imbalance, and a simulator sizes pools of A100s, H100s or power-capped H100s for cost, power or throughput under nine latency SLOs. Verdict: the split and the layer-wise transfer became mainstream and the characterisation holds up, but the cluster-scale gains are simulated against a baseline without chunked prefill, and the heterogeneous-hardware idea stayed mostly on paper.",
+ "why": "Prefill-decode disaggregation is now how large deployments serve LLMs (DeepSeek, Kimi's Mooncake, NVIDIA Dynamo, llm-d), and this paper, with the concurrent DistServe, is where the idea starts. It is the paper to read for the cloud provider's view: cost, power and hardware choice per phase, rather than per-GPU goodput alone. Its phase characterisation is also the clearest short explanation of why decode wastes flagship GPUs, which comes up in any LLM serving design interview.",
+ "context": "Splitwise came out of Microsoft Azure's systems research group in late 2023, when the binding constraints on LLM inference were GPUs and power rather than algorithms. H100s were rationed, new datacentres were limited by the megawatts they could be given, and inference demand was growing faster than training. Pratyush Patel (University of Washington, interning at Microsoft) with Esha Choukse, Íñigo Goiri, Ricardo Bianchini and colleagues approached serving as a provisioning problem: which fleet, of which hardware, at which power settings, serves a workload at the lowest cost or power while meeting latency targets?\n\nThe serving stack already had good single-machine efficiency. **Orca** (OSDI 2022) introduced iteration-level batching, **vLLM** (SOSP 2023) paged the KV cache, and FasterTransformer and TensorRT-LLM supplied kernels. All of them ran a request's prefill and decode on the same GPUs, which causes two problems. A prefill joining a running batch stalls every decode in it for the duration of the prefill, so time between tokens spikes whenever a long prompt arrives; vLLM's 2023 scheduler made this worse by running prefills alone and pausing decodes. And the phases want different hardware: prefill is a large matrix-matrix product that saturates compute and power, while decode is a matrix-vector product per request, limited by memory bandwidth and KV capacity, that leaves most of the FLOPs idle. Sarathi (August 2023) attacked the first problem by chunking prefills into decode batches. Nobody had attacked the second.\n\nThe hardware trend sharpened the mismatch. From A100 to H100, dense compute rose a little over 3x and power 1.75x, while HBM bandwidth rose 1.64x and capacity not at all. Each GPU generation made decode relatively less efficient per dollar and per watt. The authors had production traces from two Azure services, a coding assistant and a conversational service, recorded on 11 November 2023, and they released part of them; those traces became some of the most reused LLM workload data in later research.\n\nThe bet: run each request on two machines, a prompt machine for prefill and a token machine for decode, and move the KV cache between them over the InfiniBand fabric that GPU clusters already have for training. Once the phases live on separate machines, each pool can be sized, batched, power-capped or even built from a different GPU generation to suit its phase. **DistServe** (OSDI 2024), from Peking University and UCSD, appeared two months later with the same split motivated by per-GPU goodput on homogeneous hardware; the two are usually cited together as the origin of prefill-decode disaggregation. Splitwise's distinctive angle is the cloud provider's: cost, power and hardware heterogeneity.",
  "contributions": [
-  "A characterisation of the prompt and token phases on A100 and H100 using production coding and conversation traces from Azure",
-  "A phase-splitting design with prompt, token and mixed machine pools and a two-level scheduler",
-  "Layer-by-layer asynchronous KV cache transfer that hides most of the transfer latency",
-  "A simulator-driven method for sizing homogeneous and heterogeneous clusters for throughput, cost or power"
+  "A characterisation of prefill and decode on DGX-A100 and DGX-H100 using Azure coding and conversation traces, distilled into seven insights on batching, latency, throughput, memory, power and hardware.",
+  "Phase splitting: separate prompt and token machine pools plus a mixed pool that absorbs imbalance, with a cluster scheduler that routes by join-the-shortest-queue on pending tokens and per-machine FCFS schedulers.",
+  "Layer-wise KV-cache transfer overlapped with prefill, using GPU-driven one-sided puts (MSCCL++) over InfiniBand, with a serialised transfer for small prompts.",
+  "A provisioning method: an event-driven simulator with a profiled performance model that searches pool sizes for four designs (AA, HH, HA, HHcap) under nine latency SLOs, optimising throughput, cost or power.",
+  "Simulated cluster results of up to 2.35x throughput at equal cost and power, or equal throughput at 25% lower power or 25% lower cost."
  ],
  "sections": [
   {
-   "title": "I-II Introduction and background",
+   "title": "Abstract and I Introduction",
    "page": 1,
-   "summary": "The paper argues that new GPUs have gained compute far faster than memory bandwidth and capacity, while LLM inference has one compute-heavy phase and one memory-heavy phase. It defines the metrics and the batching styles that the rest of the paper compares.",
+   "summary": "The introduction sets the problem in provider terms: inference demand exceeds training, GPUs are scarce, and datacentres are hitting a power wall. Each request has a compute-intensive prompt phase and a memory-intensive token phase; running both on one machine produces erratic latency and forces over-provisioning. Table I argues that GPU compute and power are growing faster than memory bandwidth and capacity. The proposal is to split phases onto separate machines, transfer the KV cache over the cluster's back-end InfiniBand, and design homogeneous and heterogeneous clusters for throughput, cost and power.",
    "notes": [
     {
      "page": 1,
-     "quote": "However, their memory bandwidth only grew by 1 . 6 × , with no increase in memory capacity.",
-     "kind": "context",
-     "note": "This is the hardware trend behind the whole paper. H100 has 3.4 times the compute of A100 but only 1.6 times the bandwidth, so a phase limited by memory gets little benefit from the upgrade."
+     "quote": "to their predecessor A100 GPUs. However, their memory",
+     "kind": "critique",
+     "note": "The argument is right but Table I is sloppy. The 19.5 and 66.9 TFLOPs figures are the FP32 rates, not the FP16 or BF16 tensor-core rates that inference uses (about 312 against 989 dense), though the ratio, roughly 3.2x, is similar. The NVLink and InfiniBand rows mix up gigabits and gigabytes: the text later gives InfiniBand as 200 and 400 Gbps, and NVLink is hundreds of GB/s per GPU. And Table III lists 32 heads for Llama2-70B, which has 64 query heads and 8 KV heads. None of this changes the conclusion, but cite the numbers from the vendor sheets, not this table."
     },
     {
      "page": 1,
-     "quote": "the token generation phase , in which subsequent output tokens are generated sequentially",
-     "kind": "definition",
-     "note": "Each new token needs one forward pass over the last token plus the whole cached context. That is little arithmetic per byte read, so the phase is bound by memory."
+     "quote": "memory (HBM) capacity and bandwidth on these GPUs has not",
+     "kind": "hindsight",
+     "note": "This trend argument is the premise for putting decode on older GPUs, and the vendor reaction went the other way. The H200 (2024) is essentially an H100 with 141 GB of HBM3e at 4.8 TB/s, and the B200 carries 192 GB at about 8 TB/s: flagship parts gained capacity and bandwidth precisely because decode needed them. Providers bought the newer memory-rich parts for decode rather than keeping A100s. The ratio of FLOPs to bandwidth still grows each generation, so the underlying point about decode wasting compute remains true."
     },
     {
      "page": 2,
-     "quote": "we add another latency metric: time between tokens (TBT)",
-     "kind": "definition",
-     "note": "TBT captures how smoothly a response streams. It matters because prompt work that shares a GPU with token work stalls the stream, and TBT is where that shows up."
-    },
+     "quote": "transfers in an optimized manner over the back-end Infiniband",
+     "kind": "key",
+     "note": "The design rests on a fabric that inference fleets did not necessarily have. Training clusters carry a 200 to 400 Gbps RDMA link per GPU for collectives; Splitwise assumes inference machines sit on that same fabric, so moving a request's KV takes milliseconds. On a fleet with only front-end Ethernet the economics change. What made disaggregation broadly practical afterwards was partly better transfer software (Mooncake's transfer engine, NVIDIA's NIXL library in Dynamo, vLLM's KV connectors) and partly much smaller KV caches from grouped-query and latent attention."
+    }
+   ]
+  },
+  {
+   "title": "II Background",
+   "page": 2,
+   "summary": "The background defines the two phases, the KV cache, and four metrics: end-to-end latency, time to first token (TTFT), time between tokens (TBT, which the authors add) and throughput. It distinguishes request-level batching, continuous batching that keeps prompt and token phases in separate batches and lets prompts preempt decodes, and mixed batching that runs both in one iteration but still slows decodes when prompts join. The paper adopts mixed batching and tensor parallelism over eight GPUs throughout, and describes the per-GPU InfiniBand fabric of modern AI clusters.",
+   "notes": [
     {
      "page": 2,
-     "quote": "Although this leads to shorter TTFT, it can substantially increase the tail",
+     "quote": "We add another latency metric: time between",
      "kind": "context",
-     "note": "Continuous batching that lets new prompts pre-empt token work improves time to first token at the cost of tail TBT. This interference is what splitting removes rather than tunes. Compare Orca and vLLM for the batching background.",
+     "note": "Naming TBT as a first-class metric was an important move. End-to-end latency hides the user's experience of streaming, and TTFT ignores it; TBT is what a reader of a streamed answer actually feels, and its tail is what mixed batching damages. The same quantity is called TPOT (time per output token) in DistServe and inter-token latency in many benchmarks, and Sarathi-Serve made P99 TBT its central target. Splitwise reports TBT at P50, P90 and P99, which is why its SLO analysis can expose interference that throughput numbers alone would hide.",
      "refs": [
-      "orca-2022",
-      "vllm-pagedattention-2023"
+      "distserve-2024",
+      "sarathi-serve-2024"
+     ]
+    },
+    {
+     "page": 3,
+     "quote": "we use tensor parallelism across 8 GPUs for the best latency",
+     "kind": "critique",
+     "note": "Fixing eight-way tensor parallelism on every machine forgoes one of the main benefits of splitting phases: choosing parallelism per phase. Prefill is compute-bound and can tolerate pipeline parallelism or less tensor parallelism; decode is latency-sensitive and memory-bound and may want different sharding, or many smaller replicas. DistServe searches parallelism separately for each phase and attributes much of its gain to that. DeepSeek-V3's deployment later went much further, running prefill and decode with entirely different expert-parallel layouts. Splitwise varies hardware and power per phase but not the software configuration.",
+     "refs": [
+      "distserve-2024",
+      "deepseek-v3-insights-2025"
      ]
     }
    ]
@@ -47,193 +67,373 @@
   {
    "title": "III Characterization",
    "page": 3,
-   "summary": "Using Azure traces for a coding and a conversation service, the authors measure token counts, batch sizes, latency, memory and power for each phase. The seven insights show that the phases differ sharply in what limits them.",
+   "summary": "Using 20-minute Azure traces (coding: median 1,500 prompt and 13 output tokens; conversation: median 1,020 and 129) replayed on BLOOM-176B and Llama2-70B in vLLM on DGX-H100, the section draws seven insights. Services differ widely in token distributions. Mixed batching spends most of its time with few active tokens. Most end-to-end time is in the token phase. Prompt throughput falls beyond about 2,048 batched tokens while token throughput keeps rising until memory runs out. Prompt batching is compute-bound and token batching capacity-bound. The token phase barely uses its power budget and loses almost no speed when capped at half power. And the A100 is as cost- and energy-efficient as the H100 for this workload, so token generation can run on cheaper or older hardware.",
    "notes": [
     {
      "page": 3,
-     "quote": "it has a large median prompt size of 1500 tokens",
-     "kind": "result",
-     "note": "Coding requests have long prompts (median 1500) and tiny outputs (median 13), while conversation has median output of 129. So the right split between prompt and token machines depends on the workload, which is why pool sizes are provisioned per service."
+     "quote": "this characterization, we do not reuse the KV-cache between",
+     "kind": "critique",
+     "note": "Disabling cross-request KV reuse is presented as emulating a secure cloud service, but it removes the effect that most changes prompt-phase load. Multi-turn conversation resends the whole history every turn, so with prefix caching most of each prompt is a hit and prefill work shrinks sharply, which shifts the ideal ratio of prompt to token machines. By 2024 the major API providers offered prompt caching scoped per organisation, which gives isolation and reuse at once. The authors flag the issue themselves in Section VII; read the pool ratios in this paper as upper bounds on prompt capacity."
+    },
+    {
+     "page": 3,
+     "quote": "number of output token is 13 tokens",
+     "kind": "context",
+     "note": "The coding trace is a code-completion service: large prompts of surrounding code, a dozen tokens out. That is about as prompt-heavy as an LLM workload gets, and it is why the cost-optimal coding cluster in Figure 12 has 27 prompt machines for 3 token machines. The 2025 workload mix looks very different: reasoning models and agents emit hundreds to thousands of output tokens per request, pushing ratios toward decode. The method transfers; the specific pool sizes and many of the per-phase conclusions are tied to these two late-2023 services."
     },
     {
      "page": 4,
-     "quote": "Mixed continuous batching spends most of the time with very few active tokens batched.",
+     "quote": "we run a scaled-down version of the coding",
+     "kind": "critique",
+     "note": "Insight II, that mixed batching mostly runs tiny batches, is measured at 2 requests per second on a single machine. At that load small batches are as much a property of the arrival rate as of the workload: there simply are not many concurrent requests. The insight is still directionally right, because decode batches are small relative to what memory could hold whenever latency SLOs force low utilisation, but treat the 60 to 70% figure as a statement about this experiment, not about production machines running near their SLO limit."
+    },
+    {
+     "page": 4,
+     "quote": "a prompt phase with 1500 input tokens takes",
      "kind": "result",
-     "note": "For conversation, 60 to 70 percent of the time is spent with 20 or fewer active tokens. The GPU is heavily under-used during decoding because mixed batches are dominated by whatever prompt arrives."
+     "note": "This comparison, a 1,500-token prefill costing the same time as six decode steps on BLOOM-176B, is the cleanest statement of the asymmetry. Prefill processes 1,500 tokens per weight read; decode processes one. It follows that even a coding request with 13 output tokens spends most of its unbatched time decoding. With batching the picture changes: decode cost is shared across all requests in the batch, prefill cost is not, so at load the two phases compete in a way these unbatched numbers do not show. That competition is what the split removes."
+    },
+    {
+     "page": 4,
+     "quote": "generation phase yields high throughput without any downside",
+     "kind": "critique",
+     "note": "Without any downside is too strong. The same section shows TBT doubling between batch 1 and batch 64 (Figure 5b), and the batch is capped by KV memory, so larger batches cost per-token latency and capacity. With longer contexts the attention part of decode, which reads every request's whole KV cache, grows with batch times context and eventually dominates the step. The insight that decode benefits from batching is right; the claim that it is free is what pushes the token pool to pack requests until memory runs out, which is only safe with a TBT budget."
     },
     {
      "page": 5,
-     "quote": "Batching during the prompt phase is compute-bound,",
+     "quote": "generation phase incurs almost no latency impact when power",
      "kind": "key",
-     "note": "Prompt throughput stops improving after about 2048 tokens in a batch, while token throughput keeps scaling with batch size until memory runs out. The two phases want different batching policies, which cannot both be applied on one machine."
+     "note": "This is the paper's most original observation. A memory-bound phase does not need high SM clocks, so capping a 700 W H100 to 350 W barely slows decode while prefill slows sharply. For a provider limited by provisioned power, that means more GPUs per datacentre at no latency cost for decode. It depends on decode staying memory-bound: with grouped-query attention, very large decode batches or mixture-of-experts layers, decode carries more arithmetic and becomes more sensitive to clocks. Microsoft's later DynamoLLM (HPCA 2025), from overlapping authors, turned per-phase frequency and power control into an online energy manager."
     },
     {
      "page": 5,
-     "quote": "Providers can cap the power usage of the machines to reduce",
-     "kind": "result",
-     "note": "Power-capping hurts the prompt phase a lot but barely changes token latency, even at a large cap. This is what justifies the power-capped token machines in the Splitwise-HHcap design."
-    },
-    {
-     "page": 5,
-     "quote": "Token generation can be run on less compute-",
-     "kind": "key",
-     "note": "On A100 the token phase is only slightly slower than on H100, while the prompt phase is much slower. Since A100 is cheaper and lower power, it is the better machine for token generation."
+     "quote": "we see that A100 has better or equal inference cost and energy",
+     "kind": "critique",
+     "note": "Table IV compares the GPUs without batching, the regime where the H100's extra compute is most wasted, using Azure list prices from late 2023. With large batches, faster kernels and FP8, both of which favour the H100, the cost per token shifts toward the newer part, and GPU rental prices fell steeply through 2024 and 2025, H100s most of all. The insight that decode needs bandwidth rather than FLOPs is durable; the specific conclusion that older A100s are the cost-efficient decode engine was tied to one moment's prices and software."
     }
    ]
   },
   {
-   "title": "IV-A Splitwise design and scheduling",
-   "page": 6,
-   "summary": "Machines are split into a prompt pool, a token pool and an elastic mixed pool. A cluster-level scheduler routes requests and a machine-level scheduler on each machine forms batches.",
+   "title": "IV Splitwise (A to C): pools, scheduling and KV-cache transfer",
+   "page": 5,
+   "summary": "Splitwise keeps prompt, token and mixed pools. A cluster-level scheduler assigns each request a prompt machine and a token machine at once, using join-the-shortest-queue measured in pending tokens; when queues pass a threshold it borrows machines into the mixed pool, where they run ordinary mixed batching until the backlog drains, and it repurposes machines between pools only when load stays skewed. Machine-level schedulers use FCFS, cap prompt batches at 2,048 tokens, batch tokens until memory is nearly full, and on mixed machines prioritise prompts with ageing to avoid starving decodes. The KV cache is sent layer by layer as prefill proceeds, so most of the transfer hides behind computation; small prompts use one serialised transfer.",
    "notes": [
     {
      "page": 5,
      "quote": "A third machine pool, the mixed pool, expands and",
      "kind": "method",
-     "note": "The mixed pool absorbs load imbalance, so fixed prompt and token pools do not fragment under bursts. A machine keeps its original identity and returns to its pool once the opposite kind of work drains."
+     "note": "The mixed pool is what keeps disaggregation from losing when the phase mix shifts or load spikes. Fixed pools fragment: prompt machines idle while token machines queue, or the reverse. Borrowing machines into a pool that runs both phases recovers that capacity at the cost of reintroducing the interference the split was meant to remove, on exactly the machines that are busiest. Section VI-E shows the end state: at saturation every machine is mixed and Splitwise becomes the baseline. Later systems handle the same problem by resizing pools continuously, as in NVIDIA Dynamo's planner, rather than by mixing."
     },
     {
      "page": 6,
-     "quote": "CLS uses Join the Shortest Queue (JSQ)",
-     "kind": "method",
-     "note": "Both the prompt and the token machine are picked when the request arrives, so the KV cache transfer can overlap with prompt computation. Queue length is measured in pending tokens rather than requests."
+     "quote": "Queue lengths are defined by the number",
+     "kind": "critique",
+     "note": "Counting pending tokens treats a prompt token and a decode token as equal work, which they are not: a prompt token is a slice of a large, efficient matrix product, while a decode token holds KV memory for the whole remaining generation. For token machines the binding resource is KV capacity, and the scheduler only hears about memory periodically, not every iteration. A request whose output turns out long can push a token machine into queueing or preemption after routing. Llumnix (OSDI 2024) addressed the same problem with a virtual-usage load metric and live migration of requests between instances.",
+     "refs": [
+      "llumnix-2024"
+     ]
     },
     {
      "page": 6,
-     "quote": "the MLS restricts the batching of multiple prompts",
+     "quote": "We simultaneously assign both the prompt and token machine",
      "kind": "method",
-     "note": "Prompt machines cap batches at 2048 tokens because throughput falls beyond that. Token machines batch as much as memory allows. Each pool gets the policy that suits its bottleneck."
+     "note": "Choosing the destination at admission is what allows streaming: the prompt machine must know where to send layer 1's KV before layer 2 starts. The cost is that the decision uses whatever the scheduler knew when the request arrived. If the token machine fills up during the prefill, the KV lands on an overloaded machine or must wait. The alternative used by DistServe and Mooncake is pull-based: the prefill side holds the KV until a decode instance with free memory fetches it, trading some transfer overlap for a placement decision made with fresh information.",
+     "refs": [
+      "distserve-2024",
+      "mooncake-2025"
+     ]
+    },
+    {
+     "page": 7,
+     "quote": "of each layer, we trigger an asynchronous transfer of the",
+     "kind": "method",
+     "note": "The overlap works when one layer's KV crosses the network faster than the next layer computes. For Llama2-70B with grouped-query attention, KV is about 320 KB per token, so a 1,500-token prompt carries roughly 480 MB, 6 MB per layer: a fraction of a millisecond per layer against about 2 ms of prefill compute per layer. BLOOM-176B uses full multi-head attention, about 4 MB per token, twelve times more; it still hides if each of the eight GPUs sends its own shard over its own NIC. The exposed cost is then the last layer plus synchronisation, the 5 to 8 ms measured."
     }
    ]
   },
   {
-   "title": "IV-C KV cache transfer",
+   "title": "IV-D and IV-E Provisioning and practical considerations",
    "page": 7,
-   "summary": "The transfer between machines is the main cost of splitting. Splitwise hides it by sending each layer's cache while the next layer computes.",
-   "notes": [
-    {
-     "page": 6,
-     "quote": "This transfer delay is the main overhead associated",
-     "kind": "limitation",
-     "note": "A serialised transfer sits on the critical path of the second token, so it directly hits TBT. The size grows with prompt length, which is exactly when it hurts most."
-    },
-    {
-     "page": 7,
-     "quote": "we trigger an asynchronous transfer of the KV-",
-     "kind": "method",
-     "note": "Layer-wise transfer overlaps communication with compute. It needs per-layer synchronisation, which can add interference, so small prompts use the simple serialised transfer instead."
-    }
-   ]
-  },
-  {
-   "title": "IV-D Cluster design and V Implementation",
-   "page": 8,
-   "summary": "Four cluster variants combine A100, H100 and power-capped H100 for the two pools, and a simulator searches for the best number of prompt and token machines. The KV transfer is implemented on vLLM using MSCCL++.",
+   "summary": "Four designs are named by prompt and token machine type: Splitwise-AA and Splitwise-HH are homogeneous, Splitwise-HA puts prompts on H100 and tokens on A100, and Splitwise-HHcap power-caps the token H100s to half power per GPU. Pool sizes come from searching a two-dimensional space with the simulator, given a design, a performance model, a trace, SLOs, constraints and a goal; Figure 12 shows the cost-optimal coding cluster at 27 prompt and 3 token machines for 70 requests per second. The section notes that accuracy is unchanged, that the central scheduler may limit scale, and that failed requests restart from scratch.",
    "notes": [
     {
      "page": 7,
-     "quote": "Splitwise-HA uses DGX-H100 for the prompt pool and",
-     "kind": "key",
-     "note": "This heterogeneous design puts the fast compute where it matters and cheaper memory-rich hardware where decoding runs. It is the clearest application of Insight VII."
+     "quote": "Splitwise-HHcap uses DGX-H100 machines for both prompt",
+     "kind": "hindsight",
+     "note": "Of the four designs, the power-capped homogeneous one is the most deployable: one GPU type, one fabric, and a software knob per pool. Truly heterogeneous pools stayed rare, because providers buy homogeneous fleets and do not want to strand old GPUs on special network links. Phase-specialised hardware did arrive, but from the opposite direction: NVIDIA's Rubin CPX, announced in September 2025, is a compute-dense part with cheaper GDDR7 memory aimed at long-context prefill, paired with HBM-rich GPUs for decode. The specialisation landed on prefill, using new silicon rather than retired A100s."
     },
     {
      "page": 8,
-     "quote": "Splitwise simply restarts requests from scratch",
+     "quote": "machine fail, Splitwise simply restarts requests from scratch",
      "kind": "limitation",
-     "note": "Fault tolerance is left out of scope. A failure of either machine loses the request. Later systems such as Mooncake keep the cache in a shared store partly to avoid this.",
+     "note": "Splitting a request across two machines and a network link enlarges its failure domain: a fault in either machine or the transfer path loses the request. Restarting from scratch repeats the prefill, the expensive part. The suggested fix, checkpointing KV after prefill into an in-memory store, is essentially what KV-centric designs later built for other reasons: Mooncake keeps KV in a distributed DRAM and SSD pool, so a lost decode instance can resume from stored KV instead of recomputing. At Splitwise's scale the issue is minor; at fleet scale with long prompts it matters.",
+     "refs": [
+      "mooncake-2025"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "V Methodology",
+   "page": 8,
+   "summary": "The KV transfer is implemented in vLLM with MSCCL++ one-sided puts and per-request semaphores, and run on two DGX-A100 and two DGX-H100 Azure VMs. Because vLLM's own scheduler preempts decodes for prompts, the authors implement mixed continuous batching as the baseline. Cluster-scale results come from an open-source event-driven simulator driven by a piecewise-linear performance model (under 3% error on held-out profiles), a communication model from measured transfers, trace-derived request sizes with Poisson arrivals, and SLOs defined as P50, P90 and P99 slowdowns relative to an uncontended A100. Baselines are homogeneous A100 and H100 clusters with mixed batching.",
+   "notes": [
+    {
+     "page": 8,
+     "quote": "Since vanilla vLLM only supports continuous batching with",
+     "kind": "critique",
+     "note": "The baseline is the weakest point of the evaluation. Mixed batching admits whole prompts into running batches, so a 1,500-token coding prompt stalls every decode in that iteration, and P99 TBT degrades quickly with load. Sarathi (August 2023) had already shown that chunking prefills under a per-iteration token budget removes most of that stall on a single machine. A chunked-prefill baseline would have narrowed the latency gap considerably, though not the power and hardware arguments. Sarathi-Serve, from Microsoft Research India, later argued that chunking captures much of disaggregation's benefit without moving KV.",
+     "refs": [
+      "sarathi-serve-2024"
+     ]
+    },
+    {
+     "page": 9,
+     "quote": "Performance model. We build a piece-wise linear performance",
+     "kind": "critique",
+     "note": "Every cluster-scale number in the paper comes from simulation. The per-iteration model is well validated (under 3% error), but the things that decide whether disaggregation works at scale are not: many simultaneous KV transfers contending on the fabric (the communication model is benchmarked one transfer at a time), scheduler latency and stale load information, the cost of moving machines between pools, and stragglers. The simulator is calibrated on the two-machine setup and validated against production iterations, which is good practice, but the headline throughput, cost and power savings remain modelled outcomes rather than measurements."
+    },
+    {
+     "page": 9,
+     "quote": "require all nine SLOs to be met",
+     "kind": "critique",
+     "note": "Requiring nine percentile targets at once makes the tightest one decide capacity, and here that is usually P99 TBT, the metric mixed batching damages most. That choice drives the size of Splitwise's advantage: any design that isolates decodes from prompts wins big under a tight TBT tail. Anchoring every SLO to an uncontended A100 also helps A100 token pools by construction, since an A100 decode machine at low load meets its TBT targets by definition, while H100 designs get the same slack despite being faster. Different SLO choices would rank the designs differently."
+    }
+   ]
+  },
+  {
+   "title": "VI Evaluation",
+   "page": 9,
+   "summary": "On real hardware, layer-wise transfer leaves a constant 5 to 8 ms visible, under 7% of prompt computation, 0.8% of end-to-end latency on the coding trace and 16.5% extra on the second token, against 64% for serialised transfer. In simulation, iso-power clusters show Splitwise designs sustaining higher load within SLOs, with Splitwise-AA at 2.15x the throughput of Baseline-A100 for the same power and cost, and Splitwise-HA at 1.18x for 10% lower cost. Iso-cost, Splitwise-AA gives 1.4x the throughput of Baseline-H100 at 25% more power and twice the space; iso-throughput, Splitwise-HHcap saves 25% power and Splitwise-AA 25% cost. Swapping trace or model costs heterogeneous designs about 7%. For batch jobs without SLOs, Splitwise brings no gain.",
+   "notes": [
+    {
+     "page": 9,
+     "quote": "Splitwise adds a 16.5% latency to the second token",
+     "kind": "result",
+     "note": "The second token is the only point where a user can perceive the transfer, and 16.5% extra on one token is negligible in a streamed response. Note the conditions: two machines, no batching and one transfer at a time on an idle fabric. Under load, many prompt machines ship KV to many token machines simultaneously, transfers queue on shared NICs and switches, and the exposed time grows. The measurement also does not say which model it uses; the absolute numbers fit Llama2-70B's small grouped-query KV better than BLOOM-176B's, which is twelve times larger per token."
+    },
+    {
+     "page": 10,
+     "quote": "Compared to Baseline-A100, Splitwise-AA delivers",
+     "kind": "result",
+     "note": "This is the cleanest comparison in the paper: same machines, same count, same power and cost, and Splitwise-AA sustains 2.15x the load within SLOs. Since the hardware is identical, the whole gain comes from separating phases, and most of it from protecting decodes from prompt interference under a tight P99 TBT target. Read it as evidence that isolation matters under tail-latency SLOs, not that disaggregation doubles raw capacity: Section VI-E shows that without SLOs, at saturation, Splitwise and the baseline deliver the same throughput per dollar."
+    },
+    {
+     "page": 11,
+     "quote": "At high load, Splitwise devolves into the iso-count",
+     "kind": "limitation",
+     "note": "This admission defines what disaggregation is for. It converts a latency SLO problem into a capacity planning problem; it does not create throughput. For offline batch jobs, where nobody watches time between tokens, the best design is just the cheapest hardware running mixed batches flat out, and Splitwise's mixed pool absorbs every machine. The practical rule that followed: disaggregate interactive traffic with long prompts and strict streaming targets, and colocate batch and low-SLO traffic, ideally on the same fleet with a scheduler that can tell them apart."
+    }
+   ]
+  },
+  {
+   "title": "VII Discussion, VIII Related Work and IX Conclusion",
+   "page": 11,
+   "summary": "The discussion argues the split applies to any autoregressive transformer including mixture-of-experts models, suggests other hardware (AMD MI250, HBM-equipped CPUs) as token machines, admits that H100-to-A100 InfiniBand is not readily available and that heterogeneous fleets complicate operations, and anticipates that caching conversation context would change prompt-phase memory use and require moving KV back to prompt machines. Related work places Splitwise among heterogeneous scheduling, dataflow systems and model serving. The conclusion restates up to 2.35x throughput at equal cost and power.",
+   "notes": [
+    {
+     "page": 12,
+     "quote": "Splitwise-HA is not be readily available",
+     "kind": "limitation",
+     "note": "This sentence undercuts the most novel design in the paper. Mixing H100 and A100 machines in one serving cell needs both on the same RDMA fabric, which clouds did not offer, and fleet operators avoid splitting their capacity into incompatible pools that cannot cover for each other. The authors' fallback, that a link with ten times less bandwidth would likely still work, is plausible with layer-wise overlap and grouped-query KV, but it is not measured. Later disaggregated systems such as Mooncake moved KV over RDMA-capable Ethernet within homogeneous fleets.",
      "refs": [
       "mooncake-2025"
      ]
     },
     {
-     "page": 9,
-     "quote": "We build a piece-wise linear performance model using performance profiles",
-     "kind": "method",
-     "note": "The simulator rests on profiled latency at different batch and prompt sizes, with under 3 percent error. Cluster-scale claims are therefore simulation results validated against real hardware, not measured on a production fleet."
-    }
-   ]
-  },
-  {
-   "title": "VI-VII Evaluation",
-   "page": 10,
-   "summary": "The authors measure transfer overhead on real hardware and then compare iso-power, iso-cost and iso-throughput clusters in the simulator.",
-   "notes": [
-    {
-     "page": 9,
-     "quote": "Compared to the prompt computation time, the",
-     "kind": "result",
-     "note": "Visible transfer overhead is under 7 percent of prompt time, roughly a constant 5 to 8 ms with layer-wise transfer. H100 setups transfer about twice as fast because of double the network bandwidth."
-    },
-    {
-     "page": 9,
-     "quote": "Splitwise adds a 16.5% latency to the second token,",
-     "kind": "result",
-     "note": "A serialised transfer adds 64 percent to the second token, so the layer-wise optimisation is what makes splitting viable for latency."
-    },
-    {
-     "page": 10,
-     "quote": "As the load increases, Baseline-H100 suffers from high TBT",
-     "kind": "result",
-     "note": "In the coding trace the baseline's TBT degrades because large prompts share batches with decoding. Splitting removes that interference."
-    },
-    {
-     "page": 10,
-     "quote": "throughput for the same cost, namely 1.4 × more",
-     "kind": "result",
-     "note": "At equal cost, Splitwise on older A100s gets 1.4 times the throughput of an H100 baseline, at 25 percent more power and twice the space. That is the headline trade: splitting buys throughput and cost, not footprint."
+     "page": 12,
+     "quote": "GPU capacity to cache the context and avoid recomputation",
+     "kind": "hindsight",
+     "note": "This aside became the next design generation. Within a year, prefix caching was standard in engines and priced into provider APIs, and Mooncake (FAST 2025) built disaggregation around a cluster-wide KV store in DRAM and SSD, routing each prompt to the prefill node that holds the most of its prefix. In that design KV flows in both directions and the cache, not the machine pool, is the central object. Splitwise's one-way pipeline from prompt to token machine is the special case where nothing is reused.",
+     "refs": [
+      "mooncake-2025",
+      "sglang-2024"
+     ]
     }
    ]
   }
+ ],
+ "evaluation": "The evidence comes in two kinds. On real hardware, two DGX-A100 and two DGX-H100 Azure VMs running a modified vLLM supply the characterisation and the KV transfer measurements: about 8 ms (A100, 200 Gbps) and 5 ms (H100, 400 Gbps) of exposed transfer with layer-wise streaming, under 7% of prompt computation, 0.8% of end-to-end latency on the coding trace, and 16.5% extra latency on the second token against 64% for serialised transfer. Everything at cluster scale (Figures 16 to 20) comes from an event-driven simulator driven by a piecewise-linear performance model with under 3% error, Poisson arrivals and trace-derived request sizes.\n\nThe headline numbers depend on which design point you pick, and the abstract and conclusion pick different ones: 1.4x throughput at 20% lower cost, 1.76x at 15% lower power, or 2.35x at equal cost and power. The clean comparisons are Splitwise-AA against Baseline-A100 at iso-power (2.15x throughput, same machines), Splitwise-HHcap at iso-throughput (25% less power than Baseline-H100) and Splitwise-AA at iso-throughput (25% lower cost than Baseline-H100).\n\nHow to read them. The largest gains come from the nine-SLO requirement, where P99 TBT usually binds: mixed batching lets 1,500-token coding prompts stall decodes, so the baselines must run at low load to keep the tail in bounds, while Splitwise isolates decodes by construction. That benefit is real but not unique to disaggregation; chunked prefill under a token budget attacks the same tail on one machine, and the baseline omits it. The hardware-specific savings (HA and HHcap) come on top and rest on Table IV's unbatched measurements and 2023 list prices. Section VI-E confirms that without SLOs the advantage disappears.\n\nWhat is missing: any multi-machine cluster run; transfer contention with many concurrent transfers; scheduler overhead and staleness at scale; the cost of moving machines between pools; failures; per-phase parallelism; prefix caching and multi-turn reuse; contexts beyond a few thousand tokens; diurnal load. Robustness tests swap one trace and one model. The characterisation and transfer results follow from the measurements; the cluster economics are plausible and directionally confirmed by later deployments, but the specific percentages should be treated as modelled and baseline-dependent.",
+ "strengths": [
+  {
+   "point": "A characterisation that held up",
+   "detail": "The seven insights, drawn from production traces on two GPU generations, explain in a few figures why decode wastes compute and power and why prefill and decode interfere. They remain correct for dense models and were confirmed by every later disaggregation paper."
+  },
+  {
+   "point": "Layer-wise streaming with early destination choice",
+   "detail": "Sending each layer's KV as soon as it is computed hides nearly all transfer behind prefill, leaving 5 to 8 ms exposed. It is simple, needs no change to the model, and became standard in disaggregated engines."
+  },
+  {
+   "point": "Provider economics as the objective",
+   "detail": "Treating power, cost and space as first-class goals, and power capping as a per-phase knob, opened a design dimension the goodput-focused papers ignored. The power-capping result is the paper's most original finding."
+  },
+  {
+   "point": "Pragmatic handling of imbalance",
+   "detail": "The mixed pool and occasional repurposing acknowledge that fixed pools fragment under shifting load, and the paper shows honestly that at saturation the design degrades gracefully into the baseline rather than losing to it."
+  },
+  {
+   "point": "Open artefacts",
+   "detail": "The released Azure traces, the simulator and the vLLM implementation let others reproduce and extend the work; the traces in particular became a common benchmark for later serving papers."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Cluster results are simulated",
+   "detail": "Only two machines per GPU type were used on real hardware. Pool fragmentation, transfer contention, scheduler staleness and failures at scale are modelled, so the headline cost and power savings are predictions."
+  },
+  {
+   "point": "Baseline without chunked prefill",
+   "detail": "Mixed batching with whole prompts maximises decode stalls, and the SLOs make P99 TBT the binding constraint. A Sarathi-style baseline would have shrunk the latency advantage, which is where much of the throughput gain comes from."
+  },
+  {
+   "point": "Characterisation at low load and without batching",
+   "detail": "The small-batch insight uses 2 requests per second on one machine, and the A100 versus H100 cost comparison is unbatched with 2023 list prices. Both favour the conclusion that decode belongs on cheaper hardware."
+  },
+  {
+   "point": "No KV reuse",
+   "detail": "Prefix caching is switched off, so multi-turn conversations re-prefill their history and KV flows only one way. Real services cache context, which shrinks prompt load and requires moving KV back, as the authors themselves note."
+  },
+  {
+   "point": "One parallelism setting for both phases",
+   "detail": "Eight-way tensor parallelism everywhere ignores per-phase parallelism, which DistServe showed is a large part of the benefit of separating phases and which large MoE deployments rely on."
+  },
+  {
+   "point": "Heterogeneous design not deployable as described",
+   "detail": "H100 to A100 InfiniBand is not a cloud offering and mixed fleets complicate operations, as the paper concedes. The most novel configuration therefore depends on an unmeasured assumption about slower links."
+  }
+ ],
+ "hindsight": "The split won. Within eighteen months, prefill-decode disaggregation was how the largest deployments ran: Kimi's **Mooncake** (FAST 2025) built its serving architecture around it, DeepSeek-V3's inference system (December 2024) ran prefill and decode as separate deployments with very different expert-parallel layouts, NVIDIA released **Dynamo** (2025) with disaggregated serving and the NIXL transfer library as headline features, and vLLM, SGLang and the llm-d project all added disaggregated modes with pluggable KV connectors. Layer-wise or chunk-wise streaming of KV during prefill is standard in these systems. Splitwise's own implementation was a vLLM pull request; mainline vLLM later arrived at disaggregation through a separate connector design.\n\nWhat did not spread was heterogeneous hardware per phase. Providers kept homogeneous fleets and got phase-specific behaviour from software: different parallelism, batch sizes and scheduling per pool, as DistServe proposed. Vendors answered the bandwidth argument by making flagship GPUs better at decode (the H200 and B200 added capacity and bandwidth), and when phase-specialised silicon did appear it was for prefill: NVIDIA's Rubin CPX (announced September 2025) is a compute-dense, GDDR7 part for long-context prefill paired with HBM GPUs for decode. Power capping per phase continued in Microsoft's own follow-ups on energy-aware LLM clusters, such as DynamoLLM (HPCA 2025).\n\nThe debate with chunked prefill settled into a rule of thumb. **Sarathi-Serve** (OSDI 2024) showed that chunking prefills under a token budget removes most decode stalls on one machine, without moving KV. Disaggregation pays when prompts are long, traffic is large enough to keep both pools busy, and the TBT target is strict; colocation with chunked prefill wins for smaller deployments or volatile mixes, and many systems now offer both.\n\nSeveral things the paper did not anticipate changed its numbers. Grouped-query and multi-head latent attention shrank KV per token from megabytes to tens or hundreds of kilobytes, making transfers cheap even over Ethernet with RDMA. Mixture-of-experts models made decode want very large batches spread across many GPUs, so a decode pool became a multi-node unit rather than one machine. Prefix caching made KV a reusable asset, and Mooncake's KV-centric design made the cache rather than the pools the organising object. And reasoning models with thousands of output tokens flipped the workload mix away from the coding trace's 13-token outputs, pushing pool ratios toward decode. The released Azure traces, and a larger week-long 2024 trace from the same group, remain standard inputs for serving research.",
+ "future": "Keep the split, layer-wise streaming of KV, elastic handling of imbalance between pools, and the idea that each phase gets its own knobs.\n\nUse one GPU type and specialise in software: different tensor, pipeline or expert parallelism per phase, different batch limits, and per-pool power or clock settings, which captures most of HHcap's saving without a heterogeneous fleet. Replace the mixed pool with a controller that resizes prefill and decode pools continuously from measured SLO attainment and queue depth. Decide per request whether to disaggregate: short prompts can be served colocated with chunked prefill, long prompts sent to the prefill pool.\n\nMake the KV cache a shared, tiered asset: store prefill output in a DRAM and SSD pool reachable over RDMA, route prompts to prefill nodes that already hold their prefix, and let decode instances pull KV when they have memory, rather than having the destination fixed at admission. The same store gives failure recovery for free, since a lost decode instance resumes from stored KV.\n\nSchedule decode pools on KV memory and predicted output length, not pending token counts, and treat the network as a scheduled resource, with transfer admission control when many prefills finish at once.\n\nOpen problems: setting the prefill to decode ratio under bursty, shifting workloads; transfer congestion at very large scale; the economics of new prefill-specialised hardware; and energy-aware scheduling that trades power against latency targets per request class rather than per pool.",
+ "refs": [
+  "distserve-2024",
+  "sarathi-serve-2024",
+  "mooncake-2025",
+  "orca-2022",
+  "vllm-pagedattention-2023",
+  "llumnix-2024",
+  "deepseek-v3-insights-2025",
+  "sglang-2024"
  ],
  "terms": [
   {
    "term": "Prompt phase",
-   "meaning": "The first forward pass, which processes all input tokens in parallel and builds the KV cache. It is compute-bound."
+   "meaning": "Prefill: processing all input tokens in one forward pass to produce the first output token and the KV cache; compute-bound and power-hungry."
   },
   {
    "term": "Token phase",
-   "meaning": "The sequential generation of output tokens, each reading the full KV cache. It is bound by memory bandwidth and capacity."
+   "meaning": "Decode: generating each later token from the last token and the cached context; bound by memory bandwidth and KV capacity."
   },
   {
-   "term": "Mixed pool",
-   "meaning": "A set of machines that can temporarily run both phases, used to absorb load shifts between the prompt and token pools."
+   "term": "TTFT",
+   "meaning": "Time to first token, dominated by queueing and the prompt phase."
   },
   {
    "term": "TBT",
-   "meaning": "Time between tokens, the streaming latency that a user sees after the first token."
+   "meaning": "Time between tokens, the streaming latency of the token phase; its tail is what mixed batching damages. Elsewhere called TPOT or inter-token latency."
   },
   {
-   "term": "Iso-power cluster",
-   "meaning": "Clusters compared at the same provisioned power budget, so a design cannot win just by using more power."
+   "term": "Mixed continuous batching",
+   "meaning": "Iteration-level batching that runs prompt and token phases in the same iteration, so decodes slow down whenever a prompt joins."
+  },
+  {
+   "term": "Prompt, token and mixed pools",
+   "meaning": "Machines dedicated to prefill, to decode, or temporarily running both with mixed batching to absorb load imbalance."
+  },
+  {
+   "term": "Cluster-level scheduler (CLS)",
+   "meaning": "Routes each request to a prompt and a token machine using join-the-shortest-queue on pending tokens, and manages pool membership."
+  },
+  {
+   "term": "Machine-level scheduler (MLS)",
+   "meaning": "Per-machine FCFS queueing and batching, with a 2,048-token cap on prompt batches and memory-aware admission on token machines."
+  },
+  {
+   "term": "Layer-wise KV transfer",
+   "meaning": "Sending each layer's KV cache to the token machine as soon as that layer's prefill finishes, overlapping transfer with the remaining computation."
+  },
+  {
+   "term": "Splitwise-AA, HH, HA, HHcap",
+   "meaning": "Cluster designs named by prompt then token machine type: A100, H100, or H100 with token GPUs capped to half power."
+  },
+  {
+   "term": "Iso-power, iso-cost, iso-throughput",
+   "meaning": "Comparison regimes that hold provisioned power, cost or throughput equal across designs and optimise the remaining quantity."
+  },
+  {
+   "term": "Provisioned power",
+   "meaning": "The rated or capped power a cluster must be built for, which limits how many GPUs fit in a datacentre, as opposed to the energy actually consumed."
+  },
+  {
+   "term": "Prefill-decode disaggregation",
+   "meaning": "The general technique Splitwise and DistServe introduced: running the two phases of each request on separate instances and moving the KV cache between them."
   }
  ],
  "questions": [
-  "Why does a power cap hurt the prompt phase but barely affect the token phase, and how does the paper use that?",
-  "Why does Splitwise pick both the prompt and the token machine when a request arrives, rather than choosing the token machine after the prompt finishes?",
-  "When is serialised KV transfer better than layer-wise transfer, and why?",
-  "Splitwise-HA puts H100 in the prompt pool and A100 in the token pool. What evidence in the characterisation supports that choice?",
-  "What does the mixed pool give up compared with strict phase separation, and what does it buy?"
+  {
+   "q": "Why can the token phase run on older or power-capped GPUs, and when does that stop being true?",
+   "a": "Decode reads all weights and the KV cache to do little arithmetic per byte, so it is bound by memory bandwidth and capacity, not FLOPs or clocks. That is why A100 to H100 improves TBT only to 0.70x while TTFT improves to about 0.5x, and why halving the power cap barely changes TBT. It stops being true as decode arithmetic intensity rises: very large batches, grouped-query attention sharing KV across heads, mixture-of-experts layers and speculative verification all add compute per byte. Then decode becomes sensitive to clocks and compute, and the cheap-hardware argument weakens."
+  },
+  {
+   "q": "How does layer-wise transfer hide the KV move, and when would it fail?",
+   "a": "Each layer's KV is sent while the next layers compute, so only the last layer's transfer and the final synchronisation are exposed, about 5 to 8 ms here. It fails when per-layer transfer time exceeds per-layer compute: very large KV per token (full multi-head attention on a big model), slow links, or many prefills finishing at once and contending for the same NICs. For short prompts the per-layer synchronisation costs more than it hides, which is why Splitwise switches to a single transfer below about 512 tokens."
+  },
+  {
+   "q": "Disaggregation or chunked prefill: how do you choose?",
+   "a": "Chunked prefill keeps both phases on one machine and bounds each iteration's work, which removes most decode stalls without moving KV or splitting capacity. Disaggregation removes interference completely and allows per-phase hardware, parallelism and power settings, at the cost of KV transfer, two failure domains and pool-sizing problems. I would colocate with chunked prefill for small deployments, short prompts or volatile mixes, and disaggregate for large fleets with long prompts and strict TBT targets. Many engines now support both and some decide per request."
+  },
+  {
+   "q": "What is the mixed pool for, and what does it cost?",
+   "a": "It absorbs imbalance between phases so idle prompt machines can help with decodes, and vice versa, instead of queueing while capacity sits unused. The cost is that machines in the mixed pool run mixed batching and so suffer exactly the interference the split was meant to remove, usually at the moment of highest load. At full saturation every machine becomes mixed and Splitwise equals the baseline. A continuous pool-resizing controller is the cleaner alternative."
+  },
+  {
+   "q": "Splitwise picks the token machine when a request arrives. What are the alternatives?",
+   "a": "Early assignment lets the prompt machine stream KV layer by layer to a known destination, maximising overlap. Its weakness is staleness: the token machine may fill up while the prefill runs. A pull model lets the prefill side hold KV until a decode instance with free memory fetches it, as DistServe and Mooncake do, trading some overlap for a placement decision made with current information. A hybrid assigns early but allows redirect, or stores KV in a shared pool that any decode instance can read."
+  },
+  {
+   "q": "How would you size and adapt the ratio of prompt to token machines?",
+   "a": "Start from the workload's token distributions and per-phase performance models, as Splitwise's simulator does, and find the cheapest pool sizes that meet the SLO percentiles at peak load. Then adapt online: measure queueing delay and SLO attainment per pool and move machines when one pool is persistently saturated, with hysteresis so machines are not flapping. The ratio depends heavily on workload: the coding trace needed nine prompt machines per token machine, while long-output reasoning traffic needs the reverse."
+  },
+  {
+   "q": "How does prefix caching change the Splitwise design?",
+   "a": "With prefix caching, most of a multi-turn prompt is a cache hit, so prefill work per request shrinks and fewer prompt machines are needed. Prompts should be routed to whichever prefill node holds their prefix, so routing becomes cache-aware rather than shortest-queue. KV also has to flow back: the finished conversation's KV must be saved where the next turn's prefill can find it. Mooncake's answer is a cluster-wide KV store in DRAM and SSD, which turns the cache, not the machine pools, into the central object."
+  },
+  {
+   "q": "Which results in this paper would you want re-measured, and how?",
+   "a": "The cluster-level throughput, cost and power savings, on a real multi-machine deployment rather than the simulator, so that transfer contention, scheduler staleness and pool switching are measured. Against a chunked-prefill baseline with a token budget, which attacks the same TBT tail. With a GQA or MLA model and longer contexts, since KV size drives transfer cost. With prefix caching on and multi-turn traces, since that changes prompt load. And with current GPU prices, which have moved sharply since 2023."
+  }
  ],
  "related": [
   {
    "id": "distserve-2024",
-   "why": "Reaches the same disaggregation idea from the goodput and SLO side, choosing parallelism per phase."
-  },
-  {
-   "id": "mooncake-2025",
-   "why": "Production disaggregated serving at Moonshot, adding a distributed KV cache pool."
+   "why": "Concurrent work with the same split, optimising per-GPU goodput with per-phase parallelism on homogeneous hardware rather than cost and power."
   },
   {
    "id": "sarathi-serve-2024",
-   "why": "Tackles prefill and decode interference on one machine with chunked prefills, the alternative to splitting."
+   "why": "The main counter-argument: chunked prefill under a token budget removes most decode stalls on one machine without moving KV."
   },
   {
-   "id": "vllm-pagedattention-2023",
-   "why": "The serving engine Splitwise is built on, and the source of the KV cache block layout it ships."
+   "id": "mooncake-2025",
+   "why": "The production successor that rebuilds disaggregation around a cluster-wide KV cache with cache-aware prefill routing."
   },
   {
    "id": "orca-2022",
-   "why": "Introduced iteration-level continuous batching, whose interference Splitwise tries to remove."
+   "why": "Introduced the iteration-level batching that both Splitwise's token machines and its mixed-batching baseline build on."
+  },
+  {
+   "id": "vllm-pagedattention-2023",
+   "why": "The engine Splitwise is implemented in; its block-structured KV is what gets shipped between machines."
+  },
+  {
+   "id": "llumnix-2024",
+   "why": "Addresses the same load-balancing weakness from another angle, migrating live requests and their KV between instances."
+  },
+  {
+   "id": "deepseek-v3-insights-2025",
+   "why": "Describes a large production deployment that separates prefill and decode with different expert-parallel layouts, the software specialisation Splitwise did not explore."
+  },
+  {
+   "id": "aegaeon-2025",
+   "why": "Reuses prefill-decode disaggregation for a different goal, scheduling many models on shared GPUs at token granularity."
   }
  ]
 }

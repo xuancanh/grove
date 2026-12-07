@@ -1,308 +1,415 @@
 {
  "id": "gorilla-2015",
- "tldr": "Gorilla is Facebook's in-memory time series database, a write-through cache holding the latest 26 hours of monitoring data. Streaming delta-of-delta timestamps and XOR-compressed floating point values cut storage to about 1.37 bytes per point, and two independent regional copies keep it available without strong consistency.",
- "why": "Facebook's monitoring store, ODS on HBase, could not keep up with reads: 90th percentile queries took seconds, which blocked automation, and users avoided big interactive queries. Writes dominate in monitoring and 85% of reads hit the last 26 hours, so Gorilla moved that window into RAM and gave up ACID guarantees. The speed it gained led to new tools such as time series correlation search.",
+ "version": 2,
+ "tldr": "Gorilla is Facebook's in-memory write-through cache for the last 26 hours of its monitoring time series, placed in front of an HBase store that had become too slow to query. Its central trick is a streaming, per-series compression scheme, delta-of-delta timestamps and XOR-encoded doubles in two-hour blocks, which brings a 16-byte point down to an average of 1.37 bytes so a day of data from two billion series fits in RAM. Around it sits a deliberately loose reliability design: two unsynchronised regional copies, a log that may lose seconds of data and partial results flagged to the caller. Verdict: the compression is one of the most copied ideas in observability; the 73x speed-up is mostly memory against a disk store tuned for writes, and the system design is shaped by a niche where availability of recent data beats completeness.",
+ "why": "Gorilla's encoding is inside Prometheus, InfluxDB's TSM engine, TimescaleDB, M3 and most embedded time series libraries, so anyone storing metrics today is probably using it. It is also the standard interview answer to \"how would you store a billion time series cheaply?\" and a clean case study in choosing availability over consistency on purpose, with a clear statement of what that costs.",
+ "context": "Facebook's **Operational Data Store (ODS)** collected counters and gauges from every service and host into a time series database built on HBase, feeding dashboards and an alerting system that compared series with thresholds and triggered automated remediation. By early 2013 the HBase store held about 2 PB and took writes well, because HBase's log-structured design and the table layout (the same approach as OpenTSDB) favoured ingestion. Reads were the problem. Ninetieth-percentile query time had grown to several seconds, which blocked automation, and interactive queries over a few thousand series took tens of seconds, so engineers had learned not to ask. Demand was being suppressed by latency.\n\nThe obvious alternatives all failed on a specific point. Replacing HBase outright meant migrating 2 PB that another team already operated. Hive, the data warehouse, was orders of magnitude slower. The existing read-through cache served shared dashboards but missed on exactly the query that mattered most, the latest point. A memcache-based write-through cache would need a read and a write for every append. Open-source time series databases of the day were disk-based: OpenTSDB was HBase again, Graphite's Whisper files expected regular timestamps and lived on local disk, and InfluxDB (then new) stored rich per-point metadata at a cost in space.\n\nThe team made two observations. First, at least 85% of queries touched data from the last 26 hours, so a cache holding just over a day would absorb most of the load and allow same-time-yesterday comparisons. Second, monitoring data is consumed mostly in aggregate and is valuable mainly while fresh, so losing a few points, or briefly serving an incomplete answer, is acceptable in a way it never is for user data. The obstacle was size: about 12 million points a second, over a trillion a day, would need roughly 16 TB of RAM at 16 bytes per point, before replication. The bet was that monitoring series are regular enough, fixed reporting intervals and slowly changing or integer values, that a simple streaming codec adapted from scientific floating-point compression could shrink them by an order of magnitude.\n\nThis is a production paper from an industrial team, published at VLDB in 2015 about a system that had run for 18 months. It sits next to Scuba (VLDB 2013), Facebook's in-memory store for raw events, and reflects the same company habit: keep the hot window in memory, shard simply, and accept loss rather than slow down.",
  "contributions": [
-  "An in-memory TSDB acting as a write-through cache over HBase, with 73 times lower query latency and 14 times higher throughput than ODS on HBase",
-  "A streaming compression scheme: delta-of-delta timestamps and XOR floating point values, a 12 times size reduction",
-  "A fault tolerance design based on two independent regional instances, no cross-region consistency and read failover",
-  "In-memory structures (TSmap, shards, append-only blocks) and on-disk layout on GlusterFS with key lists, logs, blocks and checkpoints",
-  "New tools enabled by fast reads: correlation search, dense charting and rollups run directly on Gorilla"
+  "A streaming compression scheme for (timestamp, double) series: delta-of-delta timestamps with variable-length buckets and XOR of consecutive values with a reusable window of meaningful bits, averaging 1.37 bytes per point on Facebook's data.",
+  "Evidence from production data that justifies each encoding choice: about 96% of timestamps compress to one bit, about 51% of values are unchanged, and blocks longer than two hours give diminishing returns.",
+  "An in-memory organisation of shards, per-shard maps and per-series append-only blocks with light locking that supports constant-time lookup of a series and fast scans of all data.",
+  "A persistence and recovery design that is deliberately not a write-ahead log: per-shard append-only logs buffered in 64 KB, two-hourly block files with checkpoints, and shard reassignment by a Paxos-based ShardManager with one minute of client-side buffering.",
+  "A failure model that favours recent data and availability: two independent regional replicas written without coordination, partial results marked as such, and automatic read failover between regions.",
+  "Production experience showing that cutting query latency unlocked new uses: brute-force correlation search over a million series, dense dashboards and roll-ups computed by scanning memory."
  ],
  "sections": [
   {
-   "title": "1 Introduction and 2 Background",
+   "title": "Abstract and 1 Introduction",
    "page": 1,
-   "summary": "Monitoring needs very high write rates, fast detection of state transitions, availability in the face of partitions and survival of regional disasters. The existing HBase-based ODS failed on read latency.",
+   "summary": "The introduction states the constraints of monitoring at Facebook's scale: writes vastly outnumber reads, the system must expose state changes within tens of seconds, each datacenter must keep writing and reading locally through partitions, and data must survive a region's loss. It then states the insight the design rests on: users care about aggregates rather than individual points, recent data matters far more than old, and none of it is user data, so ACID is unnecessary. Gorilla is a write-through cache of recent data; the 85% of queries that hit the last 26 hours justify keeping that window in memory, and compression to 1.37 bytes per point makes it affordable. Two regional copies are written without consistency guarantees.",
    "notes": [
     {
      "page": 1,
-     "quote": "Writes dominate. Our primary requirement for a TSDB",
+     "quote": "recent data points are of much higher value than older points",
      "kind": "key",
-     "note": "Tens of millions of points per second come in, with reads two orders of magnitude lower. The system must always accept writes first and answer reads second."
+     "note": "Every design decision in the paper follows from this sentence, so it is worth testing. It holds for alerting and live firefighting, which want the last few minutes; it fails for capacity planning, slow regressions and postmortems, which need weeks. Gorilla resolves the tension by not resolving it: old data stays in HBase with its old latency, and recovery logic sacrifices older points first. The cost is a cliff at 26 hours, where any query that crosses the boundary falls back to the slow path. Later systems removed the cliff by keeping the same compressed format on SSD and object storage, which the paper's own future-work section starts to do."
+    },
+    {
+     "page": 1,
+     "quote": "at the expense of possibly dropping small amounts of data on the write path",
+     "kind": "critique",
+     "note": "Whether dropping a few points is harmless depends on what the series encodes, which the paper does not distinguish. For a gauge, a missing sample is interpolated or ignored. For a cumulative counter, a gap is also benign, because rates come from the difference between surviving neighbours. For a series of per-interval deltas, such as requests counted in each minute, every lost point is lost data, and sums over the window are simply wrong. Prometheus later standardised on cumulative counters for this reason. A design that tolerates loss should say which metric types it is safe for."
+    }
+   ]
+  },
+  {
+   "title": "2 Background and requirements",
+   "page": 2,
+   "summary": "ODS consists of an HBase-backed store, a query service and an alerting system, consumed by charting tools for people and by automated threshold checks. By early 2013 its p90 query latency had grown to seconds and users avoided larger queries. Replacing 2 PB of HBase storage was rejected, Hive was far too slow, the existing read-through cache missed on the newest point, and a memcache write-through cache would need a read-modify-write per append. The resulting requirements: 2 billion series keyed by string, 700 million points a minute, 26 hours in memory, 40,000 queries per second at peak, sub-millisecond reads, 15-second granularity, two replicas in different places, reads served through single-host failures, fast full scans and 2x growth a year.",
+   "notes": [
+    {
+     "page": 2,
+     "quote": "users were self-censoring their usage as interactive analysis",
+     "kind": "context",
+     "note": "This is the most important observation in the background section and it is easy to skim past. Slow queries did not just annoy users, they shaped what people tried to ask, so measured query load understated real demand. The experience section confirms it: once Gorilla made queries fast, volume went from 450 per second to over 5,000 steady and 40,000 at peak, and other teams built tools nobody had requested before. Capacity planning for an observability store that will become fast should therefore assume demand grows after launch, not that current query rates continue."
     },
     {
      "page": 2,
-     "quote": "The insight in Gorilla’s design is that users of monitoring systems do not place much emphasis on individual data points",
-     "kind": "key",
-     "note": "Aggregates matter more than any single point, and recent data is worth far more than old data. That licenses dropping a little data on the write path and skipping ACID."
-    },
-    {
-     "page": 2,
-     "quote": "We noticed that at least 85% of",
+     "quote": "the resulting 16TB of RAM would be too resource intensive",
      "kind": "result",
-     "note": "85% of ODS queries touched the last 26 hours, so holding only that window in memory serves most reads. The in-memory database works as a cache of the persistent store."
-    },
+     "note": "Do the arithmetic and the role of compression becomes clear. About 12 million points a second over 26 hours is roughly 1.1 trillion points; at 16 bytes that is 18 TB, and the design keeps two copies, so 36 TB of RAM. At 1.37 bytes per point the same window is about 1.5 TB per copy, close to the 1.3 TB across 20 hosts reported at launch. Compression is what makes an in-memory design possible at all; it is not what makes queries fast. That distinction matters when reading the 73x latency claim later, which mostly reflects the move from disk to memory."
+    }
+   ]
+  },
+  {
+   "title": "2.2 Gorilla requirements and 3 Comparison with TSDB systems",
+   "page": 3,
+   "summary": "After listing its targets, the paper positions Gorilla against three open-source systems. OpenTSDB is essentially ODS's HBase layer without roll-ups and with a richer tag-based data model; it is too slow for the query volume Facebook wanted. Graphite's Whisper stores one fixed-interval file per series on local disk and cannot handle timestamp jitter. InfluxDB has a still richer per-event data model, which costs space, and its own clustering, which Facebook did not need because HBase was already operated. All are disk-based. Gorilla's distinctive position is that it keeps everything in memory and puts availability for reads and writes ahead of the availability of older data.",
+   "notes": [
     {
-     "page": 2,
-     "quote": "interactive analysis of even medium-sized queries of",
-     "kind": "limitation",
-     "note": "Users self-censored because queries of a few thousand series took tens of seconds, and tail latency blocked the alarm automation. HBase was tuned for writes."
+     "page": 3,
+     "quote": "appending new data to an existing time series would require a read/write cycle",
+     "kind": "context",
+     "note": "The stated reason is slightly misleading, and the real one is more instructive. Memcached has supported a native append command since 2007, so appending raw bytes needs no round trip. What does need state is appending to a compressed stream: encoding the next point requires the previous timestamp, the previous delta, the previous value and the previous window of meaningful bits. A cache that stores opaque blobs cannot keep that state next to the data. The compression scheme effectively forces the server to understand the format, which is why Gorilla is a database rather than a cache client."
     },
     {
      "page": 3,
-     "quote": "We also considered a sep-",
-     "kind": "context",
-     "note": "A Memcache write-through cache was rejected: appending a point to a series would need a read-modify-write on every update, creating huge traffic.",
+     "quote": "Reads succeed in under one millisecond",
+     "kind": "critique",
+     "note": "Compare this target with what the experience section reports: a 90th-percentile query time of 10 ms. The paper never reconciles the two. Possibly the requirement means server-side lookup of one series and the 10 ms is end-to-end, including fan-out across hosts, network transfer and client-side decompression, but neither number is defined precisely. The lesson for readers is that requirements lists in industrial papers are aspirations written before the build; the evaluation is where to look for what was achieved, and it should be checked against the list."
+    },
+    {
+     "page": 3,
+     "quote": "Gorilla identifies time series with a single string key",
+     "kind": "limitation",
+     "note": "Choosing a flat string key keeps the store simple and fast, and moves the data model into naming conventions and higher-level tools. The cost appears in querying: selecting all series for one service across all hosts, or grouping by datacenter, needs an index the store does not have, so it is done by key-pattern expansion outside. Monarch (VLDB 2020) argues the opposite position: a typed schema with target and metric fields, value types including distributions, and a relational query language. Prometheus took a middle path with labels and an inverted index, and inherited the cardinality explosions that labels invite.",
      "refs": [
-      "memcache-at-facebook-2013"
+      "monarch-2020"
      ]
     }
    ]
   },
   {
-   "title": "2.2 to 3 Requirements and comparison",
+   "title": "4 Gorilla architecture and 4.1 Time series compression",
    "page": 3,
-   "summary": "Requirements are numerical: 2 billion series, 700 million points a minute, 26 hours of data, 40,000 queries per second and sub-millisecond reads. Other TSDBs are compared on data model and storage.",
+   "summary": "Each point is a string key, a 64-bit timestamp and a double. Series are sharded by key across hosts with a shared-nothing design that scaled from 20 to 80 machines per cluster in 18 months, and each value goes to two hosts in different regions. Compression works per series, with no cross-series modelling, on a stream partitioned into blocks aligned to two-hour windows. The authors rejected integer-only schemes, schemes that need a whole dataset at once and lossy approximations, and adapted XOR-based floating-point compression from scientific computing. Figure 2's worked example shows a 9-bit timestamp and a 14-bit value.",
    "notes": [
     {
-     "page": 3,
-     "quote": "Gorilla occupies an interesting design space, where",
-     "kind": "key",
-     "note": "Availability for reads and writes during failures is ranked above availability of older data. This ordering explains many later choices."
-    },
-    {
-     "page": 3,
-     "quote": "Gorilla identifies time series with a single string key",
+     "page": 4,
+     "quote": "inspired by a compression scheme for floating point data derived in scientific computation",
      "kind": "context",
-     "note": "OpenTSDB and InfluxDB offer tags and richer metadata. Gorilla keeps only a key and leaves metadata to higher layers, which saves space and keeps lookup constant time."
+     "note": "The parent scheme is FPC-style compression (Ratanaworabhan and colleagues, 2006, and Burtscher's later FPC), which predicts each double with hash-based context predictors, XORs the prediction with the actual value and encodes the count of leading zero bytes. Gorilla's change is to replace the predictor with the previous value. That is a weaker predictor in general but nearly perfect for monitoring data, where values often repeat or move slowly, and it makes encoding cheap enough for millions of points a second. The new part is the reuse of the previous window of leading and trailing zeros, which saves 11 bits whenever consecutive XORs have a similar shape."
     },
     {
-     "page": 3,
-     "quote": "Like other systems, In-",
-     "kind": "context",
-     "note": "Graphite, OpenTSDB and InfluxDB all keep data on disk, which cannot reach the query rates needed for advanced monitoring tools."
-    }
-   ]
-  },
-  {
-   "title": "4.1 Time series compression",
-   "page": 3,
-   "summary": "Each series is compressed independently. Timestamps use delta-of-delta with variable length codes, and values are XORed with the previous value.",
-   "notes": [
-    {
-     "page": 2,
-     "quote": "series to an average of 1.37 bytes per point, a 12x reduction in",
-     "kind": "result",
-     "note": "At 16 bytes per point the data would need 16 TB of RAM. Compression to 1.37 bytes per point is what makes holding it all in memory practical."
-    },
-    {
-     "page": 5,
-     "quote": "Rather than storing timestamps in their entirety, we store",
-     "kind": "method",
-     "note": "Most series arrive at a fixed interval, so the delta between deltas is usually zero and costs one bit. A missed point gives small values like 61 and -62 that fit the narrowest code."
-    },
-    {
-     "page": 5,
-     "quote": "The limits for the different ranges were selected by sam-",
-     "kind": "method",
-     "note": "Bucket boundaries were chosen by sampling real series to maximise compression. About 96% of timestamps compress to a single bit."
-    },
-    {
-     "page": 5,
-     "quote": "We leverage this to compute a simple XOR of the current",
-     "kind": "method",
-     "note": "Neighbouring values share sign, exponent and top mantissa bits, so the XOR has long runs of leading and trailing zeros and only the meaningful bits are stored. Integers compress especially well."
-    },
-    {
-     "page": 6,
-     "quote": "Roughly 51% of all values are compressed to a single bit since",
-     "kind": "result",
-     "note": "About 51% of values repeat and cost one bit, 30% reuse the previous bit window at about 26.6 bits, and 19% need a new window at about 36.9 bits."
-    },
-    {
-     "page": 6,
-     "quote": "One trade-off that is inherent in our encoding scheme is",
+     "page": 4,
+     "quote": "with no additional compression used across time series",
      "kind": "limitation",
-     "note": "Longer blocks compress better but a short query has to decode more. Two hours was chosen because longer blocks bring diminishing returns."
+     "note": "Compressing each series independently is what makes the scheme streamable and lets any series be read without touching others. It leaves real gains on the table. Thousands of series from the same service move together, many share identical timestamps, and a second-stage entropy coder over a block would squeeze the remaining redundancy. Later systems took some of these: VictoriaMetrics runs zstd over its encoded blocks, and columnar formats such as BtrBlocks (2023) choose encodings per column from a pool, cascading them. The trade-off Gorilla chose, simplicity and random access over the last 30% of space, was reasonable for a RAM cache.",
+     "refs": [
+      "btrblocks-2023"
+     ]
     }
    ]
   },
   {
-   "title": "4.2 to 4.3 In-memory and on-disk structures",
+   "title": "4.1.1 Compressing time stamps and 4.1.2 Compressing values",
+   "page": 5,
+   "summary": "Most ODS series report at fixed intervals with an occasional second of jitter, so the delta between deltas is usually zero. The block header holds a two-hour-aligned start, the first timestamp is a 14-bit delta, and each later delta-of-delta is stored as one bit when zero or as a 2 to 4 bit prefix followed by 7, 9, 12 or 32 bits; the bucket ranges were chosen by testing on production series, and one missed point still fits the smallest bucket. For values, the current double is XORed with the previous one: identical values cost one bit, and otherwise the meaningful bits are stored either inside the previous window of leading and trailing zeros or with a fresh 5-bit leading-zero count and 6-bit length. Two-hour blocks give 1.37 bytes per point; longer blocks gain little.",
+   "notes": [
+    {
+     "page": 5,
+     "quote": "about 96% of all time stamps can be compressed to a single bit",
+     "kind": "result",
+     "note": "This number is a property of the collection pipeline, not of time. It depends on agents that schedule samples on a fixed period and record timestamps in whole seconds, so jitter is usually zero. Prometheus, which adopted the scheme in 2017, records milliseconds, and scrape timing varies by a few milliseconds, so its delta-of-deltas are rarely zero; it widened the buckets to 14, 17 and 20 bits accordingly. Event-driven or irregular series lose most of the benefit. If you control the agent, aligning sample times to the interval is the cheapest compression win available, and some collectors now do it explicitly."
+    },
+    {
+     "page": 5,
+     "quote": "many data sources only store integers into ODS",
+     "kind": "hindsight",
+     "note": "This aside explains much of the compression ratio. An integer stored as a double has a short mantissa followed by many trailing zeros, so the XOR of two nearby integers has a stable window of meaningful bits that the previous-window case encodes cheaply. Decimal values such as 0.1 or 37.25 have no such structure in binary and compress poorly with XOR. That observation drove the next decade of work: Chimp (VLDB 2022) refined the trailing-zero handling, and ALP (SIGMOD 2024) and BtrBlocks' pseudodecimal encoding showed that most real doubles are decimals in disguise and compress far better as scaled integers than as bit patterns.",
+     "refs": [
+      "btrblocks-2023"
+     ]
+    },
+    {
+     "page": 6,
+     "quote": "Roughly 51% of all values are compressed to a single bit",
+     "kind": "critique",
+     "note": "Combine the three buckets in Figure 5 and the value stream alone averages about 0.51 x 1 + 0.30 x 26.6 + 0.19 x 36.9, roughly 15.5 bits a point. Add timestamps at a bit or two and the sample implies about 2.1 bytes per point, well above the 1.37-byte headline, which comes from the whole production dataset in Figure 6. The two figures use different samples, so the gap is not an error, but it shows how much the average depends on the mix: half of all values are unchanged from the last point, so idle and constant series pull the mean down. A store full of noisy latency gauges should expect several bytes per point, not 1.37."
+    },
+    {
+     "page": 6,
+     "quote": "blocks that extend longer than two hours provide diminishing returns",
+     "kind": "method",
+     "note": "The block length trades three things. Each block pays a fixed header of a 64-bit start time, a 14-bit first delta and an uncompressed 64-bit first value, about 140 bits, which for a once-a-minute series is over a bit per point at two hours and shrinks with longer blocks. Longer blocks also mean more decoding for a short query, since a block can only be read from its start. And blocks are the unit of persistence, eviction and transfer, so their length sets the granularity of checkpoints and the 26-hour window. Prometheus made the same decision differently, capping chunks at 120 samples so decode cost is bounded per chunk regardless of interval."
+    }
+   ]
+  },
+  {
+   "title": "4.2 In-memory data structures",
    "page": 6,
-   "summary": "A sharded Timeseries Map gives constant-time lookup and fast scans. Each series has closed compressed blocks plus an open append-only block. Persistence uses logs and block files on GlusterFS.",
+   "summary": "A ShardMap maps shard IDs to TSmaps; each TSmap has a vector of shared pointers to series, for paged scans, and a case-insensitive, case-preserving hash map from names to the same pointers, for constant-time lookup. A read-write spin lock protects each map and a one-byte spin lock protects each series, which is enough because any one series is written rarely. Each series has one open, append-only block and a list of closed two-hour blocks, copied into large slabs on closing to limit fragmentation. Queries copy whole compressed blocks into the RPC response and leave decompression to the client.",
    "notes": [
     {
      "page": 6,
-     "quote": "The use of C++ shared-pointers enables scans to copy",
+     "quote": "enables scans to copy the vector (or pages thereof) in a few microseconds",
      "kind": "method",
-     "note": "A vector of shared pointers gives paged scans and cheap copying, so a full scan holds locks only for microseconds. A map from name to series gives constant-time lookup."
+     "note": "This is a cheap form of snapshot isolation. Copying a vector of reference-counted pointers under a brief lock gives a scanner a stable view of which series exist, and the series themselves stay alive even if deleted meanwhile, because the copy holds a reference. Writers are never blocked by a long scan, which matters when scans feed roll-ups and correlation search across a shard's million series. The price is atomic reference-count traffic on every copy and some memory held past deletion; with per-shard maps of about a million entries it is small. Readers should note this pattern recurs in RCU and epoch-based schemes."
     },
     {
      "page": 7,
-     "quote": "Once a block is closed, it is never changed",
-     "kind": "method",
-     "note": "Two-hour closed blocks are immutable and copied into slab memory to reduce fragmentation. Reads copy whole blocks to the client, which decompresses them, so server CPU stays low."
-    },
+     "quote": "leaving the decompression step to be done outside Gorilla",
+     "kind": "critique",
+     "note": "Shipping compressed blocks keeps server CPU and network bytes low and makes the server almost trivially simple. It also means the server cannot aggregate, downsample or filter by value, so a query that sums a metric over 10,000 hosts pulls 10,000 series' worth of blocks to the client, which decodes them all. For a cache serving dashboards this worked; for large fan-in queries it moves cost rather than removing it. Monarch takes the opposite approach and pushes aggregation into the leaves and mixers, as do most modern stores, because the answer to a group-by query is usually far smaller than its input.",
+     "refs": [
+      "monarch-2020"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "4.3 On disk structures",
+   "page": 7,
+   "summary": "For persistence each host writes per-shard directories to GlusterFS with 3x replication; MySQL and RocksDB were rejected because no query language was needed. A directory holds a key list mapping series names to integer IDs, an append-only log with compressed points tagged by 32-bit series ID, two-hourly block files containing the in-memory slabs verbatim plus an index, and checkpoint files that mark a block file as complete. The log buffers up to 64 KB, one or two seconds of data, before flushing, so a crash can lose those seconds; the authors accept this for higher write throughput and availability. Once a block file is checkpointed, the matching logs are deleted.",
+   "notes": [
     {
      "page": 7,
-     "quote": "Gorilla does not offer ACID guarantees and as such, the",
+     "quote": "the log file is not a write-ahead-log",
      "kind": "key",
-     "note": "The log is not a write-ahead log. It is flushed in 64 kB buffers, about one or two seconds of data, so a crash can lose that much in exchange for higher write throughput."
-    },
-    {
-     "page": 7,
-     "quote": "Once a block file is complete, Gorilla touches a checkpoint",
-     "kind": "method",
-     "note": "Every two hours block data is copied to disk, a checkpoint file marks it complete and the log is deleted. A restarted process trusts a block file only if the checkpoint exists."
+     "note": "Naming this explicitly is a good habit. A write-ahead log would sync before acknowledging each write, which at millions of points a second means either very large group commits or a fast durable device. Gorilla instead acknowledges from memory and flushes 64 KB batches, bounding loss on a crash to a second or two of one shard's data. The real durability comes from elsewhere: the second region holds the same points, and HBase holds everything long term. The design is coherent because the authors were honest that monitoring points are not records, and because loss is bounded in time rather than open-ended."
     }
    ]
   },
   {
    "title": "4.4 Handling failures",
    "page": 8,
-   "summary": "Two independent regional instances receive all writes without consistency, and reads fail over. Within a region ShardManager moves shards from failed nodes.",
+   "summary": "Gorilla targets zero visible downtime for single-node failures, which are frequent and include rolling upgrades, and survival of regional disasters; elsewhere it prefers keeping recent data. Two independent instances in different regions receive every write with no attempt at consistency, and reads fail over between them. If a region is down for more than a minute, its data is treated as lost and its reads are disabled until it has been healthy for 26 hours. Within a region a Paxos-based ShardManager reassigns a failed host's shards while clients buffer one minute of writes, dropping the oldest. A new owner loads about 16 GB per shard from GlusterFS in minutes while queueing new writes, serving partial results, newest blocks first and flagged, in the meantime.",
    "notes": [
     {
      "page": 8,
-     "quote": "Gorilla ensures that it remains highly available to data",
+     "quote": "with no attempt to guarantee consistency",
      "kind": "key",
-     "note": "Writes stream to both regions with no consistency attempt. Aggregates tolerate a few lost points, so availability wins, and when a region returns it is kept out of reads for 26 hours."
+     "note": "Clients write each point to both regions independently, so the copies can diverge whenever a write reaches one region and not the other: a client crash between the two sends, a buffer overflow during shard movement on one side, a host crash before flush. Nothing reconciles them. That is acceptable only because readers consume aggregates and recency, and because the divergence is bounded by the 26-hour window: any difference ages out within a day. This is availability bought with memory, two full copies of the hot set, which the lessons section defends with the line that availability matters more than efficiency for a monitoring system that must work during the outages it is watching."
     },
     {
      "page": 8,
-     "quote": "Within each region, a Paxos-based [6, 14] system called",
+     "quote": "until the first has been back up for 26 hours",
+     "kind": "critique",
+     "note": "The recovery procedure is elegant and worth naming: there is no backfill. A region that lost data simply stays out of the read path until its window has refilled with fresh writes. This avoids a whole class of repair code, but it leaves the system without regional redundancy for up to a day after any regional incident, which is exactly when a second incident is most likely. The fire-drill account in section 6 shows the team doing manual log replay to avoid that state, which suggests automatic backfill from the healthy region would have earned its complexity."
+    },
+    {
+     "page": 8,
+     "quote": "Queries will return partial data",
      "kind": "method",
-     "note": "ShardManager assigns shards, and clients buffer one minute of writes during movement, dropping older points first. Recent data is prioritised over complete data.",
+     "note": "Returning flagged partial results is one of the paper's quietly influential ideas. The caller, often an automated detector, decides whether newest-first partial data is enough, and the client library first tries the other region for a complete answer. Reading blocks newest first means a detector looking for a level change in the last few minutes is served almost immediately after a host restarts. The risk is consumers that ignore the flag: a sum over a partially loaded shard looks like a drop in traffic and can fire alerts. Scuba makes a similar choice, and both papers depend on clients handling incompleteness correctly.",
      "refs": [
-      "paxos-made-simple-2001"
+      "scuba-2013"
      ]
-    },
-    {
-     "page": 8,
-     "quote": "A host can read and",
-     "kind": "result",
-     "note": "A new owner can load a shard from GlusterFS in about five minutes, since each shard is about 16 GB spread across hosts. It accepts new points meanwhile."
-    },
-    {
-     "page": 8,
-     "quote": "When the read client library receives a partial result from",
-     "kind": "method",
-     "note": "A partial result from region A triggers a retry in region B, and if both are partial the caller gets a flag. Automation can work with only the most recent data."
-    },
-    {
-     "page": 8,
-     "quote": "Automatic forwarding of reads from an unhealthy host to",
-     "kind": "result",
-     "note": "Rolling upgrades look like controlled single-node failures, so software upgrades cause zero data drops."
     }
    ]
   },
   {
-   "title": "5 to 6 New tools and experience",
+   "title": "5 New tools on Gorilla",
    "page": 8,
-   "summary": "Fast reads allow brute-force correlation, dense charts and rollups. Six months of production data shows how Gorilla handled failures, and the authors list lessons.",
+   "summary": "Fast queries enabled three new uses. A correlation engine inside Gorilla computes Pearson correlation between a test series and up to a million others, each host returning its top N matches by absolute correlation, to answer \"what else changed when my service broke?\". Engineers outside the monitoring team built dense horizon-chart dashboards over large sets of series. And roll-ups, the lossy downsampling ODS applies to older data, moved from MapReduce jobs over HBase to a scan of completed two-hour blocks in Gorilla, removing full-table scans from HBase.",
    "notes": [
     {
      "page": 9,
-     "quote": "The correlation engine calculates the Pearson Product-",
-     "kind": "method",
-     "note": "A test series is sent to every host, each computes its top correlated series locally and results are merged. Pearson correlation matches shapes regardless of scale, which suits root-cause search."
+     "quote": "Pearson Product-Moment Correlation Coefficient (PPMCC)",
+     "kind": "critique",
+     "note": "Brute-force correlation over a million series is a powerful search tool and a statistical trap. With that many candidates, many unrelated series will correlate strongly with any test series by chance, especially over a short window where most series share daily cycles or a single step. Pearson correlation is also dominated by large level shifts, so it finds things that changed at the same time, not things that caused the change, and it misses lagged effects. The paper's own example in section 6.2 worked because a human recognised a plausible cause in the list. Treat the engine as a way to rank leads, not as root-cause analysis."
     },
     {
      "page": 9,
-     "quote": "Comparing to HBase,",
-     "kind": "result",
-     "note": "Gorilla is 73 to 350 times faster than the HBase-backed ODS, depending on query size. The abstract's 73x is the lower bound."
-    },
-    {
-     "page": 9,
-     "quote": "Recently, we moved the roll up background process from",
-     "kind": "result",
-     "note": "Rollups for old data now scan Gorilla instead of running map-reduce over HBase, which reduces HBase load because high-granularity data need not be written to disk."
-    },
-    {
-     "page": 9,
-     "quote": "There were zero events in Gorilla in the last 6 months that",
-     "kind": "result",
-     "note": "Over six months there were network cuts, fire drills, bug releases and node failures, and none harmed anomaly detection. Long-term HBase was always available as a backup."
-    },
-    {
-     "page": 10,
-     "quote": "Prioritize recent data over historical data.",
-     "kind": "key",
-     "note": "A host can serve reads before older data is loaded. Reliability work took more time than prototyping the fast compressed store."
-    },
-    {
-     "page": 10,
-     "quote": "Read latency matters. The efficient use of compression",
-     "kind": "result",
-     "note": "ODS served 450 queries per second when Gorilla launched. Gorilla handles over 5,000 steady and has peaked at 40,000 as users built heavier tools."
+     "quote": "we moved the roll up background process from a set of map-reduce jobs",
+     "kind": "context",
+     "note": "This small change shows a side benefit of keeping the hot window in memory: background jobs that used to scan the durable store can scan the cache instead. Roll-ups read every point once, so moving them off HBase removed the most expensive read pattern from the disk tier and let the future-work section delay HBase writes further. The roll-ups themselves are lossy, averaging old data into coarser buckets, which is a decision many later systems reversed when compressed full-resolution storage on cheap disk made downsampling optional rather than necessary."
     }
    ]
   },
   {
-   "title": "7 Future work and conclusion",
-   "page": 10,
-   "summary": "Plans are a flash tier for about two weeks of full-resolution data and delaying writes to HBase.",
+   "title": "6 Experience, 7 Future work and 8 Conclusion",
+   "page": 9,
+   "summary": "Over six months Gorilla rode out three network cuts, a planned fire drill, twelve restarts for configuration and code changes, a buggy release in one region and five single-machine failures, with no alerting disruption and one real-time monitoring disruption since launch. A site-wide error spike was traced with the correlation engine to the routine copy of release binaries to web servers. P90 query time fell to 10 ms, Gorilla serves 85% of monitoring queries, and query volume grew from 450 to over 5,000 per second. Lessons: recent data first, read latency drives usage, availability over efficiency, and fault tolerance took months longer than the fast prototype. Future work adds a flash tier holding two weeks of compressed blocks and delays HBase writes.",
    "notes": [
     {
+     "page": 9,
+     "quote": "There were zero events in Gorilla in the last 6 months",
+     "kind": "critique",
+     "note": "The fault-tolerance evidence is an incident log, which is honest and useful but not an experiment. It does not report how many points were lost in each event, how long the two regions differed, how often clients received partial results or how long shard recovery took at the tail. A stronger evaluation would inject host and region failures under production load and measure loss and staleness directly. The count of restarts is also a reminder that most availability events in practice are deploys and configuration changes, which is why the design treats a rolling upgrade as a sequence of planned single-node failures."
+    },
+    {
      "page": 10,
-     "quote": "We wish to extend Gorilla in several ways. One effort is to",
-     "kind": "context",
-     "note": "A flash tier between memory and HBase would hold compressed two-hour blocks for about two weeks. The 26-hour guarantee also lets writes to HBase wait, which is cheaper for HBase."
+     "quote": "reducing the 90 th percentile Gorilla query time to 10ms",
+     "kind": "result",
+     "note": "Read this alongside Figure 8, which reports total query latency improvements of 73 to 350 times over HBase depending on query size. The comparison is between memory and a disk-based store tuned for writes, so most of the gain would come from any in-memory cache; the compression's job was to make that cache fit. There is no comparison with an uncompressed in-memory baseline, no breakdown between server time and client-side decoding, and no tail beyond p90. Figure 8's preliminary flash-tier bars are the more interesting data point in hindsight, since that is the architecture most successors adopted."
+    },
+    {
+     "page": 10,
+     "quote": "add a second, larger data store between in-memory Gorilla and HBase",
+     "kind": "hindsight",
+     "note": "The future-work section describes what became the standard layout. Prometheus 2.0 (2017) keeps a two-hour in-memory head block, persists compressed blocks to local disk with memory mapping, and lets Thanos, Cortex and Mimir move them to object storage, all in one format so queries cross tiers without a cliff. Facebook's own open-source release, Beringei (2017), shipped the in-memory tier and was later archived. Keeping one compressed representation from RAM to cold storage is what removed Gorilla's 26-hour boundary and the HBase dependency behind it."
     }
    ]
   }
+ ],
+ "evaluation": "The paper's evaluation is a mix of microbenchmarks on the codec, production statistics and an incident log, not a controlled comparison.\n\n**What was measured.** Compression is characterised on real data: Figure 3 (440,000 timestamps) gives the bucket distribution, with about 96% at one bit; Figure 5 (1.6 million values) gives the value buckets, about 51% unchanged, 30% in the previous window and 19% needing a new window; Figure 6 sweeps block size across the whole dataset of about two billion series and shows the curve flattening at two hours and 1.37 bytes per point. Performance is Figure 8, total query latency against the HBase-backed store, 73 to 350 times faster depending on query size, plus the headline 14x throughput in the abstract. Production figures follow: p90 of 10 ms, 85% of monitoring queries served, query volume from 450 to over 5,000 per second steady and 40,000 at peak (Figure 9), and growth from 20 to 80 hosts per cluster in 18 months.\n\n**How to read it.** The latency comparison is between memory and a disk store tuned for writes, so it measures the architecture change, not the codec. The codec's contribution is the 12x memory reduction, which made the architecture affordable. The compression numbers are specific to Facebook's mix of fixed-interval, second-resolution, often integer or idle series; the 1.6 million value sample implies around 2 bytes per point, above the headline, which shows how sensitive the average is to the share of unchanged values.\n\n**What is missing.**\n\n- An uncompressed in-memory baseline and a general-purpose codec baseline (for example LZ4 or zstd over blocks), which would isolate what the custom encoding buys.\n- Encode and decode throughput per core, and the cost of client-side decompression for large queries.\n- Tail latency beyond p90 and latency under recovery.\n- Fault tolerance measured as data lost and time to convergence under injected failures, instead of an incident count.\n- The cost of two full in-memory replicas, defended only qualitatively.\n\n**Threats to validity.** The workload is one company's metrics, the baseline is a system the authors had already found inadequate, and the success measures (usage growth, few incidents) are confounded with organisational adoption. The claims that compression is effective for this data and that an in-memory cache transformed monitoring at Facebook are well supported. The claim that the scheme is broadly near-optimal for time series is not tested.",
+ "strengths": [
+  {
+   "point": "A codec matched to the data",
+   "detail": "Delta-of-delta and XOR are cheap, streamable and exploit the two regularities monitoring data really has: fixed reporting intervals and values that repeat or change slowly. The design choices are justified with production distributions rather than intuition. A decade of adoption in Prometheus, InfluxDB, TimescaleDB and M3 confirms it generalises well beyond Facebook."
+  },
+  {
+   "point": "Consistency relaxed on purpose, with stated bounds",
+   "detail": "The paper says exactly what it gives up: a second or two of data on a crash, a minute of client buffering, divergence between regions and partial results. Each loss is bounded in time and confined to monitoring data that is not a record. That honesty makes it a good teaching example of choosing availability over consistency for a specific workload."
+  },
+  {
+   "point": "A cache, not a replacement",
+   "detail": "Putting a write-through cache in front of HBase avoided migrating 2 PB and let the team ship quickly, while the durable store kept history and acted as a backstop. The same structure let background roll-ups move off the disk tier. It is an example of solving the 85% case and leaving the rest alone."
+  },
+  {
+   "point": "Simple, operable architecture",
+   "detail": "Shared-nothing sharding by key, light locking, block files that are the in-memory slabs copied verbatim, and recovery by reloading shards from a distributed file system made the system easy to grow from 20 to 80 hosts per cluster and to restart for deploys. Treating upgrades as planned single-node failures meant the common case was tested every week."
+  },
+  {
+   "point": "Evidence that latency creates demand",
+   "detail": "The jump from 450 to thousands of queries per second, and tools built by other teams, show that a faster store changed behaviour, not just response times. That is a useful lesson for anyone sizing an observability system that is about to get faster."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Headline speed-up mostly measures memory against disk",
+   "detail": "The 73x and 350x figures compare an in-memory store with a write-optimised HBase deployment. There is no uncompressed in-memory baseline and no general-purpose codec baseline, so the codec's specific contribution to speed is not shown. Its real contribution, fitting the data in RAM, is argued by arithmetic rather than measured against alternatives."
+  },
+  {
+   "point": "Compression depends on the data mix",
+   "detail": "Second-resolution timestamps, fixed-interval agents, integer values and idle series drive the 1.37-byte average. Millisecond timestamps, irregular events and decimal or noisy floats compress far worse, and the paper's own value sample implies about 2 bytes per point. Later work (Chimp, ALP, pseudodecimals) showed large gains were still available for real-valued data."
+  },
+  {
+   "point": "No data model and no distributions",
+   "detail": "A string key and one double per point leave tags, types and histograms to naming conventions and pre-computed series. Percentiles computed per host cannot be correctly combined across hosts, and grouping by attributes needs external key expansion. Monarch's typed schema with distribution values and Prometheus's labels and native histograms address what Gorilla left out."
+  },
+  {
+   "point": "No server-side aggregation",
+   "detail": "Returning compressed blocks and decoding on the client keeps the server simple but makes large fan-in queries move every block of every series. Aggregation pushdown, which Monarch and most later systems do in leaves, reduces both network and client CPU when the answer is much smaller than the input."
+  },
+  {
+   "point": "Regional replicas that can drift and recover slowly",
+   "detail": "Two regions are written independently with no reconciliation, and a region that lost data is excluded from reads for 26 hours rather than backfilled. That leaves a day without regional redundancy after any regional incident. Modern designs replicate within a region for host failures and treat cross-region copies as disaster recovery with explicit lag and repair."
+  },
+  {
+   "point": "Fault tolerance evidenced by anecdotes",
+   "detail": "The experience section counts incidents but does not measure points lost, divergence between regions, partial-result frequency or recovery time distributions. The claims are plausible and the system clearly worked, but the paper gives a reader no numbers to set expectations for their own deployment."
+  },
+  {
+   "point": "A cliff at 26 hours",
+   "detail": "Any query that reaches beyond the in-memory window falls back to HBase with its original latency, so week-over-week comparisons and slow-regression analysis see none of the benefit. The flash tier in future work and the tiered designs that followed fixed this by keeping one compressed format across storage levels."
+  }
+ ],
+ "hindsight": "**The codec won.** Gorilla's encoding became the default representation for float metrics. Prometheus 2.0's storage engine (2017) uses XOR values and delta-of-delta timestamps, with buckets widened for millisecond timestamps and chunks capped at 120 samples. InfluxDB's TSM engine uses Gorilla for floats, TimescaleDB's native compression (2019) applies it to float columns, Uber's M3 built M3TSZ on it, and Apache IoTDB and many embedded libraries offer it as an encoding. Facebook released its own implementation as Beringei in 2017; the repository was later archived.\n\n**Research improved the value encoding.** Chimp (VLDB 2022) noted that trailing zeros are rarer than the scheme assumes for real floats and changed how windows are encoded, with substantial gains. Elf (VLDB 2023) erased low-order mantissa bits that carry no decimal precision. ALP (SIGMOD 2024) and BtrBlocks' pseudodecimal encoding (SIGMOD 2023) went further, observing that most stored doubles were decimals with a few significant digits and encoding them as scaled integers, which beats XOR by large margins and decodes faster with vectorised code. VictoriaMetrics took a similar route in practice, converting floats to integers with a decimal exponent and then applying delta coding and zstd.\n\n**The system design aged less specifically.** An in-memory recent tier in front of durable storage is still standard, but nearly every successor keeps one compressed block format from memory to local disk to object storage (Prometheus with Thanos, Cortex and Mimir; VictoriaMetrics), which removes the 26-hour cliff and the dependence on a separate slow store. Replication moved inside a region with quorum writes or replicated ingesters, while cross-region copies became a disaster-recovery concern.\n\n**What the paper did not anticipate.** The data model mattered more than the codec. Label-based models made cardinality, not bytes per point, the dominant cost in metrics systems, and the inverted index over labels became the hard part of Prometheus-like stores. Distributions became first class: Monarch (VLDB 2020) stores histograms as values, and Prometheus native histograms (2022) and OpenTelemetry exponential histograms followed, because averages of per-host percentiles are wrong. And the wide-event view championed by Scuba, keeping raw events and aggregating at query time, became a rival to pre-aggregated metrics for debugging.\n\n**Claims that held and did not.** The recent-data-first insight held for alerting and is built into every metrics system's retention tiers. The claim that monitoring can tolerate small losses held too, with the refinement that it is safe for gauges and cumulative counters but not for delta-encoded counts. The 1.37 bytes per point is widely quoted as if it were a property of the algorithm; it is a property of Facebook's 2015 data.",
+ "future": "**Keep** per-series streaming encoding with cheap random access at block granularity, the separation of a hot in-memory head from immutable persisted blocks, newest-first recovery and flagged partial results, and the explicit decision about which losses are acceptable.\n\n**Change:**\n\n- **Choose codecs per series or block.** Detect integers and decimals and encode them as scaled integers (ALP-style), fall back to Chimp or Gorilla XOR for genuinely real-valued data, and apply a light general-purpose pass where it pays. Measure bytes per point per metric type and report it.\n- **Make distributions native.** Store sparse exponential histograms as values so percentiles aggregate correctly across hosts, and keep counters cumulative so loss is harmless.\n- **Add a label model and index**, with cardinality limits and per-tenant accounting enforced at ingest, since cardinality is the real cost driver.\n- **Use one format across tiers.** In-memory head, memory-mapped local blocks for days, object storage for months, with queries spanning all tiers and compaction producing larger blocks over time.\n- **Push aggregation down** to the nodes holding the data so large fan-in queries return results, not blocks.\n- **Replicate within a region** for host failures and treat cross-region copies as asynchronous disaster recovery with measured lag and automatic backfill.\n\n**Open problems.** Cardinality control without losing the dimensions people need during incidents; deciding automatically which series deserve full resolution and which can be downsampled; and reconciling pre-aggregated metrics with raw events and traces so an alert on a metric can be explained without changing tools.",
+ "refs": [
+  "monarch-2020",
+  "scuba-2013",
+  "btrblocks-2023",
+  "memcache-at-facebook-2013",
+  "bigtable-2006",
+  "slope-2024"
  ],
  "terms": [
   {
-   "term": "TSDB",
-   "meaning": "Time series database: stores measurements indexed by series key and time."
-  },
-  {
-   "term": "Delta-of-delta",
-   "meaning": "Storing the difference between successive timestamp deltas, which is mostly zero for regular intervals."
-  },
-  {
-   "term": "XOR compression",
-   "meaning": "Encoding a floating point value as the XOR with the previous value, keeping only the meaningful bits."
-  },
-  {
    "term": "ODS",
-   "meaning": "Operational Data Store: Facebook's monitoring system, with an HBase long-term TSDB behind Gorilla."
+   "meaning": "Facebook's Operational Data Store: the HBase-backed time series store, query service and alerting system that Gorilla sits in front of."
   },
   {
    "term": "Write-through cache",
-   "meaning": "Gorilla holds the most recent 26 hours of data that is also written on to the persistent store."
+   "meaning": "A cache that receives every write on its way to the durable store, so it always holds the latest data and reads of recent points never need the backing store."
+  },
+  {
+   "term": "Delta-of-delta",
+   "meaning": "The difference between consecutive timestamp deltas. For a series reporting at a fixed interval it is zero, which Gorilla stores in one bit."
+  },
+  {
+   "term": "XOR value encoding",
+   "meaning": "Encoding each double as its bitwise XOR with the previous value. Close values share sign, exponent and high mantissa bits, so the XOR has long runs of zeros that can be skipped."
+  },
+  {
+   "term": "Meaningful bits",
+   "meaning": "The bits of an XOR result between its leading and trailing zeros. Gorilla stores only these, either inside the previous value's window or with a new 5-bit leading-zero count and 6-bit length."
+  },
+  {
+   "term": "Block",
+   "meaning": "A compressed run of one series' points covering a two-hour aligned window, the unit of encoding, persistence, query transfer and eviction."
+  },
+  {
+   "term": "TSmap and ShardMap",
+   "meaning": "Gorilla's in-memory indexes: ShardMap maps shard IDs to TSmaps, and each TSmap holds a vector and a hash map of pointers to its series."
   },
   {
    "term": "ShardManager",
-   "meaning": "A Paxos-based service that assigns shards to Gorilla hosts within a region."
+   "meaning": "A Paxos-based service that assigns shards to Gorilla hosts within a region and reassigns them when a host fails."
+  },
+  {
+   "term": "Partial result",
+   "meaning": "A query answer that is missing some blocks because a shard is still loading, returned newest first and marked so the client can retry the other region or decide whether it is enough."
+  },
+  {
+   "term": "Roll-up",
+   "meaning": "Lossy downsampling of older data into coarser time buckets, which ODS applies to save space and which Gorilla's scans made cheaper to compute."
+  },
+  {
+   "term": "PPMCC",
+   "meaning": "Pearson product-moment correlation coefficient, used by Gorilla's correlation engine to rank series whose shape matches a test series regardless of scale."
   }
  ],
  "questions": [
-  "Why did Facebook decide that recent data matters more than historical data, and which design choices follow from that?",
-  "How do delta-of-delta timestamps and XOR values exploit properties of monitoring data, and what happens to the compression ratio when the data is irregular?",
-  "Why is the log not a write-ahead log, and what does Gorilla lose and gain?",
-  "How does Gorilla stay available during regional failure without any consistency protocol between regions?",
-  "What new capabilities did sub-millisecond reads enable, and how do they change how engineers use the system?"
+  {
+   "q": "Why does delta-of-delta encoding work so well for monitoring timestamps, and when does it stop working?",
+   "a": "Agents report on a fixed period, so consecutive deltas are equal and their difference is zero, which costs one bit; a missed point or a second of jitter still fits a small bucket. Gorilla saw 96% of timestamps at one bit with second-resolution timestamps. It degrades with millisecond timestamps, where scrape jitter makes the difference rarely zero, and with event-driven series that have no period. Prometheus widened the buckets for milliseconds, and aligning sample times at the agent restores most of the gain."
+  },
+  {
+   "q": "Why XOR consecutive floats instead of subtracting them?",
+   "a": "Subtracting doubles can lose precision and produces values with no regular bit structure. XOR is exact and reversible, and for close values it zeroes the shared sign, exponent and high mantissa bits, leaving a short run of meaningful bits that can be located by leading and trailing zero counts. Integer-valued doubles add many trailing zeros, which is why they compress best. The weakness is decimal values, whose binary mantissas look random; converting them to scaled integers, as ALP does, compresses them much better."
+  },
+  {
+   "q": "Gorilla is 73 times faster than HBase. How much of that is the compression?",
+   "a": "Very little directly. The comparison is between an in-memory store and a disk-based store tuned for writes, and any in-memory cache would show most of the gain. Compression's contribution is that it cut memory from about 18 TB per copy to about 1.5 TB, which made an in-memory design affordable with two replicas. To isolate the codec you would compare against an uncompressed in-memory cache and against a general-purpose codec such as LZ4 or zstd over blocks, measuring both memory and decode cost."
+  },
+  {
+   "q": "Gorilla writes to two regions with no consistency. When is that acceptable, and what would you change?",
+   "a": "It is acceptable when readers want recent aggregates, data is not a record, and divergence is bounded, here by a 26-hour window after which differences age out. It buys availability through partitions without any coordination on the write path. The costs are drift after failures, double memory, and a day without regional redundancy because recovery waits for the window to refill. I would replicate within a region with quorum or replicated ingesters for host failures and keep a cross-region copy as asynchronous disaster recovery with measured lag and automatic backfill."
+  },
+  {
+   "q": "Why is Gorilla's log deliberately not a write-ahead log, and is that safe?",
+   "a": "Syncing before each acknowledgement at millions of points a second would limit write throughput and availability, so Gorilla buffers 64 KB, one or two seconds, before flushing. A crash can lose those seconds for the affected shard. It is safe for this use because the other region holds the same points, HBase stores everything long term, and monitoring tolerates small gaps. It is not safe for delta-encoded counts or anything treated as a record, where a lost point is a wrong total."
+  },
+  {
+   "q": "How would you extend Gorilla to support percentiles across hosts?",
+   "a": "Per-host percentile series cannot be averaged or summed correctly, so the store must hold distributions, not scalars. Store a histogram per point, ideally a sparse exponential histogram with a fixed relative error as in OpenTelemetry and Prometheus native histograms, which merge by adding buckets. Encode buckets with delta coding across consecutive points, since bucket counts change slowly. Aggregation across hosts then merges histograms and computes percentiles at query time, which is what Monarch's distribution type does."
+  },
+  {
+   "q": "What is the trade-off in choosing the block length?",
+   "a": "Each block pays a fixed header of about 140 bits, so longer blocks amortise it better and compression improves, flattening beyond two hours in Gorilla's data. Longer blocks also cost more decoding for short queries, since a block must be read from its start, and they coarsen the unit of persistence, transfer and eviction. Two hours also aligned with checkpointing and the 26-hour window. Prometheus caps chunks at 120 samples instead, bounding decode cost regardless of the reporting interval."
+  },
+  {
+   "q": "Gorilla's correlation engine found the root cause of a site-wide error spike. Would you rely on it?",
+   "a": "As a lead generator, yes; as root-cause analysis, no. Correlating one series against a million guarantees many spurious strong matches, and Pearson correlation rewards any series that stepped at the same time, ignoring direction and lag. It worked in the paper's example because an engineer recognised a plausible mechanism in the ranked list. I would add deploy and configuration events as candidate causes, restrict candidates by topology or service dependency, and test lagged correlation, while keeping a human in the loop."
+  }
  ],
  "related": [
   {
-   "id": "scuba-2013",
-   "why": "Facebook's other in-memory monitoring database, for events rather than time series."
+   "id": "monarch-2020",
+   "why": "Google's planet-scale metrics store, which compares itself with Gorilla and adds what it lacked: a typed schema, distribution values and aggregation pushed into leaves."
   },
   {
-   "id": "monarch-2020",
-   "why": "Google's planet-scale monitoring TSDB, which solves a similar problem with a different consistency and query model."
+   "id": "scuba-2013",
+   "why": "Facebook's in-memory raw event store from the same era, with the same habits of memory-resident recent data and partial results, but aggregating at query time instead of storing series."
+  },
+  {
+   "id": "btrblocks-2023",
+   "why": "Columnar compression that chooses encodings per block and introduces pseudodecimal encoding for doubles, beating XOR on decimal-valued data."
   },
   {
    "id": "memcache-at-facebook-2013",
-   "why": "The caching layer Gorilla's designers considered and rejected for time series appends."
+   "why": "The caching layer the authors considered and rejected for a write-through time series cache because appends to compressed series need server-side state."
   },
   {
    "id": "bigtable-2006",
-   "why": "The model behind the HBase store that held long-term ODS data."
+   "why": "The design HBase follows; ODS's write-optimised HBase layout is the slow baseline Gorilla was built to sit in front of."
   },
   {
-   "id": "paxos-made-simple-2001",
-   "why": "ShardManager's shard assignment is built on a Paxos-based system."
-  },
-  {
-   "id": "canopy-2017",
-   "why": "Facebook's tracing system, another part of the observability stack alongside Gorilla."
+   "id": "slope-2024",
+   "why": "A later attack on the same observability cost problem for logs rather than metrics: structure-aware compression that keeps data searchable."
   }
  ]
 }

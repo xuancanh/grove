@@ -1,221 +1,489 @@
 {
  "id": "reducing-activation-recomputation-2023",
- "tldr": "The paper cuts the memory used by activations in large Transformers by 5 times with two simple changes, so most of the expensive full recomputation can be dropped. Sequence parallelism splits the layer-norm and dropout regions along the sequence dimension, and selective recomputation re-runs only the cheap-to-recompute but memory-hungry attention internals.",
- "why": "Activations, not parameters, were what pushed big models beyond 80 GB GPUs once model parallelism was in place. The standard fix, checkpointing whole layers, costs 30 to 40% extra compute. The authors derived an exact formula for activation memory and noticed that the memory is concentrated in places that are cheap to recompute or easy to split, giving a 29% throughput gain on models up to 1T parameters.",
+ "version": 2,
+ "tldr": "NVIDIA's Megatron team derives a per-layer formula for transformer activation memory, sbh(34 + 5as/h) bytes, and uses it to remove most of the recomputation that large-model training was paying for. Sequence parallelism splits the layer norms and dropouts that tensor parallelism left replicated along the sequence dimension, turning each all-reduce into a reduce-scatter and an all-gather of the same volume, so all activation memory divides by the tensor-parallel size. Selective recomputation then drops only the attention score tensors, which are large in memory and cheap to recompute. Verdict: the accounting and sequence parallelism are permanent fixtures of large-model training; the selective half was overtaken within months by FlashAttention, which never stores those tensors at all.",
+ "why": "The activation memory formula is the standard way to reason about whether a configuration fits, and interviewers for training-infrastructure roles expect you to derive or apply it. Sequence parallelism became the default partner of tensor parallelism in Megatron-Core, NeMo and most 3D and 4D training stacks, and it is what made later communication-overlap tricks such as async tensor parallelism possible. The paper also gave the field careful definitions of model and hardware FLOPs utilisation, which are how training efficiency is still reported.",
+ "context": "By early 2022 the recipe for very large dense models was Megatron-LM's composition of parallelism (SC 2021): tensor parallelism inside an 8-GPU NVLink node, pipeline parallelism across nodes, data parallelism across replicas. It had trained a 1T-parameter configuration on 3,072 A100s and the 530B MT-NLG model with DeepSpeed. Weights and optimiser state were handled: tensor and pipeline parallelism divide them by t times p, and ZeRO could shard the rest. **Activations** were not. Tensor parallelism splits the activations inside the attention and MLP blocks but not the layer-norm inputs, dropout masks and block inputs, which every rank in the group keeps in full. Pipeline parallelism splits layers, but a 1F1B schedule keeps p microbatches in flight on the first stage, so that stage holds activations equivalent to the whole model's L layers regardless of p.\n\nThe fix everyone used was **activation recomputation**, from Chen et al. (2016): keep only each layer's input and rerun the forward pass during backward. For transformers that meant checkpointing at layer boundaries, which costs one extra forward pass, nominally 33% more compute and 30 to 40% in the authors' measurements. Megatron's 2021 paper reported 52% of peak on 3,072 GPUs, but that figure counted the recomputed FLOPs as useful work; the real fraction of peak spent on the model itself was lower. Other options existed and were weaker in this setting. ZeRO-R's partitioned activation checkpointing stored checkpoints sharded across tensor-parallel ranks at the price of an extra all-gather per layer. Offloading to CPU (ZeRO-Offload, ZeRO-Infinity) traded PCIe bandwidth for capacity. Checkmate (MLSys 2020) computed optimal rematerialisation schedules with integer programming but was not used in production LLM stacks. Colossal-AI's 2021 sequence parallelism split the whole network along the sequence, including attention via ring self-attention, but replicated weights and optimiser state like data parallelism. GSPMD and SageMaker's tensor parallelism kept activations sharded along the hidden dimension throughout, which required distributed layer norms and more collectives.\n\nThe authors' bet was that most recomputation was waste, and that careful accounting would show where. They count every tensor saved for backward in a standard GPT layer, show that the replicated part is small in FLOPs and big in memory, and that the attention scores term, 5as/h, exceeds the rest of the layer for GPT-3-sized models with 2K sequences. Both observations point at cheap fixes inside the existing Megatron structure, with no new parallel dimension and no change to communication volume. The paper appeared on arXiv in May 2022, two weeks before FlashAttention, and was published at MLSys 2023.",
  "contributions": [
-  "A per-layer formula for activation memory in a transformer: sbh(34 + 5as/h) bytes, and how each form of parallelism changes it.",
-  "Sequence parallelism, which shards the replicated layer-norm and dropout activations along the sequence axis with no extra communication volume.",
-  "Selective activation recomputation, which recomputes only the attention score, softmax and dropout, saving 65 to 70% of activation memory for about 2% extra FLOPs.",
-  "Experiments up to 1T parameters: 5x less activation memory, over 90% of recomputation overhead removed, and 54.2% MFU on a 530B model."
+  "A closed-form estimate of activation memory per transformer layer, sbh(34 + 5as/h) bytes in 16-bit training, broken down by operator, and its versions under tensor, sequence and pipeline parallelism.",
+  "Sequence parallelism: the layer norms and dropouts outside the tensor-parallel regions are split along the sequence dimension, with each all-reduce replaced by a reduce-scatter and an all-gather that move the same bytes, so all activations divide by the tensor-parallel size t.",
+  "Selective activation recomputation: store everything except the attention score, softmax and dropout tensors, cutting activation memory by 65 to 70% for MT-NLG and GPT-3 shapes at under 3% extra FLOPs.",
+  "An evaluation on 22B to 1T parameter models on up to 512 A100s showing about 5 times less activation memory than tensor parallelism alone, recomputation overhead cut from 36% to 2%, and 29 to 32% higher end-to-end throughput than full recomputation.",
+  "Precise definitions of model FLOPs utilisation and hardware FLOPs utilisation with a closed-form FLOP count, and a memory optimisation that frees each pipeline stage's output tensor after it has been sent."
  ],
  "sections": [
   {
-   "title": "1-2 Introduction and Related Work",
+   "title": "Abstract and 1 Introduction",
    "page": 1,
-   "summary": "Tensor and pipeline parallelism shrink parameters but not activations. Full activation recomputation fixes memory but costs 30 to 40% of the time. The paper positions its techniques against ZeRO-style sharding and other memory-efficient tensor parallel proposals.",
+   "summary": "The paper argues that the 30 to 40% cost of full activation recomputation is mostly unnecessary because memory can be reduced enough by other means. Tensor parallelism is confined to NVLink domains because it shrinks GEMMs and needs fast collectives, and pipeline parallelism cannot cut activation memory because it keeps several microbatches in flight. Figure 1 shows that for four configurations from 22B to 1T parameters the baseline activation memory exceeds an 80 GB A100. The headline is 54.2% MFU for the 530B model on 2,240 A100s, against 42.1% with full recomputation.",
    "notes": [
     {
      "page": 1,
-     "quote": "Pipeline parallelism requires storing the activations of several microbatches",
+     "quote": "most of this redundant compute is unnecessary",
      "kind": "key",
-     "note": "A pipeline keeps p micro-batches in flight to avoid bubbles, so the first stage holds activations for the equivalent of all L layers regardless of p. Adding pipeline stages therefore does not shrink activation memory.",
-     "refs": [
-      "megatron-lm-at-scale-2021"
-     ]
+     "note": "This is the paper's thesis and it is a statement about accounting, not about a new parallel algorithm. Full recomputation treats every activation alike: keep the layer input, recompute everything. But activations differ by two orders of magnitude in how many FLOPs it takes to regenerate each byte. GEMM outputs cost thousands of FLOPs per element; softmax and dropout outputs cost a handful. Once you price memory per FLOP, the obvious policy is to store expensive things and recompute cheap ones, and to stop storing things in duplicate across a tensor-parallel group. Both techniques follow from that one view.",
+     "refs": []
     },
     {
-     "page": 2,
-     "quote": "incurs a steep penalty of reducing training efficiency",
-     "kind": "limitation",
-     "note": "Full activation recomputation (store layer inputs, redo the forward pass in backward) added 30 to 40% execution time in the authors' runs. That is the cost this paper wants to avoid.",
+     "page": 1,
+     "quote": "can only help with the memory needed to store model parameters and optimizer state",
+     "kind": "key",
+     "note": "This is the observation most engineers miss when they assume more pipeline stages means less memory per GPU. With a 1F1B schedule, stage one must hold activations for p microbatches before the first backward arrives, and each microbatch covers L/p layers, so the stage holds L layers' worth regardless of p. Pipeline parallelism therefore divides weights and optimiser state by p but leaves peak activation memory unchanged, and only tensor-parallel division, sequence splitting or recomputation can shrink it. Later schedule work (BPipe, Zero Bubble's memory-controlled schedules, DualPipe) attacks exactly this imbalance.",
      "refs": [
-      "gpipe-2019"
+      "zero-bubble-2024"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "2 Related Work",
+   "page": 3,
+   "summary": "The authors place the work among model parallelism (tensor and pipeline), ZeRO-style sharding with data parallelism and CPU offload, an earlier sequence-parallel scheme from Colossal-AI, and the hidden-dimension activation sharding of SageMaker and GSPMD. They dismiss sharding and offload as less efficient at scale and better suited to fine-tuning, criticise the earlier sequence parallelism for replicating weights, and criticise SageMaker and GSPMD for distributed layer norms and extra collectives. Comparison with any of these is declared out of scope.",
+   "notes": [
+    {
+     "page": 3,
+     "quote": "are less efficient and do not scale well to a large numbers of GPUs",
+     "kind": "hindsight",
+     "note": "This dismissal of ZeRO-style sharding aged badly. Within two years fully sharded data parallelism became the outer dimension of most large training jobs: Llama 3 405B combined FSDP with tensor, pipeline and context parallelism on 16K H100s, and PyTorch FSDP, DeepSpeed ZeRO and Megatron's distributed optimiser all shard optimiser state across data-parallel ranks by default. The techniques were complementary rather than competing, which the authors half concede on page 2. The paper's model-parallel-only framing reflects NVIDIA's Megatron view in 2022, not where the field settled.",
+     "refs": [
+      "zero-2020",
+      "pytorch-fsdp-2023",
+      "llama-3-infrastructure-2024"
      ]
     },
     {
      "page": 3,
-     "quote": "The main drawback of these approaches is that they encompass multi-device layer normalization",
+     "quote": "where activations are partitioned along sequence dimensions throughout the network",
      "kind": "context",
-     "note": "Other memory-efficient tensor parallelism (SageMaker, GSPMD) splits along the hidden dimension everywhere, forcing distributed layer norm and four reduce-scatters per layer. The paper's design avoids both costs."
+     "note": "Two different ideas share the name sequence parallelism, and interviews confuse them. Li et al. (2021) split every operator along the sequence, including attention, which needs ring communication of keys and values and replicates all weights. This paper splits only the cheap, sequence-independent operators and leaves attention to tensor parallelism. The Li et al. direction came back for long contexts as Ring Attention (2023), DeepSpeed-Ulysses (2023) and Megatron's context parallelism, which Llama 3 used for 128K tokens. In modern Megatron vocabulary this paper's technique is still called sequence parallelism and the other is context parallelism.",
+     "refs": [
+      "llama-3-infrastructure-2024"
+     ]
+    },
+    {
+     "page": 3,
+     "quote": "An analysis comparing these techniques to ours is outside the scope of this paper",
+     "kind": "critique",
+     "note": "The paper declines to compare against the main alternatives for reducing activation memory: ZeRO-R's partitioned activation checkpoints, CPU offload, SageMaker or GSPMD activation sharding, and partial layer checkpointing. Each would be a natural baseline for the claim that most recomputation is unnecessary. The comparison that is made, against full recomputation of every layer, is the most expensive point on the memory and compute curve, so the 29 to 32% gains are an upper bound on what a well-tuned 2022 system would have gained.",
+     "refs": []
     }
    ]
   },
   {
-   "title": "3-4 Transformer architecture and activation memory",
+   "title": "3 Transformer Architecture and 4.1 Activations memory per transformer layer",
    "page": 3,
-   "summary": "A bottom-up count of what must be stored for backward, giving a closed formula, then how tensor, sequence and pipeline parallelism change it.",
+   "summary": "For a GPT-style layer with 16-bit activations and 1-byte dropout masks, the authors count every tensor saved for backward. The attention block needs 11sbh plus 5as²b bytes: the shared QKV input, Q and K for the score product, the softmax output, its dropout mask, the dropout output and V, the projection input and the output dropout mask. The MLP needs 19sbh (two GEMM inputs, the GeLU input and a dropout mask) and the two layer norms 4sbh. The total is sbh(34 + 5as/h), with small buffers such as layer-norm statistics ignored.",
    "notes": [
     {
      "page": 4,
-     "quote": "Summing the above values, in total, the attention block requires",
-     "kind": "method",
-     "note": "Attention needs 11sbh + 5as^2b bytes. The second term grows with the square of sequence length and comes from the QK^T scores, softmax output and dropout mask. This is the big, cheap-to-recompute chunk."
+     "quote": "Summing the memory required for attention, MLP, and the layer-norms",
+     "kind": "result",
+     "note": "Plugging in numbers makes the formula concrete. For GPT-3 175B with s = 2,048, b = 1 and h = 12,288, sbh is about 25 million, and 34 + 5as/h is 34 + 80 = 114, so one layer needs about 2.9 GB of activations without any parallelism, and 96 layers need about 275 GB per microbatch. The attention-score term alone is 80 of the 114, which is the arithmetic behind both halves of the paper. With tensor parallelism of 8 the score term becomes 10, which is still the largest single piece of the layer.",
+     "refs": []
     },
     {
      "page": 4,
-     "quote": "Activations memory per layer = sbh",
-     "kind": "key",
-     "note": "Equation 1: sbh(34 + 5as/h) bytes per layer in 16-bit precision, with dropout masks one byte each. s is sequence length, b micro-batch, h hidden size, a attention heads. For GPT-3 the second term (5as/h = 80) is larger than the first."
-    },
-    {
-     "page": 5,
-     "quote": "Note that the input activations to these blocks",
-     "kind": "definition",
-     "note": "Plain tensor parallelism divides only the activations inside the attention and MLP blocks by t. Block inputs, layer norms and dropouts stay replicated, leaving a 10sbh term that does not shrink (Equation 2)."
-    },
-    {
-     "page": 8,
-     "quote": "the first stage must store activations for p",
-     "kind": "method",
-     "note": "With 1F1B the first pipeline stage holds p micro-batches of L/p layers, which equals L layers of activations. So the total is sbhL/t x (34 + 5as/h) (Equation 5), independent of the pipeline size."
+     "quote": "In total, MLP block requires 19 sbh bytes of storage.",
+     "kind": "hindsight",
+     "note": "The constants are specific to the 2020-era GPT layer and have shifted with architecture. Modern LLMs such as Llama and PaLM use no dropout, removing the masks and the stored dropout outputs. SwiGLU MLPs with an 8h/3 intermediate size store two projections plus the gated product, changing the 19. Grouped-query attention shrinks K and V. FP8 training in Transformer Engine and DeepSeek-V3 stores some GEMM inputs in 8 bits. The method, enumerating exactly what autograd saves per operator, carries over; the number 34 should be recomputed for each architecture rather than quoted.",
+     "refs": []
     }
    ]
   },
   {
-   "title": "4.2.2 Sequence parallelism",
+   "title": "4.2.1 Tensor Parallelism",
+   "page": 5,
+   "summary": "With Megatron's tensor parallelism, attention heads and the MLP's intermediate dimension are split across t GPUs, with conjugate operators f and f-bar that are identity or all-reduce in forward and backward. Activations inside the blocks are divided by t, but the inputs to the blocks, the layer norms and the post-block dropouts are not. The per-layer memory becomes sbh(10 + 24/t + 5as/(ht)), so 10sbh stays replicated on every rank.",
+   "notes": [
+    {
+     "page": 5,
+     "quote": "are not parallelized, and only activations within each block are divided across",
+     "kind": "key",
+     "note": "The 10 that does not shrink is made of the two layer-norm inputs (4sbh), the two block inputs saved for the first GEMMs (QKV and h-to-4h, 4sbh) and the two dropout masks after attention and MLP (2sbh). Every rank computes these identically because they sit between the all-reduce that ends one block and the identity that starts the next. At t = 8 for GPT-3, the shrinking part is 3 + 10 = 13 and the replicated part is 10, so almost half of activation memory is pure duplication. That duplication is the opportunity sequence parallelism removes.",
+     "refs": [
+      "megatron-lm-at-scale-2021"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "4.2.2 Sequence Parallelism",
    "page": 6,
-   "summary": "Layer norm and dropout operate independently along the sequence axis, so those regions can be split by sequence rather than replicated. Two new conjugate operators g and g-bar switch between sequence-parallel and tensor-parallel regions.",
+   "summary": "The replicated layer norms and dropouts operate independently on each token, so they can be split along the sequence dimension across the same t GPUs. Moving between the sequence-split and tensor-split regions needs an all-gather before the first GEMM and a reduce-scatter after the second, replacing the old identity and all-reduce operators with g and g-bar, which are all-gather and reduce-scatter in forward and the reverse in backward. Since a ring all-reduce is itself a reduce-scatter followed by an all-gather, the bytes moved are unchanged. The gathered input Y is not stored for backward; each rank keeps its sequence shard and re-gathers it during backward, overlapped with gradient computation. Memory becomes sbh(34 + 5as/h)/t, Equation 1 divided by t.",
    "notes": [
     {
      "page": 6,
-     "quote": "We notice that in the non-tensor parallel regions of a transformer layer, the operations are inde-",
+     "quote": "in the non-tensor parallel regions of a transformer layer",
      "kind": "key",
-     "note": "The insight: layer norm, dropout and residual adds act per token, so any partition of the sequence works. Splitting them across the tensor-parallel group removes the replicated 10sbh term."
+     "note": "The condition that makes this work is token independence: layer norm normalises each token's hidden vector on its own and dropout is elementwise, so splitting the sequence across ranks changes nothing mathematically. Attention is not token independent, since each query reads every earlier key, which is why attention stays tensor-parallel across heads. Splitting along the sequence rather than the hidden dimension also avoids the distributed layer norm that GSPMD and SageMaker needed, since each token's full hidden vector stays on one rank. The choice of axis is the whole trick.",
+     "refs": []
     },
     {
      "page": 7,
-     "quote": "Tensor parallelism requires four all-reduces in a single forward and backward pass",
-     "kind": "method",
-     "note": "Sequence parallelism swaps each all-reduce for an all-gather plus a reduce-scatter. A ring all-reduce is a reduce-scatter followed by an all-gather, so bandwidth is identical and there is no communication overhead."
+     "quote": "we note that a ring all-reduce is composed",
+     "kind": "key",
+     "note": "This is the argument interviewers want derived. Tensor parallelism already ends each block with an all-reduce, and a bandwidth-optimal ring all-reduce is a reduce-scatter followed by an all-gather. Sequence parallelism simply moves the layer norm and dropout between those two halves, so they operate on the scattered shard, and the all-gather is deferred until the next GEMM needs the full sequence. Each element still crosses each link the same number of times. The claim is about bandwidth volume only; the number of collective launches doubles, which matters for latency at small sizes.",
+     "refs": []
     },
     {
      "page": 7,
-     "quote": "we do not store the full tensor Y for the backward pass",
-     "kind": "method",
-     "note": "The input to the first linear layer needs the full tensor, so only the local shard is saved and an extra all-gather is done in backward, overlapped with the gradient computation. Memory per layer becomes sbh/t x (34 + 5as/h) (Equation 4)."
+     "quote": "we do not store the full tensor Y for the backward",
+     "kind": "critique",
+     "note": "This detail quietly contradicts the earlier sentence that sequence parallelism adds no communication. Keeping the full gathered Y for the weight-gradient GEMM would leave sbh of replicated memory per GEMM input, so the authors store only the local shard and repeat the all-gather in backward. That is an extra all-gather per tensor-parallel region per layer, a form of recomputation of communication rather than compute. It is overlapped with the input-gradient GEMM, and on NVLink it is cheap, but the accurate statement is that sequence parallelism trades one extra all-gather per block in backward for memory.",
+     "refs": []
+    },
+    {
+     "page": 7,
+     "quote": "The above equation is now Equation 1 divided by the tensor parallel size",
+     "kind": "hindsight",
+     "note": "Beyond memory, splitting the collective into an all-gather feeding a GEMM and a GEMM feeding a reduce-scatter turned out to be the enabler for overlapping tensor-parallel communication with computation. Transformer Engine's comm-GEMM overlap, Google's decomposition of collectives into dependent computation (ASPLOS 2023) and PyTorch's async tensor parallelism (2024) all chunk the all-gather and reduce-scatter so pieces of the GEMM start as soon as their slice arrives. An all-reduce after a GEMM cannot be pipelined that way as easily. Sequence parallelism thus became the standard shape of tensor parallelism, not just a memory option.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "4.2.3 Pipeline Parallelism and 4.3 Total Activations Memory",
+   "page": 8,
+   "summary": "Under 1F1B the first stage stores p microbatches of L/p layers, so total activation memory on the critical stage is sbhL(34 + 5as/h)/t regardless of p; the interleaved schedule multiplies this by 1 + (p minus 1)/(pm). Embedding dropout, the final layer norm, the output projection and the fp32 logits add terms that the authors show are under 0.01% of the total for the 22B model, so Equation 5 is used for the rest of the paper.",
+   "notes": [
+    {
+     "page": 8,
+     "quote": "the first stage must store activations for p",
+     "kind": "limitation",
+     "note": "Two consequences follow that the paper notes but does not solve. Memory is unbalanced: the first stage holds L layers of activations, the last holds roughly L/p, so the model-parallel configuration is sized for the worst stage and later stages waste memory, as Appendix B's Figure 9 shows. And the interleaved schedule that shrinks the bubble increases the first stage's load further. Later work turned this into a design goal: BPipe (ICML 2023) moves activations between stages, and Qi et al.'s memory-controllable schedules (2024) and DeepSeek's DualPipe trade bubble against peak activation memory explicitly.",
+     "refs": [
+      "zero-bubble-2024"
+     ]
+    },
+    {
+     "page": 8,
+     "quote": "the cross entropy loss requires storing the logits which are calculated in",
+     "kind": "hindsight",
+     "note": "The logits term, 4sbv/t bytes in fp32, is negligible here because v is 51,200 and h is large. It stopped being negligible. With Llama 3's 128K vocabulary or Gemma's 256K, the logits for an 8K sequence reach several gigabytes per microbatch and dominate the last pipeline stage, which is why fused or chunked cross-entropy kernels (Liger Kernel, cut cross-entropy, Megatron's vocabulary-parallel loss) compute the loss without materialising full fp32 logits. The paper's own conclusion that only the per-layer term matters holds only for its vocabulary and sequence lengths.",
+     "refs": []
     }
    ]
   },
   {
    "title": "5 Selective Activation Recomputation",
    "page": 8,
-   "summary": "Instead of choosing which layers to checkpoint, choose which operations inside every layer to recompute: those with large activations but few FLOPs.",
+   "summary": "Full recomputation of every layer reduces activations to 2sbhL but costs an extra forward pass. Checkpointing only some layers is too coarse when, as for MT-NLG, each device holds only three layers. Instead, recompute the attention core: the score product, softmax, softmax dropout and attention over V, which account for the 5as/h term and have few FLOPs per element. For GPT-3 this term is 80 versus 34 for the rest, so dropping it saves 70% of activation memory (65% for MT-NLG) at 2.7% (1.6%) extra FLOPs, leaving 34sbhL/t, linear in sequence length and independent of head count. Storing all activations for as many microbatches as fit and recomputing the rest is deferred to Appendix C.",
    "notes": [
     {
      "page": 9,
-     "quote": "This approach does not scale very well to large models",
-     "kind": "limitation",
-     "note": "Checkpointing a subset of layers is too coarse: with only three layers per device on MT-NLG you cannot tune the memory and compute balance finely."
+     "quote": "when training MT-NLG there are only three layers per device",
+     "kind": "critique",
+     "note": "The argument against layer-level partial checkpointing is weaker than presented. On the first pipeline stage the unit of memory is not a layer but a layer times a microbatch in flight, and MT-NLG's stage holds three layers for each of up to 35 microbatches, so there are about a hundred units to choose from. The authors' own Appendix C exploits exactly this by storing full activations for some microbatches. The real reason to prefer selective recomputation is FLOP efficiency per byte saved, not granularity, and the paper never measures layer-level partial checkpointing as a baseline.",
+     "refs": []
     },
     {
      "page": 9,
-     "quote": "These operations generally",
+     "quote": "have large input sizes and thus large activations, however, the number of floating-point operations",
      "kind": "key",
-     "note": "QK^T, softmax, dropout and attention-over-V have big inputs but few FLOPs per element. Recomputing just them removes the 5as/h term entirely, so memory scales linearly with sequence length."
+     "note": "The asymmetry is quadratic against linear in the right places. The score and softmax tensors are a times s squared per sequence, so their memory grows with sequence length squared, while recomputing them needs only the QK product and attention over V, about 4bs squared h FLOPs, small next to the layer's 24bsh squared GEMM FLOPs whenever s is much smaller than 6h. For GPT-3, s/6h is about 3%, matching the 2.7% overhead. The policy stops being cheap when sequences grow towards h, which is one reason it was abandoned once long contexts arrived.",
+     "refs": []
     },
     {
      "page": 9,
-     "quote": "we can save 70% and 65% of the",
-     "kind": "result",
-     "note": "For GPT-3 (5as/h = 80) and MT-NLG (64), selective recomputation saves 70% and 65% of activation memory at a cost of only 2.7% and 1.6% extra FLOPs. The bigger the model and sequence, the better the deal."
+     "quote": "by using selective activation recomputation we can save 70% and 65%",
+     "kind": "hindsight",
+     "note": "FlashAttention appeared on arXiv two weeks after this paper and made this half of the contribution obsolete for new code. It computes attention in tiles held in on-chip SRAM, never writes the s by s score matrix to HBM, and in backward recomputes the tiles from Q, K, V and saved softmax statistics. That is selective recomputation of exactly the same tensors, built into the kernel and faster than storing them. Megatron-Core still exposes a selective option, and later versions extend it to other cheap modules such as activation functions and norms, but with FlashAttention the 5as/h term is gone before any policy applies.",
+     "refs": [
+      "flashattention-2022"
+     ]
+    },
+    {
+     "page": 10,
+     "quote": "to scale linearly with sequence length and be independent of the number of attention",
+     "kind": "context",
+     "note": "Linear in sequence length sounds like a solved problem, but 34sbh/t still grows with s, and context lengths went from 2K to 128K and beyond within two years. At s = 131,072 with h = 16,384 and t = 8, one layer's activations for one sequence are about 9 GB. That is why long-context training added context parallelism, splitting the sequence across another group of GPUs for every operator including attention, on top of this paper's sequence parallelism. Llama 3 used it in the final long-context stage of pre-training.",
+     "refs": [
+      "llama-3-infrastructure-2024"
+     ]
     }
    ]
   },
   {
-   "title": "6 Evaluations",
+   "title": "6 Evaluations, 6.1 Memory Usage and 6.2 Execution Time per Layer",
    "page": 10,
-   "summary": "Memory, per-layer time and end-to-end throughput on 22B to 1T parameter models on A100 clusters.",
+   "summary": "Four GPT configurations (22B, 175B, 530B, 1T) run on Selene with tensor parallelism 8, pipeline parallelism 1 to 64, sequence length 2,048, vocabulary 51,200, microbatch 1 or 4 and no data parallelism. Each technique alone roughly halves activation memory relative to tensor parallelism alone; together they cut it about 5 times, to under 20% of the baseline and about twice what full recomputation uses. For one layer of the 22B model, sequence parallelism speeds forward by 6%, full recomputation adds 39% to the layer time, selective recomputation 7%, and both techniques together 4%; for 530B and 1T the per-layer overhead falls to 2% against 36%.",
    "notes": [
     {
      "page": 10,
-     "quote": "Individually, both techniques cut the memory requirement nearly in half",
+     "quote": "Note that no data parallelism is used in our",
+     "kind": "critique",
+     "note": "The configurations are single model-parallel replicas: 8 GPUs for 22B up to 512 for 1T, with global batches equal to a few dozen sequences. This isolates the techniques cleanly but has two side effects. Interleaved pipelines with 64 to 512 microbatches of size 1 keep bubbles small, which is unrealistic for a replica inside a large data-parallel job where the global batch is split many ways. And there is no ZeRO-style optimiser sharding, so the memory budget left for activations is whatever tensor and pipeline division leaves. The memory results generalise; the exact MFU values do not.",
+     "refs": []
+    },
+    {
+     "page": 10,
+     "quote": "combined provide a 5x reduction bringing",
      "kind": "result",
-     "note": "Together they bring activation memory under 20% of the tensor-parallel baseline, a 5x cut and only about 2x more than full recomputation. Without both, none of the tested models fit."
+     "note": "The baseline in Figure 7 is tensor parallelism alone, Equation 2, not the unparallelised layer. For GPT-3 at t = 8 the coefficients are 23 for the baseline, about 14 with sequence parallelism, 13 with selective recomputation, 4.25 with both and 2 with full recomputation, which reproduces the figure: each technique alone saves around 40%, both together about 80%. So the combination needs about twice the memory of full recomputation while costing a fraction of its compute. That last ratio is the decision a practitioner actually makes.",
+     "refs": []
     },
     {
      "page": 11,
-     "quote": "The overhead of selective recomputation is 1.3ms,",
+     "quote": "the execution of reduce-scatter and all-gather combined is slower than an all-reduce alone",
      "kind": "result",
-     "note": "Backward overhead is 11% for selective versus 64% for full recomputation on one 22B layer; combined with sequence parallelism, total overhead is 4% versus 39%. Full recompute costs more than the ideal 33% because it blocks overlap of all-reduce with weight-gradient work."
+     "note": "This is the honest footnote to the equal-bandwidth argument. Two collectives cost two launches and two synchronisations, and NCCL's all-reduce is the most tuned primitive, so the same bytes take longer split in two. The measured forward speedup of 6% comes from running layer norm and dropout on one eighth of the tokens, and it survives despite slower communication. On hardware with in-switch reduction for all-reduce (NVSwitch SHARP on H100 systems) the gap can widen, which is one reason tensor-parallel overlap techniques that hide the collectives inside GEMMs matter.",
+     "refs": []
     },
     {
      "page": 11,
-     "quote": "For the 530B and 1T cases, the overhead is just 2%",
+     "quote": "as opposed to the expected 33%",
      "kind": "result",
-     "note": "The overhead falls as models grow, from 36% for full recompute down to about 2%."
+     "note": "Recomputing a layer adds one forward pass, and backward is about twice forward, so the naive estimate is one third. The measured 39% is higher because Megatron overlaps the backward all-reduce with the weight-gradient GEMM, and recomputation inserts work that breaks or delays that overlap, exposing communication. The comparison illustrates a broader lesson: recomputation overhead is rarely just FLOPs, because it changes the schedule of everything around it. The growing gap with model size in Figure 8, up to 36% versus 2%, includes this effect.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "6.3 End-to-End Iteration Time",
+   "page": 11,
+   "summary": "Against full recomputation without sequence parallelism, iteration times fall by 29.0% to 32.1% across the four models. The authors define model FLOPs (what the model mathematically needs, independent of implementation) and hardware FLOPs (what is actually executed, including recomputation), with a ratio of about 1 + s/6h for their method, and report MFU rising from 41.5% at 22B to 56.3% at 1T, with HFU at most a point higher. Adding 8-way data parallelism to the 530B model raises iteration time from 37.83 to 39.15 seconds, MFU 56.0% to 54.2%, without overlapping gradient all-reduce.",
+   "notes": [
+    {
+     "page": 12,
+     "quote": "For our method, the hardware to model FLOPs ratio is approximately",
+     "kind": "context",
+     "note": "PaLM introduced MFU a month earlier precisely because hardware utilisation figures were inflated by recomputation, and this paper applies the distinction to Megatron's own history. Megatron's 2021 SC paper reported 52% of peak for a 1T model, but its FLOP count included the recomputed forward pass; by the model-FLOPs definition the comparable full-recomputation number here is 42.1%. Reporting both MFU and HFU makes the real gain visible: the work is not that GPUs got busier, it is that they stopped doing redundant work. Insist on MFU when comparing training-efficiency claims.",
+     "refs": [
+      "megatron-lm-at-scale-2021"
+     ]
     },
     {
      "page": 12,
-     "quote": "We define the model FLOPs utilization (MFU)",
-     "kind": "definition",
-     "note": "MFU counts only FLOPs the model mathematically needs, while HFU counts what the hardware ran, including recomputation. The distinction matters: recomputation raises HFU without making training faster. The 1T model reaches 56.3% MFU and 57.0% HFU."
-    },
+     "quote": "We should note that the results in Table 5 do not use any data parallelism",
+     "kind": "critique",
+     "note": "Table 5's 56% MFU numbers are for a model-parallel replica alone, which is not how anyone trains these models. The single data-parallel experiment that follows adds 3.5% iteration time at 8 replicas with no gradient overlap, and the authors assert overlap would remove most of it. That is plausible for 8 replicas on Selene's InfiniBand, but MT-NLG-scale training ran with far larger data-parallel degrees and global batches, and later reports at 10,000 GPUs (MegaScale, Llama 3) show stragglers and network effects that a 2,240-GPU measurement cannot reveal.",
+     "refs": [
+      "megascale-2024"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "7 Conclusions and Future Work",
+   "page": 13,
+   "summary": "The conclusion restates a 5 times memory reduction and over 90% recovery of recomputation overhead, and names future work: memory fragmentation with large microbatches, non-uniform memory across pipeline stages, and reducing pressure on the first stage.",
+   "notes": [
     {
      "page": 13,
-     "quote": "the time per iteration increases slightly",
+     "quote": "we plan to further reduce the activation memory by resolving the issues arising from",
+     "kind": "hindsight",
+     "note": "Both named problems got dedicated fixes elsewhere. Fragmentation in PyTorch's caching allocator was addressed by expandable segments (2023), which map memory in growable virtual ranges instead of fixed blocks, and by the GMLake work on virtual memory stitching (ASPLOS 2024). First-stage pressure became a scheduling problem: memory-balanced and V-shaped pipeline schedules, activation offload to host memory in Megatron-Core, and DualPipe's bidirectional schedule. The paper's framing, that activation memory is now a first-class constraint on parallel configuration, is what persisted.",
+     "refs": [
+      "pytorch-fsdp-2023"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "Appendices A to C: FLOPs, pipeline memory optimisation, microbatch-level recomputation",
+   "page": 15,
+   "summary": "Appendix A counts only GEMM FLOPs and derives 72BLsh²(1 + s/6h + v/12hL) per iteration as model FLOPs, with selective recomputation adding attention's two s²-sized products. Appendix B frees each pipeline stage's output tensor after sending it, since the next stage holds an identical copy, saving 2.73 GB on the first stage of the 530B model; all results use this. Appendix C stores full activations for as many in-flight microbatches as memory allows and recomputes the rest, raising MFU by 0.7 and 0.4 points for 175B and 530B.",
+   "notes": [
+    {
+     "page": 15,
+     "quote": "matrix multiplications (GEMMs) which are the main contributors to the number of",
+     "kind": "critique",
+     "note": "The FLOP formula became a de facto standard for MFU reporting, which makes its assumptions matter. It counts the attention score and value products for the full s by s matrix, even though causal attention needs only half, and FlashAttention-era kernels skip the masked half. A paper using this formula with a causal kernel overstates MFU by up to the s/6h term, small at 2K tokens and large at 32K. It also ignores non-GEMM work, which is honest for MFU but means MFU cannot reveal time lost in normalisation, activation functions or communication.",
+     "refs": [
+      "flashattention-2022"
+     ]
+    },
+    {
+     "page": 15,
+     "quote": "the output tensor’s data is redundant with the input",
+     "kind": "method",
+     "note": "A small trick with a large effect on the comparison. After a stage sends its output to the next stage, autograd still holds a reference to it, so both stages keep the same tensor. Freeing the sender's copy (it only needs the tensor's shape for backward, since the gradient arrives from the next stage) saves one sbh per microbatch in flight, 2.73 GB on the 530B model's first stage. Because every reported configuration includes it, part of the memory headroom credited to the paper's main techniques depends on this engineering detail, which a reproduction in another framework would need to match.",
+     "refs": []
+    },
+    {
+     "page": 17,
+     "quote": "Microbatch level activation recomputation increases the model FLOPs utilization",
      "kind": "result",
-     "note": "Adding 8-way data parallelism to the 530B model (2,240 GPUs) drops MFU only from 56.0% to 54.2%, i.e. 29% faster than the 42.1% MFU with full recomputation."
+     "note": "The tiny gains, 0.7 and 0.4 MFU points, are themselves a result: once selective recomputation and sequence parallelism are in place, only about 2% of time is left in recomputation, so smarter policies have little to win in this configuration. The idea is still the right one where memory is nearly sufficient, and it generalises to a budgeted checkpointing problem solved per stage. PyTorch's selective activation checkpointing API (2024) and Megatron-Core's per-layer recompute settings let users express such policies directly, and frameworks increasingly let a profiler pick them.",
+     "refs": []
     }
    ]
   }
+ ],
+ "evaluation": "The experiments are well designed for isolating the two techniques and weak for judging them against alternatives. All runs use Selene DGX A100 80 GB nodes with tensor parallelism 8 inside NVLink, pipeline parallelism across InfiniBand, 2,048-token sequences and a 51,200-token vocabulary, for GPT models of 22B, 175B, 530B and 1T parameters on 8 to 512 GPUs, with no data parallelism. Three kinds of result follow.\n\n**Memory (Figure 7, Table 2).** Each technique alone cuts activation memory by about 40% relative to tensor parallelism alone, and together by about 5 times, landing at roughly twice the memory of full recomputation. The analytic coefficients reproduce the figure, which is the strongest validation of the formula. Without both, none of the four configurations fits.\n\n**Per-layer time (Table 4, Figure 8).** On a single 22B layer, full recomputation adds 39%, selective adds 7%, both techniques 4%, and sequence parallelism alone speeds forward by 6% despite slower collectives. For 530B and 1T the overhead drops to 2% against 36%. These numbers are the cleanest evidence in the paper, because they compare policies on identical hardware and model shapes.\n\n**End to end (Table 5).** Iteration time improves 29 to 32% over full recomputation; MFU reaches 56.3% at 1T and 54.2% for 530B at 2,240 GPUs with data parallelism.\n\nWhat to keep in mind when reading:\n\n- **The baseline is the most expensive option.** Full recomputation of every layer is what Megatron did, but partial layer checkpointing, ZeRO-R activation partitioning and CPU offload are not compared, so the gain over a tuned 2022 alternative is unknown.\n- **No data parallelism in the main tables**, and microbatch 1 with many microbatches, which keeps pipeline bubbles unrealistically small.\n- **Standard attention.** Every number assumes the s by s score tensor is materialised. With FlashAttention, released two weeks later, selective recomputation's memory saving is obtained for free and its 2 to 7% cost disappears, so the paper's split of credit between the two techniques does not apply to modern stacks.\n- **Short sequences.** At 2K tokens the s/6h overhead is 3% and the logits term negligible; neither holds at 32K to 128K.\n- **One hardware platform and one tensor-parallel degree.** Sequence parallelism's latency cost and selective recomputation's FLOP cost are both hardware-dependent, and only t = 8 on A100 NVLink is measured.\n\nThe claims follow from the evidence within this regime. The broader framing in the abstract, that recomputation is mostly unnecessary, is right in spirit and has been borne out, partly for reasons the paper did not foresee.",
+ "strengths": [
+  {
+   "point": "A usable analytic model",
+   "detail": "The per-layer formula, built operator by operator and extended to tensor, sequence and pipeline parallelism, lets an engineer predict whether a configuration fits before launching it. Figure 7's measurements line up with the coefficients, so the model is validated, not just asserted. It is still the standard starting point for activation-memory reasoning."
+  },
+  {
+   "point": "Sequence parallelism costs almost nothing",
+   "detail": "Rewriting each all-reduce as its two halves and moving token-independent operators between them removes all duplicated activations with no change in communication volume and a small forward speedup. It requires no change to the model, which is why it became a default flag in Megatron-Core, NeMo and most large training stacks."
+  },
+  {
+   "point": "Memory priced against FLOPs",
+   "detail": "Selective recomputation turns checkpointing from a per-layer binary decision into a per-operator choice by cost per byte, saving 65 to 70% of activations for under 3% extra FLOPs on GPT-3 and MT-NLG shapes. The principle outlived its original target and is how DeepSeek-V3, Megatron-Core and PyTorch's selective checkpointing choose what to recompute."
+  },
+  {
+   "point": "Clear efficiency metrics",
+   "detail": "Separating model FLOPs from hardware FLOPs, with a closed-form count, exposed how recomputation had inflated earlier utilisation numbers, including Megatron's own. MFU and HFU in this form became the vocabulary for comparing training systems."
+  },
+  {
+   "point": "Large, honest scale",
+   "detail": "Results cover four model sizes up to 1T parameters on up to 2,240 A100s, including per-layer breakdowns that make the source of each gain visible, and they report where things did not improve as expected, such as reduce-scatter plus all-gather being slower than all-reduce."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Baselines stop at full recomputation",
+   "detail": "Partial layer checkpointing, ZeRO-R partitioned activations, CPU offload and hidden-dimension sharding are named and then excluded from comparison. The headline gains are therefore against the costliest option, and the reader cannot tell how much of the 30% a well-tuned alternative would already have captured."
+  },
+  {
+   "point": "Selective recomputation's target vanished",
+   "detail": "The method assumes attention materialises s by s score tensors. FlashAttention, published two weeks later, never stores them and recomputes them in backward inside the kernel, so the 5as/h term and most of this technique's benefit disappear in modern stacks. The paper cannot be blamed for timing, but its relative credit between the two techniques is no longer accurate."
+  },
+  {
+   "point": "No communication overhead is overstated",
+   "detail": "Volume is unchanged, but the number of collectives doubles and the backward pass re-gathers each block's input, an extra all-gather per region per layer. Table 4 shows reduce-scatter plus all-gather is slower than all-reduce on A100 NVLink. The cost is small, but it is not zero, and it grows when tensor parallelism crosses slower links."
+  },
+  {
+   "point": "Architecture-specific constants",
+   "detail": "The 34 and the 5as/h assume a 2020-era GPT layer with dropout, GeLU, multi-head attention and a 51K vocabulary. Modern models drop dropout, use SwiGLU and grouped-query attention, and have 128K to 256K vocabularies, which change the constants and make the logits term significant. Quoting the formula unchanged for Llama-style models gives wrong answers."
+  },
+  {
+   "point": "Short-sequence regime",
+   "detail": "Everything is evaluated at 2,048 tokens, where recomputing attention costs 3% and 34sbh/t fits. As contexts grew to 128K, the linear term alone exceeded memory and the recompute cost of attention stopped being small, requiring context parallelism, which the paper explicitly sets aside by leaving attention to tensor parallelism."
+  },
+  {
+   "point": "Pipeline memory imbalance left open",
+   "detail": "The analysis shows the first stage holds L layers of activations whatever p is, and Appendix B shows the imbalance, but the techniques reduce the level, not the skew. Later schedules (BPipe, memory-controlled zero-bubble variants, DualPipe) and activation offload were needed to use the spare memory on later stages."
+  }
+ ],
+ "hindsight": "Sequence parallelism became standard almost immediately. Megatron-LM and NeMo shipped it in 2022, it is the default companion of tensor parallelism in Megatron-Core, and it is part of every published 3D or 4D layout from NVIDIA-based stacks, including Llama 3's combination of tensor, context, pipeline and FSDP parallelism on 16K H100s. Its larger long-term effect was on communication overlap: because tensor-parallel regions now begin with an all-gather and end with a reduce-scatter adjacent to GEMMs, those collectives can be chunked and overlapped with the GEMM itself. Transformer Engine's userbuffer overlap, Google's collective decomposition work (ASPLOS 2023) and PyTorch's async tensor parallelism (2024) all exploit that structure.\n\nSelective recomputation had a short life in its original form. FlashAttention (arXiv May 2022, NeurIPS 2022) made the score tensors disappear from HBM entirely by tiling attention in SRAM and recomputing tiles in backward, which is the same policy implemented as a kernel. FlashAttention-2 (2023) and FlashAttention-3 (2024) became the default attention path in Megatron-Core via Transformer Engine, after which the selective flag protects almost nothing. The principle survived and generalised: DeepSeek-V3's technical report (December 2024) recomputes RMSNorm, MLA up-projections and SwiGLU outputs in backward and stores some activations in FP8, and PyTorch added a selective activation checkpointing API (2024) where policies name which operators to save.\n\nThe memory formula became interview canon and the basis of most memory calculators, but its constants drifted as architectures changed: no dropout, SwiGLU, grouped-query attention, very large vocabularies. The logits term the paper calls negligible became the dominant activation on the last pipeline stage for 128K-vocabulary models, prompting chunked and fused cross-entropy kernels.\n\nThe paper's dismissal of ZeRO-style sharding as unsuited to large-scale training was wrong. FSDP and the distributed optimiser are now the outer parallel dimension almost everywhere, complementary to tensor and sequence parallelism rather than an alternative.\n\nThe part of the sequence the paper chose not to split, attention, became the next frontier. Long-context training needs every operator split along the sequence, which brought back the Li et al. idea as Ring Attention, DeepSpeed-Ulysses and Megatron's context parallelism. The MFU and HFU definitions, finally, are how training efficiency is reported today, with one caveat the paper did not foresee: its FLOP formula counts full rather than causal attention, so MFU computed with it overstates efficiency for long sequences with causal kernels.",
+ "future": "Redesigning this today, keep the accounting discipline and sequence parallelism unchanged. Enumerating exactly what autograd saves, per operator, with each parallel dimension's divisor, is still the right way to plan a configuration, and splitting token-independent operators along the sequence inside a tensor-parallel group is free memory.\n\nDrop selective recomputation of attention as a separate policy, because a FlashAttention-class kernel already does it. Replace the fixed rule with a planner: profile each operator's saved bytes and recompute cost, then solve a budgeted choice per pipeline stage and per microbatch in flight, as Checkmate proposed and as PyTorch's selective checkpointing and Megatron-Core's recompute settings now allow. Add activation offload to host memory for the first pipeline stages, where memory is scarce, while later stages store everything. Use FP8 or other compressed storage for activations whose gradients tolerate it, as DeepSeek-V3 does.\n\nFor long contexts, add context parallelism (ring or all-gather based) alongside sequence parallelism, and chunk the loss so vocabulary-sized logits are never materialised. Fold tensor-parallel communication into GEMMs with chunked all-gather and reduce-scatter overlap from the start.\n\nOpen problems remain: choosing tensor, sequence, context, pipeline and data parallel degrees together with recompute and offload policies is still largely manual; memory imbalance across pipeline stages is managed rather than solved; and MFU accounting needs a shared convention for causal attention, mixture-of-experts and FP8 so that numbers from different papers can be compared.",
+ "refs": [
+  "megatron-lm-at-scale-2021",
+  "zero-2020",
+  "gpipe-2019",
+  "flashattention-2022",
+  "flashattention-3-2024",
+  "pytorch-fsdp-2023",
+  "llama-3-infrastructure-2024",
+  "zero-bubble-2024",
+  "megascale-2024"
  ],
  "terms": [
   {
    "term": "Activations",
-   "meaning": "Tensors made in the forward pass and needed for backward, excluding parameters and optimiser state."
-  },
-  {
-   "term": "Sequence parallelism",
-   "meaning": "Splitting the layer-norm and dropout regions of a transformer along the sequence dimension across the tensor-parallel group."
-  },
-  {
-   "term": "Selective activation recomputation",
-   "meaning": "Recomputing only the attention internals (scores, softmax, dropout) in backward, not whole layers."
+   "meaning": "In this paper, every tensor created in the forward pass that autograd keeps for the backward pass, including dropout masks, excluding weights and optimiser state."
   },
   {
    "term": "Full activation recomputation",
-   "meaning": "Storing only layer inputs and re-running each layer's forward pass during backward."
+   "meaning": "Storing only each transformer layer's input and rerunning the whole layer's forward pass during backward; costs roughly one extra forward pass."
   },
   {
-   "term": "MFU and HFU",
-   "meaning": "Model and hardware FLOPs utilisation: useful FLOPs, and all executed FLOPs including recomputation, as a share of peak."
+   "term": "Selective activation recomputation",
+   "meaning": "Storing everything except the attention score, softmax and dropout tensors, and recomputing only those in backward because they are large in memory and cheap in FLOPs."
   },
   {
-   "term": "g and g-bar",
-   "meaning": "Conjugate operators that are all-gather and reduce-scatter in opposite directions, converting between sequence-parallel and tensor-parallel layouts."
+   "term": "Tensor parallelism",
+   "meaning": "Megatron's split of attention heads and MLP columns and rows across t GPUs, with an all-reduce at the end of each block in forward and at the start in backward."
+  },
+  {
+   "term": "Sequence parallelism",
+   "meaning": "Here, splitting the layer norms and dropouts outside tensor-parallel regions along the sequence dimension across the same t GPUs; not the same as splitting attention along the sequence, which is now called context parallelism."
+  },
+  {
+   "term": "g and g-bar operators",
+   "meaning": "The conjugate collectives at region boundaries: g is all-gather in forward and reduce-scatter in backward, g-bar the reverse."
+  },
+  {
+   "term": "Context parallelism",
+   "meaning": "A later technique that splits every operator, including attention, along the sequence across a separate group of GPUs, needed for very long contexts."
+  },
+  {
+   "term": "1F1B schedule",
+   "meaning": "A pipeline schedule that alternates one forward and one backward microbatch per stage once warmed up, so the first stage keeps p microbatches of activations in flight."
+  },
+  {
+   "term": "Interleaved schedule",
+   "meaning": "Megatron's pipeline schedule that assigns m non-contiguous chunks of layers to each stage, shrinking the bubble by m at the cost of more communication and slightly more activation memory."
+  },
+  {
+   "term": "Model FLOPs utilisation (MFU)",
+   "meaning": "FLOPs the model mathematically needs per iteration, divided by iteration time and by peak hardware FLOPs; recomputation does not count."
+  },
+  {
+   "term": "Hardware FLOPs utilisation (HFU)",
+   "meaning": "FLOPs actually executed, including recomputation, divided by time and peak; always at least MFU."
+  },
+  {
+   "term": "sbh",
+   "meaning": "Sequence length times microbatch size times hidden size, the element count of one hidden-state tensor and the unit in which the paper's memory formulas are written."
   }
  ],
  "questions": [
-  "Why does adding pipeline stages not reduce the activation memory of the first stage, according to the paper?",
-  "Why does sequence parallelism add no communication volume even though it introduces all-gathers and reduce-scatters?",
-  "Why are the attention score, softmax and dropout the right things to recompute, and how does the benefit change with sequence length and model size?",
-  "What is the difference between MFU and HFU, and why does it matter when comparing recomputation strategies?",
-  "How does selective recomputation change the scaling of activation memory with the number of attention heads and sequence length?"
+  {
+   "q": "Derive why a transformer layer needs about sbh(34 + 5as/h) bytes of activations, and which term dominates for GPT-3.",
+   "a": "Count what backward needs in 16-bit with 1-byte masks: attention stores its shared QKV input, Q and K, V, the projection input and an output dropout mask (11sbh) plus the softmax output, its mask and the dropout output, which are a times s squared times b in size (5as²b). The MLP stores both GEMM inputs, the GeLU input and a mask (19sbh), and two layer norms store their inputs (4sbh). Factoring out sbh gives 34 + 5as/h. For GPT-3, 5as/h = 5 × 96 × 2048 / 12288 = 80, more than twice the 34, so attention scores dominate at 2K tokens."
+  },
+  {
+   "q": "Why does sequence parallelism not add communication volume? Is it truly free?",
+   "a": "Tensor parallelism ends each block with an all-reduce, and a ring all-reduce is a reduce-scatter followed by an all-gather. Sequence parallelism places the layer norm and dropout between those halves, operating on sequence shards, so the same bytes move. It is not entirely free: the number of collectives doubles, which costs latency, the paper measures reduce-scatter plus all-gather as slower than one all-reduce, and storing only the local shard of each GEMM input means an extra all-gather in backward. The net effect is still positive because layer norm and dropout run on 1/t of the tokens."
+  },
+  {
+   "q": "Pipeline parallelism splits layers across p stages. Why doesn't it reduce activation memory?",
+   "a": "To keep the pipeline busy under 1F1B, the first stage runs p forward microbatches before its first backward, so it stores activations for p microbatches. Each microbatch covers L/p layers, so the total is L layers' worth regardless of p. Weights and optimiser state do divide by p. Interleaving makes the first stage slightly worse. So activations must be reduced by tensor and sequence splitting or recomputation, or by schedules designed to cap in-flight activations."
+  },
+  {
+   "q": "How does FlashAttention change the conclusions of this paper?",
+   "a": "FlashAttention tiles attention in on-chip SRAM and never writes the s by s scores to HBM; in backward it recomputes them from Q, K, V and saved softmax statistics. That removes the 5as/h term without any separate recomputation policy and at no real cost, so selective recomputation in this paper's sense has nothing left to do. The remaining 34sbh/t is what sequence parallelism divides, so sequence parallelism remains important. The paper's insight about pricing memory against FLOPs survives; its specific target does not."
+  },
+  {
+   "q": "Why are the Table 5 MFU numbers higher than the abstract's 54.2%, and what do both leave out?",
+   "a": "Table 5 runs a single model-parallel replica with no data parallelism, so there is no gradient all-reduce. The 54.2% adds 8-way data parallelism to the 530B model on 2,240 GPUs without overlapping gradient communication, adding about 1.3 seconds to a 38-second step. Neither captures what happens at much larger data-parallel degrees, where stragglers, network congestion and failures reduce effective throughput, as MegaScale and Llama 3 reported at 10,000 GPUs and more."
+  },
+  {
+   "q": "What is the difference between MFU and HFU, and why did the field need both?",
+   "a": "MFU counts only the FLOPs the model mathematically needs; HFU counts everything executed, including recomputed forward passes. With full recomputation HFU exceeds MFU by about a third, so a system can look busy while a quarter of its work is redundant. Megatron's 2021 paper reported 52% of peak with recomputation counted; the comparable MFU here is 42.1%. Comparing systems requires MFU, and HFU tells you how much of the gap is recomputation rather than idle time."
+  },
+  {
+   "q": "You are training a Llama-style 70B model at 32K context on H100s. How would you apply this paper's ideas?",
+   "a": "Re-derive the per-layer constants for the architecture: no dropout, SwiGLU, grouped-query attention and a large vocabulary change the 34 and make the logits term significant. Use FlashAttention so attention scores are never stored. Use tensor parallelism with sequence parallelism inside the NVLink domain, add context parallelism if 34sbh/t still does not fit at 32K, and chunk the cross-entropy so fp32 logits are never materialised. Then choose recomputation per module and per pipeline stage, recomputing cheap elementwise work first and offloading activations on the first stages if needed."
+  },
+  {
+   "q": "The paper argues layer-level partial checkpointing is too coarse. Is that convincing?",
+   "a": "Only partly. With three layers per device for MT-NLG, choosing whole layers is coarse per microbatch, but the first pipeline stage holds those three layers for up to 35 microbatches in flight, giving about a hundred units to choose among, which the authors exploit themselves in Appendix C. The stronger argument for selective recomputation is efficiency: it frees 65 to 70% of activations for under 3% extra FLOPs, while checkpointing a whole layer costs a third of that layer's compute to free memory dominated by the same score tensors. A fair evaluation would have included partial layer checkpointing as a baseline."
+  }
  ],
  "related": [
   {
    "id": "megatron-lm-at-scale-2021",
-   "why": "The tensor and pipeline parallel setup that this work improves, from the same codebase."
-  },
-  {
-   "id": "zero-2020",
-   "why": "Shards model states rather than activations, and its ZeRO-R partitions activation checkpoints, a different approach."
-  },
-  {
-   "id": "gpipe-2019",
-   "why": "Introduced activation re-materialisation in pipelines, the full-recompute baseline here."
+   "why": "The tensor, pipeline and data parallel system this paper extends; its 1F1B and interleaved schedules set the activation-memory problem solved here."
   },
   {
    "id": "flashattention-2022",
-   "why": "Also avoids storing the large attention matrix, by recomputing it inside a fused kernel."
+   "why": "Released two weeks later, it removes the attention score tensors from memory inside the kernel, making selective recomputation largely redundant."
+  },
+  {
+   "id": "zero-2020",
+   "why": "The sharding alternative the paper dismisses; ZeRO-R's partitioned activation checkpointing is the closest uncompared baseline, and ZeRO-style sharding became complementary to this work."
   },
   {
    "id": "pytorch-fsdp-2023",
-   "why": "A data-parallel route to memory savings that composes with these techniques."
+   "why": "FSDP is the data-parallel sharding dimension that, combined with tensor and sequence parallelism, formed the standard large-model layout."
+  },
+  {
+   "id": "gpipe-2019",
+   "why": "Introduced microbatch pipelining with re-materialisation, the full-recomputation default this paper reduces."
   },
   {
    "id": "zero-bubble-2024",
-   "why": "Pipeline schedules where activation memory is again a central constraint."
+   "why": "Pipeline schedule work that treats first-stage activation memory as a tunable trade-off against the bubble, addressing the imbalance this paper leaves open."
+  },
+  {
+   "id": "llama-3-infrastructure-2024",
+   "why": "A production 4D layout that uses sequence parallelism with tensor parallelism and adds the context parallelism this paper set aside."
   }
  ]
 }

@@ -1,233 +1,463 @@
 {
  "id": "shuffling-fast-and-slow-locus-2019",
- "tldr": "Locus runs MapReduce-style analytics on serverless functions and fixes the shuffle bottleneck by mixing cheap slow storage (S3) with a small amount of fast expensive storage (Redis). A performance model picks the shuffle method, the parallelism, the worker size and the amount of fast storage.",
- "why": "Serverless functions give fine-grained elasticity that suits ad hoc analytics, but they cannot talk to each other directly, so intermediate data goes through shared storage. A hash shuffle creates M times R small objects, and S3 request-rate limits make it hundreds of times slower than a VM cluster. Locus shows that a small fast tier restores performance at close to cluster cost, and that the right configuration can be chosen by modelling.",
+ "version": 2,
+ "tldr": "Locus runs map-reduce style analytics on AWS Lambda and attacks the step that breaks it: the shuffle, whose number of intermediate objects grows with the square of the data size over function memory and overwhelms S3's request limits. Its answer is a cost and performance model that chooses between shuffling through S3, through a provisioned Redis cluster, or through a multi-round hybrid that keeps small objects in a little fast storage and only large sorted runs in S3. Verdict: the diagnosis (request rate, not bandwidth, is the wall) and the habit of modelling cost explicitly are lasting; the system itself depends on a fast tier that was not serverless, cost accounting that prorates it by the second, and 2018 limits that have since moved.",
+ "why": "Every attempt to run data processing on functions hits the same quadratic shuffle, and this paper is where it was quantified and modelled. The reasoning, that per-request limits and wall-clock billing change which configuration is cheapest, carries over to any design that shuffles through object storage: lakehouse engines, remote shuffle services, ML data pipelines. In interviews it is the standard reference for \"can you run MapReduce on Lambda, and what breaks?\" and a good exercise in reading cost claims critically.",
+ "context": "In 2017 and 2018 the Berkeley RISELab group around Ion Stoica was testing how far general computation could go on AWS Lambda. PyWren (SoCC 2017), with two of this paper's authors, showed that a Python `map` over thousands of Lambdas with inputs and outputs in S3 could reach tens of teraflops and near-cluster aggregate bandwidth to S3, and argued, following the group's earlier \"disk locality considered irrelevant\" (HotOS 2011), that losing data locality no longer mattered. PyWren also found the weak spot: anything with all-to-all communication. ExCamera (NSDI 2017) had run video encoding on thousands of tiny Lambdas by having functions talk directly through a rendezvous server, but that needs every function alive at once, and providers promised no such thing.\n\nLambda in 2018 was a small box: 3 GB of memory at most, a 5-minute limit (raised to 15 minutes late that year), 512 MB of local disk, and CPU and network that grew with memory. Intermediate data therefore had to go to shared storage. The obvious choice, S3, offered plenty of aggregate bandwidth but charged per request and throttled at a few thousand requests per second per partition of the key space. A shuffle from M mappers to R reducers creates M times R objects, and with function-sized partitions both M and R grow with the data, so a 100 TB sort with 1 GB partitions needs 10 billion objects. In-memory stores such as Redis on ElastiCache handled small requests a hundred times faster but were rented by the node by the hour and priced hundreds of times higher per gigabyte stored.\n\nMeanwhile the serverless story for analytics was being told elsewhere. BigQuery, Athena and Redshift Spectrum offered SQL without a cluster by running inside the provider, where a dedicated shuffle tier exists (Google advertised a Dataflow Shuffle service). Stanford's Pocket (OSDI 2018), published the same season, argued for a new elastic ephemeral store for functions. Spark and Hadoop on VMs remained the default, sized for the largest stage of a job and idle for the rest.\n\nThe bet of Locus is that no new storage service is needed. Users can combine the two kinds that already exist, cheap and slow S3 plus a small amount of fast, expensive Redis, the way a single machine combines memory and disk, and a simple analytic model can tell them how much of each to buy and how to structure the shuffle. The paper positions this as giving users the elasticity of functions across a query's very uneven stages, while keeping cost close to a well-run Spark cluster.",
  "contributions": [
-  "Measurement of why shuffle fails on serverless: S3 rate limits, per-worker bandwidth that varies with parallelism and worker size, and the number of intermediate files.",
-  "Cost and time models for slow-only, fast-only and hybrid shuffles, including straggler modelling.",
-  "A multi-round hybrid shuffle that sorts within a round in fast storage and merges rounds in slow storage.",
-  "An implementation on PyWren with Lambda, S3 and ElastiCache Redis, evaluated on TPC-DS, CloudSort and the Big Data Benchmark."
+  "A quantified explanation of why serverless shuffles fail: the object count is quadratic in data size over function memory, and S3's per-request throttling and per-request pricing, not its bandwidth, make the naive approach hundreds of times slower than a cluster.",
+  "A closed-form performance and cost model for three shuffle strategies (slow-only, fast-only, hybrid) parameterised by data size, function memory, parallelism, fast-storage size and benchmarked storage limits.",
+  "A hybrid multi-round shuffle that range-partitions each round through fast storage and writes sorted runs to S3, followed by a final merge, with bounds on the fast-storage size from slow-storage bandwidth and request rate.",
+  "The observation that when fast-storage bandwidth binds, buying more fast storage can lower total cost, because compute is billed for wall-clock time spent waiting on I/O.",
+  "A PyWren-based prototype with straggler modelling and speculation, evaluated on TPC-DS, CloudSort up to 100 TB and the Big Data Benchmark against Spark and Redshift, with model errors around 15%."
  ],
  "sections": [
   {
-   "title": "1-2 Introduction and background",
+   "title": "Abstract and 1 Introduction",
    "page": 2,
-   "summary": "Elasticity helps analytics because stages differ a lot in size, but pushing shuffle through S3 is extremely slow. The paper sizes the problem with a 100 TB sort and compares the storage classes available in the cloud.",
+   "summary": "The introduction argues that serverless's fine-grained elasticity suits ad hoc analytics, because the stages of a query such as TPC-DS Q95 vary from under a megabyte to 66 GB of input and a fixed cluster must be sized for the largest. It then shows that naive serverless shuffles are up to 500 times slower than a cluster for 100 TB CloudSort, because intermediate data must go through shared storage and S3 cannot sustain the request rate. The proposal is to mix slow and fast cloud storage like a memory hierarchy, guided by a model. The headline claims: 4 to 500 times faster than S3-only, up to 59% fewer core-seconds than Spark at similar latency, within 2 times of Redshift, and about 15% model error.",
    "notes": [
     {
      "page": 2,
-     "quote": "a shuffle from 1000 map tasks to 1000 reduce tasks leads to 1M data blocks",
-     "kind": "key",
-     "note": "Shuffle cost grows with the square of the number of tasks, since every mapper writes a partition for every reducer. Many small tasks, which serverless encourages, makes the object count explode."
+     "quote": "of serverless is key to achieve high utilization for general",
+     "kind": "critique",
+     "note": "The utilisation argument is real but narrower than it sounds. Elasticity saves core-seconds only when stage sizes differ a lot and a cluster cannot shrink between them; the paper's own numbers say Lambda cost 1.92 times more per core-second than the c3.8xlarge baseline, so a query must save about half its core-seconds before Lambda breaks even. Autoscaling clusters, spot instances and multi-tenant engines also reclaim idle cores. In hindsight, elasticity for analytics was delivered mainly by providers' own engines (BigQuery slots, Athena, Redshift Serverless in 2022) where the shuffle tier is shared and invisible, not by users composing functions."
     },
     {
      "page": 2,
-     "quote": "this query consists of eight stages and the amount of input data at each",
+     "quote": "map tasks to 1000 reduce tasks leads to 1M data blocks being",
+     "kind": "key",
+     "note": "This is the paper's central fact. In a hash shuffle each mapper writes one object per reducer, so the object count is M times R, and because each task must fit in a function's memory, both M and R grow linearly with the data size S. The count therefore grows as (S/w) squared, where w is function memory. Bandwidth grows linearly with S, request count quadratically, so at large S every request-limited store hits a wall long before bandwidth runs out. The same arithmetic tells you the cheapest fix: larger w. Lambda's move to 10 GB functions in December 2020 cut the object count for a given job by over 10 times."
+    },
+    {
+     "page": 2,
+     "quote": "Cloud providers typically provide no guarantees on concurrent execu-",
      "kind": "context",
-     "note": "TPC-DS query 95 varies from under 1 MB to 66 GB across stages. A fixed VM cluster must be sized for the largest stage, while functions can scale each stage."
+     "note": "This footnote rules out the most efficient shuffle, direct transfer between functions, and it deserves more weight than a footnote. ExCamera made direct transfers work by launching all workers together and relaying through a rendezvous server; later work such as FMI (2023) used NAT traversal to open direct TCP connections between Lambdas. Both depend on mappers and reducers running at the same time, which a provider does not guarantee and which a long shuffle cannot assume given the then 5-minute limit. Going through storage decouples the two sides in time, the same reason MapReduce wrote map outputs to local disk, but here the disk is a remote service with a request meter."
+    },
+    {
+     "page": 3,
+     "quote": "since it requires no provisioning time (vs. minutes to setup a",
+     "kind": "hindsight",
+     "note": "The argument for choosing Locus over a faster warehouse rests on provisioning time and cluster sizing, both of which providers removed within a few years. Redshift gained concurrency scaling (2019) and Redshift Serverless (2022), Athena and BigQuery never needed provisioning, and Snowflake's per-second warehouses resume in seconds. Once the warehouse is itself elastic, a system that is 1.6 to 2 times slower and built from user-managed parts loses its main selling point. The paper's comparison was fair for 2018, but the advantage it identified was the kind a provider can absorb.",
+     "refs": [
+      "redshift-re-invented-2022",
+      "snowflake-2016"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "2.1-2.2 Serverless: what fits, and the challenges for analytics",
+   "page": 3,
+   "summary": "This part lists the Lambda limits of the time (5 minutes, 3 GB, 512 MB of local disk) and argues that elasticity helps analytics both within a stage, because cores are released as tasks finish instead of idling behind stragglers, and across stages of very different sizes. It then sets out a model in which a driver compiles a query into a DAG and runs each task as a function. Reading inputs from S3 is fine, because function-to-S3 bandwidth is comparable to disk; compute scales nearly linearly; the problem is the shuffle, since direct connections are unreliable and the alternative is to persist M times R partitions.",
+   "notes": [
+    {
+     "page": 4,
+     "quote": "unlike existing frameworks, functions are not co-located",
+     "kind": "context",
+     "note": "Read this against the group's own 2011 position paper, \"Disk-locality in datacenter computing considered irrelevant\", which this section cites. That paper was right about bandwidth: network bandwidth caught up with disk, so where bytes live stopped mattering for scans. Locus is the discovery that it was wrong about operations. Remote storage charges and throttles per request and adds tens of milliseconds per access, so small objects behave nothing like small reads from a local disk or page cache. The same split shows up across the field: disaggregated storage is fine for large sequential I/O and painful for fine-grained access, which is why every disaggregated engine adds a local or in-memory tier."
+    }
+   ]
+  },
+  {
+   "title": "2.3-2.4 Scaling shuffle (CloudSort example) and cloud storage comparison",
+   "page": 4,
+   "summary": "Sorting 100 TB with 1 GB partitions means 10^5 mappers, 10^5 reducers and 10^10 intermediate objects. S3 throttles at a few thousand requests per second per bucket (Figure 1, probed with AIMD, shows it also keeps failing requests for a while after the client backs off); at 10,000 requests per second the shuffle would take about 2 million seconds, 500 times the record, and cost $5,000 in write requests alone. Redis or Memcached handle 100,000 requests per second per shard and tiny objects but cost 733 times more than S3 per gigabyte-hour. Table 1 shows S3's request rate falls slowly with object size while Redis's falls in proportion, because Redis is bandwidth-bound past 10 KB.",
+   "notes": [
+    {
+     "page": 4,
+     "quote": "reading 10KB objects. We see that S3 not only enforces a rate",
+     "kind": "hindsight",
+     "note": "Figure 1 is one of the few public measurements of S3 throttling dynamics, and its lesson, that a client must back off and that the penalty outlasts the overload, still holds. The numbers, though, were a moving target. In July 2018 AWS announced at least 3,500 writes and 5,500 reads per second per key prefix, with automatic partitioning as load grows, so a shuffle that spreads keys across many prefixes can scale far past one bucket's few thousand. The ceiling is real but it is per prefix and adaptive, which makes q_s in the model a function of key design and warm-up time rather than a constant."
     },
     {
      "page": 4,
-     "quote": "First cloud providers do not provide any guarantees on when functions are executed",
-     "kind": "method",
-     "note": "Direct function-to-function transfer fails for two reasons: sender and receiver may not run at the same time, and the time limit may be too short to move the data.",
+     "quote": "or 10 billion intermediate files",
+     "kind": "critique",
+     "note": "The 10 billion figure assumes the simplest hash shuffle, one object per mapper-reducer pair, and the paper's slow-only baseline inherits it. Two standard tricks change the arithmetic. A mapper can write one object holding all its partitions and reducers can fetch their slice with byte-range GETs, which makes writes linear though reads stay quadratic. A two-level exchange, as in Lambada (SIGMOD 2020), routes data through an intermediate layer of about the square root of P groups, cutting requests from P squared to roughly 2P times the square root of P. Starling (SIGMOD 2020) showed S3-only shuffles can be competitive with such tricks. So the 500 times slowdown measures a naive design, not S3."
+    },
+    {
+     "page": 5,
+     "quote": "costs 2 . 344 cents if we use a managed Redis service such as",
+     "kind": "critique",
+     "note": "The 733 times price gap compares storage per gigabyte-hour, which is the wrong unit for shuffle data that lives for seconds or minutes. For transient data, S3's cost is dominated by requests ($5 per million writes in Table 2) and Redis's by the hourly node price regardless of use. A gigabyte written as a thousand 1 MB objects and read back costs about half a cent in S3 requests, far more than its storage. The right comparison is cost per shuffle at a given object size and duration, which the model in section 3 does compute; the headline ratio in the text overstates how expensive the fast tier is for this use and understates how expensive S3 requests are."
+    },
+    {
+     "page": 5,
+     "quote": "less cache service yet as of writing this paper and users need to provision",
+     "kind": "hindsight",
+     "note": "This footnote names the paper's biggest dependency: the fast tier is a provisioned cluster, so Locus is serverless only on the compute side, and its cost model assumes the cluster appears for exactly the job's duration. The authors predicted that elastic fast storage would arrive, and it did, slowly and from several directions: Pocket (2018) and Jiffy (EuroSys 2022) as research systems, ElastiCache Serverless and S3 Express One Zone (both November 2023) as products, and Lambda's /tmp grew to 10 GB in 2022. Express One Zone in particular, with single-digit millisecond latency and much higher request rates, narrows the slow-fast gap the whole design is built around.",
      "refs": [
       "pocket-elastic-ephemeral-storage-for-serverless-2018"
      ]
-    },
-    {
-     "page": 5,
-     "quote": "which makes it 733 ⇥ more expensive",
-     "kind": "result",
-     "note": "Managed Redis costs 733 times more per GB-hour than S3. S3 caps out at thousands of requests per second, so a 100 TB sort would take about 2 million seconds, 500 times the record. Neither tier alone works."
     }
    ]
   },
   {
-   "title": "3.1-3.2 System model and storage characteristics",
+   "title": "3.1-3.3 System model, storage characteristics and shuffle cost models",
    "page": 5,
-   "summary": "The model has a few knobs: worker memory w, parallelism p and fast-storage size r. It fixes constants for bandwidth, request-rate limits and prices by benchmarking.",
+   "summary": "The model uses the shuffle size S, function memory w, parallelism p and fast-storage size r, plus benchmarked per-worker bandwidth b, request limits q_s and q_f, and fast-storage server bandwidth b_f. Figure 2 shows per-worker S3 bandwidth varies two to three times with concurrency and grows sub-linearly with memory, so many small workers get more aggregate bandwidth but generate more small requests. Slow-only shuffle time is twice the larger of the request-bound and bandwidth-bound times; fast-only is the same with an effective bandwidth capped by the Redis cluster's NICs. Because of that cap, adding fast storage can make a job both faster and cheaper.",
    "notes": [
     {
      "page": 6,
-     "quote": "the write bandwidth is around 18 MB/s per worker or 1080",
+     "quote": "For example with 60 workers each having 0.5G of memory,",
      "kind": "result",
-     "note": "Many small workers beat a few big ones in aggregate bandwidth: 60 workers at 0.5 GB give about 1080 MB/s of writes, while 10 workers at 3 GB give about 400 MB/s. But more workers means more small requests, so the best point is in the middle."
+     "note": "This example, 60 small workers writing 1,080 MB/s against 400 MB/s for 10 large ones with the same total memory, is the measurement behind a theme the paper returns to in Figure 9: on Lambda, network bandwidth is allocated per sandbox far more generously than CPU or memory, so buying many small functions buys bandwidth cheaply. It is an artefact of how Lambda packed sandboxes onto hosts in 2018, not a property of serverless, and nothing guarantees it. The model treats b as a benchmarked constant per memory size, so any change in placement or network shaping invalidates its choices until benchmarks are rerun."
     },
     {
-     "page": 6,
-     "quote": "we use offline benchmarking",
-     "kind": "limitation",
-     "note": "Cloud storage limits drift over time, so the profile must be rerun. The authors flag this as future work in Section 4.1."
+     "page": 7,
+     "quote": "also reduces the cost! Assume the amount of fast storage is",
+     "kind": "key",
+     "note": "The surprise has a simple cause: Lambda bills wall-clock time, so functions blocked on I/O cost as much as functions computing. If the Redis cluster's NICs are the bottleneck, doubling the cluster halves the shuffle time, halves the bill for p waiting functions, and leaves the fast-storage bill unchanged (twice the nodes for half the time). Three assumptions carry the argument: fast-storage bandwidth scales linearly with nodes, request throughput is not the limit, and the fast tier is billed only while the job runs. The third is the fragile one, since real ElastiCache nodes are rented by the hour and take minutes to provision."
     }
    ]
   },
   {
-   "title": "3.3-3.4 Shuffle cost models and the hybrid shuffle",
-   "page": 6,
-   "summary": "Slow-only shuffle time is bounded by the request-rate limit or the aggregate bandwidth, whichever is worse. Fast-only is bounded by the fast tier's bandwidth. The hybrid method runs rounds of size r in fast storage and merges the sorted ranges from slow storage at the end.",
+   "title": "3.4 Hybrid shuffle",
+   "page": 7,
+   "summary": "To shuffle more data than the fast tier can hold, the hybrid shuffle runs S/r rounds. In each, partition tasks read a slice of the input from S3 and range-partition it into Redis; combine tasks read each partition back and write a sorted run to S3. Because every round uses the same range boundaries, a final merge reads one run per round for each output partition and merges them. The model gives the time per round and of the merge, and bounds r: above the point where S3 bandwidth binds, more fast storage is useless; below the point where the merge's request count exceeds S3's limit, too many rounds make it slow. Pipelining partition and combine tasks within a round through append and delete-after-read adds speed at a cost.",
    "notes": [
     {
-     "page": 5,
-     "quote": "we assume each storage service limits the aggregate number of requests/sec",
-     "kind": "definition",
-     "note": "Each tier is described by an operation-rate cap, qs for slow and qf for fast, and by bandwidth. The shuffle needs (S/w) squared requests, which is why the cap dominates for small partitions."
+     "page": 7,
+     "quote": "To do that, we introduce a multi-round shuffle that uses",
+     "kind": "method",
+     "note": "Recognise this as an external merge sort mapped onto cloud tiers. Redis plays the role of RAM, each round produces sorted runs the way a run-generation pass does, S3 holds the runs like disk, and the final step is a multi-way merge. The quadratic small-object traffic stays in the tier that can absorb it, and S3 sees (S/w) times (S/r) larger objects instead of (S/w) squared. The classic trade-offs carry over: fewer, larger runs need more memory; more runs make the merge wider and more request-bound. The design also requires a range partitioner fixed before the first round, so it needs a sample of the key distribution up front."
     },
     {
      "page": 7,
-     "quote": "using more fast memory improves not only the performance, but",
+     "quote": "Second, since the final stage needs to read outputs from all",
      "kind": "key",
-     "note": "When fast-tier bandwidth is the bottleneck, doubling it halves the time and halves the compute bill, while the fast storage bill stays the same. Adding resources can lower cost."
-    },
-    {
-     "page": 7,
-     "quote": "We propose a hybrid shuffle method that combines the inexpensive slow storage",
-     "kind": "method",
-     "note": "A 100 TB sort becomes 100 rounds of 1 TB. Each round range-partitions into fast storage and writes to slow storage. A final merge reads all rounds. The same range partitioner is reused, so merges are cheap."
-    },
-    {
-     "page": 7,
-     "quote": "First, provisioning fast storage does not help when slow storage bandwidth becomes bottle-",
-     "kind": "method",
-     "note": "Two limits bracket the right amount of fast storage. Too much is wasted once slow bandwidth is the bottleneck. Too little means too many rounds, and the merge then reads too many files for the slow-store request cap."
+     "note": "This bound is what makes the fast-storage size a real optimisation rather than \"as much as you can afford\". Each output partition reads one object per round, so the merge issues roughly (S/w) times (S/r) GETs, and S3's request limit caps the number of rounds and hence sets a minimum r. Slow-storage bandwidth sets the maximum useful r. Between those bounds, the model searches for the cheapest point. The resulting rule of thumb, that a fast tier of a few percent of the shuffle size gets most of the benefit, is the paper's most transferable practical result, and section 5.3 tests it at 2 to 5% for 100 TB."
     },
     {
      "page": 8,
-     "quote": "we cannot apply speculative execution to mitigate stragglers",
-     "kind": "limitation",
-     "note": "Pipelining partition and combine tasks with append and delete-after-read removes round boundaries. That speeds up small shuffles but loses task-level retries and speculation, so it only suits smaller shuffles."
+     "quote": "key for each intermediate data, we cannot apply speculative",
+     "kind": "critique",
+     "note": "This sentence states a principle that the rest of the system relies on: deterministic, immutable outputs are what make retries and speculative copies safe. If every task writes whole objects under deterministic names, a duplicate task overwrites identical bytes and the first finisher wins, exactly as MapReduce's atomic output renames did. Appending to shared keys breaks that, because a retried mapper appends its data twice. Push-based shuffle services later solved the same problem by tagging each block with its map task and attempt and deduplicating at the merger (LinkedIn's Magnet, 2020). Locus simply gives up fault tolerance for pipelined rounds, which is why it limits pipelining to small shuffles.",
+     "refs": [
+      "mapreduce-2004"
+     ]
     }
    ]
   },
   {
-   "title": "3.5-3.6 Stragglers and a model case study",
+   "title": "3.5-3.6 Modelling stragglers and case study",
    "page": 8,
-   "summary": "Network stragglers come from aggressive storage sharing, and are modelled by sampling real bandwidth distributions in a simulator with speculative copies. Predictions for sorts from 20 GB to 100 TB show where each method wins.",
+   "summary": "Some Lambda containers get 4 to 8 times less bandwidth to S3 than others (Figure 4), so per-task times vary widely. Locus samples per-container bandwidth from measured distributions and runs an execution simulator to predict stage times, and it launches speculative copies once a set fraction of tasks in the last wave finish. Applying the model to CloudSort from 20 GB to 100 TB (Figure 5) shows slow and fast storage are similar for small sorts, fast storage is about twice as fast at 100 GB, and for 10 TB and above the hybrid is far cheaper than fast-only while about twice as slow.",
    "notes": [
     {
      "page": 8,
-     "quote": "some containers get between 4-8 ⇥ lower bandwidth",
-     "kind": "result",
-     "note": "Per-container bandwidth to S3 has high variance, so average-bandwidth models miss tail latency. Locus samples measured distributions per worker size and launches speculative copies late in each wave."
-    },
-    {
-     "page": 8,
-     "quote": "hybrid shuffle is around 6 x",
-     "kind": "result",
-     "note": "At 100 TB the hybrid shuffle is about 6 times cheaper than fast-only and only about 2 times slower. Below roughly 100 GB the two single-tier options are close and slow storage is cheaper."
+     "quote": "given the aggressive storage sharing implied by the",
+     "kind": "context",
+     "note": "Stragglers are worse on functions than on a dedicated cluster for a structural reason: each sandbox shares a host NIC with unknown neighbours, and placement changes on every invocation. The paper's mitigation is the classic one from Mantri and LATE (launch copies of the slowest tasks), made cheaper by elasticity: a spare Lambda costs nothing until it runs. The less obvious point is that the model must contain straggler behaviour, because a BSP stage ends when its slowest task ends, and an average-bandwidth model would systematically under-predict. Even with sampling, section 5.4 reports an 11% average under-estimate, consistent with a tail the simulator does not fully capture.",
+     "refs": [
+      "the-tail-at-scale-2013"
+     ]
     }
    ]
   },
   {
-   "title": "4-5.2 Implementation and end-to-end results",
-   "page": 9,
-   "summary": "Locus extends PyWren, using Lambda for compute, S3 as slow storage and Redis on EC2 as fast storage. On TPC-DS and CloudSort it is close to Spark on VMs and within about 2 times of Redshift.",
+   "title": "4 Implementation and 4.1 Model extensions",
+   "page": 8,
+   "summary": "Locus extends PyWren with a shuffle operator and the model-driven configurator, runs on Lambda with S3 as slow storage and Redis nodes as fast storage. SQL queries are executed by taking Spark's physical plans and implementing operators in Pandas, which processes whole partitions at once rather than streaming records. The model is extended with per-partition access counters for known skewed patterns such as broadcast joins and tree AllReduce, and storage benchmarks are run once at install and reused, with the authors noting they may drift.",
    "notes": [
     {
-     "page": 10,
-     "quote": "Locus can save cluster time up to 59%",
-     "kind": "result",
-     "note": "Measured in core-seconds, since functions are released when a stage ends. Query time stays near Spark's, sometimes 2 times better, even though Lambda costs 1.92 times more per core-second than EC2."
-    },
-    {
-     "page": 10,
-     "quote": "Compared to Redshift, Locus is 1.56 ⇥",
-     "kind": "limitation",
-     "note": "Locus is 1.56 to 1.99 times slower than Redshift. The authors blame Python and Pandas without fine-grained pipelining, a 25 Gbps network and Redshift's Spectrum layer. A replay with pipelining shows 23 to 37 percent lower latency."
-    },
-    {
-     "page": 11,
-     "quote": "we are within 13% of the cost for 100TB record",
-     "kind": "result",
-     "note": "With fast storage holding 5 percent of the data, Locus matches Spark's 2945 s versus 2983 s on a 100 TB sort. It is 15 percent cheaper at 10 TB and 73 percent more expensive at 1 TB, where the fast-only path is a poorer cost point."
-    },
-    {
-     "page": 11,
-     "quote": "it can be cheaper in terms of $ per Gbps compared to reserved in-",
-     "kind": "key",
-     "note": "Lambda is dearer per CPU cycle, but many small functions buy aggregate network bandwidth cheaply. For network-bound jobs serverless can be both faster and cheaper."
-    }
-   ]
-  },
-  {
-   "title": "5.3-5.5 How much fast storage and model accuracy",
-   "page": 12,
-   "summary": "The experiments show that configuration choices interact, so a model is needed. Even 2 percent fast storage makes a 100 TB sort finish, and the model predicts time and cost within about 15 percent.",
-   "notes": [
-    {
-     "page": 12,
-     "quote": "makes performance 2.5 ⇥ worse, as now the bottleneck",
-     "kind": "result",
-     "note": "Going from 200 to 400 workers on a 100 GB slow-only sort made things 2.5 times worse because the S3 request cap became the limit. The same change helped a 10 GB sort, which is why manual tuning fails."
-    },
-    {
-     "page": 12,
-     "quote": "increasing parallelism to 400 becomes beneficial with fast storage",
-     "kind": "key",
-     "note": "A small fast tier changes which resource is the bottleneck, so extra parallelism pays off. The right move depends on the current limit."
+     "page": 9,
+     "quote": "query plan from Apache Spark and then use Pandas to imple-",
+     "kind": "critique",
+     "note": "Locus is a shuffle layer and a planner, not a query engine. Its SQL plans are copied from Spark and its operators are Pandas calls in Python, so every comparison with Spark and Redshift mixes two variables: the serverless architecture and a much slower execution engine with no record-level pipelining. That cuts both ways. The Redshift gap is mostly the engine, as the authors argue, but the wins over Spark are achieved despite it, which suggests the shuffle design is sound. Later serverless query engines such as Starling and Lambada used compiled operators and narrowed the engine gap, which is the fairer test of the architecture."
     },
     {
      "page": 9,
-     "quote": "average error of 15.9% for performance and 14.8% for cost",
+     "quote": "currently for cases like AllReduce and broadcast join where",
+     "kind": "limitation",
+     "note": "The model needs to know data sizes, and access patterns, before the job runs. Skew that is data-dependent, such as a join key with one huge value or a reducer that receives ten times its share, is not modelled, and the range partitioner for the hybrid shuffle must be chosen before the first round. Real analytics engines handle this at run time: Spark's adaptive query execution (Spark 3.0, 2020) splits skewed partitions after measuring map output sizes. A serverless planner that commits to rounds and fast-storage size in advance has nowhere to absorb a mis-estimate except the slowest function, which is also the one billed longest."
+    },
+    {
+     "page": 9,
+     "quote": "systems, the performance characteristics could change over",
+     "kind": "hindsight",
+     "note": "This caveat turned out to be the main threat to the model. Within two years of publication almost every constant in it changed: S3's per-prefix limits and automatic partitioning (2018), Lambda's 15-minute limit (2018), 10 GB functions with up to 6 vCPUs and 1 ms billing (2020), S3 strong read-after-write consistency (December 2020), 10 GB of ephemeral disk (2022) and S3 Express One Zone (2023). Each shifts the balance between request-bound and bandwidth-bound regimes. The form of the model survives; its calibration has a shelf life measured in months, which argues for measuring limits continuously during execution rather than once at install."
+    }
+   ]
+  },
+  {
+   "title": "5 Evaluation setup and 5.1 TPC-DS queries",
+   "page": 9,
+   "summary": "Experiments run on Lambda with S3 and a Redis cluster on r4.2xlarge instances, against Spark 2.3.1 on c3.8xlarge and Redshift on ds2.8xlarge, both at 512 cores; VM costs are prorated to the second. Four TPC-DS queries at scale factor 1,000 (33 to 312 GB of input) are run with Locus never using more core-seconds than Spark. Locus saves up to 59% of core-seconds, ranges from 20 s slower to twice as fast as Spark, and is 1.56 to 1.99 times slower than Redshift, which the authors attribute to Python, no in-task pipelining, faster Redshift networking and its Spectrum pool. A trace replay suggests pipelining would cut latency 23 to 37%. S3-only shuffles fail on three of the four queries.",
+   "notes": [
+    {
+     "page": 9,
+     "quote": "for VM-based experiments we pro-rate the hourly cost to a",
+     "kind": "critique",
+     "note": "The cost comparison rests on accounting choices that favour short jobs. Prorating the Redis cluster per second assumes it exists only while the query runs, yet provisioning an ElastiCache or EC2 cluster takes minutes, the same objection the paper raises against Redshift. A user running ad hoc queries would keep the fast tier up between them, or pay start-up time per query. The footnote also says VM billing was per minute, but EC2 had moved to per-second billing (with a 60-second minimum) in October 2017, so the stated generosity toward the baseline is smaller than claimed. Neither choice changes the qualitative picture, but both narrow the margins that \"comparable cost\" depends on."
+    },
+    {
+     "page": 10,
+     "quote": "ferent stages of a query, but make sure that we never use",
+     "kind": "critique",
+     "note": "Core-seconds are a convenient proxy for cost but a slippery one on Lambda. A Lambda \"core\" is a share of a vCPU proportional to memory, so a 1.5 GB function gets about one vCPU and a smaller one less, while a c3.8xlarge core is a full hyperthread with local SSD. Capping Locus at Spark's core-seconds therefore does not equalise compute. The paper also notes Lambda cost 1.92 times more per core-second, so the 58 to 59% savings on Q16 and Q94 shrink to roughly 20% in compute dollars before Redis is added, and on Q1 and Q95, where core-seconds are about equal, Lambda's premium should make Locus dearer (the text's own sentence on which queries are cheaper names a non-existent \"Q4\"). The interesting claim is elasticity, and the honest metric is dollars, which Figure 6(c) gives."
+    },
+    {
+     "page": 10,
+     "quote": "replay them to numerically simulate an pipelined execution",
+     "kind": "critique",
+     "note": "The explanation of the Redshift gap is a hypothesis tested by simulation, not by building the pipelined engine. Replaying traces with I/O and compute overlapped gives 23 to 37% lower latency, which would close much but not all of the gap, and the 19% cost saving from 25 Gbps Redis nodes is a model output. These what-if analyses are reasonable, but they are the paper evaluating its own model with its own model. The remaining gap is left to \"porting to a lower-level language\", which is also where much of Redshift's advantage really lies: compiled, vectorised operators, columnar storage and zone maps that a Pandas-on-S3 design cannot match."
+    }
+   ]
+  },
+  {
+   "title": "5.2 CloudSort benchmark",
+   "page": 10,
+   "summary": "Daytona CloudSort ranks the cost of sorting 100 TB on public cloud; the 2016 winner sorted it in 2,983 s on 395 VMs for $144. Locus matches the time (2,945 s) for $163, within 13%, and is 15% cheaper at 10 TB but 73% more expensive at 1 TB, where it chooses the costlier fast-only shuffle. Spark baselines for 1 and 10 TB were sized to match Locus's time. On a 1 TB string sort that Redshift can run, Locus is an order of magnitude faster than Redshift and Spark reading from S3, and close to Spark on HDFS. Running the same Python code on Lambda and on reserved VMs (Figure 9) shows Lambda can be cheaper per Gbps of network.",
+   "notes": [
+    {
+     "page": 11,
+     "quote": "i2.8xlarge instances until the sort times matched those ob-",
+     "kind": "critique",
+     "note": "Sizing Spark to match Locus's completion time is a reasonable way to compare cost at equal speed, but it means the Spark configurations were not chosen to minimise cost, which is what CloudSort measures. The 100 TB comparison is against a 2016 record run on a different cloud's 2016 prices, so \"within 13%\" compares 2018 AWS list prices with a two-year-old entry. Later records moved the bar sharply: Exoshuffle on Ray set the CloudSort record in 2022 at roughly $97 for 100 TB on AWS, using a shuffle library on ordinary VMs. That result, not a function-based sort, is the reference point for cheap large shuffles today.",
+     "refs": [
+      "exoshuffle-2023"
+     ]
+    },
+    {
+     "page": 11,
+     "quote": "Since Redshift does not support querying against ran-",
+     "kind": "critique",
+     "note": "Table 6 is the most flattering comparison in the paper and needs careful reading. Locus is ten times faster than Spark reading from S3 (39 s against 4 min 27 s), but Spark reading the same data from HDFS takes 35 s, so the gap mostly measures Spark's 2018 S3 connector, not Spark's shuffle. Redshift is reading external S3 data through Spectrum on a string sort, a workload it was never designed for. The honest takeaway is narrower: Locus's S3 I/O path, with many parallel functions, extracts S3 bandwidth far better than a cluster's connector did at the time."
+    },
+    {
+     "page": 11,
+     "quote": "cheaper in terms of $ per Gbps compared to reserved in-",
      "kind": "result",
-     "note": "The model is accurate enough to pick between slow-only, fast-only and hybrid, and to choose parallelism and worker size without trial runs."
+     "note": "Figure 9 holds the paper's subtlest finding. With identical Python code, smaller Lambda functions are both faster and cheaper, because more of them means more aggregate network bandwidth and each costs less. Lambda is expensive per CPU cycle but, in 2018, cheap per unit of network bandwidth compared with a c1.xlarge cluster. So the right workloads for functions are bandwidth-bound ones, and Locus is effectively buying network from Lambda and request capacity from Redis. The finding depends on provider pricing and placement policy, which can change without notice, and it says nothing about cross-AZ transfer charges, which the paper does not model."
+    }
+   ]
+  },
+  {
+   "title": "5.3-5.5 How much fast storage, model accuracy and Big Data Benchmark",
+   "page": 12,
+   "summary": "Two effects are shown. First, adding parallelism helps or hurts depending on which resource binds: for a 10 GB S3-only sort, going from 10 to 40 workers is 3.2 times faster and cheaper, but for 100 GB going from 200 to 400 workers is 2.5 times slower because S3's request limit binds, unless fast storage absorbs the requests. Second, for 100 TB, fast storage of 2% to 5% of the data cuts time almost linearly from 6,850 s to 2,945 s at roughly constant cost. The model predicts time and cost within 16.9% and 14.8% on average, under-estimating runtime by 11%. On the Big Data Benchmark join, Locus with 160 functions is within 1.75 times of Spark and 2.02 times of Redshift at equal cores.",
+   "notes": [
+    {
+     "page": 12,
+     "quote": "lelism from 200 to 400 with 2.5G worker memory size (Fig-",
+     "kind": "key",
+     "note": "This is the paper's best illustration of why a model is needed at all. The same knob, more parallelism, makes a 10 GB sort 3.2 times faster and a 100 GB sort 2.5 times slower, because the larger job crosses from bandwidth-bound to request-bound and the extra workers only add requests. Users tuning by intuition, or a default autoscaler that adds workers when a stage is slow, would make the 100 GB case worse. With fast storage added, the same 400 workers help again. The general rule, find the binding resource before adding any other, is the transferable lesson for anyone sizing serverless or disaggregated jobs."
+    },
+    {
+     "page": 12,
+     "quote": "we see that even with 2% of memory, the 100TB sort be-",
+     "kind": "result",
+     "note": "Table 7 supports the \"small fast tier\" claim well: 2% of the data in Redis already makes a 100 TB sort finish in under two hours, and 5% halves that again. The cost row is the interesting part. It barely moves (163 to 186 dollars) and is not monotonic, which is the fast-storage paradox from section 3.3 in practice: more Redis costs more per second but the job takes fewer seconds. With only one run per configuration, differences of 5 to 10% in cost are within noise. The result tells you to buy enough fast storage to stop being request-bound and then optimise for time, since cost is nearly flat."
+    },
+    {
+     "page": 12,
+     "quote": "trends pretty well, with an average error of 16.9% for run-",
+     "kind": "critique",
+     "note": "Note that the introduction and section 5 claim 15.9% average runtime error while this paragraph says 16.9%; one is a typo, and the paper does not say which. More important is what was validated: sort jobs only, on the same AWS services the benchmarks calibrated, with errors largest for S3-only (21.5%) where S3's shared, variable behaviour matters most, and a consistent 11% under-estimate. For choosing between strategies that differ by orders of magnitude, as in Figure 10, 15 to 20% is ample. For choosing the fast-storage size near the cost-flat region of Table 7, it is not, which matters because that is the decision the model was built to automate."
+    }
+   ]
+  },
+  {
+   "title": "6 Related work and 7 Conclusion",
+   "page": 13,
+   "summary": "Related work points to Google's separate shuffle service as sharing Locus's idea of an external elastic shuffle, to Hadoop and Spark's shuffle implementations that do not suit serverless, to classic external sorting and cache-sensitive sorts that the hybrid shuffle extends, to coflow scheduling, and to database cost models for memory hierarchies that the Locus model resembles. The conclusion restates that mixing slow and fast storage is necessary for cost-effective serverless analytics and that Locus is preferable to provisioned systems despite being up to twice as slow.",
+   "notes": [
+    {
+     "page": 13,
+     "quote": "providing a separate service just for shuffle [23].",
+     "kind": "hindsight",
+     "note": "The sentence the paper passes over quickly is where the industry actually went. Shuffle became a managed tier inside data platforms: Google's Dataflow Shuffle and BigQuery's disaggregated in-memory shuffle (described in the Dremel retrospective, 2020), Snowflake's ephemeral storage for intermediate data (NSDI 2020), and remote shuffle services for Spark such as LinkedIn's Magnet (2020), Apache Celeborn and Uniffle. Each provides what Locus assembled by hand, a fast tier sized to the job and merged runs for reducers, but run by the platform so that it is shared, elastic and fault-tolerant. Users stopped composing Lambda and Redis for analytics.",
+     "refs": [
+      "dremel-2020",
+      "building-an-elastic-query-engine-on-disaggregate-2020",
+      "exoshuffle-2023"
+     ]
     }
    ]
   }
+ ],
+ "evaluation": "The evaluation covers four TPC-DS queries at scale factor 1,000, Daytona CloudSort from 1 TB to 100 TB, a 1 TB string sort, a 100 GB sort on Lambda against VMs, sensitivity studies on parallelism and fast-storage size, model validation on sorts, and one Big Data Benchmark join. Baselines are Spark 2.3.1 on c3.8xlarge (512 cores, or i2.8xlarge sized to match times for sort), Redshift on ds2.8xlarge, and Locus with S3 only.\n\nThe numbers that matter:\n\n- **Slow-only versus hybrid** (4 to 500 times) shows that the request wall is real, but the slow-only baseline is a naive hash shuffle with no object coalescing or multi-level exchange, so the 500 times figure measures a strawman at 100 TB.\n- **Versus Spark**: comparable time at up to 59% fewer core-seconds on TPC-DS, and within 13% of the 2016 CloudSort record cost at 100 TB. Because Lambda cost 1.92 times more per core-second, core-second savings translate into much smaller dollar savings, and on two of four queries Locus costs more.\n- **Versus Redshift**: 1.56 to 2 times slower, explained by engine differences and partly closed only in simulation.\n- **Model accuracy**: about 15 to 17% average error with an 11% optimistic bias, validated on the sort workload it was calibrated for.\n\nWhat is missing or weak:\n\n- **Cost accounting for the fast tier.** Redis is prorated per second as if it appeared with the job; real clusters take minutes to provision and are billed by the hour. The paper uses provisioning time as an argument against Redshift but does not apply it to its own fast tier.\n- **Workload coverage.** Four hand-picked TPC-DS queries out of 99, one join template, and mostly sort. No skewed joins, no multi-tenant runs, no repeated queries where caching would matter.\n- **Variance.** Lambda-to-S3 bandwidth varies 4 to 8 times across containers, yet results are reported as single runs with no error bars.\n- **Failures.** Pipelined rounds give up fault tolerance; no experiment injects failures or measures retry cost.\n- **Network transfer costs** across availability zones are not modelled.\n- **Stronger baselines** for S3-only shuffles (byte-range reads, two-level exchange) and for Spark on S3 (a better connector) would have made the comparisons fairer.\n\nThe central claims, that request rate is the bottleneck and that a small fast tier chosen by a model fixes most of it, follow from the evidence. The cost-parity claims are plausible for 2018 prices but depend on accounting choices that a skeptical reader should discount.",
+ "strengths": [
+  {
+   "point": "Finds the real bottleneck",
+   "detail": "The paper shows that serverless shuffle fails on request count, not bandwidth, and derives why: object count grows as the square of data size over function memory. This reframing explains PyWren's limits and predicted the effect of later changes such as 10 GB functions, which shrink the problem quadratically."
+  },
+  {
+   "point": "Explicit cost modelling",
+   "detail": "Every design choice is expressed as a time and dollar trade-off with measurable inputs, and the model exposes non-obvious results such as more fast storage lowering total cost when bandwidth binds. This style of reasoning, with billing granularity as a first-class variable, is how cloud systems should be designed and is still uncommon in papers."
+  },
+  {
+   "point": "A small fast tier goes a long way",
+   "detail": "The hybrid multi-round shuffle with 2 to 5% of the data in Redis makes a 100 TB sort feasible on functions at near-record cost, and the bounds on the fast-storage size give a usable rule for sizing a hot tier in front of an object store."
+  },
+  {
+   "point": "Honest about failure modes",
+   "detail": "The paper states that pipelining forfeits speculation and fault tolerance, that the fast tier is not serverless, that benchmarks may drift and that Redshift is faster. Those admissions make it easy to see exactly which assumptions the results depend on."
+  },
+  {
+   "point": "Measurements others reused",
+   "detail": "The S3 throttling curve under AIMD probing, the per-worker bandwidth versus memory and concurrency, and the straggler bandwidth distributions were rare public data on how Lambda and S3 behaved under load in 2018."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "The fast tier is provisioned",
+   "detail": "Redis on EC2 or ElastiCache had to be sized and started in advance, so the system is elastic only on the compute side. The cost model prorates the cluster per second, which no user could buy; real deployments would pay for idle time or for minutes of start-up per query."
+  },
+  {
+   "point": "Naive slow-only baseline",
+   "detail": "The S3-only shuffle writes one object per mapper-reducer pair. Coalesced map outputs with byte-range reads, and two-level exchanges as in Lambada and Starling (both SIGMOD 2020), cut request counts sharply without any fast storage, so the headline 500 times overstates the need for a fast tier."
+  },
+  {
+   "point": "Execution engine confounds comparisons",
+   "detail": "Operators are Pandas over Spark-derived plans, without record-level pipelining. Comparisons against Spark and Redshift therefore mix architecture with engine quality, and the Redshift gap is explained only by simulation."
+  },
+  {
+   "point": "Static calibration in a moving environment",
+   "detail": "The model's constants (S3 request limits, Lambda memory and network, prices) changed repeatedly within two years. Benchmarks run once at install cannot track that, and the 11% optimistic bias suggests unmodelled overheads even under stable conditions."
+  },
+  {
+   "point": "Skew and failures untested",
+   "detail": "Data-dependent skew is not modelled, the range partitioner and round count are fixed in advance, and pipelined rounds lose fault tolerance. None of these are exercised in the evaluation, though all are common in production analytics."
+  },
+  {
+   "point": "Single runs, few queries",
+   "detail": "Results are single measurements on a platform with 4 to 8 times bandwidth variance across containers, on four TPC-DS queries and mostly sort workloads. Small cost differences, such as the non-monotonic costs in Table 7, cannot be distinguished from noise."
+  }
+ ],
+ "hindsight": "The **diagnosis** aged very well. \"Shuffle on functions is quadratic in object count\" is now textbook, and the Berkeley View (2019), written by the same group, lists it among serverless computing's main limits. The idea of a small, fast intermediate tier sized against a cheap object store also became standard, but as a platform feature rather than a user-assembled one. BigQuery's in-memory shuffle tier, Snowflake's ephemeral storage (NSDI 2020), Dataflow Shuffle and remote shuffle services for Spark (Magnet at LinkedIn in 2020, Apache Celeborn, Uniffle, cloud-backed shuffle plugins) all keep shuffle data in a managed fast tier and merge it for reducers.\n\nThe **system** did not become a product. Serverless analytics went to providers' own engines (Athena, BigQuery, Redshift Serverless in 2022, Snowflake) where the shuffle tier is shared across tenants and never visible to users. Research on function-based query processing continued with Starling and Lambada (both SIGMOD 2020), which used compiled operators and cleverer exchange patterns to make S3-only shuffles viable without a provisioned cache, and with Pocket and later Jiffy (EuroSys 2022) on elastic ephemeral memory for functions. The economic case also weakened because providers relaxed the very limits that created the problem: S3 per-prefix request scaling (2018), 10 GB Lambda functions with 6 vCPUs (2020), 10 GB of ephemeral disk (2022), and S3 Express One Zone and ElastiCache Serverless (both 2023) that offer elastic fast storage directly.\n\nThe **cost-model habit** is the paper's most durable legacy. Its insight that wall-clock billing makes idle waiting expensive, so buying more of a bottleneck resource can lower total cost, reappears in later work on serverless ML training and inference and in any analysis of per-second cloud billing. The CloudSort benchmark itself moved on: Exoshuffle on Ray set the 2022 record at roughly $97 for 100 TB, about a third below the 2016 entry Locus was compared with, using ordinary VMs and a library-level shuffle. That suggests the cheapest large shuffle today comes from a good shuffle design on cheap VMs and spot capacity, not from function elasticity.\n\nWhat the paper underestimated is how fast the cloud's constants change and how much providers would rather absorb a pattern into a managed service than leave it to users. What it got right is that the shuffle is where serverless data processing lives or dies, and that the answer is a hierarchy chosen by cost.",
+ "future": "Keep the model's structure: identify the binding resource (request rate, client bandwidth, server bandwidth) for each strategy, express time and dollars together, and choose the tier mix and parallelism from that. Keep the multi-round external-sort structure for shuffles larger than the fast tier.\n\nChange the parts tied to 2018. Use large functions (10 GB, 6 vCPUs) to cut the object count by two orders of magnitude before reaching for a fast tier. Coalesce map outputs into one object per mapper with byte-range reads, and use a two-level exchange when partitions are many. Treat S3 Express One Zone or an elastic serverless cache as the middle tier, so the fast tier scales with the job and is billed for it. Replace Pandas with a vectorised, pipelined engine such as DuckDB or DataFusion over Arrow, so comparisons with warehouses are about architecture.\n\nMake the planner adaptive. Measure request limits, bandwidth and stragglers during the job and re-plan rounds and partition boundaries between stages, splitting skewed partitions as Spark's adaptive execution does. Add cross-AZ transfer and request pricing to the cost model, and make every write idempotent (task and attempt identifiers on appended blocks) so pipelining does not forfeit retries.\n\nOpen problems remain in multi-tenant fairness for a shared shuffle tier, in predicting cost under spot or harvested capacity, and in whether function-based execution has a place in analytics at all once warehouses are themselves serverless; the likeliest niche is bursty, embarrassingly parallel preprocessing for ML pipelines, where the shuffle is small or absent.",
+ "refs": [
+  "occupy-the-cloud-distributed-computing-for-the-9-2017",
+  "pocket-elastic-ephemeral-storage-for-serverless-2018",
+  "cloud-programming-simplified-a-berkeley-view-on-2019",
+  "exoshuffle-2023",
+  "dremel-2020",
+  "building-an-elastic-query-engine-on-disaggregate-2020",
+  "redshift-re-invented-2022",
+  "snowflake-2016",
+  "mapreduce-2004",
+  "the-tail-at-scale-2013"
  ],
  "terms": [
   {
    "term": "Shuffle",
-   "meaning": "The all-to-all exchange between map and reduce stages, where each of M mappers sends a partition to each of R reducers."
+   "meaning": "The all-to-all exchange between stages where every mapper's output is partitioned by key and every reducer reads its partition from every mapper; here it must pass through shared storage."
+  },
+  {
+   "term": "Quadratic object count",
+   "meaning": "With M and R both about S/w, a hash shuffle creates (S/w) squared intermediate objects, so request volume grows much faster than data volume."
   },
   {
    "term": "Slow storage",
-   "meaning": "Object stores like S3: cheap, elastic and durable, but capped at thousands of requests per second."
+   "meaning": "Elastic, cheap, request-limited object storage (S3, GCS, Azure Blob), priced per gigabyte-month and per request."
   },
   {
    "term": "Fast storage",
-   "meaning": "In-memory stores like Redis: over 100,000 requests per second per shard but hundreds of times more expensive per GB."
+   "meaning": "In-memory key-value stores such as Redis or Memcached on provisioned nodes, with very high request rates but hourly node pricing and bandwidth capped by node NICs."
   },
   {
    "term": "Hybrid shuffle",
-   "meaning": "A multi-round shuffle that sorts each round in fast storage, writes the result to slow storage, and merges rounds at the end."
+   "meaning": "A multi-round shuffle in which each round partitions a slice of the input through fast storage and writes sorted runs to slow storage, followed by a final merge of one run per round per partition."
+  },
+  {
+   "term": "Round size (r)",
+   "meaning": "The amount of fast storage, which fixes how much data each round shuffles and hence the number of rounds S/r and the merge's request count."
+  },
+  {
+   "term": "Effective bandwidth",
+   "meaning": "For fast storage, the smaller of the functions' combined client bandwidth (b times p) and the fast-storage cluster's server-side bandwidth b_f."
   },
   {
    "term": "Network straggler",
-   "meaning": "A function that gets much lower bandwidth to storage than its peers, delaying its stage."
+   "meaning": "A function whose bandwidth to S3 is several times below the median because of host sharing, delaying the stage it belongs to."
+  },
+  {
+   "term": "Speculative execution",
+   "meaning": "Launching a duplicate of a slow task and keeping whichever copy finishes first; safe only when outputs are deterministic, immutable objects."
+  },
+  {
+   "term": "Pipelined round",
+   "meaning": "Running partition and combine tasks concurrently, with appends and atomic delete-after-read in Redis, trading fault tolerance and speculation for speed and larger rounds."
+  },
+  {
+   "term": "Core-seconds",
+   "meaning": "The paper's resource-usage metric, total cores times time held; on Lambda a core is a memory-proportional share of a vCPU, so it is only a rough proxy for cost."
+  },
+  {
+   "term": "Daytona CloudSort",
+   "meaning": "A sort benchmark category that ranks the lowest public-cloud cost to sort 100 TB of general-purpose records."
   }
  ],
  "questions": [
-  "Why does shuffle cost grow with the square of the number of tasks, and why does that hurt more on serverless?",
-  "In which regime does adding more fast storage reduce total cost, and why?",
-  "How does the hybrid shuffle bound the required amount of fast storage from above and below?",
-  "Why can doubling parallelism help a 10 GB sort and hurt a 100 GB sort?",
-  "What does pipelining within a round gain, and what fault tolerance does it give up?"
+  {
+   "q": "Why does a shuffle on serverless functions break, when reading inputs from S3 works fine?",
+   "a": "Reading inputs is bandwidth-bound and S3's aggregate bandwidth scales with the number of clients, so scans work. A shuffle creates one object per mapper-reducer pair, and because function memory caps partition size, both counts grow with data size: a 100 TB sort with 1 GB partitions makes 10 billion objects. S3 throttles at thousands of requests per second per prefix and charges per request, so the shuffle becomes request-bound and expensive long before bandwidth is an issue. The fix must reduce or absorb requests, not add bandwidth."
+  },
+  {
+   "q": "How can buying more fast storage make a job cheaper?",
+   "a": "Lambda bills wall-clock time per function whether it computes or waits. If the Redis cluster's NICs are the bottleneck, doubling the cluster doubles its bandwidth and halves the shuffle time, so the bill for hundreds of waiting functions halves, while the fast-storage bill stays the same (twice the nodes for half the time). This holds only while server-side bandwidth binds, while bandwidth scales with nodes, and while the fast tier is billed only for the job's duration, the last of which was not true of real ElastiCache clusters in 2018."
+  },
+  {
+   "q": "Walk through the hybrid shuffle. What bounds the amount of fast storage?",
+   "a": "Data is processed in S/r rounds, r being the fast-storage size. Each round range-partitions a slice of input into Redis, then combine tasks read each partition and write a sorted run to S3; a final merge reads one run per round per output partition. More fast storage stops helping once S3 bandwidth is the bottleneck, which is an upper bound. The merge issues about (S/w) times (S/r) GETs, so S3's request limit caps the number of rounds and sets a lower bound on r. The paper finds 2 to 5% of the data is enough for 100 TB."
+  },
+  {
+   "q": "Could you build an S3-only shuffle that avoids the quadratic request count?",
+   "a": "Partly. Each mapper can write a single object containing all its partitions, with reducers using byte-range GETs, which makes writes linear in the number of mappers though reads stay quadratic. A two-level exchange, sending data first to about the square root of P intermediate groups and then to final reducers, reduces total requests to roughly 2P times the square root of P, as Lambada did. Larger functions cut the count quadratically. Starling showed such designs can make S3-only shuffles competitive, which weakens Locus's argument that a fast tier is necessary."
+  },
+  {
+   "q": "Why does pipelining within a round forfeit speculation and fault tolerance, and how would you get them back?",
+   "a": "Speculation and retries are safe when each task writes whole objects under deterministic names: a duplicate writes identical bytes and the first finisher wins. Pipelining has mappers append to shared Redis keys while combiners consume and delete, so a retried mapper appends its data twice and nothing marks which copy is valid. To recover safety, tag each appended block with its task and attempt identifiers and have readers deduplicate, keeping only one attempt's blocks per task. Push-based shuffle services such as Magnet do this, at the cost of metadata and a commit step per task."
+  },
+  {
+   "q": "What is the weakest part of the cost comparison with Spark and Redshift?",
+   "a": "The fast tier is prorated per second as though it appeared and vanished with the query, though provisioning a Redis cluster takes minutes and it is billed by the hour, the same objection the paper raises against Redshift. Core-second savings are reported prominently, but Lambda's 1.92 times higher price per core-second erases most of them in dollars. The CloudSort comparison is against a 2016 record on another provider's prices, and the Spark sort baselines were sized to match Locus's time rather than to minimise cost. The direction of the results is credible; the margins are not."
+  },
+  {
+   "q": "How do 10 GB Lambda functions and S3 Express One Zone change Locus's design?",
+   "a": "Ten times larger partitions cut the object count by about 100 times, moving most jobs from request-bound to bandwidth-bound, so many shuffles no longer need a fast tier at all. Larger functions also get more CPU and bandwidth each. S3 Express One Zone offers much higher request rates and single-digit-millisecond latency with per-request pricing and no provisioning, so it can serve as an elastic middle tier where Locus needed Redis. The model's structure still applies, but its outputs shift toward fewer rounds, fewer tiers and much less provisioned memory."
+  },
+  {
+   "q": "The model's error is about 15%. Is that good enough?",
+   "a": "For choosing among S3-only, Redis-only and hybrid shuffles, whose costs and times differ by orders of magnitude in Figure 10, it is more than enough, much as a query optimiser only needs to rank plans. For choosing the fast-storage size it is marginal, because Table 7 shows cost is nearly flat across 2 to 5% fast storage, so a 15% error can easily pick a worse point. The 11% systematic under-estimate and calibration only on sort workloads suggest it would do worse on joins with skew or on a different day's S3 behaviour."
+  }
  ],
  "related": [
   {
+   "id": "occupy-the-cloud-distributed-computing-for-the-9-2017",
+   "why": "PyWren, the predecessor Locus extends, which showed functions plus S3 could run data processing and found shuffle to be the weak point."
+  },
+  {
    "id": "pocket-elastic-ephemeral-storage-for-serverless-2018",
-   "why": "Pocket gives a dedicated elastic store for the same intermediate data, with automatic sizing."
+   "why": "The concurrent alternative: build a new elastic, tiered ephemeral store for serverless intermediate data instead of combining existing services."
   },
   {
    "id": "cloud-programming-simplified-a-berkeley-view-on-2019",
-   "why": "Names the lack of fast ephemeral storage and direct communication as key limits of serverless."
+   "why": "The same group's survey, which generalises Locus's shuffle findings into serverless computing's state and communication limits."
   },
   {
-   "id": "mapreduce-2004",
-   "why": "The shuffle that Locus has to recreate on stateless functions."
+   "id": "exoshuffle-2023",
+   "why": "A library-level shuffle on Ray that later set the CloudSort record far below the cost Locus was compared with, on ordinary VMs."
   },
   {
-   "id": "spark-rdds-2012",
-   "why": "The VM-cluster baseline, with local-disk shuffle that serverless cannot use."
+   "id": "dremel-2020",
+   "why": "Describes BigQuery's disaggregated in-memory shuffle tier, the provider-managed form of the fast tier Locus assembled by hand."
   },
   {
    "id": "building-an-elastic-query-engine-on-disaggregate-2020",
-   "why": "Snowflake keeps intermediates in a mixed memory and disk cache over object storage for similar reasons."
+   "why": "Snowflake's account of ephemeral storage for intermediate data in a disaggregated warehouse, the production answer to the same problem."
   },
   {
-   "id": "ray-2018",
-   "why": "Another approach to fine-grained distributed compute with an in-memory object store."
+   "id": "mapreduce-2004",
+   "why": "The shuffle model and the deterministic-output rule for safe re-execution that Locus inherits and that pipelining breaks."
+  },
+  {
+   "id": "redshift-re-invented-2022",
+   "why": "The baseline warehouse, whose later serverless mode removed the provisioning argument Locus made against it."
   }
  ]
 }

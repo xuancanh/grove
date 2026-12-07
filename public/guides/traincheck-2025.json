@@ -1,274 +1,431 @@
 {
  "id": "traincheck-2025",
- "tldr": "TrainCheck watches a deep learning training job and flags silent errors, the bugs that never raise an exception and never spike the loss. It learns rule-level invariants (for example, LayerNorm weights must match across tensor-parallel ranks) from healthy example pipelines, works out the conditions under which each rule applies, and checks them while the job runs.",
- "why": "Training runs on hundreds of GPUs for months, and bugs in user code, frameworks, compilers or drivers can quietly corrupt the model. The BLOOM-176B run lost about ten days to one such bug. Teams relied on loss and accuracy curves, which are noisy, periodic and say nothing about the cause. The paper argues for checks one level below those signals, and shows they can be inferred automatically.",
+ "version": 2,
+ "tldr": "TrainCheck catches silent training errors (bugs that leave loss looking normal while the model goes wrong) by inferring training invariants from known-good runs and checking them online in the target job. The idea that makes it work is choosing the right level: rules about API calls and model or optimiser state, such as replicated LayerNorm weights staying identical across tensor-parallel ranks, each guarded by an automatically deduced precondition that says when the rule applies. It detects 18 of 20 reproduced real errors within one iteration and found 6 new bugs, but everything was measured on single-GPU or small multi-GPU reproductions, so its cost and noise at frontier scale are unknown.",
+ "why": "Every large training run now has machinery for loud failures (crashes, hangs, NaNs, slow nodes), and almost none for runs that are healthy but wrong, which waste the most money because they are found last. This paper gives that problem a name, a taxonomy and a concrete mechanism, and it is the natural reference for interview questions such as 'your loss curve looks fine but the model is broken, how would you have caught it?'",
+ "context": "By 2022 the training stack had become deep enough that a correct-looking script could produce a wrong model for reasons outside the user's code. A typical LLM job ran user code on Hugging Face Transformers or Megatron-LM, on DeepSpeed or FSDP for sharding, on PyTorch and its compiler, on cuDNN, NCCL and vendor kernels, on drivers and GPUs, and all of these changed monthly. The canonical example is BLOOM-176B (BigScience, 2022): 384 A100s for about three and a half months, during which a bug in DeepSpeed's BF16 optimiser applied gradient clipping only on the first tensor-parallel rank for replicated layers. LayerNorm weights that should have stayed identical across ranks drifted apart. Loss looked normal; the divergence surfaced only when someone tried to merge shards, days later. BloombergGPT's team similarly missed a loss plateau for a week.\n\nThe tools of the time worked at the wrong levels. **Experiment dashboards** (TensorBoard, Weights and Biases) show loss, accuracy and gradient norms, which are noisy, sampled periodically and say nothing about cause. **Static checkers** such as PyTea and NeuRI catch tensor shape mismatches, a narrow class. **Differential testing** of frameworks and compilers (CRADLE, AUDEE, LEMON, NNSmith) finds operator and compiler bugs offline but cannot vouch for a specific job. **Fault-tolerance systems** for training (elastic scheduling, fast checkpointing, Oobleck, Varuna) handle crashes and stragglers; they assume a job that keeps running is a job that is fine. And classic **invariant mining** from software engineering, Daikon (1999) and DIDUCE (2002), infers relations among program variables such as idx < len, which is far below the semantics of training.\n\nThe authors come from Peng Huang's group at Michigan, whose earlier work frames this paper. Gray Failure (HotOS 2017) named the condition where a system looks healthy to its monitors but is failing for its users, and Oathkeeper (OSDI 2022) inferred event rules to catch silent semantic violations in distributed systems. TrainCheck applies the same playbook to ML training: study real failures, find the level at which correct behaviour is crisp, infer rules automatically from good executions, and check them continuously.\n\nThe bet has two parts. First, although training is stochastic, many correctness properties at the level of framework APIs and model and optimiser state are deterministic (optimiser.step changes parameters, zero_grad precedes backward, replicated weights stay equal), so checking can be exact rather than statistical. Second, because most training code is built from the same few libraries, rules inferred from tutorial-quality pipelines transfer to other people's jobs, provided each rule carries a precondition that says where it applies.",
  "contributions": [
-  "An empirical study of 88 real silent training errors, showing diverse root causes (user code and framework 32% each) and long detection delays.",
-  "The idea of training invariants: deterministic, rule-level properties of the training process, checked proactively instead of watching loss curves.",
-  "An inference engine that generates hypotheses from relation templates, validates them on traces and deduces preconditions that make them precise and transferable.",
-  "A low-overhead instrumentor based on monkey patching, proxies for model and optimizer state, and tensor hashes.",
-  "An evaluation: 18 of 20 reproduced errors caught within one iteration, 6 new bugs found in popular libraries, under 2% false positives."
+  "An empirical study of 88 silent training errors from GitHub issues, forums and industrial reports, classifying root-cause locations (user code and framework 32% each, operators 12%, hardware and drivers 12%, compiler 8%) and showing why loss-level monitoring misses them.",
+  "The concept of training invariants at a level between model metrics and program variables, expressed with five relation templates: Consistent, EventContain, APISequence, APIArg and APIOutput.",
+  "An inference algorithm that generates hypotheses from traces of good runs, validates them, and deduces the weakest safe precondition separating passing from failing examples, discarding any invariant for which no precondition exists.",
+  "A low-overhead instrumentation design using monkey-patching of framework APIs, proxies on model and optimiser objects, tensor hashes instead of values, and selective instrumentation of only what deployed invariants need.",
+  "An evaluation on 20 reproduced real errors (18 detected within one iteration, 10 root causes pinpointed), 6 previously unknown bugs in DeepSpeed, Transformers and Accelerate, false-positive rates under 2% with 5 or 6 reference programs, and typical overhead under 2%."
  ],
  "sections": [
   {
-   "title": "1 Introduction",
+   "title": "Abstract and 1 Introduction",
    "page": 2,
-   "summary": "Silent errors do not crash the job but yield poor or incorrect models, and by the time they show, large amounts of compute are wasted. The paper proposes proactive invariants that sit below loss and accuracy but above low-level variable relations.",
+   "summary": "Training errors split into loud ones that crash and silent ones that produce a worse or wrong model. The BLOOM-176B example shows the silent kind: a gradient-clipping bug that let replicated weights diverge across GPUs without affecting loss. High-level signals are noisy, periodic and uninformative about cause; static tools cover narrow classes. The paper's two research questions are what invariants work for training, and how to infer and check them automatically. The key answer to the first is that non-determinism disappears if you observe at the right level, below loss but above raw variables.",
    "notes": [
     {
      "page": 2,
-     "quote": "a logic bug in gradient clipping",
-     "kind": "context",
-     "note": "The motivating case. Clipping was applied on only one GPU for layers that are replicated across tensor-parallel ranks, so the LayerNorm weights drifted apart. Loss looked normal because the damage only shows when the shards are merged."
+     "quote": "developers 12 days to diagnose and resolve the problem",
+     "kind": "critique",
+     "note": "The paper's own numbers for its motivating case do not agree. The introduction first says the bug went undetected for 10 days, this sentence says 12 days to diagnose and resolve, and section 2.2 says 10 days to detect plus 9 more to merge weights and mitigate, which is 19. The likely reconciliation is that the sources (a Hugging Face blog post and the BigScience training chronicles) describe different intervals. It does not change the argument, but a reader quoting the BLOOM case in an interview should say 'about ten days to notice, more to repair' rather than pick one figure as precise."
     },
     {
      "page": 3,
-     "quote": "Non-determinism is an artifact of checking at too high of a level.",
+     "quote": "Non-determinism is an artifact of checking",
      "kind": "key",
-     "note": "The central design insight. Loss is stochastic, so checks on it have to be statistical. Rules about weights, optimiser steps and API calls are exact, so the invariants can be strict and precise."
+     "note": "This is the paper's central insight and the reason the approach is not anomaly detection. Loss and accuracy depend on random batches, dropout and floating-point order, so any rule about them must be statistical and will be noisy. But many correctness properties of the machinery that produces them are exact: an optimiser step must modify parameters, replicated weights must be bit-identical after a synchronised update, autocast must change output dtypes. Checking those removes the need for thresholds. The limit is the converse: properties that are inherently numerical, such as a learning-rate schedule that is valid but harmful, stay out of reach."
     },
     {
-     "page": 2,
-     "quote": "existing tools such as Daikon [16] focus on low-level variable relationships",
-     "kind": "context",
-     "note": "Classic invariant miners find things like var1 > var2 inside one program. TrainCheck needs rules that cross workers, libraries and training stages, which is why it brings its own relation templates and precondition logic."
+     "page": 3,
+     "quote": "is its ability to generate invariants transferable across dif",
+     "kind": "key",
+     "note": "Transferability is what makes the system practical, because nobody can write invariants by hand for every job, and the target job may never have had a known-good run. The claim rests on a property of the ecosystem rather than of the algorithm: almost all training code calls the same few libraries, so rules about torch.optim, DistributedDataParallel or Megatron's parameter attributes recur across unrelated programs. The precondition is what lets a rule from a GCN tutorial be applied safely to a T5 fine-tune. Section 5.4 tests this, and the AC-2665 case shows its cost: rules that transfer imperfectly produce noisy alerts."
     }
    ]
   },
   {
    "title": "2 Silent Errors in DL Training",
    "page": 3,
-   "summary": "A study of 88 real silent errors from GitHub issues, forums and industry reports. It shows where they come from, how costly they are and why current detection fails.",
+   "summary": "The study collects 88 silent errors with known root causes, 70 from GitHub issues, 16 from forums and 2 from industrial reports. Root causes are spread across user code, frameworks, operators, hardware and compilers, and types range from wrong state updates and API misuse to hyperparameter choices. Consequences include wrong or degraded models and wasted compute, and detection is hard because loss and accuracy often keep moving normally. Two case studies, the BLOOM-176B LayerNorm divergence and a missing torch.compile guard that stops a model updating, motivate a runtime safety net rather than static elimination of bugs.",
    "notes": [
     {
      "page": 4,
-     "quote": "The majority of the errors are caused by user code (32%) and framework (32%)",
+     "quote": "In total, we collect 88 silent errors with known root causes.",
+     "kind": "critique",
+     "note": "The selection filter is strong and shapes every later number. Candidates came from keyword searches for 'correctness' or 'silent' in closed issues and forum titles, and only cases that were well documented, diagnosed and likely reproducible were kept. That excludes by construction the silent errors nobody understood, which are arguably the expensive ones, and over-represents bugs that maintainers could fix with a clear explanation, which are exactly the kind with crisp invariant signatures. The percentages in Figure 2 describe reported, diagnosed, open-source bugs, not the population of silent errors in production training."
+    },
+    {
+     "page": 4,
+     "quote": "noticeable and increases with the number of training iterations.",
      "kind": "result",
-     "note": "Roughly half of the remaining errors come from maths operators, hardware and compilers. A tool aimed only at user code, or only at the framework, would miss most of the problem."
+     "note": "Table 1 is the paper's only evidence that the BLOOM bug hurts model quality, and it is modest: merging the diverged weights raises validation and test loss by 1 to 5% on a small model trained for 2,000 to 4,000 iterations on CodeParrot. The trend is upward, which supports the claim that damage accumulates, but there is no measurement at BLOOM's scale or duration. The real cost in the BLOOM case was less the quality loss than the engineering time and the risk to every downstream use of the checkpoint, which is a stronger argument the paper makes only in prose."
     },
     {
      "page": 5,
      "quote": "The detection took 10 days, and it required 9 additional days",
-     "kind": "result",
-     "note": "This is the cost of late detection in numbers: ten days to find the BLOOM-176B bug and nine more to merge weights and repair the damage, on a job using 384 A100s for months."
-    },
-    {
-     "page": 5,
-     "quote": "It uses guards to ensure that when certain conditions change",
      "kind": "context",
-     "note": "The second case study (PyTorch-115607) is a missing torch.dynamo guard that stops the model updating. It is detectable but hard to diagnose, which shows why a check that names the violated rule is useful."
-    },
-    {
-     "page": 5,
-     "quote": "Monitoring high-level signals such as loss and accuracy",
-     "kind": "key",
-     "note": "The paper's argument against the status quo: these signals are noisy, periodic, prone to false alarms and give no pointer to a root cause. They were never designed for error detection."
-    }
-   ]
-  },
-  {
-   "title": "3 System Design: invariants, traces and inference",
-   "page": 5,
-   "summary": "TrainCheck has an offline phase that infers invariants from healthy pipelines and an online phase that checks them. Invariants are instances of relation templates, and each one carries a precondition saying when it applies.",
-   "notes": [
-    {
-     "page": 6,
-     "quote": "Consistent ( V a , V b ) V a and V b should have the same values",
-     "kind": "definition",
-     "note": "Table 2 lists five relations: Consistent, EventContain, APISequence, APIArg and APIOutput. A small fixed set keeps the search space tractable, and the set is extensible."
-    },
-    {
-     "page": 7,
-     "quote": "The engine scans through all traces",
-     "kind": "method",
-     "note": "Inference is hypothesise, validate, deduce. Every candidate instantiation of a relation is tested on the traces and sorted into passing and failing examples before any precondition is attempted."
-    },
-    {
-     "page": 8,
-     "quote": "evaluating to true for all passing examples and false for all failing examples",
-     "kind": "definition",
-     "note": "A precondition is safe if it cleanly separates passing from failing examples. For BLOOM it comes out as: not tensor-parallel and different TP ranks, so the check only compares replicated parameters across ranks."
-    },
-    {
-     "page": 8,
-     "quote": "The deduction algorithm first scans through the passing",
-     "kind": "method",
-     "note": "It takes the conjunction of conditions true in every passing example, tests it on failing ones, and prunes conditions that never fail. If that is unsafe it splits into subgroups and ORs the results, which handles invariants that hold in several scenarios."
-    },
-    {
-     "page": 9,
-     "quote": "TrainCheck deems an invariant superficial if it cannot",
-     "kind": "key",
-     "note": "Invariants with no precondition are discarded. This replaces the usual pass/fail counts, which would wrongly drop the BLOOM invariant because its passing to failing ratio is 1:38."
-    },
-    {
-     "page": 9,
-     "quote": "abstracts APIs and variables into descriptors",
-     "kind": "method",
-     "note": "Reasoning over a type and attribute rather than named variable instances cuts 5,356 candidate pairs to a handful, which is what keeps traces of 92,000 records per iteration manageable."
-    }
-   ]
-  },
-  {
-   "title": "4 Implementation",
-   "page": 9,
-   "summary": "A Python system of 22.7K lines with an Instrumentor, Infer Engine and Verifier. The hard part is collecting enough trace detail without slowing training.",
-   "notes": [
-    {
-     "page": 10,
-     "quote": "we observed a 200 × to 550 × slowdown",
-     "kind": "result",
-     "note": "This is why sys.settrace was rejected. Wrapping selected module functions with monkey patching gets nearly the same information at a small fraction of the cost."
-    },
-    {
-     "page": 10,
-     "quote": "tracking the state of only the model and optimizer is sufficient",
-     "kind": "key",
-     "note": "CPython has no hook for assignment, so tracking arbitrary variables is impractical. The authors bet that errors that matter touch the model or optimiser, and wrap those in proxies that intercept attribute writes."
-    },
-    {
-     "page": 10,
-     "quote": "Instrumentor only logs the hash of tensors.",
-     "kind": "method",
-     "note": "Equality, shape and dtype are what the invariants need, not values. Hashing avoids checkpoint-sized logging, at the price of ruling out numerical analysis (noted under limitations)."
-    }
-   ]
-  },
-  {
-   "title": "5 Evaluation",
-   "page": 11,
-   "summary": "TrainCheck is tested on 20 reproduced silent errors against loss-based detectors and shape checkers, then on new bugs, false positives, transferability, false negatives, overhead and inference time.",
-   "notes": [
-    {
-     "page": 11,
-     "quote": "T RAIN C HECK successfully detects 18 out of the",
-     "kind": "result",
-     "note": "18 of 20, each no later than one iteration after the root cause fires. The signal-based detectors together caught only 2, and PyTea/NeuRI caught 1, so the gap is large."
-    },
-    {
-     "page": 11,
-     "quote": "We focus on true detections (true positives) to avoid re-",
-     "kind": "method",
-     "note": "A detector that alarms constantly would look good if only recall counted. The authors confirm each alarm by running the fixed version and checking that it stays quiet."
-    },
-    {
-     "page": 12,
-     "quote": "the violation reports can pinpoint",
-     "kind": "result",
-     "note": "Of the 18 detections, 10 point at the exact root cause and 8 land close. Diagnosis is a by-product, but a useful one."
-    },
-    {
-     "page": 12,
-     "quote": "During this exercise, T RAIN C HECK detects 6 new silent",
-     "kind": "result",
-     "note": "Six unknown bugs in DeepSpeed and Transformers, three already fixed. The AC-2665 case shows how several violated rules together reveal that the optimiser was built from parameters DDP had replaced."
-    },
-    {
-     "page": 12,
-     "quote": "To measure false positive, we collect 63 diverse training pro-",
-     "kind": "method",
-     "note": "Invariants are inferred from a few programs and checked on held-out ones, split into cross-configuration and cross-pipeline. False positives stay under 2% with 5 or 6 inputs and under 5% with 2 or 3."
-    },
-    {
-     "page": 13,
-     "quote": "Both the cross-configuration and cross-pipeline settings achieve high",
-     "kind": "result",
-     "note": "With just two input programs, detection reaches 91% and 82%. Random tutorials start lower (76% at five) because specialised features such as MoE are rarely exercised in examples."
-    },
-    {
-     "page": 14,
-     "quote": "T RAIN C HECK incurs low overhead in selective mode",
-     "kind": "result",
-     "note": "Typically under 2% with a worst case of 1.6x on toy workloads where GPU time is tiny. Selective instrumentation, only what deployed invariants need, is what makes online use practical."
-    },
-    {
-     "page": 14,
-     "quote": "inference time grows roughly quadratically with trace size",
-     "kind": "limitation",
-     "note": "Inference is offline and single-threaded, with a worst case of 38 hours. The cost comes from larger traces exposing more hypotheses, not from the algorithm itself."
-    }
-   ]
-  },
-  {
-   "title": "6 Limitations and 7 Related Work",
-   "page": 15,
-   "summary": "TrainCheck is Python-only, conflicts with torch.compile and cannot see numerical issues because it hashes tensors. Related work covers differential testing, metric dashboards and classic invariant mining.",
-   "notes": [
-    {
-     "page": 15,
-     "quote": "its instrumentation interferes with JIT compilation tools like torch.compile",
-     "kind": "limitation",
-     "note": "Optimised code paths are therefore invisible. This is a real gap, since compiled training is increasingly the default.",
+     "note": "The bug class here is general and worth recognising in interviews: in Megatron-style tensor parallelism, small layers such as LayerNorm and biases are replicated rather than split, so every component that touches gradients (clipping, loss scaling, optimiser sharding) must treat replicated and partitioned parameters differently. Any asymmetry makes replicas drift without changing the forward pass much, because each rank keeps using its own copy. The drift only bites when shards are merged, resharded after a failure or exported for serving. A periodic cross-rank checksum on replicated parameters would have caught it on the first affected step.",
      "refs": [
-      "pytorch-2-faster-machine-learning-through-dynami-2024"
+      "megatron-lm-at-scale-2021",
+      "zero-2020"
      ]
     },
     {
-     "page": 15,
-     "quote": "the training of BloombergGPT [45], where loss plateaued for",
+     "page": 5,
+     "quote": "a guard is missing, which causes the model to not update if a",
+     "kind": "critique",
+     "note": "This case shows that the compiler is now part of the correctness surface: TorchDynamo replays captured bytecode under guards, and a missing guard silently runs a stale graph. Yet section 6 admits TrainCheck's instrumentation interferes with torch.compile and cannot see optimised code paths. So the paper uses a compiler bug to motivate the problem but cannot check compiled programs, and compilation is becoming the default for performance-sensitive training. Bridging this, for example by checking invariants on graph inputs and outputs at the compiled-region boundary, is the most important gap the paper leaves.",
+     "refs": [
+      "pytorch-2-faster-machine-learning-through-dynami-2024"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "3.1 to 3.3 System design: overview, invariants and traces",
+   "page": 5,
+   "summary": "TrainCheck works in two phases. Offline, an Instrumentor traces a few good pipelines in full, and an Infer Engine turns traces into invariants with preconditions. Online, the target job is instrumented only for what the deployed invariants need, and a Verifier checks the stream and reports violations with context. Invariants instantiate relation templates over descriptors of variables (type and attribute) and APIs (name, arguments, return values). Traces record API entry and exit, state changes of tracked objects and meta variables such as iteration, rank and active context managers, which later serve as the vocabulary for preconditions. The scope is explicitly correctness violations, not poor hyperparameters.",
+   "notes": [
+    {
+     "page": 6,
+     "quote": "This work specifically focuses on correctness",
+     "kind": "limitation",
+     "note": "The scope line removes a large share of the problem defined in section 2. Figure 2b shows hyperparameter choice and design flaws (bad loss function, aggressive dropout, fp16 instability) as common root causes, and these produce valid but poor training that no correctness invariant can flag. For large-run operators this is the more frequent pain: loss spikes, divergence after a data mix change, a learning rate that is too high at scale. TrainCheck is therefore a checker for broken machinery, not a training-health monitor, and should be paired with numerical monitoring rather than presented as replacing it."
+    },
+    {
+     "page": 6,
+     "quote": "calling Optimizer.step should always contain up",
+     "kind": "method",
+     "note": "EventContain captures a common failure shape that loss monitoring sees only indirectly: an API is called but does not do its job. An optimiser built over the wrong parameter list, a frozen-parameter mask applied too broadly, or a wrapper that swaps parameters after the optimiser was created all leave step() running without changing the model's weights. The rule is cheap to check (did any tracked parameter's data attribute change during this call?) and points directly at the culprit, which is why several of the paper's diagnoses, including AC-2665, come from violations of this template."
+    },
+    {
+     "page": 7,
+     "quote": "These relations are deterministic and encode strict seman",
+     "kind": "critique",
+     "note": "Strict relations are what make detection precise, and also what makes them brittle. Consistent compares tensor hashes, so it needs bit-identical values. That holds for data-parallel replicas after a correctly implemented all-reduce, and for replicated tensor-parallel weights, but not for anything that should be close rather than equal: values computed with nondeterministic atomics, mixed-precision paths that legitimately differ across devices, or replicas updated by different but equivalent kernels. In those settings a strict invariant either never forms during inference or fires falsely in production, and the paper has no tolerance-based variant."
+    }
+   ]
+  },
+  {
+   "title": "3.4 to 3.7 Inference, preconditions and superficial invariants",
+   "page": 7,
+   "summary": "Inference runs three steps per relation: generate hypotheses by scanning traces for candidate descriptor pairs, validate each against all traces to collect passing and failing examples, and deduce a precondition that separates them. A precondition is a conjunction of conditions (CONSTANT, CONSISTENT, UNEQUAL, EXIST) over record fields and meta variables; if the conjunction over all passing examples is unsafe, the algorithm splits examples by further conditions and forms disjunctions, adding conditions in order of coverage. Conditions that no failing example violates are pruned, and each relation can ban certain correlated fields. Any hypothesis without a safe precondition is treated as superficial and dropped, instead of ranking invariants by statistical support as Daikon-style tools do.",
+   "notes": [
+    {
+     "page": 8,
+     "quote": "We design an algorithm to deduce the weakest yet safe pre",
+     "kind": "critique",
+     "note": "Safe here means separating the passing and failing examples seen in a handful of reference traces, not being correct in general. With few traces, a precondition can latch onto incidental facts that happen to discriminate, such as a constant from the reference program, and then misfire or fail to apply elsewhere. The AC-2665 report shows this: some violations came from rules conditioned on a GCN tutorial's dropout rate of 0.5. The paper's answer is more diverse reference programs, which Figure 9 supports, but there is no mechanism to tell a causal condition from a coincidental one beyond pruning conditions no failing example violates."
+    },
+    {
+     "page": 8,
+     "quote": "The final precondition is CONSTANT(tensor_model_parallel,",
+     "kind": "critique",
+     "note": "The BLOOM invariant works because Megatron happens to tag each parameter with a tensor_model_parallel attribute, so whether a weight should be replicated is visible in the trace. The method is only as good as the metadata the framework exposes. In a codebase that tracks placement differently, for instance PyTorch DTensor placements or a custom sharding wrapper, the same property needs a different condition, and if no attribute distinguishes replicated from partitioned tensors, no safe precondition exists and the most valuable invariant is silently discarded as superficial."
+    },
+    {
+     "page": 9,
+     "quote": "having a large number of failing examples does not mean",
+     "kind": "key",
+     "note": "This is the sharpest departure from classic invariant mining. Daikon and its successors keep a candidate invariant if it holds often enough, which here would kill the LayerNorm consistency rule: replicated parameters are under 0.1% of a transformer's weights, so the rule that parameters are consistent fails for 38 pairs for every one where it holds. TrainCheck instead asks whether some condition cleanly separates the cases. That swaps a statistical filter for a logical one, keeping rare but precise rules, at the cost of relying on the precondition search to reject coincidences, which is the weaker half of the design."
+    }
+   ]
+  },
+  {
+   "title": "3.8 to 3.9 Scalability and input requirements, 4 Implementation",
+   "page": 9,
+   "summary": "Traces are large, about 92,000 records (50 MB) per iteration for a 2-GPU, 70M-parameter run of BLOOM's pipeline, so the search is bounded by fixing relation templates and reasoning over variable types and attributes rather than instances. All invariants in the paper were inferred from runs of at most 4 GPUs and 100 iterations. The 22.7K-line Python implementation instruments by monkey-patching modules the user names, wraps models and optimisers in proxies that intercept attribute writes, logs tensor hashes rather than values, finds the iteration counter by walking the stack, and stores traces as JSON analysed with Pandas.",
+   "notes": [
+    {
+     "page": 9,
+     "quote": "imately 92,000 trace records (50 MB) per training iteration.",
+     "kind": "critique",
+     "note": "This figure is for full instrumentation of a 2-GPU, 70M-parameter run, which is the inference setting, and it already reaches 50 MB per iteration. It explains why inference must use tiny runs, and why inference time grows roughly quadratically with trace size, reaching 38 hours for about eight standard traces (Figure 11). It also bounds what can be learned: behaviours that only appear at scale or late in training (pipeline and expert parallelism together, loss-scale overflow after thousands of steps, checkpoint resharding) are absent from 100-iteration, 4-GPU references, so no invariant about them can be inferred."
+    },
+    {
+     "page": 10,
+     "quote": "tracking the state of only the model and optimizer is sufficient to",
+     "kind": "critique",
+     "note": "This simplification is what keeps overhead low, and it is also exactly why both missed errors were missed: one lived in a Python integer (the computed number of training steps), the other in a local variable inside checkpoint code. Whole classes of silent error sit outside model and optimiser objects: data loaders that do not shuffle (one of the paper's own cited frustrations), wrong tokenisation, learning-rate schedulers, gradient accumulation counters and checkpoint save and load. The claim that errors that matter always surface in model or optimiser state is true eventually, but the invariant needs to see the cause, not just the downstream effect."
+    },
+    {
+     "page": 10,
+     "quote": "Thus, Instrumentor only logs the hash of tensors.",
+     "kind": "method",
+     "note": "Hashing turns state comparison from a checkpoint-sized copy into a few bytes per tensor, and it is enough for equality and change detection, which are what most invariants need. Two costs are not discussed. Computing a hash requires reading the whole tensor, and if done on the CPU it forces a device-to-host transfer and synchronisation every check, which at billions of parameters is not free. And hashing discards magnitude, so the same mechanism cannot notice a value that is wrong but finite, which the limitations section concedes. Production equivalents compute checksums on the GPU and compare them with a small collective."
+    },
+    {
+     "page": 10,
+     "quote": "we observed a 200 × to 550 ×",
      "kind": "context",
-     "note": "A case where a dashboard existed but nobody was watching it for seven days. TrainCheck's pitch is automation of the checking, not just visibility."
+     "note": "The settrace number explains a design choice that otherwise looks fragile. Generic Python tracing intercepts every call and return and is unusable for training, so TrainCheck patches only the modules a user names and skips hot internals such as torch._C and torch.jit. Monkey-patching couples the tool to framework internals that change every release, and it cannot see logic implemented in C++ or CUDA (fused optimisers, FlashAttention, NCCL), which section 6 admits. The more training logic moves below Python, the smaller TrainCheck's view becomes."
+    }
+   ]
+  },
+  {
+   "title": "5.1 to 5.2 Silent error detection and new bugs",
+   "page": 11,
+   "summary": "On 20 reproduced real-world silent errors, with invariants inferred from official PyTorch, Megatron-DeepSpeed and Transformers examples, TrainCheck detects 18, always within one iteration of the root cause triggering, and its reports pinpoint the root cause in 10 cases and land near it in 8. Spike, trend and anomaly detectors on loss and accuracy detect 2 between them and PyTea or NeuRI 1. The two misses involve state outside tracked objects. Applied to open DeepSpeed and Transformers issues, the invariants exposed 6 previously unknown bugs, 3 since fixed, with a case study in which three EventContain violations revealed an optimiser built over parameters that a wrapper had replaced.",
+   "notes": [
+    {
+     "page": 11,
+     "quote": "Root cause types of errors we reproduce for evaluation.",
+     "kind": "critique",
+     "note": "Compare Figure 6a with Figure 2a. The study found user code and framework bugs equally common (32% each), but the evaluation set is 62% framework and 19% user code. Framework bugs are where API-level invariants inferred from official examples are strongest, because the reference and the target call the same library code paths. User-code bugs, which vary more and often involve design choices, are under-represented. The 18 of 20 headline is therefore measured on a mix that favours the method, and should not be read as the detection rate on the study's population."
+    },
+    {
+     "page": 11,
+     "quote": "When implementing the first three detectors, we monitor",
+     "kind": "critique",
+     "note": "The signal-based baselines are configured once for all errors (spike threshold 75, trend tolerance 3, LOF with two neighbours) and judged only on true positives against the fixed version's trace. That is consistent but weak: no per-job tuning, no layer-wise gradient norms, no checks for NaN or infinite values, and no cross-replica loss or parameter comparison, which is what an experienced large-run team would actually deploy. Signal monitoring is structurally worse at diagnosis, so the conclusion likely holds, but 2 of 20 understates what a good dashboard plus a few hand-written assertions would catch."
+    },
+    {
+     "page": 11,
+     "quote": "In all cases, detection occurs no later than",
+     "kind": "result",
+     "note": "Detection within one iteration of the trigger is the strongest result in the paper, and it is structural rather than lucky: an invariant over API behaviour or replicated state is violated at the first step where the bug acts, whereas a loss-based detector waits for damage to accumulate past noise. For the BLOOM bug the faulty clipping first fires at iteration 2 and the check fails at iteration 3, against roughly ten days in the real run. Note that the reproductions trigger early by design; a bug that activates only after a resharding event or at step 50,000 would be detected just as quickly only if the relevant invariant had been inferred."
+    },
+    {
+     "page": 12,
+     "quote": "optimizer causes a KeyError during initialization.",
+     "kind": "critique",
+     "note": "Table 3 stretches the word silent. DS-6770 raises a KeyError during initialisation, which is a loud failure, and DS-6714 and DS-6089 describe training getting stuck in communication, which is a hang that any watchdog or NCCL timeout reports. TrainCheck's contribution there is diagnosis, pointing at the inconsistent configuration across workers, which is useful but different from catching an error that would otherwise go unnoticed. Of the six new bugs, AC-2665, DS-5489 (incomplete checkpoints) and DS-6772 (wrong device placement) are the genuinely silent ones."
+    },
+    {
+     "page": 12,
+     "quote": "matically flattens the original model parameters and creates a",
+     "kind": "critique",
+     "note": "The behaviour described, wrapping that flattens parameters into new objects so an optimiser created earlier points at the wrong tensors, and the use_orig_params fix the user found, are characteristic of FSDP's FlatParameter design rather than DDP, which keeps the original parameters and only buckets gradients. The diagnosis is right in substance: create the optimiser after wrapping, or keep original parameters. The mislabel matters because the bug class is specific to sharded wrappers and is one reason FSDP2 moved to per-parameter sharding with DTensor, which keeps parameter identity stable.",
+     "refs": [
+      "pytorch-fsdp-2023"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "5.3 to 5.7 False positives, transferability, false negatives, overhead, inference cost",
+   "page": 12,
+   "summary": "On 63 bug-free tutorial programs in four task classes, invariants inferred from 5 or 6 programs per class yield false-positive rates below 2%, and below 5% with only 2 or 3. Many invariants transfer beyond their source programs, especially PyTorch-only ones and those with preconditions, and cross-class false positives stay low because many invariants simply stop applying. Detection improves with more reference pipelines: 91% and 82% with two cross-configuration or cross-pipeline references, 76% with five random tutorials. Selective instrumentation typically costs under 2% per iteration, at worst 1.6 times on toy workloads, and offline inference can take up to 38 hours.",
+   "notes": [
+    {
+     "page": 13,
+     "quote": "smallest-scale class, CNN, shows a higher false positive rate",
+     "kind": "critique",
+     "note": "The explanation for low cross-class false positives deserves attention: many invariants become inapplicable when API usage differs. A rule that never applies cannot fire falsely, but it cannot detect anything either. Low false-positive rates can therefore come from narrow coverage as much as from precision, and the paper does not report, for each target program, how many deployed invariants were actually checked. A useful companion metric would be applicable invariants per program, alongside the false-positive rate, to show the checker is doing work rather than idling."
+    },
+    {
+     "page": 13,
+     "quote": "cross-configuration and cross-pipeline settings achieve high",
+     "kind": "result",
+     "note": "Figure 9 shows where TrainCheck is strongest: when the reference is the same pipeline run under a different configuration, two references already detect 91% of the errors. That is effectively regression testing, comparing a new run with a known-good run of the same code, which is the situation a team upgrading DeepSpeed or changing parallelism settings is in. With only generic tutorials as references, detection drops to 76% even with five, and errors in rarely exercised features (the MoE bug, with 1 MoE example among 15 DeepSpeed tutorials) are unreachable. The practical advice is to keep good traces of your own runs."
+    },
+    {
+     "page": 14,
+     "quote": "1.6 × slowdown across all workloads. GCN and MNIST exhibit",
+     "kind": "result",
+     "note": "Overhead was measured on one A40 with programs such as ResNet-18, DCGAN and a small BERT, deploying 100 random invariants. The argument that real workloads are GPU-bound and hide Python overhead is plausible, but large-scale training is often limited by CPU-side launch overhead and synchronisation, which is why CUDA graphs and torch.compile are used, and both of those conflict with TrainCheck's instrumentation. The cost that matters most at scale, comparing state across thousands of ranks for Consistent invariants, is not measured at all, and the Verifier's distributed design is not described."
+    },
+    {
+     "page": 14,
+     "quote": "violations were reported. Among these, 52 were true posi",
+     "kind": "critique",
+     "note": "This case gives a per-alert view that the headline false-positive rate does not. With invariants from one GCN tutorial, the AC-2665 job raised 100 violations, of which 48 were noise (GCN-specific constants, missing ReLU calls in a T5 model). The 2% figure counts invariants that misfire on bug-free programs; an engineer on call experiences alerts, and here half were irrelevant. The authors argue false alarms cluster and are easy to dismiss, which is fair for a researcher triaging one bug. For an automated controller that pauses a 10,000-GPU job on violation, a 50% precision rate would be unusable without curation."
+    }
+   ]
+  },
+  {
+   "title": "5.8 Examining violations, 6 Limitations, 7 Related Work",
+   "page": 14,
+   "summary": "Violations tend to cluster around specific APIs, so true positives arrive with corroborating violations and false ones follow recognisable patterns. The authors list three limitations: instrumentation interferes with torch.compile, analysis is limited to Python, and hashed tensors rule out numerical analysis. Related work spans differential testing of frameworks and compilers, shape checkers, metric dashboards, model testing, training fault tolerance and invariant mining from Daikon to protocol-verification tools, positioning TrainCheck as the first invariant checker specific to training pipelines with transferable, precondition-guarded rules.",
+   "notes": [
+    {
+     "page": 15,
+     "quote": "tion interferes with JIT compilation tools like torch.compile",
+     "kind": "hindsight",
+     "note": "The trend runs against this limitation. Since 2023 performance-critical training has moved logic out of eager Python: torch.compile and CUDA graphs capture whole steps, fused optimisers and FP8 scaling live in C++ and CUDA libraries such as Transformer Engine, and FSDP2 and DTensor change how parameters are represented. Each move shrinks the surface that monkey-patching can see. A version of TrainCheck that survives will probably need hooks in the frameworks themselves, for example invariant checks emitted at compiled-graph boundaries or built into distributed wrappers, rather than external patching."
+    },
+    {
+     "page": 15,
+     "quote": "fers event rules to detect silent failures in distributed systems.",
+     "kind": "context",
+     "note": "The single-line mention of Oathkeeper hides the lineage. The same group framed gray failure (HotOS 2017), where a system passes its health checks while failing its users, then inferred event rules from correct executions to catch silent semantic violations in distributed systems (Oathkeeper, OSDI 2022). TrainCheck is that method moved to ML training, with loss curves playing the role of health checks. Read this way, the novelty is less the inference machinery, which descends from Daikon and Engler's 'bugs as deviant behaviour' (SOSP 2001), than the choice of abstraction level and the precondition design that make it work on training code.",
+     "refs": [
+      "gray-failure-2017"
+     ]
     }
    ]
   }
  ],
+ "evaluation": "The evaluation asks five questions (detection, speed, diagnosis, accuracy, overhead) and answers them on small hardware: one A40 GPU for checking, and a server with 8 low-end A2 GPUs for distributed trace collection, with PyTorch 2.2.2. Invariants are inferred from official examples using at most 4 GPUs and 100 iterations.\n\nThe numbers that matter:\n\n- **Detection.** 18 of 20 reproduced errors, every one within one iteration of its trigger, against 2 for loss and accuracy detectors combined and 1 for shape checkers. Ten reports name the root cause directly.\n- **New bugs.** Six in DeepSpeed, Transformers and Accelerate, three fixed. At least three are genuinely silent; the others are a hang, a stuck collective and a KeyError, where TrainCheck helped diagnosis rather than detection.\n- **False positives.** Below 2% of invariants misfire on bug-free programs with 5 or 6 references per class, below 5% with 2 or 3. Per alert, the AC-2665 case had 48 irrelevant violations out of 100.\n- **False negatives.** 91% detection with two same-pipeline references, 82% with two similar pipelines, 76% with five random tutorials.\n- **Cost.** Typically under 2% iteration overhead, 1.6 times worst case on a toy GCN; inference up to 38 hours, roughly quadratic in trace size.\n\nThreats to validity are substantial. The error set is curated for reproducibility and skews to framework bugs (62%, against 32% in the study), where API-level invariants from official examples are most effective. Reproductions run at toy scale, often on single GPUs, so the BLOOM bug is reproduced on a small model with 4 tensor-parallel and 2 data-parallel ranks, not 384 A100s. The signal baselines use one fixed configuration and omit what production teams actually deploy, such as NaN checks, per-layer gradient norms and cross-replica checksums, and a simple hand-written replica-consistency assertion is not offered as a baseline even though it would catch the motivating bug. Overhead is not measured for distributed checking, for compiled models or for jobs with thousands of ranks, and the Verifier's architecture for comparing state across nodes is not described.\n\nWhat the claims support: invariants at this level are a much better detector than loss curves for machinery bugs, detection can be immediate, and rules inferred from good runs of similar code transfer usefully. What they do not yet support: that the approach is affordable and quiet enough to run unattended on a frontier-scale job.",
+ "strengths": [
+  {
+   "point": "Right level of abstraction",
+   "detail": "Observing API calls and model and optimiser state makes correctness properties exact rather than statistical, which removes thresholds and gives immediate detection. The 18 of 20 detections within one iteration, against 2 for loss-based detectors, follow directly from this choice."
+  },
+  {
+   "point": "Preconditions as a filter for meaning",
+   "detail": "Requiring a clean separating precondition instead of statistical support keeps rare but important rules such as LayerNorm consistency (a 1:38 passing to failing ratio) and discards coincidences. It also makes violations explainable, since the precondition says where the rule was supposed to hold."
+  },
+  {
+   "point": "Diagnosis, not just alarms",
+   "detail": "Violations name the API or state that misbehaved, so 10 of 18 reports pinpoint the root cause. The AC-2665 case shows three EventContain violations together identifying an optimiser built over the wrong parameters, which loss curves could never indicate."
+  },
+  {
+   "point": "Grounded in real failures",
+   "detail": "The 88-error study, the BLOOM-176B case and the six new bugs found in widely used libraries tie the work to failures practitioners have actually paid for. The released tool and technical report with full error descriptions make the results checkable."
+  },
+  {
+   "point": "Cheap inference inputs",
+   "detail": "Invariants come from tutorial-quality runs on at most 4 GPUs and 100 iterations, so teams do not need a large-scale reference run. The cross-configuration result (91% with two references) suggests keeping traces of one's own good runs is enough for regression checking."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Evaluated far from the scale it motivates",
+   "detail": "All checking ran on one A40 and traces came from at most 8 small GPUs. The costs that dominate at scale (hashing billions of parameters, comparing state across thousands of ranks, trace volume of 50 MB per iteration at full instrumentation) are unmeasured, and the distributed Verifier is not described."
+  },
+  {
+   "point": "Blind to compiled and native code",
+   "detail": "Instrumentation interferes with torch.compile and cannot see C++ or CUDA logic, yet compilers, fused optimisers and FP8 libraries are where much of modern training logic lives. The paper's own PyTorch-115607 case is a compiler bug it could not check in compiled form."
+  },
+  {
+   "point": "Narrow state coverage",
+   "detail": "Only models and optimisers are tracked, so data loaders, schedulers, step counters and checkpoint code are invisible; both misses came from this. Data pipeline bugs, a common silent error class, are out of reach."
+  },
+  {
+   "point": "Correctness only, by design",
+   "detail": "Hyperparameter and design errors, which the study shows are common, produce valid but poor training that no invariant flags. Hashing tensors also rules out numerical checks, so loss spikes and fp16 instability need separate tooling."
+  },
+  {
+   "point": "Favourable error set and weak baselines",
+   "detail": "The 20 evaluated errors skew to framework bugs (62%) relative to the study (32%), and the signal detectors use one fixed configuration without the NaN, per-layer and cross-replica checks real teams run. Two of the six new bugs are hangs and one is an exception, which stretches 'silent'."
+  },
+  {
+   "point": "Alert precision and brittle preconditions",
+   "detail": "The under-2% false-positive rate is per invariant; per alert, the AC-2665 case was about 50% noise from rules tied to a GCN tutorial's constants. Preconditions are safe only with respect to a few reference traces and depend on frameworks exposing the right metadata, such as Megatron's tensor_model_parallel flag."
+  }
+ ],
+ "hindsight": "The paper appeared at OSDI in July 2025, so its own adoption cannot yet be judged; the tool is open source, and there is no public report of it running unattended in a frontier-scale pre-training job. What can be judged is how its framing fits the rest of the field.\n\nLarge-scale training reliability work in 2024 and 2025 concentrated on loud and gray failures. MegaScale (2024) and ByteRobust (2025) automate detection and isolation of crashes, hangs, stragglers and NaNs; the Llama 3 report counted 419 unexpected interruptions in 54 days on 16,000 GPUs, of which only 6 were attributed to silent data corruption; Google's 'Cores that don't count' and Meta's silent data corruption work (both 2021), and Alibaba's 2023 study, characterised hardware that computes wrong answers without faulting. All of these address the job that stops, slows or corrupts numerically. TrainCheck addresses a different gap: the job that runs at full speed with plausible loss but whose machinery is wrong. The two are complementary, and a cross-replica consistency invariant is one of the few checks that catches both software divergence and hardware corruption.\n\nThat cross-replica check is also where the idea has most visibly been absorbed, independently of TrainCheck: training frameworks now offer cheap periodic comparisons of parameter hashes across data-parallel replicas, and large-run teams routinely compare loss across replicas or rerun steps deterministically to localise corruption. These are hand-written invariants of exactly the kind TrainCheck infers; the paper's argument is that writing them by hand does not keep up with framework churn.\n\nThe trends since publication cut both ways. Training code is increasingly compiled (torch.compile, CUDA graphs) and pushed into native libraries (Transformer Engine, fused optimisers), which shrinks what Python monkey-patching can observe, so the paper's first stated limitation is becoming more binding. On the other hand, more training code is now written or modified by coding agents and by small teams fine-tuning on borrowed stacks, which raises the rate of user-code and integration bugs of exactly the AC-2665 type, where inferred API-level rules work best.\n\nThe idea most likely to last is methodological: choose the observation level at which correctness is deterministic, and attach explicit applicability conditions to every rule. That carries over to checking RL fine-tuning loops, inference engines and data pipelines, all of which have the same 'healthy but wrong' failure mode.",
+ "future": "A redesign would move checking inside the frameworks rather than patching them from outside. Distributed wrappers (FSDP2, DTensor, Megatron-Core) know which tensors are replicated and which are sharded, so they can emit precise consistency checks on GPU, as checksums reduced with a small collective every N steps, without any trace inference. Compilers could expose hooks at graph-region boundaries so invariants about inputs and outputs of compiled regions survive torch.compile and CUDA graphs. That would keep TrainCheck's best idea, rules at the API and state level, while removing its dependence on Python visibility.\n\nI would keep automated inference for the long tail of library-specific rules, but run it in CI rather than per job: each framework release infers invariants from its own example suite, curates them, and ships them as a versioned rule pack, so preconditions are reviewed by maintainers instead of trusted from a few traces. Online, cheap invariants would run every step and expensive ones on a sampled schedule, with violations wired into the job's fault controller so a violation pauses training before the next checkpoint overwrites a good one.\n\nI would also extend tracked state beyond models and optimisers to data loaders, schedulers and checkpoint save and load paths, using explicit framework hooks rather than proxies. And I would add tolerance-based relations for values that should be close, not equal, to cover mixed precision and nondeterministic kernels.\n\nOpen problems: deciding when a precondition is causal rather than coincidental; checking correctness of numerical choices (learning rate, loss scaling, data mix) without drowning in false alarms; and measuring the cost of cross-rank checking at tens of thousands of GPUs, which nobody has published.",
+ "refs": [
+  "megatron-lm-at-scale-2021",
+  "zero-2020",
+  "pytorch-fsdp-2023",
+  "pytorch-2-faster-machine-learning-through-dynami-2024",
+  "gray-failure-2017",
+  "megascale-2024",
+  "byterobust-2025",
+  "llama-3-infrastructure-2024",
+  "understanding-silent-data-corruptions-in-a-large-2023",
+  "oobleck-2023",
+  "simple-testing-can-prevent-most-critical-failure-2014"
+ ],
  "terms": [
   {
-   "term": "Silent error",
-   "meaning": "A training bug that raises no exception and may not change the loss at first, yet yields a suboptimal or wrong model."
+   "term": "Silent training error",
+   "meaning": "A defect that does not crash or hang the job but yields a worse or incorrect model, or a failure that appears much later, while loss and accuracy look plausible."
   },
   {
    "term": "Training invariant",
-   "meaning": "A rule that should hold throughout training, such as replicated weights staying equal across tensor-parallel ranks."
+   "meaning": "A rule over framework API calls and model or optimiser state that should hold throughout training, such as optimiser.step modifying parameters."
   },
   {
-   "term": "Relation",
-   "meaning": "A template such as Consistent or APISequence that is instantiated with concrete variables or APIs to form an invariant."
+   "term": "Relation template",
+   "meaning": "One of five generic shapes (Consistent, EventContain, APISequence, APIArg, APIOutput) that inference instantiates with concrete APIs and variables."
   },
   {
-   "term": "Precondition",
-   "meaning": "The context in which an invariant applies, deduced from passing and failing examples, for example only for non-partitioned parameters."
+   "term": "Descriptor",
+   "meaning": "A predicate selecting which trace records an invariant examines, for example all torch.nn.Parameter objects' data attribute, so inference reasons over types rather than instances."
   },
   {
    "term": "Meta variable",
-   "meaning": "Context attached to a trace record, such as step, epoch or rank, used to express preconditions."
+   "meaning": "Context attached to each trace record, such as iteration, rank, tensor-parallel rank or active context managers, used as the vocabulary for preconditions."
+  },
+  {
+   "term": "Precondition",
+   "meaning": "A condition on record fields and meta variables saying when an invariant applies; deduced to be true for all passing and false for all failing examples in the reference traces."
+  },
+  {
+   "term": "Superficial invariant",
+   "meaning": "A relation that happens to hold in the traces but for which no separating precondition exists; TrainCheck discards it instead of ranking it by frequency."
   },
   {
    "term": "Selective instrumentation",
-   "meaning": "In the online phase, patching only the APIs and variables that the deployed invariants refer to."
+   "meaning": "Online-phase tracing of only the APIs and variables the deployed invariants need, which keeps typical overhead under 2%."
+  },
+  {
+   "term": "Replicated versus partitioned parameters",
+   "meaning": "In Megatron-style tensor parallelism, large matrices are split across ranks while small layers such as LayerNorm are copied; replicated copies must receive identical updates."
+  },
+  {
+   "term": "Cross-configuration and cross-pipeline inference",
+   "meaning": "Inferring invariants from the same pipeline under other settings, or from semantically similar pipelines, as opposed to from random tutorials."
+  },
+  {
+   "term": "Monkey-patching",
+   "meaning": "Replacing functions in imported modules at runtime with wrappers that log calls, chosen over sys.settrace, which slowed training 200 to 550 times."
   }
  ],
  "questions": [
-  "Why does the paper claim non-determinism is an artefact of checking at too high a level, and how does that shape the choice of invariants?",
-  "Why does TrainCheck discard an invariant that has no deducible precondition instead of keeping it with a confidence score?",
-  "The BLOOM invariant has a passing to failing ratio of 1:38. Why would a statistics-based miner drop it, and what does TrainCheck do instead?",
-  "What does tracking only the model and optimiser buy, and which errors does that design choice make TrainCheck miss?",
-  "Why are invariants inferred from small runs (at most 4 GPUs and 100 iterations) still useful for large jobs?"
+  {
+   "q": "Your loss curve looks fine but the model is wrong. Why did monitoring miss it, and what would have caught it?",
+   "a": "Loss and accuracy are noisy, sampled periodically and aggregated over the whole model, so a bug that corrupts a small part (BLOOM's replicated LayerNorm weights) or degrades quality slowly stays inside normal fluctuation. They also say nothing about cause. A rule at the level of the machinery would have caught it: replicated parameters must be identical across tensor-parallel ranks, checked by hashing and comparing every few steps. TrainCheck infers such rules automatically and detected the BLOOM bug one iteration after it first fired."
+  },
+  {
+   "q": "Why does TrainCheck reject statistically frequent invariants and require a precondition instead?",
+   "a": "In training, important rules often hold for a tiny subset of objects: replicated LayerNorm weights are under 0.1% of parameters, so 'parameters are consistent' fails 38 times for every pass and a frequency filter would discard it. A precondition that cleanly separates the cases, such as tensor_model_parallel is false and ranks differ, keeps the rule and says exactly where it applies. The cost is reliance on the precondition search, which with few traces can latch onto coincidental conditions like a tutorial's dropout rate."
+  },
+  {
+   "q": "How would you run this on a 16,000-GPU pre-training job?",
+   "a": "Do not stream traces from every rank to a central verifier. Push the cheap, high-value invariants into the framework: GPU-side checksums of replicated parameters and optimiser state compared with a small collective every N steps, API-sequence checks done locally per rank. Run expensive invariants on a sample of ranks and steps. Wire violations into the fault controller so training pauses before overwriting the last good checkpoint. Measure overhead and alert precision on a shadow run first, since the paper's numbers come from single GPUs."
+  },
+  {
+   "q": "What classes of silent error does this approach structurally miss?",
+   "a": "Anything outside tracked model and optimiser state: data loaders that do not shuffle, wrong tokenisation, scheduler and step-count bugs in Python integers, checkpoint code. Anything in compiled or native code that the Python patching cannot see. Valid but harmful choices such as a too-high learning rate or bad data mix, since those violate no correctness rule. And numerical problems, because tensors are hashed rather than inspected. Two of the twenty evaluated errors were missed for the first reason."
+  },
+  {
+   "q": "How credible is the under-2% false-positive rate?",
+   "a": "It is measured per invariant on bug-free tutorial programs, with 5 or 6 references per task class, and part of the low rate comes from invariants that simply do not apply to a given program. Per alert the picture is worse: in the AC-2665 case, invariants from one GCN tutorial produced 100 violations of which 48 were irrelevant. For a human triaging a known problem that is acceptable because false alarms cluster; for automatic pausing of a large job it is not, so rule curation is needed."
+  },
+  {
+   "q": "Would a hand-written assertion have been enough for BLOOM, and what does that say about the paper?",
+   "a": "Yes: an assertion that replicated LayerNorm weights hash identically across tensor-parallel ranks would have caught it immediately, and frameworks have since added similar cross-replica checks. The paper's argument is not that such checks are hard to write but that nobody knows in advance which ones to write, and that frameworks change too quickly for hand-maintained lists. The evaluation would be stronger with a baseline of a few obvious hand-written assertions, to show how much the inference adds beyond them."
+  },
+  {
+   "q": "How does TrainCheck relate to silent data corruption in hardware?",
+   "a": "Its target is software correctness, and hashing rules out numerical checks, so most hardware corruption is out of scope. But a Consistent invariant over data-parallel replicas flags any divergence regardless of cause, so a core that computes a wrong gradient on one replica would trip it. Production systems handle hardware corruption with screening, replica comparison and deterministic recomputation of suspect steps. The cross-replica consistency check is the point where the two problems meet."
+  },
+  {
+   "q": "What is the most important design change needed for TrainCheck to stay useful as training stacks evolve?",
+   "a": "Moving from external monkey-patching to hooks inside frameworks and compilers. torch.compile, CUDA graphs, fused native optimisers and FP8 libraries hide more logic from Python every year, and the paper concedes it cannot check compiled code. Sharding wrappers already know which tensors are replicated, and compilers know region boundaries, so invariants can be emitted there and checked on GPU. Inference can remain an offline, per-release process whose output maintainers curate."
+  }
  ],
  "related": [
   {
-   "id": "megascale-2024",
-   "why": "Reports silent and hard-to-diagnose failures in 10,000-GPU training, the setting TrainCheck's checks are aimed at."
-  },
-  {
-   "id": "byterobust-2025",
-   "why": "Also tackles robustness of LLM training, mainly crashes, stalls and fault localisation, which complements silent-error detection."
-  },
-  {
-   "id": "stragglers-2025",
-   "why": "Another study of failures that do not stop a job but waste resources, found by analysing training behaviour."
-  },
-  {
-   "id": "pytorch-2-faster-machine-learning-through-dynami-2024",
-   "why": "torch.dynamo and compile are both a source of silent errors and a limit on TrainCheck's instrumentation."
-  },
-  {
    "id": "megatron-lm-at-scale-2021",
-   "why": "Defines the tensor-parallel layout whose replicated LayerNorm weights the BLOOM invariant protects."
+   "why": "Defines the tensor-parallel layout with replicated LayerNorm parameters whose silent divergence is the paper's motivating bug."
   },
   {
    "id": "zero-2020",
-   "why": "DeepSpeed's optimiser sharding is the kind of intricate framework logic where the studied bugs live."
+   "why": "DeepSpeed's sharded optimiser family, whose BF16 optimiser contained the BLOOM clipping bug and several of the newly found errors."
+  },
+  {
+   "id": "pytorch-fsdp-2023",
+   "why": "Its flattened-parameter design is behind the AC-2665 class of bug, where an optimiser created before wrapping updates the wrong tensors."
+  },
+  {
+   "id": "pytorch-2-faster-machine-learning-through-dynami-2024",
+   "why": "TorchDynamo's guard mechanism appears as a silent-error root cause, and torch.compile is the paper's main instrumentation blind spot."
+  },
+  {
+   "id": "gray-failure-2017",
+   "why": "Earlier work from the same research line framing failures that pass health checks, the conceptual parent of silent training errors."
+  },
+  {
+   "id": "byterobust-2025",
+   "why": "A production training-robustness system that handles loud and gray failures, complementary to TrainCheck's focus on healthy-but-wrong runs."
+  },
+  {
+   "id": "understanding-silent-data-corruptions-in-a-large-2023",
+   "why": "Studies hardware silent corruption, the hardware counterpart that cross-replica consistency invariants can also detect."
+  },
+  {
+   "id": "megascale-2024",
+   "why": "Shows how large training operations detect and diagnose crashes, hangs and stragglers, the failure classes TrainCheck explicitly does not target."
   }
  ]
 }

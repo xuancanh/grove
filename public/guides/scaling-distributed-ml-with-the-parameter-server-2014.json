@@ -1,239 +1,437 @@
 {
  "id": "scaling-distributed-ml-with-the-parameter-server-2014",
- "tldr": "The paper describes a third-generation parameter server: server nodes hold a sharded, key-ordered model, and worker nodes push gradients to it and pull fresh weights, all asynchronously. The idea that makes it work is treating the model as a sparse vector with range operations, which allows batching, compression, cheap vector clocks and a tunable consistency model.",
- "why": "Training on terabytes to petabytes of data with up to a trillion parameters meant that every worker needed shared parameters, and early systems either used memcached as a crude store, built one-off servers per application, or forced synchronous barriers. The paper turned that into a general reusable platform with fault tolerance and elastic scaling, and its push and pull architecture shaped later distributed training frameworks.",
+ "version": 2,
+ "tldr": "The paper builds a general parameter server: a server group holds a sharded model as ordered (key, value) vectors, and workers push gradients and pull weights over key ranges, asynchronously, with consistency chosen per algorithm through task dependencies. Making the key range the unit of everything (messages, vector clocks, replication, compression filters) is what lets it run sparse logistic regression with 65 billion features on 1,000 shared machines. Verdict: the right design for huge sparse models on CPU clusters, the wrong one for the dense GPU training that arrived two years later, and still the template for embedding tables in recommender training.",
+ "why": "Parameter servers versus all-reduce is a standard question in ML systems interviews, and this paper is the canonical statement of the parameter-server side, with its consistency spectrum, filters and fault tolerance spelled out. It is also the root of ps-lite, MXNet's KVStore and the sharded-embedding services that still train every large ad and recommendation model, so it explains why recommender infrastructure looks different from LLM infrastructure.",
+ "context": "In 2014 the models that earned money at internet companies were mostly not deep networks. They were **sparse linear models** for ad click prediction, with billions of hashed features and one weight per feature, and **topic models** such as LDA over billions of users or documents. Training data ran from terabytes to a petabyte, models from a billion to a trillion parameters, and the hardware was commodity CPU servers on 10 Gb Ethernet in clusters shared with production jobs. Machines were preempted or lost routinely: the paper's own Table 1 shows a quarter of the largest batch ML jobs failing over three months.\n\nThe general-purpose options were poor fits. **Hadoop** and Mahout reloaded state from disk every iteration. **Spark** (2012) and its ML library kept state in memory but synchronised every iteration, so the slowest of hundreds of machines set the pace. **GraphLab** offered asynchrony through a graph abstraction but had no cheap global aggregation and recovered from coarse snapshots. **Naiad** (2013) and **Piccolo** (2010) could express shared state but had no ML-specific compression or consistency control.\n\nThe parameter server idea already existed in several generations. Smola and Narayanamurthy's 2010 topic-model architecture abused memcached as a shared store. **YahooLDA** (2012) built a dedicated server with set, get and update primitives. Google's **DistBelief** (NIPS 2012) used a sharded parameter server for asynchronous SGD on deep networks. **Petuum** and the stale synchronous parallel model of Ho et al. (NIPS 2013) added bounded staleness as a general primitive but constrained how workers could be threaded. Each of these was tied to an application or skipped fault tolerance. Mu Li, working between CMU, Baidu and Google with Andersen and Smola, set out to build a third generation: one library, one interface, production-grade fault tolerance.\n\nThe bet had two halves. The systems half was to treat the model as a **sparse vector or matrix with ordered keys**, so that every operation acts on a key range and can be batched, compressed and timestamped as a unit. The algorithmic half was that ML optimisation tolerates **stale and slightly inconsistent parameters**, so the system can drop hard guarantees that a storage system must keep (per-operation consistency, fresh reads) and let the algorithm designer choose how much staleness to buy. The companion NIPS 2014 paper by the same authors supplied the convergence argument for the delayed block proximal gradient method that the evaluation runs; this OSDI paper is the systems half.",
  "contributions": [
-  "A general parameter server that exposes the model as ordered (key, value) vectors with range push and pull.",
-  "Flexible consistency through task dependency graphs: sequential, eventual and bounded delay, plus user-defined filters.",
-  "Range-based vector clocks and message compression (key caching, Snappy on values) that cut metadata and network cost.",
-  "Replication and recovery built on consistent hashing and chain replication, with replication after aggregation to save bandwidth.",
-  "Evidence at industrial scale: 170 billion examples, 65 billion features, 1,000 machines, plus LDA and CountMin sketches."
+  "A parameter-server abstraction in which shared parameters are ordered (key, value) pairs with sparse vector and matrix semantics, accessed through range push and pull and extended by server-side user-defined functions.",
+  "Consistency as a task dependency graph chosen by the caller, spanning sequential, eventual and bounded-delay execution, plus user-defined filters that decide which individual entries are worth sending.",
+  "Range vector clocks that cut per-key metadata from nodes times keys to nodes times ranges, used for aggregation tracking, deduplication and safe range migration.",
+  "Traffic reduction specific to iterative ML: cached key lists replaced by a hash, Snappy compression of mostly-zero values, and replication after aggregation.",
+  "Elastic membership and fault tolerance through consistent hashing with virtual servers, synchronous replication to k ring neighbours and a two-phase range handover.",
+  "Industrial-scale evidence: 170 billion examples and 65 billion features on 1,000 machines, LDA with 10 billion shared parameters on up to 6,000 machines, and a CountMin sketch at 1.1 billion inserts per second."
  ],
  "sections": [
   {
-   "title": "1 Introduction",
+   "title": "Abstract and 1 Introduction",
    "page": 2,
-   "summary": "Distributed ML at scale hits three problems: parameter traffic, sequential barriers and frequent failures. The authors position their system against earlier parameter servers and general frameworks.",
+   "summary": "The introduction sets out three costs of sharing a large model across workers: bandwidth to read and write it, barriers forced by sequential algorithms, and failures on shared clusters. Table 1 supplies the failure evidence from three months of logs at one company's cluster, where large jobs fail often and mostly through preemption. The authors then frame the paper as the third generation of an existing idea, aimed at the systems problems of the earlier two rather than at a new algorithm.",
    "notes": [
     {
      "page": 2,
-     "quote": "At scale, fault tolerance is critical.",
-     "kind": "key",
-     "note": "Table 1 backs this with logs from a real cluster: jobs using 10,000 machine-hours failed 24.7% of the time, mostly through pre-emption. Treating failure as normal drives the replication and elasticity design."
-    },
-    {
-     "page": 3,
-     "quote": "we can relax a number of other-",
-     "kind": "key",
-     "note": "The central bet: ML algorithms tolerate stale or perturbed parameters, so the system can relax hard constraints such as strict consistency that a database could not. Systems and algorithm design are tuned together."
-    },
-    {
-     "page": 4,
-     "quote": "The first generation of such parameter servers, as in-",
-     "kind": "context",
-     "note": "Generation one reused memcached, generation two (YahooLDA, DistBelief) built application-specific servers, and Petuum added bounded delay. This paper claims the first general platform.",
+     "quote": "task failure is mostly due to being preempted or losing",
+     "kind": "critique",
+     "note": "Table 1 is the paper's only evidence for its fault-tolerance priorities, and it is weaker than it looks. Failure rates rise with job size (7.8% at 100 machine-hours, 24.7% at 10,000), which is what you expect from preemption on a shared cluster, but the table does not say how much work a failed job lost or whether periodic checkpointing would have been enough. Continuous replication of server state is one answer; cheap checkpoints plus restart is another, and the paper never compares them. Accelerator-era training, where whole jobs fail together, settled on checkpointing.",
      "refs": [
-      "naiad-2013",
-      "spark-rdds-2012"
+      "gemini-2023"
      ]
+    },
+    {
+     "page": 2,
+     "quote": "paper describes a third generation open source implemen",
+     "kind": "context",
+     "note": "The generations matter for reading the paper's claims. First generation: memcached as a shared store for parallel LDA (Smola and Narayanamurthy, VLDB 2010). Second: application-specific servers such as YahooLDA and DistBelief, which hard-coded update rules. Petuum (2013) started the move to a general platform with bounded staleness. This paper's novelty is therefore not the parameter server itself but making one library general, elastic and fault tolerant. The code became ps-lite, which then became the distributed KVStore of MXNet, which Mu Li co-founded."
     }
    ]
   },
   {
-   "title": "2 Machine Learning",
-   "page": 4,
-   "summary": "Two workloads motivate the design: regularised risk minimisation, solved by distributed subgradient descent, and generative models such as LDA. Both have workers touching only part of the model.",
+   "title": "1.1 Contributions, 1.2 Engineering Challenges, 1.3 Related Work",
+   "page": 3,
+   "summary": "The five advertised features are asynchronous communication, flexible consistency, elastic scaling, fault tolerance and linear-algebra data types. The design rationale is stated plainly: pick standard systems techniques, adapt them to ML, and adapt the ML algorithms to be friendlier to systems, relying on the algorithms' tolerance of perturbation. Figure 1 and Table 2 position the system against GraphLab, Petuum, REEF, Naiad, MLbase and others, and the related-work section argues that synchronous iterative frameworks such as Mahout and Spark-based MLI hit a straggler wall at scale.",
    "notes": [
     {
-     "page": 5,
-     "quote": "Algorithm 1 Distributed Subgradient Descent",
-     "kind": "method",
-     "note": "The canonical loop: workers compute gradients on local data, push them, servers aggregate and update, workers pull new weights. This push, update, pull cycle is the pattern the rest of the paper optimises."
+     "page": 3,
+     "quote": "chine learning algorithms are quite tolerant to perturba",
+     "kind": "key",
+     "note": "This sentence carries the whole design. Every relaxation later in the paper (stale reads under bounded delay, filters that drop small updates, letting a failed worker's data go unprocessed) is justified by it. It holds well for the convex, sparse problems evaluated here, where the NIPS 2014 companion paper proves convergence with bounded delay. It holds much less well for deep networks trained with momentum or Adam, where stale gradients interact with the optimiser state and large-scale asynchronous SGD lost to synchronous training by 2016 and 2017."
+    },
+    {
+     "page": 3,
+     "quote": "defined behavior after network partition and failure.",
+     "kind": "critique",
+     "note": "The paper never defines that behaviour. Vector clocks here are used for deduplication and for tracking which pushes have been aggregated; nothing describes what a worker reads when partitioned from a master, whether a minority side can keep accepting pushes, or how the server manager's own metadata stays consistent. The manager is presented as holding a consistent view of membership, which in practice needs a coordination service such as Chubby or ZooKeeper, but its replication is not discussed. The 'within 1s' recovery figure comes from one sketching run on 15 machines (Table 5), not from the headline experiment."
+    },
+    {
+     "page": 3,
+     "quote": "evident, we are able to cover orders of magnitude more",
+     "kind": "critique",
+     "note": "Figure 1 plots each system's largest published experiment by cores and shared parameters, which compares reported runs, not systems. A sparse logistic regression with 65 billion keys and a dense DistBelief network with about a billion parameters are not equivalent workloads: in the sparse case each worker touches a few per cent of the keys, so parameter count overstates the communication burden. The figure supports the claim that this system was run at a larger scale than others, not that others could not have been. The authors did check limits with the other systems' authors, which is more than most such charts do."
+    }
+   ]
+  },
+  {
+   "title": "1.3 Related Work and 2 Machine Learning",
+   "page": 4,
+   "summary": "Section 2 describes the two workload families that shaped the design. Risk minimisation (Algorithm 1) has workers compute gradients over their data shard, push them to servers that aggregate and apply them, then pull back the new weights. Topic models follow the same loop with sufficient statistics instead of gradients. The key empirical fact is sparsity: a worker only needs the weights of features that occur in its data, so the working set per worker shrinks as workers are added (Figure 3), which is what makes push and pull of partial models cheap.",
+   "notes": [
+    {
+     "page": 4,
+     "quote": "but at large scale, this synchrony creates challenges as the",
+     "kind": "hindsight",
+     "note": "The argument against synchronous iteration is that one slow node stalls everyone, and for 2014 CPU clusters on shared machines it was right. For dense deep learning the field went the other way. Chen et al.'s 'Revisiting Distributed Synchronous SGD' (2016) showed synchronous SGD with a few backup workers beat asynchronous SGD in accuracy, Goyal et al. (2017) trained ImageNet in an hour with synchronous large batches, and ring all-reduce (Baidu 2017, Horovod 2018, NCCL) made each synchronous step bandwidth-optimal. Stragglers were handled by homogeneous dedicated hardware instead of by asynchrony.",
+     "refs": [
+      "tensorflow-2016"
+     ]
     },
     {
      "page": 6,
-     "quote": "a worker needs to know a coordinate of w if and",
-     "kind": "key",
-     "note": "Sparsity makes the whole design possible. Each worker only needs the weights for features in its own data, which is 7.8% of parameters at 100 workers and 0.15% at 10,000. Memory and traffic per worker shrink as the cluster grows."
+     "quote": "each worker only needs 7 . 8 % of the total parameters",
+     "kind": "result",
+     "note": "Figure 3 is the quantitative basis for the whole architecture, and it should be read with the data assignment in mind: examples were assigned to workers at random. The shrinking working set is an average; feature frequencies follow a power law, so the bias term and common tokens are in every worker's set while the long tail is in almost none. That skew means a few server ranges receive pushes from all 800 workers each iteration. Consistent hashing balances key counts, not access frequency, and the paper does not measure server load imbalance. Production recommender systems later had to replicate or cache hot embedding rows for exactly this reason."
     }
    ]
   },
   {
    "title": "3 Architecture",
    "page": 7,
-   "summary": "A server group holds partitions of the shared parameters, worker groups run applications and talk only to servers, and a scheduler assigns tasks. The programming model is ordered key-value vectors, range push and pull, server-side functions and asynchronous tasks with dependencies.",
+   "summary": "A server group holds partitions of the shared parameters under a server manager; worker groups each run an application under a task scheduler, and talk only to servers. Parameters are presented as ordered (key, value) vectors, so a worker can push or pull a key range, and servers can run user-defined functions such as a proximal update. Every call is an asynchronous task; callers express ordering with execute-after-finished dependencies, and the shape of that dependency graph is the consistency model: sequential, eventual, or bounded delay τ. User-defined filters add per-entry control, sending only entries that matter.",
    "notes": [
     {
      "page": 7,
-     "quote": "Workers communicate only with the server nodes",
-     "kind": "method",
-     "note": "Workers never talk to each other, only to servers. That keeps the topology simple and lets servers be the single place where aggregation and consistency are enforced."
+     "quote": "cate only with the server nodes (not among themselves),",
+     "kind": "hindsight",
+     "note": "This rule is exactly what the next generation inverted. With dense gradients each worker pushes and pulls the whole model every step, so the server tier needs as much aggregate bandwidth as the workers, which means as many server NICs as worker NICs or a bottleneck. All-reduce removes the server tier and uses every worker link evenly. BytePS (OSDI 2020) later showed that adding spare CPU machines as summation servers can beat pure all-reduce when such machines are idle, a partial vindication of the server role, but only as an accelerator for collectives."
     },
     {
      "page": 7,
-     "quote": "To support these optimizations, we assume that the",
+     "quote": "keys are ordered. This lets us treat the parameters as",
      "kind": "key",
-     "note": "Keys are ordered, so a model behaves like a sparse vector where missing keys are zero. That gives linear algebra semantics and makes ranges a natural unit for batching, compression and clocks."
+     "note": "Ordering is the decision that makes the rest of the system cheap. It turns a hash map into a sparse vector, so a message is a range plus a list of entries, one vector clock can cover a whole range, replication and migration move ranges, and server-side updates can call BLAS. Note that the ordering carries no semantic locality: ad features are usually hashed IDs, so adjacent keys are unrelated. Ranges are a bookkeeping and batching unit, not a way of co-locating related parameters, which is why randomly hashed key spaces still benefit."
     },
     {
      "page": 8,
-     "quote": "Tasks are executed asynchronously: the caller can per-",
+     "quote": "server nodes often have more complete or up-to-date in",
+     "kind": "hindsight",
+     "note": "Putting the update rule on the server is what lets the proximal step in Algorithm 3 run once per key on aggregated gradients rather than on every worker. It also means optimiser state lives on the servers, sharded by key. ZeRO (2020) rediscovered this layout for dense training: reduce-scatter gradients so each rank owns a shard, run the optimiser on that shard, all-gather the weights. That is a parameter server whose servers are co-located with the workers and whose push and pull are collectives. TensorFlow (2016) took the other route and made the update rule ordinary graph operations placed on parameter-server tasks.",
+     "refs": [
+      "zero-2020",
+      "tensorflow-2016"
+     ]
+    },
+    {
+     "page": 8,
+     "quote": "Iteration 12, however, is postponed until",
      "kind": "method",
-     "note": "Push and pull are RPC tasks, and the caller continues computing. Dependencies are explicit: iteration 12 can wait on 11 while 10 and 11 overlap, which is how all consistency models are expressed."
+     "note": "Consistency here is decided by the caller, not enforced by the servers. The server simply executes whatever arrives; the worker or scheduler chooses when to issue the next task by waiting on earlier ones. That keeps servers simple and lets different worker groups sharing one namespace run different consistency models, but it also means nothing stops a buggy client from reading arbitrarily stale weights. Compare Petuum's SSP, where the parameter cache enforces the staleness bound on reads. The DAG can also be shipped to the callee when static, which saves a round trip per dependency."
+    },
+    {
+     "page": 8,
+     "quote": "tency potentially slows down the convergence progress of",
+     "kind": "critique",
+     "note": "The worked example is more damning than the text admits: a worker that starts iteration 11 before pulling w(11) computes exactly the same gradient as in iteration 10, so that compute is redundant work dressed as parallelism. Algorithm 3 escapes this only because each iteration touches a different random block of features. The general lesson is that asynchrony pays only when consecutive tasks touch mostly disjoint parameters, which is true for block coordinate methods on sparse data and false for full-model SGD on dense networks."
     },
     {
      "page": 9,
-     "quote": "Bounded Delay When a maximal delay time",
+     "quote": "Bounded Delay When a maximal delay time τ is set, a",
      "kind": "definition",
-     "note": "A new task blocks until tasks from tau steps earlier finish. Tau of zero is sequential (BSP) and tau of infinity is eventual consistency, so one knob spans the whole trade-off between fast iterations and fast convergence."
+     "note": "Bounded delay here is counted in tasks issued by the scheduler: task t may start once every task before t minus τ has finished, across all workers. Petuum's stale synchronous parallel model bounds instead how far the fastest worker's clock can run ahead of the slowest, and enforces it at read time in a client cache. Both interpolate between bulk synchronous (τ = 0) and fully asynchronous (unbounded) execution. The convergence guarantee for this paper's version is in the companion NIPS 2014 paper and assumes a convex objective with a step size shrinking in τ."
     },
     {
      "page": 9,
-     "quote": "The insight is that the optimization algorithm itself usu-",
-     "kind": "method",
-     "note": "User-defined filters send only the entries that matter, for example those that changed by more than a threshold. The KKT filter used later skips gradients unlikely to move the weights."
+     "quote": "the scheduler may increase or decrease the max",
+     "kind": "critique",
+     "note": "Adapting τ at runtime is the obvious answer to the problem Figure 13 shows, that the best delay depends on the workload, but it is only mentioned here and never evaluated. Users are left to sweep τ by hand, which on a 1,000-machine job is expensive. Later work tried this: staleness-aware learning rates (Zhang et al., IJCAI 2016) scale the step by observed staleness, and Mitliagkas et al. (2016) showed asynchrony acts like implicit momentum, so tuning one requires retuning the other."
+    },
+    {
+     "page": 9,
+     "quote": "cantly modified filter, which only pushes entries that have",
+     "kind": "hindsight",
+     "note": "Filters are the ancestor of gradient sparsification. The significantly-modified filter compares against the value at the last synchronisation, so small changes accumulate locally until they cross the threshold; that is the error-feedback trick that Deep Gradient Compression (Lin et al., ICLR 2018) showed is what keeps aggressive sparsification from biasing training. The KKT filter is different: it drops gradients outright, which is safe only because L1 optimality conditions say those weights would stay at zero. It is domain knowledge used as compression and does not carry over to dense or non-convex models."
     }
    ]
   },
   {
-   "title": "4 Implementation",
+   "title": "4 Implementation: vector clocks, messages, hashing, replication",
    "page": 9,
-   "summary": "Range vector clocks, key-list caching, compression, consistent hashing and chain replication give efficiency and fault tolerance. Joining, leaving and failed nodes are handled as repair of key ranges.",
+   "summary": "Every (key, value) pair conceptually carries a vector clock, but because pushes and pulls act on ranges, clocks are stored per range and split only when a range is partially updated, bounding them by nodes times distinct ranges. Messages are a range clock plus the entries present; receivers cache key lists so senders can send a hash, and Snappy removes the zeros that sparse models and filters produce. Keys are placed by consistent hashing with virtual servers, managed centrally, and each server synchronously replicates its k counter-clockwise neighbours' ranges. Replication can wait until pushes from many workers are aggregated, cutting replication traffic to k/n of the naive cost.",
    "notes": [
     {
      "page": 9,
-     "quote": "Fortunately, many parameters hare the same timestamp",
-     "kind": "method",
-     "note": "A per-key vector clock would need O(nm) space for n nodes and m parameters. Because pushes cover ranges, one clock covers a whole range, and a range update splits at most three clocks, so space depends on distinct ranges, not parameters."
+     "quote": "plementation of the vector clock requires O ( nm ) space",
+     "kind": "definition",
+     "note": "These are not vector clocks in the causal-ordering sense of Fidge and Mattern, and the citation to Paxos Made Simple for them is odd. Each entry records the logical iteration at which a given node last wrote a given key, which the system uses to know when all workers' pushes for an iteration are in, to reject duplicate messages after a retry, and to carry state across a range migration. No happens-before comparison between concurrent updates is ever made. The range compression works because writes are range-aligned; random per-key updates would fragment the clocks back towards the O(nm) worst case.",
+     "refs": [
+      "time-clocks-and-the-ordering-of-events-1978",
+      "dynamo-2007"
+     ]
     },
     {
      "page": 10,
-     "quote": "the receiving node to cache the key lists",
+     "quote": "the sender only needs to send a hash of the list rather than",
      "kind": "method",
-     "note": "Training data does not change, so the same key list is sent every iteration. Receivers cache it and the sender sends a hash instead; zero values are removed by Snappy compression. Both optimisations stack."
+     "note": "Key caching exploits a property of full-batch, fixed-shard training: a worker's data never changes, so the set of keys it pushes for a given block is identical each iteration. The saving is about half the traffic because an int64 key costs as much as a double value. It weakens with streaming data or random minibatches, where key sets change each step, and it needs invalidation when ranges move between servers. Modern embedding systems get a similar effect differently, by deduplicating row IDs within a batch before the all-to-all exchange."
     },
     {
      "page": 10,
-     "quote": "Naive replication potentially increases the network traf-",
-     "kind": "key",
-     "note": "Replicating each worker push to k backups multiplies traffic by k. Replicating after the server aggregates n workers' updates costs only k/n of the bandwidth, at the price of slightly later acknowledgements, which relaxed consistency can hide.",
+     "quote": "We simplify the management by using a direct-mapped",
+     "kind": "critique",
+     "note": "Calling this a DHT oversells it. There is no peer-to-peer routing: one server manager owns the ring and every node caches the full partition map, which is the sensible design for a few hundred servers in one datacentre and closer to Bigtable's tablet assignment than to Chord. The cost is that the manager is a single coordination point whose own fault tolerance is never described. Consistent hashing is also used here mostly for convenient reassignment on join and leave; with a central manager, an explicit range table would do the same job with better load control.",
+     "refs": [
+      "chord-2001",
+      "bigtable-2006"
+     ]
+    },
+    {
+     "page": 10,
+     "quote": "ifications to data are pushed synchronously to the slaves",
+     "kind": "critique",
+     "note": "The text cites chain replication, but what is described is primary-backup with the master writing to k successors before acknowledging, not a chain whose tail serves reads. Synchronous replication on every push is expensive for a write-heavy workload, which is why replication after aggregation matters: the master sums pushes from n workers, applies the update once, then replicates, so replication costs k/n of the push traffic. The catch is latency, since a push is not acknowledged until aggregation and replication finish, and the paper relies on bounded delay to hide it without measuring the cost.",
      "refs": [
       "chain-replication-2004"
      ]
     },
     {
      "page": 11,
-     "quote": "Fetching the data in the range R from some node S",
-     "kind": "method",
-     "note": "A joining server copies its range in two stages. It pre-copies while the old owner keeps serving, then the owner stops accepting changes and forwards the delta. Vector clocks let duplicates from retried messages be rejected safely."
+     "quote": "both the original recipient and the new node are able to",
+     "kind": "key",
+     "note": "Deduplication is not optional here, because pushes are additive: a gradient applied twice is a wrong model, not a harmless retry. When a range moves during a server join, a worker resends unacknowledged messages, and the range clocks let both old and new owner recognise and drop a duplicate. This is the same idempotency problem every at-least-once messaging system faces, solved with per-sender sequence numbers in clock form. It also explains the two-phase handover, where the old owner stops executing messages for the range rather than risking a write applied on both sides."
     },
     {
      "page": 11,
-     "quote": "Losing a small amount of training data during optimization typically af-",
-     "kind": "context",
-     "note": "Worker recovery is left to the algorithm designer because losing a slice of training data barely affects a model. Server state is different, since it is the model itself, so servers get replication."
+     "quote": "It may even be desirable to terminate the slowest workers.",
+     "kind": "hindsight",
+     "note": "Treating worker loss as acceptable data loss is a statistical argument: dropping a small random fraction of examples barely changes an empirical risk minimiser. TensorFlow's backup workers (2016) used the same reasoning for synchronous SGD, aggregating the first n of n plus b gradients. The argument fails when slowness correlates with data, for example a worker that is slow because its shard has longer documents or denser feature vectors, in which case dropping it consistently under-weights that slice of the data. Neither paper measures this bias.",
+     "refs": [
+      "tensorflow-2016"
+     ]
     }
    ]
   },
   {
-   "title": "5 Evaluation",
+   "title": "5.1 Sparse Logistic Regression",
    "page": 11,
-   "summary": "Three workloads test the system: sparse logistic regression at 636 TB, LDA with billions of parameters, and CountMin sketches for streaming counts. Component analysis shows where the savings come from.",
+   "summary": "The headline experiment trains L1-regularised logistic regression for ad click prediction on 170 billion examples with 65 billion unique features (636 TB uncompressed), using 800 workers and 200 servers on a shared 1,000-machine cluster. The algorithm is delayed block proximal gradient: each iteration updates one random block of features, workers send gradients and diagonal Hessian estimates through a KKT filter, and servers solve the proximal step. Against two internal systems, an L-BFGS one and a block proximal gradient one, the parameter server reaches the target objective in about half the time of the better baseline, cuts worker idle time from over 50% to under 2%, and reduces traffic by up to 40 times through key caching, compression and the filter.",
    "notes": [
     {
      "page": 12,
-     "quote": "We collected an ad click prediction dataset with 170 bil-",
-     "kind": "result",
-     "note": "170 billion examples and 65 billion features, 636 TB uncompressed, on 1,000 machines (800 workers, 200 servers) sharing the cluster with other jobs. Figure 1 puts this orders of magnitude beyond other published systems."
+     "quote": "To the best of our knowledge, no open source system",
+     "kind": "critique",
+     "note": "The baselines are two anonymous internal systems, so nobody outside one company can reproduce or inspect them, and footnote 8 discloses that an author of this paper wrote System B. The open-source alternatives are dismissed in a footnote as unable to run sparse logistic regression at all. A fairer comparison existed: Vowpal Wabbit's all-reduce logistic regression was a public, widely used system for exactly this workload in 2014. The experiment shows the framework beat two internal tools on one problem, which is useful but narrower than the framing."
     },
     {
      "page": 13,
-     "quote": "Notably, both Systems A and B consist of more than",
-     "kind": "result",
-     "note": "The same algorithm as System B takes 300 lines on the parameter server against 30,000. The complexity moves into a shared component, which is the paper's usability argument."
+     "quote": "300 lines of code for the same functionality as System",
+     "kind": "critique",
+     "note": "The 300 versus 10,000-plus lines comparison measures how much code an application needs on top of the framework, not total complexity. The 10,000 lines of System B did not vanish; much of it moved into the parameter server, which is itself a large C++ codebase. That is still the right argument for a shared platform, since the infrastructure is written once and reused across LR, LDA and sketches, but it should be read as an amortisation claim. It also means the comparison is between an expert-written application on a framework its authors built and baselines written without one."
     },
     {
      "page": 13,
-     "quote": "Workers in System A",
+     "quote": "are 32% idle, and in system B, they are 53% idle, while",
      "kind": "result",
-     "note": "Workers wait 32% of the time in System A and 53% in System B at barriers but under 2% with relaxed consistency. The cost is more iterations to converge, yet total time is still halved."
+     "note": "Figure 10 is the cleanest evidence for relaxed consistency: barrier waiting is about half of worker time in the synchronous block method and almost zero with bounded delay. The paper is honest that the parameter server computes more, partly because asynchrony needs more iterations and partly because System B preprocessed data better, so the halving of wall-clock time in Figure 9 is net of extra compute. Figure 9 uses a log time axis, so the curves look closer than they are. All numbers come from single runs on a cluster shared with unrelated jobs, with no error bars, so the idle percentages include interference noise."
     },
     {
      "page": 13,
-     "quote": "waiting time decreases when the allowed delay increases.",
+     "quote": "and receivers to cache the keys can save near 50% traffic.",
      "kind": "result",
-     "note": "Idle time falls from 50% at tau 0 to 1.7% at tau 16, but compute time grows nearly linearly with tau because stale parameters slow convergence. Tau of 8 is the best trade-off, which is the central consistency lesson."
+     "note": "Read Figure 11 per component. Key caching gives a flat 2 times on both sides because keys and values are the same size. Compression gives over 40 times on server outbound traffic because the L1 model is mostly zeros, so pulled weights compress away. On workers, the KKT filter plus compression gives about 12 times. These gains are properties of L1-regularised sparse regression: a dense or L2-regularised model has no zero weights to compress and no KKT condition to filter on. The figure validates the mechanisms, not their generality."
+    },
+    {
+     "page": 13,
+     "quote": "increases nearly linearly with τ . Because the data incon",
+     "kind": "result",
+     "note": "Figure 13 is the most useful plot in the paper for understanding asynchrony. Waiting falls from 50% at τ = 0 to 1.7% at τ = 16, but compute time to reach the same objective rises almost linearly with τ, because staler gradients make each iteration less useful. The optimum at τ = 8 is where those curves cross for this problem, this cluster and this block size. Nothing in the paper predicts it for another workload, so in practice τ becomes a hyperparameter that must be swept per job, which is an operational cost the paper does not count."
+    }
+   ]
+  },
+  {
+   "title": "5.2 Latent Dirichlet Allocation and 5.3 Sketches",
+   "page": 13,
+   "summary": "LDA over search click logs (5 billion users, 5 million domains, 2,000 topics, up to 10 billion shared parameters) shows the same framework running a sampler-style algorithm with asynchronous aggregation, scaling from 1,000 to 6,000 machines with about a 4 times speedup in convergence. Stragglers are visible in Figure 14 and absorbed by the asynchronous design. A distributed CountMin sketch over Wikipedia page-view logs on a 15-machine research cluster tests generality: 1.1 billion inserts per second on average and recovery from a killed server in 0.8 seconds.",
+   "notes": [
+    {
+     "page": 14,
+     "quote": "in Figure 14, we observe an approximately 4x speedup",
+     "kind": "critique",
+     "note": "Six times the machines for four times the speed is about 67% parallel efficiency, reasonable for asynchronous LDA but not the near-linear scaling the framing suggests. The scaling run uses a 500 million user subset, not the 5 billion headline dataset, and quality is measured by training log-likelihood rather than held-out perplexity, so it shows the sampler converging faster, not that the topics are better. Table 4's example topics are illustrative only. There is no comparison with YahooLDA on a shared dataset, although it was the obvious baseline from the same research line."
     },
     {
      "page": 15,
-     "quote": "the parameter server was able to recover the failed node within",
-     "kind": "result",
-     "note": "A killed server node in the CountMin test recovered in about 0.8 seconds while the system sustained 1.1 billion inserts per second on average."
+     "quote": "rameter server was able to recover the failed node within",
+     "kind": "critique",
+     "note": "This is the only failure experiment in the paper, and it is the easiest case: a CountMin sketch, whose updates are commutative increments, on 15 machines with a 40 Gb network. Recovery in under a second means a replica took over a key range; it says nothing about the cost of replication during normal operation, the time to re-replicate to restore k copies, or behaviour when a server fails mid-aggregation in the 1,000-machine regression job. The fault-tolerance design is plausible, but its overheads and its behaviour under the workload that motivated it are unmeasured."
     }
    ]
   }
+ ],
+ "evaluation": "The evaluation runs three workloads on three clusters: L1-regularised logistic regression on 1,000 machines (16 cores, 192 GB, 10 GbE) at one company, LDA on up to 6,000 machines at another, and a CountMin sketch on a 15-machine university cluster. The two large clusters were shared with production jobs, which makes the setting realistic and the numbers noisy, and every figure is a single run without error bars.\n\nThe regression experiment is the core. The figures worth reading are Figure 10 (worker time split into compute and waiting: 32% and 53% idle for the two baselines, under 2% for the parameter server), Figure 11 (traffic reduction per mechanism: 2 times from key caching, over 40 times on servers and about 12 times on workers once compression and the KKT filter combine) and Figure 13 (the delay sweep, where waiting falls and compute rises with τ, best at τ = 8). Together they make a coherent case that, for a sparse convex problem on commodity Ethernet, communication and barriers dominate and relaxed consistency plus filtering removes most of that cost.\n\nWhat is missing:\n\n- **Reproducible baselines.** Systems A and B are anonymous and internal, and an author wrote System B. No public system (Vowpal Wabbit's all-reduce, Petuum, Spark MLlib on a subset) is run on any shared dataset.\n- **Model quality.** Convergence is measured by training objective. There is no held-out AUC or log loss for the click model and no held-out perplexity for LDA, so the cost of staleness on generalisation is invisible.\n- **Ablation of the framework from the algorithm.** The speedup mixes bounded delay, the KKT filter and the framework's engineering. The paper argues that is the point, but it means the result is a system-plus-algorithm comparison.\n- **Fault-tolerance overhead.** Replication is on in some form but its steady-state cost is never isolated, and the only failure test is the sketch.\n- **Load balance and tail behaviour.** No per-server load, no hot-key analysis, no straggler distribution beyond Figure 14's log-likelihood spread.\n- **Dense workloads.** No deep network, even though DistBelief appears in Figure 1.\n\nThe claims that do follow: the abstraction is general enough for three quite different algorithms, the communication optimisations work as described on sparse data, and bounded delay is a real knob with a measurable trade-off. The claim of being the first general-purpose system at industrial scale rests on scale reached, not on head-to-head efficiency.",
+ "strengths": [
+  {
+   "point": "One unit for everything",
+   "detail": "Making the key range the unit of messages, clocks, replication, migration and filtering is a clean design that makes each mechanism cheap. Range vector clocks, key-list caching and range handover all follow from it rather than being separate inventions."
+  },
+  {
+   "point": "Consistency as a choice, with a measured trade-off",
+   "detail": "Expressing sequential, eventual and bounded-delay execution as task dependency graphs gives algorithm designers a single knob, and Figure 13 shows both sides of that knob instead of only the win. Few systems papers of the period plotted the cost of their relaxation."
+  },
+  {
+   "point": "Communication reduction grounded in the algorithm",
+   "detail": "Key caching, value compression and the KKT filter together cut traffic by an order of magnitude or more (Figure 11), and each is justified by a property of the workload. The filter interface also anticipated the gradient-compression research of 2017 to 2019."
+  },
+  {
+   "point": "Built for shared, unreliable clusters",
+   "detail": "The design assumes preemption and machine loss from the start, with replication, elastic membership and duplicate-safe resends, and it was run on production clusters alongside other jobs. That is closer to real operations than most research systems of its time, which assumed dedicated clusters."
+  },
+  {
+   "point": "Real scale and lasting code",
+   "detail": "Petabyte-scale data, 65 billion features and thousands of machines were far beyond published competitors, and the implementation became ps-lite and MXNet's distributed KVStore, which many teams used in production through the late 2010s."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Assumes sparse access",
+   "detail": "The design depends on each worker touching a small fraction of keys. Dense networks touch every parameter each step, so the server tier needs bandwidth equal to the workers' and becomes the bottleneck; ring all-reduce (2017) and NCCL replaced parameter servers for dense training within three years."
+  },
+  {
+   "point": "Asynchrony assumed benign",
+   "detail": "Bounded delay works for convex sparse problems with a convergence proof behind it, but the paper generalises from them. For non-convex deep networks with adaptive optimisers, stale gradients hurt accuracy and reproducibility, and synchronous training won on both counts (Chen et al. 2016, Goyal et al. 2017)."
+  },
+  {
+   "point": "Irreproducible, author-built baselines",
+   "detail": "Systems A and B are anonymous, internal and in one case written by an author, and no public system is compared on a shared dataset. The evaluation shows superiority over two tools at one company, not over the best available method."
+  },
+  {
+   "point": "No hot-key handling",
+   "detail": "Power-law feature frequencies mean some ranges receive pushes from every worker, yet placement balances key counts only and per-server load is never measured. Industrial embedding systems later added hot-row replication and caching to deal with this."
+  },
+  {
+   "point": "Fault tolerance described, not evaluated",
+   "detail": "Steady-state replication overhead is never isolated, the only failure experiment is a sketch on 15 machines, the server manager's own fault tolerance is unspecified, and partition behaviour is claimed but not defined. Later accelerator-era systems chose checkpoint and restart instead, with in-memory checkpoints such as GEMINI (2023) to make it fast."
+  },
+  {
+   "point": "Staleness is a hand-tuned hyperparameter",
+   "detail": "The best τ depends on workload and cluster, and the adaptive τ the paper mentions is never built or tested. Operators must sweep it on expensive jobs, and the paper offers no rule for choosing the worker-to-server ratio either."
+  }
+ ],
+ "hindsight": "For about three years this design was how distributed training was done. ps-lite became MXNet's KVStore, TensorFlow (2016) shipped parameter-server tasks as its default distributed mode, and every large company's ad-ranking pipeline ran some descendant of it. The vocabulary of push, pull, bounded staleness and server-side optimisers was standard.\n\nThen dense deep learning moved to GPUs, and the assumptions flipped. A dense network touches every weight every step, so workers send the whole model, and the server tier must match worker bandwidth. Baidu's ring all-reduce (2017), Horovod (2018) and NCCL showed that a collective over the workers themselves is bandwidth-optimal and needs no extra machines. In parallel, Chen et al.'s 'Revisiting Distributed Synchronous SGD' (2016) and Goyal et al.'s one-hour ImageNet (2017) showed synchronous large-batch SGD matched or beat asynchronous training in accuracy, with deterministic behaviour that made debugging and reproduction far easier. By 2018 the default for dense models was synchronous data parallelism with all-reduce, later extended by ZeRO and FSDP. The irony is that ZeRO's sharded optimiser state is a parameter server in collective form: each rank owns a key range, receives the reduced gradients for it, applies the update and broadcasts the result.\n\nBytePS (OSDI 2020) pushed back, showing that idle CPU machines acting as summation servers can beat all-reduce in heterogeneous clusters, but the mainstream did not follow. Parallax (EuroSys 2019) gave the more durable answer: use a parameter server for sparse variables and all-reduce for dense ones.\n\nThat hybrid is where the paper aged best. Recommendation models (DLRM, 2019, is the reference architecture) have embedding tables of terabytes where each batch touches a tiny fraction of rows, which is precisely this paper's workload. Baidu's hierarchical GPU parameter server (MLSys 2020), Alibaba's XDL, Persia (2022, hybrid synchronous dense and asynchronous sparse), ByteDance's Monolith (2022) and NVIDIA's HugeCTR all keep sharded embedding servers with push and pull semantics, often with bounded staleness on the sparse side only. TorchRec moves the shards onto GPUs and replaces push and pull with all-to-all, but the partitioning logic is the same.\n\nThe filters aged into a research field: 1-bit SGD (2014), QSGD (2017) and Deep Gradient Compression (2018) all compress or sparsify updates, and error feedback formalised what the significantly-modified filter did informally. What did not age well is in-memory replication as the main fault-tolerance mechanism. Accelerator jobs are gang-scheduled and fail as a whole, so the industry chose frequent checkpoints, fast restart and elastic reconfiguration at the job level.",
+ "future": "Today I would split the model by access pattern and pick a mechanism per part. Dense layers would train synchronously with FSDP-style sharding over NVLink and InfiniBand or RoCE; there is no case for a server tier there. Embedding tables would stay sharded by key range, which is this paper's best idea, but placed in GPU HBM where they fit, in host DRAM or CXL-attached memory where they do not, with a GPU-resident cache of hot rows and per-batch deduplication of row IDs before an all-to-all exchange. Bounded staleness would be allowed only on embedding updates, where models tolerate it and the evidence supports it.\n\nI would keep range-aligned metadata and duplicate-safe resends, since additive updates still must not be applied twice, and keep server-side update functions, because sparse optimisers such as row-wise Adagrad belong next to the rows they update. I would drop per-push synchronous replication in favour of incremental embedding checkpoints to object storage plus fast restart, because recommender jobs now run on accelerator clusters that fail as units, and I would add explicit hot-key handling and load measurement from day one.\n\nOpen problems remain. Staleness tolerance is still tuned by hand, with no principled way to pick it per job. Online training, where embeddings update continuously from streaming data and serve at the same time, blurs training and serving consistency in ways this paper only touched with its shared-namespace example. And embedding tables are growing faster than HBM, so tiered placement across HBM, DRAM and flash is an active design problem.",
+ "refs": [
+  "tensorflow-2016",
+  "zero-2020",
+  "pytorch-fsdp-2023",
+  "gemini-2023",
+  "chain-replication-2004",
+  "chord-2001",
+  "dynamo-2007",
+  "time-clocks-and-the-ordering-of-events-1978",
+  "bigtable-2006",
+  "spark-rdds-2012",
+  "naiad-2013",
+  "mapreduce-2004"
  ],
  "terms": [
   {
    "term": "Parameter server",
-   "meaning": "Nodes that store and aggregate shared model parameters while workers compute on partitions of the data."
+   "meaning": "A service that holds the shared model, sharded across server nodes, which workers update by pushing gradients or statistics and read by pulling current values."
   },
   {
    "term": "Range push and pull",
-   "meaning": "Operations that send or fetch all entries of a vector within a key range, enabling batching."
+   "meaning": "Communication primitives that send or fetch all existing entries of a vector within a key range, so one message covers many parameters and carries one timestamp."
   },
   {
    "term": "Bounded delay",
-   "meaning": "A consistency model where a task may start only when tasks older than tau iterations have finished."
+   "meaning": "A consistency model in which a task may start only after all tasks issued more than τ steps earlier have finished; τ = 0 is sequential, unbounded τ is eventual."
   },
   {
-   "term": "Range vector clock",
-   "meaning": "A logical timestamp attached to a key range instead of each key, to track update status compactly."
+   "term": "Task dependency graph",
+   "meaning": "The execute-after-finished edges a caller places between asynchronous tasks; its shape is how the paper expresses a consistency model."
+  },
+  {
+   "term": "User-defined filter",
+   "meaning": "A per-entry predicate that decides which (key, value) pairs are worth sending, such as only entries that changed beyond a threshold."
   },
   {
    "term": "KKT filter",
-   "meaning": "A user-defined filter that withholds gradient entries unlikely to change the weights, saving traffic."
+   "meaning": "A filter for L1-regularised problems that suppresses gradients for features whose weight is zero and whose estimated gradient is small enough that optimality conditions keep them at zero."
+  },
+  {
+   "term": "Range vector clock",
+   "meaning": "A per-node logical timestamp attached to a whole key range rather than to each key, used for aggregation tracking, deduplication and migration, not for causal ordering."
   },
   {
    "term": "Replication after aggregation",
-   "meaning": "Servers sum updates from many workers before copying to replicas, reducing replication traffic to k/n."
+   "meaning": "Delaying replication of a server's update until pushes from many workers have been summed, so replicas receive one update instead of one per worker."
+  },
+  {
+   "term": "Working set",
+   "meaning": "The subset of parameter keys a worker's training data actually references; it shrinks as data is spread over more workers."
+  },
+  {
+   "term": "Delayed block proximal gradient",
+   "meaning": "The evaluation's optimisation method: each iteration updates one random block of features, workers send gradients and diagonal curvature, and servers solve a proximal step, with bounded staleness between iterations."
+  },
+  {
+   "term": "Server manager and task scheduler",
+   "meaning": "The two coordinators: the manager owns server membership and key-range assignment, the scheduler assigns data and tasks to workers in a group."
   }
  ],
  "questions": [
-  "Why does treating parameters as ordered sparse vectors with range operations help communication, vector clocks and consistency tracking at once?",
-  "What does the bounded-delay parameter tau trade off, and why is tau of 8 better than both 0 and 16 in the logistic regression experiment?",
-  "Why can servers replicate after aggregation, and what does it cost?",
-  "Why does the paper let the algorithm designer choose whether to replace a failed worker but not a failed server?",
-  "How does the working-set analysis in Figure 3 explain why adding workers reduces memory per worker?"
+  {
+   "q": "Parameter server or all-reduce: how do you choose?",
+   "a": "Look at access density and where the bandwidth is. For dense models every worker exchanges the full model each step; ring or tree all-reduce uses every link evenly, needs no extra machines, and gives synchronous deterministic updates, so it wins. For huge sparse embeddings each batch touches a tiny fraction of rows, the table may not fit in accelerator memory, and pushing only touched rows to their owners is far cheaper than a dense collective. Most real recommender systems therefore use both: sharded embedding servers or all-to-all for sparse parts and all-reduce for dense parts."
+  },
+  {
+   "q": "Why does the design insist on ordered keys rather than a hash map?",
+   "a": "Ordering turns parameters into sparse vectors, so every operation can act on a range. That gives batched messages with one header, one vector clock per range instead of per key, range-based migration and replication, cacheable key lists and server-side linear algebra. The order carries no semantic locality for hashed feature IDs; it is a bookkeeping device. The cost is that partial-range updates fragment clocks, which the paper bounds but does not merge."
+  },
+  {
+   "q": "What does bounded delay buy and what does it cost? Use the paper's evidence.",
+   "a": "It hides barrier waiting by letting tasks start before older ones finish: Figure 13 shows waiting falling from 50% at τ = 0 to under 2% at τ = 16. The cost is staleness, which makes each iteration less useful, so compute to reach the same objective grows almost linearly with τ. The optimum (τ = 8) is specific to this convex sparse problem and cluster. On non-convex deep networks with momentum or Adam, staleness also hurts final accuracy, which is why synchronous training won there."
+  },
+  {
+   "q": "Is the 300 lines versus 10,000 lines comparison convincing?",
+   "a": "It shows the framework removes application boilerplate for this algorithm, which is the right argument for a shared platform amortised over many algorithms. It does not show reduced total complexity, because the code moved into the parameter server. It also compares an expert's application on the author's own framework with internal baselines, one written by an author. As an amortisation claim it holds; as a productivity measurement it is anecdotal."
+  },
+  {
+   "q": "Why must the system deduplicate messages, and how does it do it?",
+   "a": "Pushes are additive, so a retried gradient that lands twice corrupts the model rather than being a harmless repeat. Retries happen whenever a range moves during a server join or a reply is lost. Range vector clocks record the iteration each node last wrote for each range, so both the old and new owner can reject a message whose timestamp is already covered. The two-phase handover, where the old owner stops executing messages for the range, prevents an update being applied on both sides."
+  },
+  {
+   "q": "Where are the hot spots in this design, and how would you fix them?",
+   "a": "Feature frequencies follow a power law, so a few keys (bias, common tokens, popular items) appear in every worker's working set and their owning servers receive pushes from all workers each iteration. Consistent hashing balances key counts, not traffic, and the paper never measures per-server load. Fixes include splitting hot ranges finer, replicating hot keys and aggregating locally per machine before pushing, or caching hot rows on workers with periodic synchronisation, which is what industrial embedding systems do."
+  },
+  {
+   "q": "How would you evaluate the fault-tolerance claims properly?",
+   "a": "Measure steady-state cost with replication on and off in the headline 1,000-machine regression run, then kill servers mid-aggregation and report time to recover, time to restore k replicas, and impact on time to the target objective. Test the server manager failing, and a network partition, since the paper claims well-defined behaviour there without describing it. Compare against periodic checkpoints plus restart at realistic failure rates from Table 1. The paper's only failure test, a sketch on 15 machines, is the easiest possible case."
+  },
+  {
+   "q": "In what sense is ZeRO a parameter server?",
+   "a": "ZeRO stages 1 and 2 shard optimiser state and gradients by parameter range across data-parallel ranks. Each step, gradients are reduce-scattered so each rank receives the summed gradient for the range it owns, it applies the optimiser to that range, and the updated weights are all-gathered. That is push, server-side update and pull, with every worker also acting as a server and collectives replacing point-to-point messages. What differs is synchrony and density: ZeRO is fully synchronous and dense, which is what makes collectives efficient."
+  }
  ],
  "related": [
   {
    "id": "tensorflow-2016",
-   "why": "TensorFlow's early distributed training used parameter servers as its main data-parallel pattern."
+   "why": "Generalised the parameter server into graph-placed variables on PS tasks, then moved to collectives, and argues against DistBelief-style fixed server update rules."
   },
   {
-   "id": "chain-replication-2004",
-   "why": "The server replication scheme is chain replication."
+   "id": "zero-2020",
+   "why": "Re-derives parameter-server sharding of optimiser state for dense synchronous training, using reduce-scatter and all-gather in place of push and pull."
   },
   {
-   "id": "dynamo-2007",
-   "why": "Consistent hashing with virtual nodes for partitioning keys across servers."
-  },
-  {
-   "id": "spark-rdds-2012",
-   "why": "Spark and MLI keep state between iterations, a goal shared with the parameter server but with synchronous iteration."
+   "id": "pytorch-fsdp-2023",
+   "why": "The production form of fully sharded data parallelism that replaced parameter servers for dense models."
   },
   {
    "id": "naiad-2013",
-   "why": "A general dataflow system the paper compares on consistency and fault tolerance."
+   "why": "A general dataflow system the paper positions against, offering shared state without ML-specific compression or consistency control."
   },
   {
-   "id": "mapreduce-2004",
-   "why": "The iterative MapReduce model that synchronous ML frameworks such as Mahout inherit."
+   "id": "spark-rdds-2012",
+   "why": "The synchronous iterative in-memory framework whose per-iteration barriers the paper argues cannot scale to straggler-prone clusters."
   },
   {
-   "id": "ray-2018",
-   "why": "A later general system for distributed ML with actors, replacing the dedicated server abstraction."
+   "id": "chain-replication-2004",
+   "why": "Cited as the replication scheme, though the paper's synchronous fan-out to k ring neighbours is closer to primary-backup."
+  },
+  {
+   "id": "dynamo-2007",
+   "why": "Source of the consistent hashing with virtual nodes and vector clocks that the paper adapts to ranges."
+  },
+  {
+   "id": "gemini-2023",
+   "why": "Shows the fault-tolerance path accelerator training took instead: fast in-memory checkpoints and restart rather than continuous parameter replication."
   }
  ]
 }

@@ -1,211 +1,355 @@
 {
  "id": "specinfer-2024",
- "tldr": "SpecInfer speeds up LLM decoding by having small models guess a tree of likely next tokens, then checking the whole tree against the big model in one forward pass. A custom tree attention and a multi-step sampling rule keep the output identical in distribution to normal decoding.",
- "why": "Decoding one token at a time leaves GPUs underused, because each step reads all weights to compute a single token. Earlier speculative decoding guessed one sequence from a small model, but a small model often diverges from the large one, so guesses were rejected early. SpecInfer widens the guess to a tree, which raises the chance that the right token is among the candidates, and shows how to verify the tree cheaply and exactly.",
+ "version": 2,
+ "tldr": "SpecInfer speeds up LLM decoding by having small speculative models propose a tree of candidate continuations instead of a single draft sequence, then verifying the whole tree in one forward pass of the large model using a causal mask that lets each tree token attend only to its ancestors. A multi-step speculative sampling rule keeps the output distribution identical to normal decoding when sampling. It reports 1.5 to 2.8x lower per-token latency for distributed inference and 2.6 to 3.5x for offloaded inference. Verdict: tree verification with ancestor masks became the standard way to do speculative decoding, but the gain over sequence drafts is modest (1.2 to 1.5x), the separate small drafters were replaced by heads trained on the target model, and the benefit shrinks as batch size grows.",
+ "why": "Speculative decoding is the main tool for cutting per-token latency without changing model outputs, and every major engine now ships it with tree verification. This paper is where token trees, tree attention via a topology-aware mask and multi-candidate verification were first put together in a serving system. It is also a clean case study in arithmetic intensity: when spare compute exists, when it does not, and why the answer depends on batch size, context length and hardware.",
+ "context": "In early 2023, decoding latency for large models was set by memory bandwidth. Each step of autoregressive generation reads every weight once to produce one token per sequence, which at batch one is about one floating-point operation per byte of fp16 weights, while an A100 or A10 can sustain a couple of hundred operations per byte. Almost all of the compute sits idle. Batching, through Orca's iteration-level scheduling and vLLM's paged memory, fills that gap for throughput but does nothing for one request's latency. A 65B model split across GPUs adds communication to every step, and offloading systems such as FlexGen (ICML 2023) add a transfer of the weights over PCIe per step, so both produce tokens slowly.\n\n**Speculative decoding**, published independently by Leviathan, Kalman and Matias (Google, arXiv November 2022, ICML 2023) and Chen et al. (DeepMind, February 2023), and anticipated by blockwise parallel decoding (Stern et al., NeurIPS 2018), turns idle compute into fewer sequential steps. A small draft model proposes k tokens, the large model scores all of them in one pass, and a modified rejection rule accepts a prefix of the draft while provably sampling from the large model's distribution. The expected tokens per step with per-token acceptance rate a is about (1 - a^(k+1)) / (1 - a). With a around 0.6 a long draft mostly wastes its tail, because the chance that the whole draft survives falls geometrically with its length.\n\nSpecInfer, from Zhihao Jia's group at CMU and built on the FlexFlow runtime, attacks the acceptance rate at its source. When a small model's top choice is wrong, the large model's choice is usually among its next few candidates. So instead of one sequence, draft a tree that covers several continuations at uncertain positions, and verify the whole tree in one pass. That needs three things the sequence case did not: a way to build trees (expansion from one model's top-k, or merging the outputs of several boost-tuned small models), an attention computation in which each tree node sees only its own ancestors, and a sampling rule that stays exact when several children compete for the same position.\n\nThe bet is that the GPU has enough idle compute at small batch sizes to score dozens of tree tokens for the price of one ordinary decode step, and that the extra coverage outweighs the extra work. The paper's own evaluation shows where the bet stops paying: as the batch grows, the idle compute disappears. The first arXiv version appeared in May 2023, roughly concurrent with staged speculative decoding (Spector and Re, 2023) and SpecTr (NeurIPS 2023), and a few months before Medusa made tree attention widely known.",
  "contributions": [
-  "Token trees built by expansion (top-k branching from one small model) or merging (several boosted small models)",
-  "Tree-based parallel decoding with a depth-first KV cache update and a topology-aware causal mask that fuses attention for all branches into one kernel",
-  "Multi-step speculative sampling, with proofs that it matches the LLM's distribution and rejects no more often than naive sampling",
-  "A distributed runtime on FlexFlow, giving 1.5-2.8 times faster distributed inference and 2.6-3.5 times faster offloading-based inference"
+  "Token trees as the unit of speculation, built by expanding one small model's top-k candidates under a static per-depth width vector.",
+  "Merge-based tree construction from several small models boost-tuned on the large model's outputs so their combined predictions cover more of its behaviour.",
+  "Tree-based parallel decoding: all tree tokens share one KV buffer and a topology-aware causal mask, so a whole tree is verified in a single fused kernel.",
+  "Multi-step speculative sampling, a verification rule over several candidate children that the authors prove preserves the large model's sampling distribution and rejects less often than naive sampling.",
+  "A FlexFlow-based serving system with continuous batching, evaluated for distributed inference (1.5 to 2.8x lower per-token latency) and offloaded inference (2.6 to 3.5x)."
  ],
  "sections": [
   {
-   "title": "1-2 Introduction and overview",
+   "title": "Abstract and 1 Introduction",
    "page": 1,
-   "summary": "Incremental decoding is sequential and memory-bound. Sequence-based speculation helps but is limited by the gap between a small model and the LLM. SpecInfer uses a tree of candidates and uses the LLM only as a verifier.",
+   "summary": "The introduction frames incremental decoding as wasteful: one token per step leaves little parallelism within a request, and the KV cache limits how many requests can be batched. Sequence-based speculative inference helps, but a single draft from a model 100 to 1,000 times smaller aligns poorly with the large model. SpecInfer proposes considering many candidates at once, organised as a token tree and verified in parallel, and names two challenges: searching an enormous space of candidate sequences, and verifying them both cheaply and without changing the output distribution.",
    "notes": [
     {
      "page": 2,
-     "quote": "achieves suboptimal runtime performance and limited GPU utilization",
+     "quote": "a single SSM for speculation, which cannot align well with",
      "kind": "context",
-     "note": "Incremental decoding makes low use of the GPU because each step handles one token per request, while the KV cache limits how many requests can run together."
+     "note": "The diagnosis is right but the mechanism is worth stating precisely. The problem is not only that small models are inaccurate, it is that acceptance compounds: with per-token acceptance a, the chance that all k drafted tokens survive is a^k, so the expected accepted length saturates quickly as k grows. Raising a by one point matters more than drafting further ahead. A tree raises the effective per-position acceptance by offering the verifier several candidates where the drafter is unsure. Later work raised a by a different route: drafters trained on the target model's own hidden states, as in EAGLE (2024)."
     },
     {
      "page": 2,
-     "quote": "A key insight behind SpecInfer is to simultaneously consider a diversity of speculation candidates",
-     "kind": "key",
-     "note": "Considering many candidates at once raises the chance that the LLM's choice is among them. Table 1 shows per-token verification success going from 52-57 percent to 96-97 percent for stochastic decoding when five candidates are tried."
-    },
-    {
-     "page": 4,
-     "quote": "Reduced memory accesses to LLM parameters.",
-     "kind": "key",
-     "note": "Decoding is limited by reading weights from memory, and a verification pass reads them once for many tokens. This matters most in offloading, where weights stream from CPU memory over a slow link."
+     "quote": "rate of verifying a token (e.g., from 52-57% to 96-97% for",
+     "kind": "critique",
+     "note": "This headline comes from Table 1, which measures whether the large model's next token is among the small model's top-k at a single position. It is not an end-to-end acceptance rate. Table 2 is the number that matters: with a width-5 tree, stochastic decoding verifies about 2.2 to 2.4 tokens per step against 1.6 to 1.8 for a single sequence. The tree only branches at one depth in the evaluated configuration, and coverage at one position does not compound into long accepted runs. A 97% top-5 hit rate becomes roughly a 1.3x gain in tokens per step."
     }
    ]
   },
   {
-   "title": "3 Learning-based speculator",
-   "page": 4,
-   "summary": "A small speculative model, or several, proposes tokens that are arranged as a tree. Expansion branches on top-k tokens per step with a fixed configuration, and merging combines the trees of several models tuned by boosting.",
+   "title": "2 SpecInfer's Overview",
+   "page": 3,
+   "summary": "A learning-based speculator turns the current sequence into a speculated token tree using one or more small speculative models (SSMs), such as OPT-125M for OPT-175B. The large model is then used as a verifier rather than an incremental decoder: each tree token's output is computed as if its ancestors were the preceding sequence, all in one pass. The section argues two benefits: fewer full reads of the large model's parameters per generated token (and fewer CPU to GPU transfers when offloading), and lower end-to-end latency because several tokens of one request are produced per step.",
    "notes": [
     {
-     "page": 4,
-     "quote": "the probability of a successful alignment between the LLM and the speculated token sequence decays exponentially",
+     "page": 3,
+     "quote": "SpecInfer uses the LLM as a token tree verifier that verifies",
      "kind": "key",
-     "note": "A single guessed sequence must be right at every position, so long guesses almost always fail somewhere. Several candidates per position keep the expected accepted length higher."
-    },
+     "note": "Why verification is nearly free at small batch: a decode step's cost is dominated by reading the weights, and scoring n tokens instead of one reads the same weights while multiplying arithmetic by n. An A10 delivers roughly 125 dense fp16 teraflops against 600 GB/s, a ridge near 200 operations per byte, while a batch-one decode does about one per byte. So tens of extra tokens per step fit in the gap. The same arithmetic predicts the limit: with 16 requests each verifying a 30-token tree, the weight matrices see about 500 tokens per step and the gap is gone."
+    }
+   ]
+  },
+  {
+   "title": "3 Learning-based Speculator",
+   "page": 4,
+   "summary": "Section 3 motivates trees with Table 1: the large model's token is in the small model's top-5 far more often than it is the top-1. Expansion-based construction takes the top-k at each depth according to a fixed width vector such as 2, 2, 1, avoiding the exponential growth of full top-k expansion. Merge-based construction fine-tunes a pool of small models one after another on the prompts the previous models got wrong, an unsupervised boosting scheme, runs them in data parallel on separate GPUs, and merges their outputs into one tree.",
+   "notes": [
     {
      "page": 5,
-     "quote": "the token selected by the LLM is generally among the top-",
-     "kind": "result",
-     "note": "When the small model's best guess is wrong, the LLM's token is usually in its top few. Top-5 raises verified success from 70 to 89 percent for greedy and from 57 to 97 percent for stochastic decoding."
-    },
-    {
-     "page": 6,
-     "quote": "we adopt a static strategy that expands the token tree following a preset expansion",
-     "kind": "limitation",
-     "note": "A configuration like <2,2,1> fixes branching in advance. The authors leave dynamic expansion as open work, and later systems explored adaptive trees."
-    },
-    {
-     "page": 6,
-     "quote": "SpecInfer first fine-tunes one SSM at a time to the fullest",
+     "quote": "the token selected by the LLM is generally",
      "kind": "method",
-     "note": "Adaptive boosting trains each next model on the prompts the previous models got wrong, so the models cover different cases. All models run on different GPUs in parallel, so merging does not add latency."
+     "note": "This empirical regularity is what makes trees worth building: a small model ranks the right token highly even when it ranks it second or third. It holds best where the small model was trained on similar text and shares the tokenizer, which is why both drafters here come from the target's own family (LLaMA-68M, OPT-125M). Expect it to weaken on code, other languages or domain jargon, where small models lose more than ranking. The paper reports it only on chat and question-answering prompts, so how it transfers to other domains is untested."
+    },
+    {
+     "page": 6,
+     "quote": "Consequently, we adopt a static strategy",
+     "kind": "hindsight",
+     "note": "A fixed width vector spends branches in the same places for every request and every token, whether the drafter is confident or not. The evaluated shape branches three ways at the third position only, which is a tuned guess. Later work made the shape adaptive: Sequoia (2024) chooses a tree that maximises expected accepted tokens for a given hardware budget by dynamic programming, and EAGLE-2 (2024) grows the tree where the drafter's confidence is low and prunes where it is high, using the observation that draft confidence predicts acceptance well."
+    },
+    {
+     "page": 6,
+     "quote": "collectively boost-tune a pool of SSMs",
+     "kind": "critique",
+     "note": "Merge-based construction is one of the two headline methods, yet the evaluation uses expansion with a single pretrained small model and pushes the merge comparison to a technical report. Its practical costs are real: several small models to fine-tune against each target and re-tune when the target changes, extra GPUs to run them in parallel (the claim of no added latency assumes those GPUs are spare), and a merge step per iteration. No production system adopted ensembles of boosted drafters; the field went to a single cheap drafter trained on the target's internals."
     }
    ]
   },
   {
-   "title": "4.1-4.2 Tree attention and parallel decoding",
+   "title": "4 Token Tree Verifier",
    "page": 6,
-   "summary": "Each tree node must see only its ancestors. Running a separate sequence per branch repeats work on shared prefixes and launches many kernels. SpecInfer processes the whole tree at once with a mask that follows the tree's shape.",
+   "summary": "Tree attention is defined as ordinary causal attention on each node's root-to-node sequence. Computing it naively, one sequence per tree path with separate KV copies, is redundant and launches many kernels. SpecInfer lays out all tree tokens after the verified prefix in one KV buffer, fills it in depth-first order, and replaces the causal mask with one derived from the tree so each token attends only to its ancestors; one fused kernel then scores the whole tree. Greedy verification walks down the tree while a child matches the large model's choice. Stochastic verification, multi-step speculative sampling, tries children in random order, accepting each with probability min(1, P_LLM / P_SSM) and renormalising the residual on rejection; two theorems claim exactness and a lower rejection rate than naive sampling.",
    "notes": [
     {
      "page": 7,
-     "quote": "different sequences in a token tree may include conflicting key-value caches",
+     "quote": "may include conflicting key-value caches",
      "kind": "method",
-     "note": "Two branches that share a prefix disagree on keys and values after they diverge. Giving each branch its own cache wastes memory and compute, so the tree is traversed depth-first so one cache is updated correctly."
+     "note": "The conflict is about positions: two branches both need a token at position i, but a sequence KV cache has one slot per position. Placing tree tokens in consecutive slots and masking by ancestry fixes attention, but the paper does not mention a second requirement: each token's position embedding (RoPE in LLaMA) must use its depth in the tree, not its slot index, or the model sees wrong positions. Implementations such as Medusa and EAGLE pass explicit position ids for exactly this reason. After verification, the accepted path's KV must also be compacted into contiguous positions and the rejected slots freed."
     },
     {
      "page": 7,
      "quote": "We introduce topology-aware casual mask to fuse tree",
-     "kind": "method",
-     "note": "All tree tokens go through one kernel, with a mask that blocks attention to tokens outside a node's own path. The result equals incremental decoding exactly, with far fewer kernel launches. FlashInfer later generalised this idea with block-sparse masks.",
+     "kind": "hindsight",
+     "note": "This is the idea that lasted. Encoding the tree as an attention mask means any attention kernel that accepts an arbitrary mask can verify any tree shape in one launch, and the mask is tiny relative to the KV. Medusa (2024) called the same construction tree attention and made it widely known, and kernel libraries generalised it: FlashInfer supports custom and block-sparse masks so engines can express token trees, shared prefixes and paged layouts in one format. vLLM, TensorRT-LLM and SGLang all verify speculative trees this way today.",
      "refs": [
       "flashinfer-2025"
      ]
-    }
-   ]
-  },
-  {
-   "title": "4.3 Token verification",
-   "page": 8,
-   "summary": "Greedy decoding accepts the longest path in the tree that agrees with the LLM's argmax at each node. Stochastic decoding uses multi-step speculative sampling, which tries each candidate with an acceptance test and falls back to a residual distribution.",
-   "notes": [
-    {
-     "page": 8,
-     "quote": "Token tree verification allows SpecInfer to opportunistically decode multiple tokens",
-     "kind": "method",
-     "note": "In the greedy case, SpecInfer follows matching children down the tree and then appends the LLM's own token at the point of failure. Every pass yields at least one token, so it is never slower in tokens per step."
     },
     {
-     "page": 8,
-     "quote": "Our method provably preserves an LLM’s generative performance",
-     "kind": "key",
-     "note": "A candidate is accepted with probability min(1, P_LLM / P_SSM). On rejection the LLM distribution is reduced by the SSM's and renormalised, and the next candidate is tried. Theorem 4.2 shows this samples exactly from the LLM, and Theorem 4.3 shows it rejects no more than naive sampling."
+     "page": 9,
+     "quote": "A proof of this theorem is presented in [28]",
+     "kind": "critique",
+     "note": "The exactness theorem is the paper's main correctness claim, and its proof lives in a separate technical report, with no statement here of what it assumes about how the candidate children were produced. The standard analysis of multi-draft verification (SpecTr, NeurIPS 2023) needs candidates sampled from the drafter's distribution. The evaluated expansion method takes a deterministic top-k, which is not a sample, and with-replacement sampling duplicates candidates at low temperature, a weakness Sequoia (2024) later pointed to. Read the report before assuming exactness carries over to every configuration."
+    },
+    {
+     "page": 9,
+     "quote": "uniformly lower rejection probability than naive sampling",
+     "kind": "critique",
+     "note": "Naive sampling, drawing from the large model and checking whether the token is in the tree, is the weakest exact baseline available; beating it by 1.27x (Table 3) shows the residual trick helps but says little about optimality. The relevant comparison is with other exact multi-draft schemes: SpecTr's optimal-transport formulation, and later recursive rejection sampling without replacement, which avoids wasting verification on duplicate candidates. The theorem is a dominance result over a straw man, not a statement that multi-step speculative sampling extracts the most accepted tokens from a given tree."
     }
    ]
   },
   {
-   "title": "5 System design and implementation",
+   "title": "5 System Design and Implementation",
    "page": 9,
-   "summary": "A request manager uses Orca-style iteration-level scheduling. Small models run with data parallelism and the LLM with tensor and pipeline parallelism. The system is built on FlexFlow with a custom attention kernel.",
+   "summary": "A request manager runs Orca-style iteration-level scheduling. Small models run in data parallel on separate GPUs and return tokens to the manager, which merges trees; the large model runs with Megatron-style tensor parallelism within a node and pipeline parallelism across nodes, scores the tree and returns tokens for verification. Only token ids cross between manager and workers. Attention uses a custom kernel based on FasterTransformer with the topology-aware mask. Section 5.3 argues that memory and compute overheads are one to two orders of magnitude below the cost of the large model, and 5.4 names distributed and offloaded inference as the target scenarios.",
    "notes": [
     {
-     "page": 9,
-     "quote": "SpecInfer’s request manager and GPU workers only communicate tokens",
-     "kind": "method",
-     "note": "Only token ids cross between the speculator and the verifier, so communication cost is negligible next to the LLM pass."
+     "page": 10,
+     "quote": "token tree verification leverages these",
+     "kind": "critique",
+     "note": "The claim that verification adds negligible runtime holds only while the step is memory-bound. Every rejected branch is computed and discarded, and in a busy server that compute was serving other requests. The overhead argument also ignores attention: each tree token attends to the full context, so a 30-token tree on a 4,000-token context reads the KV cache for 30 queries. MagicDec (2024) later turned this around for long contexts, showing that when KV reads dominate even at large batch, decode stays memory-bound and speculation can raise throughput, not only cut latency."
     },
     {
      "page": 10,
-     "quote": "SpecInfer’s token tree verification leverages these under-utilized",
-     "kind": "key",
-     "note": "Verifying extra tokens costs little because incremental decoding leaves compute idle. Speculation spends spare FLOPs to save memory reads, so gains shrink at large batch sizes where the GPU is already busy."
+     "quote": "the overall memory requirement by less than 1%",
+     "kind": "critique",
+     "note": "Counting weights alone understates the drafter's cost. A small model also needs its own KV cache per request and runs autoregressively: with the evaluated tree of depth eight, it takes about eight sequential forward passes before each verification. Those passes are tiny, so they are dominated by kernel launch and synchronisation rather than arithmetic, and the paper never breaks a step down into drafting and verification time. On fast GPUs drafting latency became a known bottleneck, which is one reason later drafters were cut to a single transformer layer (EAGLE) or to heads that run within the target's pass."
     }
    ]
   },
   {
    "title": "6 Evaluation",
-   "page": 10,
-   "summary": "LLaMA-7B, OPT-30B and LLaMA-65B are served on A10 GPUs, with LLaMA-68M and OPT-125M as small models, against vLLM, HuggingFace TGI and FasterTransformer, and offloading against FlexGen.",
+   "page": 11,
+   "summary": "Experiments use two AWS g5.12xlarge nodes (four A10 24 GB GPUs each, 100 Gbps Ethernet), LLaMA-7B, OPT-30B and LLaMA-65B as targets with LLaMA-68M and OPT-125M as drafters, prompts from five chat and QA datasets, up to 128 output tokens and batch sizes 1 to 16. SpecInfer cuts per-token latency by 1.5 to 2.5x on one node and 2.4 to 2.8x across two nodes versus vLLM, TGI and FasterTransformer, and by 1.2 to 1.5x versus its own sequence-based speculation. Offloading OPT-13B and OPT-30B on one A10, it beats FlexGen by 2.6 to 3.5x. Ablations cover tree width (Figure 9, Table 2, Figure 10), the fused tree kernel (Figure 11) and multi-step sampling (Table 3).",
    "notes": [
     {
      "page": 11,
-     "quote": "while generating the exact same sequence of tokens as incremental decoding",
-     "kind": "result",
-     "note": "Distributed inference is faster by 1.5 to 2.5 times on a single node and 2.4 to 2.8 times across nodes, without changing the output. The gain is largest at small batch sizes, where the GPU has spare capacity."
+     "quote": "g5.12xlarge instances, each of which is equipped with four",
+     "kind": "context",
+     "note": "The hardware choice favours speculation. A10s have modest bandwidth, and LLaMA-65B across two nodes on 100 Gbps Ethernet with pipeline parallelism makes each decode step slow and communication-bound, so collapsing several steps into one saves the most there, which is where the 2.4 to 2.8x appears. vLLM and TGI could not even run that configuration, so the multi-node comparison is against FasterTransformer only. On a single NVLink node of A100s or H100s with a GQA model, per-step cost is lower and the relative gain would be smaller."
     },
     {
      "page": 11,
-     "quote": "batch size introduces more parallelizable computation for incremental decoding",
-     "kind": "limitation",
-     "note": "As batch size grows, incremental decoding already uses the GPU and there is less spare compute to spend on speculation, so the speedup narrows."
+     "quote": "sequence of tokens as incremental decoding for all prompts",
+     "kind": "critique",
+     "note": "Speculative decoding is exact in exact arithmetic, but fp16 kernels are not batch-invariant: scoring a token inside a 30-token tree uses different matrix shapes and reduction orders than scoring it alone, and rounding differences can flip a near-tied argmax. Production engines describe speculative decoding as lossless up to numerical noise for this reason. Identical outputs on every prompt over 128 tokens is plausible for these models and lengths, but it is an observation about this setup rather than a guarantee, and it was checked for greedy decoding only."
+    },
+    {
+     "page": 11,
+     "quote": "Overall, SpecInfer is most beneficial for low-latency LLM",
+     "kind": "key",
+     "note": "This sentence is the paper's most important finding, stated almost in passing. Speculation spends idle compute; larger batches remove idle compute; so the gain falls as concurrency rises, and the evaluation stops at batch 16 while production decode batches often run to hundreds. The practical rule that emerged is to treat speculation as a latency tier feature and adapt it to load, as SmartSpec (2024) did in vLLM by choosing speculation length from estimated goodput. High-acceptance drafters such as DeepSeek-V3's multi-token prediction module shift the break-even point upwards but do not remove it.",
+     "refs": [
+      "deepseek-v3-insights-2025"
+     ]
     },
     {
      "page": 12,
-     "quote": "Since offloading-based LLM inference is mostly bottlenecked by the communication between",
+     "quote": "the communication between CPU DRAM and GPU HBM for",
      "kind": "result",
-     "note": "On a single 24 GB GPU against FlexGen, fewer decoding steps means fewer transfers of weights from CPU memory, giving 2.6 to 3.5 times better latency."
+     "note": "Offloading is where speculation is most clearly right: each step streams the weights over PCIe, which takes seconds for a 30B model, so verifying several tokens per transfer is close to free. Read the 2.6 to 3.5x with care, though. FlexGen was designed for throughput with very large batches that amortise each transfer, and per-token latency at batch 1 to 16 is its weakest regime. The fairer framing is that speculation turns offloading from a batch-only technique into something usable interactively, which is how later local-inference tools used draft models."
     },
     {
      "page": 13,
-     "quote": "eliminating redundant attention computation for se-",
+     "quote": "a tree width of 2 or 3 achieves the best performance",
      "kind": "result",
-     "note": "Tree-based parallel decoding beats sequence-based decoding of the same tree by up to 1.8 times, because shared prefixes are computed once and the tree is fused into one kernel."
+     "note": "Read Table 2 and Figure 10 together. Going from width 1 to width 5 raises tokens verified per step from 2.95 to 3.43 for Alpaca with greedy decoding, about 16%, and from 1.79 to 2.38 when sampling. Figure 10 shows that the extra tokens are only worth scoring at batch one or two; from batch four, width 2 or 3 wins. So the tree's contribution is real but modest and sensitive to load, which is why later systems pick tree size per request and per step rather than fixing it at deployment time."
+    },
+    {
+     "page": 13,
+     "quote": "on-par performance as existing sequence-based decoding",
+     "kind": "critique",
+     "note": "Figure 11 compares the fused tree kernel with verifying each root-to-leaf path as a separate sequence with its own KV copy. That baseline is weaker than what an engine would actually do: with paged KV and copy-on-write, as in vLLM, branches share the prefix pages and only the divergent tails are duplicated. The result does show that one fused kernel beats per-path kernels as batches grow, up to 1.8x, but it does not show the mask approach beats a well-built paged alternative. The mask approach still wins on simplicity.",
+     "refs": [
+      "vllm-pagedattention-2023"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "7 Related Work and 8 Conclusion",
+   "page": 13,
+   "summary": "Related work separates lossless acceleration (inference with reference, sequence-based speculative decoding) from lossy approaches (BiLD's approximate verification, quantisation, pruning), and distinguishes token-tree attention from earlier parse-tree attention and from beam search or top-k sampling, which explore candidates but do not reduce decoding steps. The conclusion restates the two scenarios, distributed and offloaded inference, where SpecInfer cuts memory traffic and latency.",
+   "notes": [
+    {
+     "page": 14,
+     "quote": "uses a small language model to produce a sequence of tokens",
+     "kind": "hindsight",
+     "note": "Within a year the separate small language model stopped being the default drafter. Medusa (2024) added extra decoding heads to the target, EAGLE (2024) trained a one-layer model on the target's hidden features and reached far higher acceptance, lookahead decoding and prompt lookup removed the drafter entirely by using n-grams, and DeepSeek-V3 trained a multi-token prediction module during pretraining that accepts the second token 85 to 90% of the time. All of these kept SpecInfer's tree verification and swapped out its speculator, which says which half of the paper mattered.",
+     "refs": [
+      "deepseek-v3-insights-2025"
+     ]
     }
    ]
   }
  ],
+ "evaluation": "Setup: two AWS g5.12xlarge nodes, each with four A10 24 GB GPUs and 100 Gbps Ethernet between them. Targets are LLaMA-7B (one GPU), OPT-30B (four GPUs, tensor parallel) and LLaMA-65B (eight GPUs over two nodes, tensor plus pipeline parallel); drafters are LLaMA-68M and OPT-125M. Prompts come from five chat and question-answering datasets, generation is capped at 128 tokens, batch sizes run from 1 to 16, and the metric is average per-token latency. All main experiments use expansion with the width vector 1, 1, 3, 1, 1, 1, 1, 1.\n\nNumbers to keep: 1.5 to 2.5x lower per-token latency than vLLM, TGI and FasterTransformer on one node, 2.4 to 2.8x across two nodes (Figure 7); 1.2 to 1.5x over SpecInfer's own sequence-based speculation; 2.6 to 3.5x over FlexGen when offloading (Figure 8); 2.2 to 3.9 tokens verified per step for greedy decoding and 1.6 to 2.4 for sampling (Table 2); 1.27x more accepted tokens from multi-step sampling than naive sampling (Table 3); up to 1.8x for the fused tree kernel over per-path kernels (Figure 11).\n\nHow to read them. The cleanest comparison is SpecInfer with incremental decoding against SpecInfer with trees, which isolates speculation inside one runtime; the incremental mode matching vLLM and TGI shows the runtime is not unusually fast or slow. The paper's own novelty, trees over sequences, is worth 1.2 to 1.5x; most of the headline comes from speculation itself, which predates the paper. The Table 1 coverage numbers look dramatic but translate into small changes in tokens per step, and Figure 10 shows wide trees hurt from batch four.\n\nWhat is missing: any throughput or goodput measurement under load; batch sizes beyond 16; a time breakdown into drafting, verification and overhead; acceptance rates outside chat and QA prompts (code, other languages); modern hardware and GQA models; long contexts and long outputs; and the merge-based method, which appears only in a technical report. The FlexGen comparison measures a throughput-oriented system in its worst regime. Threats to validity include the A10 platform, which magnifies memory-bound behaviour, and exactness checked only for greedy outputs. The claims follow for latency-bound, low-concurrency serving, which the authors state; they do not establish speculation as a general serving optimisation.",
+ "strengths": [
+  {
+   "point": "Exact by construction",
+   "detail": "Greedy verification and multi-step speculative sampling keep the large model's outputs or output distribution unchanged, so the speedup needs no quality evaluation. That made the technique acceptable to production teams in a way lossy shortcuts were not."
+  },
+  {
+   "point": "Tree verification as one masked attention",
+   "detail": "Encoding the candidate tree in the causal mask lets one fused kernel score every branch with a shared prefix. The construction is simple, general to any tree shape, and was adopted by Medusa, EAGLE and every major engine."
+  },
+  {
+   "point": "Honest about the batch-size limit",
+   "detail": "The paper shows its own gains shrinking with batch size and wide trees losing from batch four, and says plainly that the system is most useful for low-latency serving. That framing is the correct one and became the field's rule of thumb."
+  },
+  {
+   "point": "Right instinct on where speculation pays most",
+   "detail": "Pointing speculation at offloaded and multi-node inference, where each step is expensive in transfers or communication, identifies the regimes with the most idle compute per step, and the offloading result is the paper's most convincing."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Small batches only",
+   "detail": "Batch sizes stop at 16 and there is no throughput or goodput curve under load. In a busy server, verification of rejected branches consumes compute that other requests needed, so the reported gains say little about shared production serving."
+  },
+  {
+   "point": "Modest gain from the novel part",
+   "detail": "Trees beat sequences by 1.2 to 1.5x; the rest of the headline is speculative decoding itself. Dramatic top-k coverage numbers in Table 1 become a roughly 16 to 33% increase in tokens per step in Table 2."
+  },
+  {
+   "point": "Headline method not evaluated",
+   "detail": "Merge-based construction with boost-tuned drafters is presented as a contribution but evaluated only in a technical report. Its operational burden, several drafters to train, host and re-tune per target, is never weighed."
+  },
+  {
+   "point": "Correctness argument outside the paper",
+   "detail": "The exactness and dominance theorems are proved elsewhere and their assumptions are not stated. Whether deterministic top-k expansion fits the sampling proof is left for the reader to check, and later work (SpecTr, Sequoia) treated multi-draft verification more carefully."
+  },
+  {
+   "point": "Implementation details that matter are skipped",
+   "detail": "Position ids for tree tokens, compaction of accepted KV, drafter KV memory and drafting latency are not discussed. These are exactly the parts later engines found hard when integrating speculation with paged memory and continuous batching."
+  },
+  {
+   "point": "Favourable platform and baselines",
+   "detail": "A10 GPUs, Ethernet-connected pipeline parallelism and FlexGen at small batch all magnify per-step cost, and the per-path kernel baseline in Figure 11 ignores paged sharing. Results on NVLink A100 or H100 nodes with GQA models would likely be smaller."
+  }
+ ],
+ "hindsight": "Tree verification with ancestor masks became the standard shape of speculative decoding. Medusa (Cai et al., ICML 2024) popularised the same construction as tree attention, the EAGLE family (2024 to 2025), Sequoia (2024) and Apple's ReDrafter all verify trees, and vLLM, TensorRT-LLM and SGLang implement it, with FlashInfer's custom and block-sparse masks expressing trees directly in the kernel.\n\nThe speculator is the half that did not survive. Independent small language models need their own training, KV memory, deployment and versioning, and they drift when the target is updated. The field moved to drafters tied to the target: extra decoding heads (Medusa), a single-layer autoregressive head over the target's hidden features (EAGLE, which roughly doubled acceptance over small-model drafters), model-free drafts from n-grams in the prompt or context (prompt lookup, lookahead decoding), and multi-token prediction trained into the model itself (Meta's 2024 study, then DeepSeek-V3, whose MTP module accepts the second token 85 to 90% of the time and lifts generation speed by about 1.8x). Merge-based boosting of several drafters was not picked up.\n\nStatic trees gave way to dynamic ones. Sequoia picks a tree that maximises expected accepted tokens for a hardware budget; EAGLE-2 expands where the drafter is uncertain. The verification theory also matured: SpecTr framed multi-draft verification as optimal transport, recursive rejection sampling without replacement addressed duplicate candidates, and lossy alternatives such as Medusa-2's typical acceptance were explicitly labelled as such.\n\nThe batch-size caveat became the central design question. Serving systems now adapt speculation to load (SmartSpec in vLLM, 2024, chooses speculation length from estimated goodput) and disable it when batches are large. Two findings softened the rule. MagicDec (2024) showed that with long contexts, KV reads keep decode memory-bound even at large batch, so speculation can raise throughput there. And very high-acceptance drafters make speculation pay at larger batches than SpecInfer's 68M-parameter drafters could. Mixture-of-experts models added a new cost: verifying more tokens activates more experts per layer, which erodes the free-compute argument.\n\nIn production, speculative decoding is now common in latency-sensitive tiers and local inference; Google has said it uses it in products such as AI Overviews. What the paper got wrong was mostly emphasis: the overheads it called negligible (drafting time, wasted verification, numerical exactness) are the ones engineers spend their time on.",
+ "future": "Keep tree verification through a mask, the exact acceptance rule, and the idea of spending idle compute where per-step cost is high.\n\nReplace the separate small models with a drafter trained on the target's own representations, either heads or a one-layer feature-level model, or with multi-token prediction built into the target during training; this raises acceptance and removes a second model from deployment. Choose tree shape per request and per step from the drafter's confidence and live acceptance statistics, and fall back to no speculation when batch size or measured goodput says the compute is no longer idle.\n\nMake speculation a first-class citizen of the scheduler. Count verification tokens in the per-iteration token budget, as chunked-prefill schedulers do for prefill, so speculation never inflates time between tokens for other requests. Write tree KV into scratch pages and commit the accepted path by updating the page table rather than copying, and express tree masks in the engine's general block-sparse attention so speculation composes with prefix caching and paged memory. Pass explicit position ids and batch-invariant kernels where exact reproducibility matters.\n\nOpen problems: speculation that raises throughput at large batch and short contexts; keeping drafters aligned as targets are fine-tuned; speculation under constrained decoding, where the grammar can prune the tree; verification cost for mixture-of-experts models, where extra tokens activate extra experts; and principled choice between speculation and simply batching more requests.",
+ "refs": [
+  "vllm-pagedattention-2023",
+  "orca-2022",
+  "flashinfer-2025",
+  "deepseek-v3-insights-2025",
+  "sarathi-serve-2024"
+ ],
  "terms": [
   {
-   "term": "SSM (small speculative model)",
-   "meaning": "A much smaller model, often distilled or from the same family, used to guess the LLM's next tokens."
+   "term": "Incremental decoding",
+   "meaning": "Standard autoregressive generation: one forward pass of the large model per generated token, reusing the KV cache of earlier tokens."
+  },
+  {
+   "term": "Small speculative model (SSM)",
+   "meaning": "A much smaller model, here 100 to 1,000 times smaller and from the same family, used to propose candidate tokens. Not to be confused with state space models."
   },
   {
    "term": "Token tree",
-   "meaning": "A tree where each node is a token and the path from the root is a candidate token sequence."
+   "meaning": "A tree whose nodes are tokens; each node represents the sequence formed by the path from the root, so one tree encodes many candidate continuations sharing prefixes."
+  },
+  {
+   "term": "Expansion configuration",
+   "meaning": "A vector of widths, one per speculation depth, saying how many top-k candidates to branch on at each step, for example 1, 1, 3, 1, 1, 1, 1, 1."
+  },
+  {
+   "term": "Merge-based construction",
+   "meaning": "Building one tree by merging the candidate sequences of several small models, so that every sequence any model proposed appears as a path."
+  },
+  {
+   "term": "Boost-tuning",
+   "meaning": "The paper's unsupervised scheme for diversifying drafters: fine-tune small models one after another, each on the prompts where earlier models disagreed with the large model."
   },
   {
    "term": "Tree attention",
-   "meaning": "Attention in which each tree node attends only to its ancestors, so every branch gets the result it would have as a standalone sequence."
+   "meaning": "Causal attention computed for every node of a token tree as if its root-to-node path were the whole sequence."
   },
   {
    "term": "Topology-aware causal mask",
-   "meaning": "A mask built from the tree's shape that lets all nodes run in one kernel while respecting each branch's causality."
+   "meaning": "An attention mask derived from the tree that lets each tree token attend to the verified prefix and its own ancestors only, so all branches share one KV buffer and one kernel."
   },
   {
-   "term": "Multi-step speculative sampling",
-   "meaning": "A verification rule for stochastic decoding that tests candidates in turn and falls back to a residual distribution, preserving the LLM's output distribution."
+   "term": "Tree-based parallel decoding",
+   "meaning": "Scoring all tokens of a speculated tree in one forward pass of the large model, using the shared KV layout and topology-aware mask."
+  },
+  {
+   "term": "Multi-step speculative sampling (MSS)",
+   "meaning": "The stochastic verification rule: try a node's children in random order, accept each with probability min(1, P_LLM / P_SSM), renormalise the residual distribution after each rejection, and sample from the residual if all fail."
+  },
+  {
+   "term": "Naive sampling",
+   "meaning": "The baseline verification rule: sample the next token from the large model and accept if it happens to be a child in the tree."
+  },
+  {
+   "term": "Verified tokens per step",
+   "meaning": "Tokens appended per large-model pass, including the one the large model always contributes; the quantity that determines speedup before overheads."
+  },
+  {
+   "term": "Offloading-based inference",
+   "meaning": "Keeping model weights in CPU memory and streaming them to the GPU layer by layer each step, as FlexGen does, so each step is dominated by PCIe transfer."
   }
  ],
  "questions": [
-  "Why does speculating a tree rather than a single sequence raise the verified token rate?",
-  "How does the topology-aware causal mask let different branches share one kernel and one KV cache?",
-  "Why does multi-step speculative sampling preserve the LLM's output distribution, and why is it better than naive sampling?",
-  "Why do speculative gains shrink at larger batch sizes?",
-  "Why is offloading-based inference a particularly good fit for SpecInfer?"
+  {
+   "q": "Why does speculative decoding help at small batch sizes but not large ones?",
+   "a": "At batch one, a decode step reads all weights to do about one operation per byte, far below the GPU's compute-to-bandwidth ratio, so scoring extra tokens in the same pass is nearly free. As batch size grows, the same weight read serves more real tokens and the arithmetic intensity approaches the hardware ridge point. Verification tokens then compete with real work, and rejected branches are pure waste. SpecInfer's Figure 10 shows this crossover at batch four for wide trees. Long contexts are a partial exception, because KV reads keep decode memory-bound even at large batch."
+  },
+  {
+   "q": "Why a tree instead of one longer draft sequence?",
+   "a": "The chance that a sequence draft survives falls geometrically with its length, so drafting further ahead gives diminishing returns. A tree spends the same verification budget on alternatives at uncertain positions, raising the chance that some path matches. The evidence here is that the large model's choice is usually in the drafter's top few. The gain is real but modest, 1.2 to 1.5x over sequences in this paper, and it is largest at small batch where extra verified tokens cost nothing."
+  },
+  {
+   "q": "How does verification preserve the output distribution when sampling?",
+   "a": "For one candidate, accept with probability min(1, p/q), where p and q are the large and small models' probabilities, and on rejection sample from the normalised positive part of p - q; this yields exactly p. With several children, SpecInfer repeats the test child by child, replacing p by the residual after each rejection, and samples from the final residual if every child fails. The guarantee depends on how candidates were drawn: the standard proofs assume they are samples from the drafter, so deterministic top-k candidates need separate justification."
+  },
+  {
+   "q": "Besides the attention mask, what else must an engine get right to verify a token tree?",
+   "a": "Position ids: each tree token's rotary position must be its depth, not its slot in the buffer. KV management: tree tokens need scratch KV slots, and after verification the accepted path must be compacted or remapped into the sequence while rejected slots are freed, ideally by page-table updates rather than copies. Scheduling: requests accept different numbers of tokens each step, so batch shapes become ragged. And the drafter's own KV and latency must be budgeted, since drafting is sequential."
+  },
+  {
+   "q": "How would you decide speculation length and tree width in production?",
+   "a": "Make them functions of load and observed acceptance rather than constants. Track acceptance per request or per traffic class, estimate expected accepted tokens for candidate tree shapes, and choose the shape that maximises goodput given the current batch size and step time, as SmartSpec did in vLLM. Shrink or disable speculation when batches are large or acceptance is low, and allow wider trees for latency-tier traffic at low load. Count verification tokens against the scheduler's per-step token budget so other requests' time between tokens is protected."
+  },
+  {
+   "q": "Separate draft model, extra heads, or built-in multi-token prediction?",
+   "a": "A separate small model needs no change to the target but brings its own training, memory, KV cache and drift when the target is updated, and its acceptance is limited by the capacity gap. Heads or a feature-level drafter (Medusa, EAGLE) are cheap, use the target's hidden states and reach higher acceptance, but must be trained per target. Multi-token prediction built in during pretraining, as in DeepSeek-V3, gives the highest acceptance at almost no extra serving cost, but only the model's creator can add it. For an existing open model I would train an EAGLE-style head."
+  },
+  {
+   "q": "Is the 2.6 to 3.5x speedup over FlexGen a fair result?",
+   "a": "The direction is right: when every step streams weights over PCIe, verifying several tokens per transfer is close to free, so speculation suits offloading. The magnitude is flattering, because FlexGen was designed to amortise transfers over very large batches and per-token latency at batch 1 to 16 is its weakest regime. A fair comparison would show both systems' latency and throughput across batch sizes. The honest conclusion is that speculation makes offloading usable interactively, not that it beats FlexGen at FlexGen's own goal."
+  },
+  {
+   "q": "Critique the evaluation. What would you measure before deploying this?",
+   "a": "Goodput under a realistic arrival process at the batch sizes the service actually runs, with TTFT and time-between-token percentiles, not per-token latency at fixed small batches. Acceptance rates per domain and language, since chat and QA prompts flatter a small general drafter. A step-time breakdown into drafting, verification and overhead on the production GPUs. Behaviour with long contexts and GQA models. And the operational cost of the drafter: memory, KV cache, deployment and re-tuning when the target model changes."
+  }
  ],
  "related": [
   {
+   "id": "vllm-pagedattention-2023",
+   "why": "A baseline here; its paged KV with copy-on-write is the alternative to SpecInfer's mask-based sharing, and vLLM later added tree-verified speculative decoding."
+  },
+  {
    "id": "orca-2022",
-   "why": "Provides the iteration-level continuous batching that SpecInfer's request manager adopts."
+   "why": "SpecInfer adopts Orca's iteration-level scheduling, and the batching it enables is what eats the idle compute speculation relies on."
   },
   {
    "id": "flashinfer-2025",
-   "why": "Implements tree and sparse masks as block-sparse attention, a general form of the topology-aware mask."
+   "why": "Generalises the topology-aware mask into custom and block-sparse attention masks that engines use to verify token trees."
   },
   {
-   "id": "vllm-pagedattention-2023",
-   "why": "One of the baselines, with incremental decoding and paged KV cache."
+   "id": "deepseek-v3-insights-2025",
+   "why": "Describes multi-token prediction used for speculative decoding, the high-acceptance successor to separate small drafters."
   },
   {
    "id": "sarathi-serve-2024",
-   "why": "Another way to use idle compute during decode, by piggybacking chunked prefill on decode batches."
-  },
-  {
-   "id": "flashattention-2022",
-   "why": "The attention kernel family that tree attention modifies through the mask."
+   "why": "Its per-iteration token budget is the natural place to account for verification tokens so speculation does not stall other requests."
   }
  ]
 }

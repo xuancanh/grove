@@ -1,250 +1,482 @@
 {
  "id": "zero-2020",
- "tldr": "ZeRO removes the redundancy in data-parallel training by splitting optimiser states, gradients and finally parameters across the data-parallel workers instead of copying them on every GPU. With careful scheduling this keeps data parallelism's communication cost (or 1.5 times it) while memory per GPU falls in proportion to the number of workers.",
- "why": "Plain data parallelism copies the full model state to every GPU and runs out of memory at about 1.4B parameters on a 32 GB card, and model parallelism, the usual alternative, needs fast links and collapses across nodes (about 5 TFlops per GPU for a 40B model across two nodes). ZeRO showed that most of that memory was redundant and made 100B-scale models trainable with ordinary data-parallel code. It is the origin of DeepSpeed and of FSDP.",
+ "version": 2,
+ "tldr": "ZeRO observes that data-parallel training stores 16 bytes of model state per parameter on every GPU, and shards that state across the data-parallel ranks instead: optimiser state (stage 1), then gradients (stage 2), then the parameters themselves (stage 3), with parameters gathered layer by layer just before use. Because an all-reduce is already a reduce-scatter plus an all-gather, stages 1 and 2 cost no extra communication and stage 3 costs 1.5 times. The paper implements and measures only stages 1 and 2 plus activation and allocator fixes (ZeRO-100B). Verdict: the right idea and now the default way to hold training state, sold with a trillion-parameter title its own experiments do not reach and a baseline set up to lose.",
+ "why": "Every large training run today shards optimiser state, gradients and often parameters across data-parallel ranks, whether it is called ZeRO, FSDP, the Megatron distributed optimiser or weight-update sharding. The memory arithmetic in this paper (16 bytes per parameter, what each stage saves, what each costs in communication) is the first thing an interviewer expects you to derive when asked how a 70B model is trained. Knowing where the paper's claims stop (activations, latency of many collectives, batch size limits) is what separates a good answer from a recited one.",
+ "context": "In late 2019 the largest published language models were Megatron-LM at 8.3B parameters and T5 at 11B, and both were trained with **model parallelism**: Megatron split every matrix multiply across the 16 GPUs of an NVSwitch-connected DGX-2, Mesh-TensorFlow did the same on TPU pods. This works because tensor-parallel layers all-reduce activations twice per layer in the forward pass and twice again in the backward, traffic that only a 300 GB/s intra-node fabric can carry. Across nodes, over 100 Gb InfiniBand links, it collapses, so model parallelism effectively capped model size at what fit in one box.\n\n**Data parallelism**, the easy and efficient alternative, replicated everything. With mixed-precision Adam each parameter needs 2 bytes of fp16 weight, 2 of fp16 gradient, and 12 of fp32 optimiser state (master weight, momentum, variance), so a 1.5B model already needs 24 GB before activations, and PyTorch DDP ran out of memory around 1.4B parameters on 32 GB V100s. Pipeline parallelism existed in two forms, GPipe (synchronous, large micro-batch counts and re-materialisation) and PipeDream (asynchronous, stashed weight versions, different optimisation semantics), and both required restructuring the model into stages. CPU offload systems such as vDNN and SwapAdvisor-style designs traded memory for PCIe traffic that could eat half the step time.\n\nThe Microsoft DeepSpeed team (Rajbhandari, Rasley, Ruwase, He) made a simple observation: the 16 bytes per parameter are identical on every data-parallel rank, so N ranks hold N copies of state that only needs to exist once. Their bet was that this redundancy could be removed without paying model parallelism's communication cost, because the gradient all-reduce that data parallelism already performs can be split into its two halves and the optimiser step moved between them. Parameters, which are needed only while their layer runs, could then be fetched just in time like pages from a remote cache, which echoes the sharded key ranges of the Parameter Server design but with symmetric ranks and collectives in place of server processes.\n\nThe paper was posted to arXiv in October 2019 and published at SC20. Its framing was ambitious: trillion-parameter training on 1,024 GPUs. Its implementation was narrower: ZeRO-100B, stages 1 and 2 plus residual-memory fixes, used to train Microsoft's 17B Turing-NLG. Google published a closely related idea for TPUs, automatic cross-replica sharding of the weight update, in April 2020, which suggests the insight was in the air once optimiser state became the dominant memory term.",
  "contributions": [
-  "A memory accounting for mixed-precision Adam: 16 bytes per parameter, of which 12 are optimiser states.",
-  "ZeRO-DP in three cumulative stages: partition optimiser state (4x), add gradients (8x), add parameters (linear in the data-parallel degree).",
-  "ZeRO-R: partitioned activation checkpoints, constant-size buffers and on-the-fly defragmentation.",
-  "A communication analysis: stages one and two cost the same as data parallel, stage three costs 1.5 times.",
-  "ZeRO-100B: 170B parameter models, 15 petaflops on 400 GPUs, super-linear scaling, and the 17B parameter Turing-NLG."
+  "A memory accounting for mixed-precision training that separates model states (16 bytes per parameter with Adam) from residual states (activations, temporary buffers, fragmentation), and shows the former dominates for large models.",
+  "ZeRO-DP, three cumulative stages that partition optimiser state, gradients and parameters across data-parallel ranks, cutting per-GPU model-state memory by about 4x, 8x and N_d respectively.",
+  "A communication analysis showing stages 1 and 2 move the same volume as a standard all-reduce and stage 3 moves 1.5 times as much, because the all-reduce is re-split around the optimiser step.",
+  "ZeRO-R: partitioned (and optionally CPU-offloaded) activation checkpoints for model-parallel layers, constant-size fused buffers, and pre-allocated contiguous regions to avoid fragmentation.",
+  "ZeRO-100B, an implementation of stages 1 and 2 plus ZeRO-R in PyTorch, shown training up to 170B-parameter models on 400 V100s alongside Megatron tensor parallelism and 13B models with no model parallelism at all."
  ],
  "sections": [
   {
    "title": "1 Extended Introduction",
    "page": 1,
-   "summary": "Neither data nor model parallelism is both memory and communication efficient. ZeRO keeps data parallelism's granularity but partitions state, and separately attacks the residual memory (activations, buffers, fragmentation).",
+   "summary": "The introduction compresses the whole paper: data parallelism runs out of memory at 1.4B parameters, model parallelism collapses across nodes, and ZeRO-DP removes data parallelism's redundancy in three stages while ZeRO-R handles activations, buffers and fragmentation. It argues that with ZeRO, model parallelism is needed only to cut activation memory or to keep the global batch small, and previews the results: 170B models, 15 PFLOPs on 400 GPUs, super-linear scaling and Turing-NLG. Read it as a position statement; the claims are more measured in sections 9 and 10, where the trillion-parameter goal is admitted to be analysis only.",
    "notes": [
     {
-     "page": 1,
-     "quote": "Basic data parallelism (DP) does not reduce memory per device",
-     "kind": "key",
-     "note": "Adding data-parallel replicas increases throughput but not model capacity, since each replica holds everything. That is the redundancy ZeRO eliminates."
-    },
-    {
      "page": 2,
-     "quote": "We tested a 40B parameter model using Megatron-LM across two DGX-2 nodes",
-     "kind": "limitation",
-     "note": "Tensor model parallelism needs communication in every layer. Within a node (NVSwitch) it is fine, but across nodes it fell below 5% of hardware peak. This motivates avoiding model parallelism where possible.",
+     "quote": "using Megatron-LM across two DGX-2 nodes and observe about 5",
+     "kind": "critique",
+     "note": "This 5 TFLOPs figure sets up the baseline that runs through the paper, and nobody would run Megatron this way. The Megatron-LM authors themselves kept tensor parallelism inside one NVSwitch domain, because each layer all-reduces activations four times per step and inter-node links are 24 times slower. Megatron did not have pipeline parallelism in September 2019; when it added it (Narayanan et al., SC 2021), tensor parallelism in the node and pipeline stages across nodes gave over 50% of peak at a trillion parameters. The comparison shows what happens when one strategy is misused, not that ZeRO beats model parallelism done properly.",
      "refs": [
       "megatron-lm-at-scale-2021"
      ]
     },
     {
-     "page": 2,
-     "quote": "Optimizer State Partitioning",
-     "kind": "key",
-     "note": "The three stages are cumulative: Pos gives 4x memory reduction at no communication cost, Pos+g gives 8x at no cost, and Pos+g+p scales with the data-parallel degree at 1.5x communication."
-    }
-   ]
-  },
-  {
-   "title": "2-3 Related work and where the memory goes",
-   "page": 6,
-   "summary": "A breakdown of training memory into model states (parameters, gradients, optimiser states) and residual states (activations, buffers, fragments), with the arithmetic for mixed-precision Adam.",
-   "notes": [
-    {
-     "page": 6,
-     "quote": "Popular PP implementation such as G-pipe [10] partitions both",
-     "kind": "context",
-     "note": "Pipeline parallelism needs large batches to hide bubbles and struggles with tied weights and batch norm. PipeDream keeps stale weight copies. ZeRO claims the same memory benefit without those restrictions.",
+     "page": 3,
+     "quote": "a less attractive option for the purpose of fitting large models alone",
+     "kind": "hindsight",
+     "note": "This is the claim that aged least well. ZeRO's efficiency depends on a per-GPU batch large enough to hide the gathers and reduce-scatters, but the global batch is capped by optimisation (a few million tokens for LLMs). At 10,000 GPUs that leaves a tiny batch per rank, so pure sharded data parallelism cannot scale on its own. Megatron-LM's 2021 paper reported its combined tensor, pipeline and data parallel scheme beating ZeRO-3 by up to about 70% at 175B and 530B as the GPU count grew. Production stacks (Megatron-Turing NLG, BLOOM, Llama 3) use ZeRO-style sharding along the data-parallel axis together with tensor and pipeline parallelism, not instead of them.",
      "refs": [
-      "gpipe-2019"
+      "megatron-lm-at-scale-2021",
+      "llama-3-infrastructure-2024"
      ]
     },
     {
-     "page": 7,
-     "quote": "Of these three types of",
-     "kind": "key",
-     "note": "Optimiser states dominate under mixed precision, which is why partitioning them first gives the biggest early win."
+     "page": 4,
+     "quote": "very large batch size could slow down convergence",
+     "kind": "critique",
+     "note": "Relegated to a footnote, this is the constraint that bounds everything else in the paper. Super-linear scaling, the speedups over Megatron and the argument that data parallelism can replace model parallelism all rely on growing the global batch as GPUs are added. The critical batch size work the footnote cites (McCandlish et al. 2018) says beyond some point extra batch buys no extra progress per step, so throughput in samples per second stops translating into time to a given loss. The paper never reports time to accuracy, so the reader cannot tell whether the batches it used were past that point."
     },
     {
-     "page": 8,
-     "quote": "Let’s use K to denote the memory multiplier of the optimizer states",
-     "kind": "definition",
-     "note": "For mixed-precision Adam, fp16 parameters (2 bytes) plus fp16 gradients (2) plus fp32 parameter copy, momentum and variance (4+4+4, so K=12) make 16 bytes per parameter. A 1.5B parameter GPT-2 therefore needs 24 GB of model state, though its fp16 weights are only 3 GB."
+     "page": 5,
+     "quote": "We observe super linear speedup in the regime of 64-400 GPUs",
+     "kind": "result",
+     "note": "Read Figure 3 with appendix Table 6 open. For the 60B model the per-replica batch goes from 16 at 64 GPUs to 64 at 400 GPUs, and the global batch from 64 to 1,600. Adding data-parallel ranks shrinks each rank's share of optimiser state and gradients, the freed memory goes into a bigger micro-batch, and bigger matrix multiplies run closer to peak. That is a genuine benefit of sharding, but it is a memory effect bought with a 25-fold larger global batch, not parallel efficiency above 100% at fixed work. A fixed-batch scaling curve would show ordinary sub-linear behaviour."
     },
     {
-     "page": 8,
-     "quote": "We observe significant memory fragmentation when training",
-     "kind": "limitation",
-     "note": "Allocation can fail with over 30% of memory free because no contiguous block exists. Short-lived and long-lived tensors interleave during activation checkpointing."
+     "page": 5,
+     "quote": "extend it further to support 1 trillion parameters by enabling",
+     "kind": "hindsight",
+     "note": "Stage 3, the only stage that makes memory fall linearly with GPU count and the basis of the title, was unimplemented when the paper was accepted. DeepSpeed shipped stage 1 in February 2020 with Turing-NLG, stage 2 in May 2020, and stage 3 only in March 2021 alongside ZeRO-Infinity (SC 2021). FairScale's FSDP reimplemented stage 3 in 2021 and it entered PyTorch core in 2022 (described in the FSDP paper, VLDB 2023). The analysis turned out to be right; the experiments in this paper simply do not test it.",
+     "refs": [
+      "pytorch-fsdp-2023"
+     ]
     }
    ]
   },
   {
-   "title": "4-5 ZeRO insights and ZeRO-DP",
-   "page": 9,
-   "summary": "The key observation is that not all model state is needed all the time, so each worker can own a shard and fetch the rest only when needed. The three stages partition optimiser states, then gradients, then parameters.",
+   "title": "2 Related Work",
+   "page": 6,
+   "summary": "The related work positions ZeRO against pipeline parallelism, activation memory reduction, CPU offload and memory-efficient optimisers. GPipe is criticised for needing large batches and storing activations, PipeDream for stale weight copies and changed semantics, CPU offload for PCIe cost, and approximate optimisers for affecting convergence. ZeRO's claim is that it gets the memory savings of all of these without changing the model, the optimiser or the training semantics, and that activation checkpointing composes with it.",
+   "notes": [
+    {
+     "page": 6,
+     "quote": "In contrast, ZeRO obtains the same or better memory efficiency than",
+     "kind": "critique",
+     "note": "Memory efficiency is the wrong axis on which to dismiss pipeline parallelism. A pipeline stage sends only activations at stage boundaries, point to point, while ZeRO stage 3 all-gathers every parameter over the whole data-parallel group twice per step. On slow cross-node links that difference decides throughput, which is why the 2021 Megatron paper and later the Zero Bubble paper treat pipeline parallelism as the right tool for cross-server connections. The functionality concerns raised here (tied weights, batch norm) were real in 2019 but largely engineered away by synchronous 1F1B schedules.",
+     "refs": [
+      "gpipe-2019",
+      "zero-bubble-2024",
+      "megatron-lm-at-scale-2021"
+     ]
+    },
+    {
+     "page": 6,
+     "quote": "Up to 50% of training time can be spent on GPU-CPU-GPU transfers",
+     "kind": "hindsight",
+     "note": "The same authors reversed this stance within a year. ZeRO-Offload (Ren et al., USENIX ATC 2021) moved fp32 optimiser state and the Adam update itself to the CPU, keeping only fp16 parameters and gradients on the GPU, and trained 13B models on one V100. ZeRO-Infinity (SC 2021) extended the tiering to NVMe. The trick was to offload the state that is touched once per step (optimiser state) rather than the state touched every layer (parameters, activations), so PCIe traffic is about 4 bytes per parameter per step. Offload became the standard answer for fine-tuning on a few GPUs, not for large pre-training."
+    }
+   ]
+  },
+  {
+   "title": "3 Where Did All the Memory Go?",
+   "page": 7,
+   "summary": "The accounting section is the paper's most reusable part. Model states for mixed-precision Adam cost 2 + 2 + 12 = 16 bytes per parameter, so a 1.5B model needs 24 GB although its fp16 weights are 3 GB. Residual states are activations (60 GB for GPT-2 1.5B at batch 32 and sequence 1K, about 8 GB with checkpointing), fused fp32 buffers (6 GB at 1.5B) and fragmentation, which caused out-of-memory errors with 30% of memory free. The argument is that model states dominate at scale, so removing their redundancy is the first lever.",
+   "notes": [
+    {
+     "page": 8,
+     "quote": "Mixed-precision Adam has K = 12",
+     "kind": "key",
+     "note": "Memorise where the 12 comes from: an fp32 master copy of every weight (4 bytes) plus Adam's fp32 momentum and variance (4 each). The master copy is needed because fp16 or bf16 cannot represent small updates to large weights. Switching to bf16 in 2021 removed loss scaling but not the 16-byte total. The term has been chipped at since: 8-bit optimisers (Dettmers et al. 2021) shrink momentum and variance, and DeepSeek-V3 (2024) stored AdamW moments in bf16 while keeping fp32 master weights. Each such change lowers K and therefore what stage 1 can save, which is why later systems compare stages by bytes per parameter, not by the 4x and 8x headline ratios.",
+     "refs": [
+      "deepseek-v3-insights-2025"
+     ]
+    },
+    {
+     "page": 8,
+     "quote": "requires around 60 GB of memory for batch size 32",
+     "kind": "context",
+     "note": "This sentence quietly foreshadows the bottleneck that ZeRO-DP does not touch. Model-state sharding divides parameters, gradients and optimiser state by the data-parallel degree, but activation memory per GPU depends on the per-GPU micro-batch, sequence length, hidden size and layers held, none of which shrink when more data-parallel ranks are added. Once contexts grew from 1K to 128K tokens, activations, not optimiser state, set the memory ceiling, and the field answered with selective recomputation and sequence parallelism (Korthikanti et al., MLSys 2023) and then context parallelism and ring attention.",
+     "refs": [
+      "reducing-activation-recomputation-2023"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "4 ZeRO: Insights and Overview",
+   "page": 8,
+   "summary": "Three insights drive ZeRO-DP: data parallelism has better compute granularity and lower communication than model parallelism; it is memory-inefficient because state is replicated; and neither scheme exploits the fact that a layer's parameters are needed only while that layer runs. ZeRO-R's insights are that tensor parallelism replicates activations across its ranks, and that large transformers have enough arithmetic per activation byte to hide moving checkpoints. Fragmentation is traced to interleaving short-lived and long-lived tensors.",
    "notes": [
     {
      "page": 9,
-     "quote": "c) Both DP and MP keep all the model states needed over the entire training process",
+     "quote": "not everything is required all the time",
      "kind": "key",
-     "note": "The core insight: a layer's parameters matter only during its own forward and backward steps, so nobody needs a permanent full copy."
-    },
+     "note": "This is the insight behind stage 3, and it turns parameter storage into a caching problem: each rank keeps a shard, and full parameters are paged in just before their layer runs and dropped after. It works because a training step visits layers in a predictable order, so the next layer's gather can be prefetched while the current one computes. Anything that breaks that predictability hurts: dynamic control flow, recomputation that revisits layers, tied embeddings used at both ends, or code that reads weights outside the forward pass. DeepSpeed and FSDP both record the execution order on the first iteration and prefetch from it, and both need explicit escape hatches for weights touched outside the recorded order."
+    }
+   ]
+  },
+  {
+   "title": "5 Deep Dive into ZeRO-DP",
+   "page": 10,
+   "summary": "Each stage is defined with its memory formula and the Figure 1 example of a 7.5B model on 64 GPUs: 120 GB with plain data parallelism, 31.4 GB with optimiser-state partitioning, 16.6 GB adding gradient partitioning, 1.9 GB adding parameter partitioning. Gradient partitioning is a bucketed reduce-scatter that sends each gradient only to its owner during the backward pass. Parameter partitioning fetches a layer's parameters from their owners for the forward and again for the backward. Table 1 extends this to 128B and 1T models and concludes that 1,024 GPUs suffice for a trillion parameters with all three stages.",
+   "notes": [
     {
      "page": 10,
      "quote": "we group the optimizer states into N d equal partitions",
      "kind": "method",
-     "note": "Each worker updates only its 1/Nd slice of optimiser state and parameters, then an all-gather restores full parameters everywhere. Memory per GPU falls from 16 bytes per parameter towards 4."
+     "note": "The partitions are equal by element count over a flattened buffer, not by tensor, so a weight matrix can straddle two ranks. That makes the optimiser step embarrassingly parallel for element-wise optimisers like Adam, but it hides two costs. Gradient-norm clipping now needs an extra all-reduce of partial norms before any rank can step. And optimisers that need whole matrices, such as Shampoo or Muon's orthogonalisation, cannot run on an arbitrary flat slice without gathering it first. PyTorch's FSDP2 (2024) moved to per-parameter sharding along dimension 0 partly to keep tensor identity, and distributed Muon implementations in 2025 had to add explicit gathers for this reason."
     },
     {
      "page": 10,
      "quote": "Effectively this is a Reduce-Scatter operation",
-     "kind": "method",
-     "note": "Instead of all-reducing gradients so every worker holds the full sum, each gradient is reduced only to the worker that owns that parameter shard and then freed. Bucketing overlaps this with backward compute."
+     "kind": "critique",
+     "note": "The equal-volume claim holds for one micro-batch per optimiser step. With gradient accumulation, plain DDP sums gradients locally and all-reduces once, but stage 2 cannot keep the full gradient, so it reduce-scatters every micro-batch: k accumulation steps cost about k times the gradient traffic. Stage 1 avoids this because each rank still holds a full gradient until the step. This is why the Megatron distributed optimiser is a stage-1 design, and why DeepSpeed refused to combine stages 2 and 3 with its pipeline engine, where dozens of micro-batches per step are normal.",
+     "refs": [
+      "megatron-lm-at-scale-2021"
+     ]
     },
     {
      "page": 11,
-     "quote": "When the parameters outside of its partition are required for",
-     "kind": "method",
-     "note": "In stage three, the owner broadcasts a shard's weights just before they are used and the others discard them afterwards. This is the design that PyTorch FSDP later implemented.",
+     "quote": "they are received from the appropriate data parallel process",
+     "kind": "critique",
+     "note": "The analysis counts bytes and ignores how many collectives are issued and over how many ranks. Stage 3 launches two all-gathers per layer per micro-batch plus a reduce-scatter, each spanning the full data-parallel group. A ring all-gather over 1,024 ranks has a latency term that grows with group size, and small layers (norms, biases, small projections) become latency-bound regardless of bandwidth. Real implementations bucket parameters into larger units and prefetch one or two layers ahead. MiCS (VLDB 2023) and ZeRO++ (2023) went further and limited the sharding group to a node or a few nodes so that frequent gathers stay on NVLink, accepting some replication across groups."
+    },
+    {
+     "page": 11,
+     "quote": "models with arbitrary size as long as there are sufficient number of devices",
+     "kind": "critique",
+     "note": "Arbitrary size is too strong. Even with full sharding, each GPU must hold at least one complete layer's fp16 parameters and their gradients while that layer runs, plus a prefetched next layer, plus its activations. For a dense trillion-parameter model with a hidden size near 25,000, a single transformer layer has about 7.5 billion parameters, 15 GB in fp16 before gradients. The working set is bounded by the largest layer, not by the model divided by N. ZeRO-Infinity (SC 2021) had to add memory-centric tiling, which splits a large operator into sequential tiles, to handle exactly this case."
+    }
+   ]
+  },
+  {
+   "title": "6 Deep Dive into ZeRO-R",
+   "page": 12,
+   "summary": "ZeRO-R has three parts. Partitioned activation checkpointing stores each tensor-parallel rank's slice of a layer's input checkpoint and all-gathers it just before recomputation, cutting checkpoint memory by the model-parallel degree (33 GB to about 2 GB per GPU for a 100B model at 16-way tensor parallelism), optionally offloading the slices to CPU. Constant-size fused buffers stop all-reduce and norm buffers growing with the model. Memory defragmentation copies long-lived tensors (checkpoints, parameter gradients) into pre-allocated contiguous regions so short-lived ones cannot fragment the heap.",
+   "notes": [
+    {
+     "page": 12,
+     "quote": "only materializes them in a replicated form one activation",
+     "kind": "hindsight",
+     "note": "Partitioning only the checkpoints treats a symptom of tensor parallelism: outside the split matrix multiplies, layer norm and dropout run on fully replicated activations. Megatron's sequence parallelism (Korthikanti et al., MLSys 2023) removed that replication everywhere by splitting the non-tensor-parallel regions along the sequence dimension and replacing each all-reduce with a reduce-scatter plus all-gather of the same total volume. Combined with selective recomputation of only the attention internals, it cut activation memory about fivefold with little recompute. That approach, not this optimisation, is what large training stacks adopted.",
+     "refs": [
+      "reducing-activation-recomputation-2023"
+     ]
+    },
+    {
+     "page": 13,
+     "quote": "ZeRO does memory defragmentation on-the-fly by pre-allocating contiguous memory chunks",
+     "kind": "context",
+     "note": "Fragmentation is a property of PyTorch's caching allocator, which carves fixed blocks from cudaMalloc segments and cannot merge free space across segments. Copying long-lived tensors into a pre-reserved arena is the classic fix, but it costs extra copies and must be maintained by hand for every new tensor class. The problem resurfaced in FSDP, where gathers on a separate CUDA stream made the allocator hold memory per stream and required a rate limiter on in-flight gathers (FSDP paper, VLDB 2023). PyTorch added expandable segments in 2023, letting a segment grow in place, which addresses the root cause rather than working around it.",
      "refs": [
       "pytorch-fsdp-2023"
      ]
     },
     {
-     "page": 11,
-     "quote": "Note that, with N d = 64,",
+     "page": 13,
+     "quote": "The measured model size with P os matches the theoretical",
      "kind": "result",
-     "note": "Table 1 shows what each stage buys. With 64-way data parallelism, 7.5B, 14B and 128B parameter models fit in 32 GB for Pos, Pos+g and Pos+g+p. With 1024 GPUs stage three reaches a trillion parameters."
+     "note": "Look at the numbers rather than the caption. The theoretical stage-1 maximum is 7.6B parameters on 64 GPUs and the measured size is 6.2B, about 82%; at 1,024 GPUs it is 121.6B against 100B. The gap is activations, buffers and allocator overhead, exactly the residual memory the model-state arithmetic leaves out. The table validates the model-state formula as an upper bound within about 20%, which is useful for capacity planning. It does not validate stages 2 and 3, whose columns are theory only."
     }
    ]
   },
   {
-   "title": "6 ZeRO-R",
-   "page": 12,
-   "summary": "Three fixes for what remains after model states: partitioned activation checkpoints, constant-size fused buffers and memory defragmentation.",
-   "notes": [
-    {
-     "page": 12,
-     "quote": "As discussed in 4.2, MP by design requires a replication of the activations",
-     "kind": "method",
-     "note": "With tensor parallelism each GPU holds the full activations at layer boundaries. ZeRO stores a 1/MP shard of each checkpoint and all-gathers it when needed, cutting a 33 GB footprint to about 2 GB for a 100B model, and optionally offloading to CPU."
-    },
-    {
-     "page": 12,
-     "quote": "To address this issue, we simply use a performance-efficient constant-size fused buffer",
-     "kind": "method",
-     "note": "Fused buffers speed up all-reduce but grow with the model (12 GB for a 3B model in fp32). A fixed size caps the cost while staying large enough for good bandwidth."
-    },
-    {
-     "page": 13,
-     "quote": "ZeRO does memory defragmentation on-the-fly by pre-allocating contiguous memory chunks",
-     "kind": "method",
-     "note": "Long-lived activation checkpoints and parameter gradients are copied into pre-allocated contiguous regions as they are made, which avoids out-of-memory failures and allocator search time."
-    }
-   ]
-  },
-  {
-   "title": "7-9 Communication analysis and the road to a trillion parameters",
+   "title": "7 Communication Analysis of ZeRO-DP",
    "page": 13,
-   "summary": "Standard data parallelism moves 2 psi per step. Stages one and two keep this at 2 psi. Stage three adds a parameter gather in each of forward and backward for 3 psi, 1.5 times as much.",
+   "summary": "A standard ring all-reduce is a reduce-scatter followed by an all-gather, each moving about Psi elements per rank, so data parallelism moves 2 Psi per step. Stages 1 and 2 keep the same two halves but put the optimiser step between them: reduce-scatter gradients to their owners, update the owned slice, all-gather the updated parameters. Stage 3 needs the parameter all-gather before both the forward and the backward of each layer, plus the gradient reduce-scatter, so 3 Psi, 1.5 times the baseline. The argument is clean and correct as a bandwidth count.",
    "notes": [
     {
      "page": 13,
-     "quote": "Both reduce-scatter and all-gather are",
-     "kind": "method",
-     "note": "An all-reduce is a reduce-scatter followed by an all-gather, each moving psi elements. ZeRO replaces the all-reduce with a reduce-scatter and moves the all-gather to parameters, so the total is unchanged."
+     "quote": "Therefore, the standard DP incurs 2Ψ data movement",
+     "kind": "key",
+     "note": "This is the central systems argument in two lines: an all-reduce already contains a reduce-scatter and an all-gather, so stages 1 and 2 rearrange existing traffic rather than adding any. The subtle part is precision. The gradient reduce-scatter carries fp16 gradients and the all-gather carries fp16 parameters, so bytes match the baseline. Modern recipes often reduce gradients in fp32 for numerical stability while gathering bf16 parameters, and FP8 training gathers 1-byte weights, so the two halves are no longer the same size and the clean 2 Psi equality becomes a byte count you have to redo for each recipe."
     },
     {
      "page": 14,
      "quote": "The total volume is therefore 3Ψ which is 1.5x compared to the",
-     "kind": "result",
-     "note": "Stage three gathers parameters once for forward and once for backward, on top of the gradient reduce-scatter. A 50% increase is the cost of fully sharded memory, and it can be overlapped with compute."
-    },
+     "kind": "hindsight",
+     "note": "The 1.5x figure assumes one forward and one backward per optimiser step. With k accumulated micro-batches stage 3 gathers parameters 2k times, so the ratio grows with k, and with pipeline parallelism k is large. Production systems respond by keeping parameters unsharded between forward and backward, which is stage 2 for parameters with stage 3 for storage between steps. FSDP exposes this as reshard_after_forward=False, and Meta's Llama 3 report describes using exactly that setting alongside pipeline parallelism to avoid the extra all-gather. Hybrid sharding (shard within a node, replicate across) is the other standard compromise.",
+     "refs": [
+      "llama-3-infrastructure-2024",
+      "pytorch-fsdp-2023"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "8 Communication Analysis of ZeRO-R",
+   "page": 14,
+   "summary": "Partitioned activation checkpointing adds one all-gather of seq x hidden per transformer block, against twelve times that already spent by Megatron's tensor-parallel all-reduces, so under 10% more model-parallel traffic. The authors argue it pays for itself by freeing memory for a larger batch, which cuts data-parallel communication per sample, and that CPU offload of the slices helps only when the batch is otherwise tiny.",
+   "notes": [
     {
      "page": 15,
-     "quote": "Compute Power Gap Training a trillion parameter model end-to-end",
-     "kind": "limitation",
-     "note": "Fitting a trillion parameters is not the same as training it. They estimate 140 days to over a year on 1,024 GPUs, and say an exaflop system is needed."
+     "quote": "order-of-magnitude decrease in data-parallel communication volume",
+     "kind": "critique",
+     "note": "Data-parallel traffic per step is fixed at about 2 Psi whatever the batch, so a bigger batch lowers communication per sample, not per step. The claimed order-of-magnitude saving therefore again comes from raising the per-GPU batch up to 16-fold, which raises the global batch by the same factor at a fixed GPU count. Whether that is acceptable depends on the critical batch size, the same caveat as the super-linear scaling result. The analysis is sound arithmetic, but it should be read as trading communication for optimisation efficiency, not as free."
+    }
+   ]
+  },
+  {
+   "title": "9 Step Towards 1 Trillion Parameters",
+   "page": 15,
+   "summary": "The authors argue ZeRO removes the memory barrier to trillion-parameter models: with all three stages, 1,024 GPUs hold a trillion parameters with data parallelism alone, or with 16-way tensor parallelism in each DGX-2 and 64-way ZeRO across nodes. They then concede the compute barrier: scaling from BERT-Large's 67 minutes on 1,024 GPUs, a dense trillion-parameter model would take 140 days at best and likely over a year, needing exaflop-class machines.",
+   "notes": [
+    {
+     "page": 16,
+     "quote": "training a 1T model would take 140",
+     "kind": "hindsight",
+     "note": "The compute-gap estimate was honest and roughly right, and the field went somewhere else. GPT-3 (175B, May 2020) was trained on a Microsoft V100 cluster with model parallelism. Chinchilla (2022) then showed that compute-optimal models are smaller and trained on far more tokens, which killed the case for dense trillion-parameter models. Trillion-parameter counts arrived instead as mixtures of experts (Switch Transformer at 1.6T in 2021, DeepSeek-V3 at 671B total in 2024, Kimi K2 at 1T in 2025), where expert parallelism shards the experts and ZeRO-style sharding covers the remaining data-parallel axis.",
+     "refs": [
+      "deepseek-v3-insights-2025",
+      "megablocks-2023"
+     ]
     }
    ]
   },
   {
    "title": "10 Implementation and Evaluation",
    "page": 16,
-   "summary": "ZeRO-100B (Pos+g plus ZeRO-R) in PyTorch is compared with Megatron-LM and PyTorch DDP on a 400 GPU V100 cluster.",
+   "summary": "ZeRO-100B (stages 1 and 2 plus ZeRO-R) runs on 25 DGX-2 nodes, 400 V100s with 800 Gbps per node between nodes. Against Megatron-LM tensor parallelism alone it reaches 170B parameters and about 38 TFLOPs per GPU at 100B, up to 10x faster; without any model parallelism it trains 13B models at over 40 TFLOPs per GPU where DDP stops at 1.4B. An ablation over configurations C1 to C5 attributes model-size gains to partitioned activations and gradient partitioning, and shows CPU offload of activations helps only when nothing else fits. Turing-NLG, 17B parameters, trained end to end at 41.4 TFLOPs per GPU.",
    "notes": [
     {
      "page": 17,
-     "quote": "achieves a sustained",
-     "kind": "result",
-     "note": "ZeRO-100B sustains about 15 petaflops (over 30% of peak) for 8B to 100B parameter models and trains up to 170B parameters, over 8x what Megatron alone managed. Megatron falls off once model parallelism crosses nodes, as bandwidth drops from 300 GB/s to 12.5 GB/s."
+     "quote": "node to fit larger models causes a communication bandwidth drop from 300GB/sec per link",
+     "kind": "context",
+     "note": "This 24-fold bandwidth cliff explains both the baseline's collapse and ZeRO's design choice. Each DGX-2 had 16 GPUs on NVSwitch and eight 100 Gb InfiniBand links, about 6 GB/s per GPU between nodes. ZeRO keeps tensor parallelism inside the node and sends only data-parallel traffic across it, which is far less frequent. The same topology logic, fast scale-up domain and slower scale-out network, governs every later parallelism plan, from Megatron's placement rules to hybrid sharding in FSDP and the rail-optimised fabrics in RoCE at Meta and Alibaba HPN.",
+     "refs": [
+      "roce-at-meta-2024",
+      "alibaba-hpn-2024"
+     ]
     },
     {
      "page": 17,
-     "quote": "ZeRO -100B demonstrates super-linear scalability for very large model sizes.",
+     "quote": "throughput of 15 PetaFlops (over 30% of the peak) on average",
      "kind": "result",
-     "note": "Doubling GPUs more than doubles throughput for a 60B model, because more GPUs shrink per-GPU state, which allows larger per-GPU batches and higher arithmetic intensity."
+     "note": "About 38 TFLOPs per V100 against a 125 TFLOPs tensor-core peak is a respectable 30% for 2019 hardware, and the per-GPU numbers in Figure 2 are the right ones to read rather than the aggregate. The paper does not say whether recomputation FLOPs from activation checkpointing are counted; if they are, model FLOPs utilisation is about a quarter lower. For calibration, Megatron-LM on A100s in 2021 reported 52% of peak at a trillion parameters, and MegaScale (2024) reported 55% model FLOPs utilisation on 12,288 GPUs.",
+     "refs": [
+      "megascale-2024"
+     ]
+    },
+    {
+     "page": 23,
+     "quote": "Model configurations for Figure 2 related to ZeRO throughput",
+     "kind": "critique",
+     "note": "This appendix table changes how Figure 2 should be read. At 100B parameters ZeRO runs a global batch of 800 while the baseline runs 6; at 8B it is 6,400 against 400; at 170B, 300 against 2. The baseline uses 128-way tensor parallelism across eight nodes with a per-replica batch of 2, a configuration guaranteed to run at a few percent of peak. The 10x speedup is real for that comparison but it is between very different global batches, and with no time-to-loss measurement the reader cannot tell whether the larger batches would converge as fast per sample."
     },
     {
      "page": 18,
-     "quote": "Using MP and PP is challenging for many data scientists",
-     "kind": "result",
-     "note": "Usability claim: models up to 13B parameters train with no model changes, versus 1.4B for plain DDP, and without needing NVLink-class interconnect."
+     "quote": "ZeRO does not require any changes to the model itself",
+     "kind": "critique",
+     "note": "True for the stages evaluated here, which leave full parameters on every rank. It stops being true at stage 3. To build a model too large for one GPU, construction itself must be sharded (DeepSpeed's zero.Init context, FSDP's meta-device deferred initialisation). Any code that reads a weight outside the module's forward, such as tied embeddings, custom losses, weight logging or RLHF generation loops, must explicitly gather it first. The democratisation story held for stages 1 and 2; stage 3 brought back a milder version of the model refactoring the paper criticises model parallelism for.",
+     "refs": [
+      "pytorch-fsdp-2023"
+     ]
+    },
+    {
+     "page": 19,
+     "quote": "was trained end-to-end using ZeRO -100B and Fig. 5 shows the validation perplexity",
+     "kind": "context",
+     "note": "This is the paper's only end-to-end convergence evidence: one run of one 17B model, compared with Megatron's 8.3B curve rather than with the same model trained without ZeRO. That is acceptable for correctness, because stages 1 and 2 compute exactly the same update as data parallelism and the risk is in the batch size, not the sharding. The 41.4 TFLOPs per GPU on a real training run is the most credible throughput number in the paper. Turing-NLG was announced in February 2020 together with the first DeepSpeed release."
     }
    ]
   }
  ],
+ "evaluation": "The evaluation measures **ZeRO-100B**, stages 1 and 2 of ZeRO-DP plus ZeRO-R, on 25 DGX-2 nodes (400 V100s, 32 GB each, 16 GPUs per node on NVSwitch, 800 Gbps InfiniBand per node). Models are GPT-2-like transformers from 1.5B to 170B parameters built by varying hidden size and depth. Baselines are PyTorch DDP for runs without model parallelism and the September 2019 Megatron-LM for runs with it.\n\nThe numbers that matter: about 38 TFLOPs per GPU (30% of peak) for 8B to 100B models with 16-way tensor parallelism inside each node; 13B parameters with no model parallelism at over 40 TFLOPs per GPU, where DDP stops at 1.4B; Turing-NLG trained at 41.4 TFLOPs per GPU. The ablation (Figures 6 to 8) is the most informative part, because it isolates each optimisation: partitioned activations take the 16-way model-parallel case from 40B to 60B, adding gradient partitioning to 140B, CPU offload to 150B, and offload costs throughput unless it is the only way to fit.\n\nWhat to discount:\n\n- **The baseline.** Megatron is run with tensor parallelism spanning up to 16 nodes, at per-replica batches of 2 to 4, which no practitioner would choose; the appendix shows ZeRO's global batches are 10 to 150 times larger. No pipeline-parallel baseline (GPipe, PipeDream) appears.\n- **Super-linear scaling** comes from per-replica batch growing 4x as GPUs are added, so the global batch grows 25x. It is a memory benefit, not efficiency above linear at fixed work.\n- **No time to accuracy.** Throughput in samples per second is reported throughout; the critical-batch-size issue is acknowledged in a footnote and never measured.\n- **Stage 3 is not evaluated.** Every trillion-parameter statement, including Table 1's 1T column, is arithmetic. Table 2 shows the stage-1 arithmetic overestimates achievable size by about 20%, so the stage-3 numbers should be read with at least that margin.\n- **Scale and failure.** 400 GPUs is modest; collective latency over thousands of ranks, stragglers, checkpointing sharded state and restarting on a different world size are not discussed.\n\nThe claims that follow from the evidence are the memory model and the zero-cost nature of stages 1 and 2, which have been confirmed many times since. The speedup headline does not follow in the form stated.",
+ "strengths": [
+  {
+   "point": "An accounting everyone now uses",
+   "detail": "Breaking memory into model states at 16 bytes per parameter and residual states gave practitioners a way to predict what fits before launching a job. Table 2 shows the formula holds as an upper bound within about 20%. The same arithmetic appears in every parallelism planner and interview answer since."
+  },
+  {
+   "point": "Memory savings with no semantic change",
+   "detail": "Unlike PipeDream's stale weights or approximate optimisers, every ZeRO stage computes exactly the update that data parallelism computes. Correctness therefore needs no convergence study, only a check that the sharded and unsharded runs match, which made adoption low-risk."
+  },
+  {
+   "point": "Stages 1 and 2 are free in bandwidth",
+   "detail": "Recognising that an all-reduce is a reduce-scatter plus all-gather, and moving the optimiser step between the halves, gives 4x to 8x memory savings without extra bytes on the wire. It is an unusually clean result: a large gain from rearranging work the system already does."
+  },
+  {
+   "point": "Composable staging",
+   "detail": "Offering three cumulative stages lets users pay only for the memory they need: stage 1 for nearly free, stage 3 when nothing else fits. That design survived into DeepSpeed, FSDP's sharding strategies and Megatron's distributed optimiser, and it composes with tensor, pipeline and expert parallelism along separate mesh axes."
+  },
+  {
+   "point": "Shipped and used",
+   "detail": "The work was released in DeepSpeed and trained a record model (Turing-NLG) before publication. That production use is why the ideas spread through the open ecosystem quickly, and why FSDP could be framed as reimplementing a known design rather than inventing one."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "The title outruns the experiments",
+   "detail": "Trillion-parameter training rests entirely on stage 3, which was unimplemented and unevaluated. The paper's own Table 2 shows the analysis overestimates achievable size, and the stage-3 costs that matter at scale (collective latency, prefetch, working set of the largest layer) are not analysed. Stage 3 shipped only in 2021 with ZeRO-Infinity."
+  },
+  {
+   "point": "A baseline configured to fail",
+   "detail": "The 10x speedup compares ZeRO with Megatron tensor parallelism stretched across up to 16 nodes at a per-replica batch of 2, with global batches 10 to 150 times smaller than ZeRO's. A fair comparison would use Megatron within a node plus data parallelism, or add pipeline parallelism, which the 2021 Megatron paper did and which reversed the conclusion at large scale."
+  },
+  {
+   "point": "Throughput without time to accuracy",
+   "detail": "Super-linear scaling and the speedups depend on growing the global batch with GPU count. The critical batch size is mentioned in a footnote but never measured, so whether the extra samples per second shorten training is unknown."
+  },
+  {
+   "point": "Bandwidth-only communication model",
+   "detail": "The 2 Psi and 3 Psi analysis ignores collective latency, the number of collectives, group size and gradient accumulation. With k micro-batches, stage 2 multiplies gradient traffic and stage 3 multiplies parameter gathers by k, and full-group collectives over thousands of ranks are latency-bound. MiCS and ZeRO++ (2023) and FSDP's hybrid sharding exist to fix exactly this."
+  },
+  {
+   "point": "Activations left mostly unsolved",
+   "detail": "ZeRO-DP divides model state but not activations, and ZeRO-R's partitioned checkpoints help only under tensor parallelism. Long-context training made activations the dominant term, solved instead by Megatron's sequence parallelism with selective recomputation (MLSys 2023) and later context parallelism."
+  },
+  {
+   "point": "Operational costs not discussed",
+   "detail": "Sharded optimiser state makes checkpoints sharded by world size, so restarting on a different GPU count needs resharding tools (DeepSpeed's universal checkpoint, PyTorch distributed checkpoint). Any rank failure loses its shard and stalls every collective. Neither problem appears in the paper, yet both dominate operations at large scale."
+  },
+  {
+   "point": "Overstated usability for stage 3",
+   "detail": "The no-model-changes claim holds for stages 1 and 2. Stage 3 needs sharded construction and explicit gathers for any weight access outside the forward pass, which broke RLHF generation loops and custom code until DeepSpeed-Chat's hybrid engine and FSDP2's per-parameter design smoothed it over."
+  }
+ ],
+ "hindsight": "**Adoption.** Sharding training state across data-parallel ranks became universal. DeepSpeed shipped stage 1 with Turing-NLG in February 2020, stage 2 in May 2020 and stage 3 in 2021. FairScale reimplemented stage 3 as Fully Sharded Data Parallel in 2021, PyTorch absorbed it in 2022 (the PyTorch FSDP paper, VLDB 2023), and FSDP2 in 2024 moved to per-parameter sharding on DTensor. Megatron-LM's distributed optimiser is stage 1 under another name. Megatron-Turing NLG 530B (2022) and BLOOM 176B (2022) both trained with ZeRO stage 1 combined with tensor and pipeline parallelism. Google's TPU stack reached the same place through XLA's weight-update sharding (2020) and later GSPMD.\n\n**Extensions by the same group.** ZeRO-Offload (ATC 2021) moved optimiser state and the Adam step to the CPU; ZeRO-Infinity (SC 2021) added NVMe and memory-centric tiling for layers too large for one GPU; ZeRO++ (2023) quantised gathers and gradients and kept a secondary parameter copy within each node to cut cross-node traffic. Amazon's MiCS (VLDB 2023) argued for sharding within small groups rather than the full cluster.\n\n**What industry learned that the paper did not anticipate.** First, data parallelism cannot carry scale alone because the global batch is capped: at thousands of GPUs the per-GPU batch is too small to hide stage-3 communication, so tensor and pipeline parallelism remained necessary. Megatron's 2021 paper reported its combined scheme beating ZeRO-3 by up to about 70% at 175B and 530B. Second, the frequent gathers must stay on the fastest links, which led to hybrid sharding (shard inside a node, replicate across) as the default for large FSDP jobs, and to Llama 3 keeping parameters unsharded between forward and backward when combined with pipeline parallelism. Third, activations, not model state, became the binding memory term once contexts grew, answered by sequence and context parallelism rather than by ZeRO-R. Fourth, sharded state complicated checkpointing and elastic restarts, which spawned dedicated resharding tools.\n\n**Claims that turned out wrong or too narrow.** That ZeRO makes model parallelism unnecessary for fitting large models; that 1.5x communication is the cost of stage 3 (true per micro-batch, not per step); and that memory scales to arbitrary model size (bounded by the largest layer). The trillion-parameter goal was met by mixtures of experts, not by dense models, after Chinchilla (2022) showed compute-optimal dense models are much smaller. The accounting and the stage-1 and stage-2 argument, by contrast, are as correct now as in 2019.",
+ "future": "**Keep** the core: shard every piece of training state along the data-parallel axis, compute identical updates, and treat parameters as data paged in per layer with prefetch. Keep the staged design so users pay only for the memory they need.\n\n**Change** the defaults to match today's hardware. Shard within the scale-up domain (an NVL72 rack or an 8-GPU node) and replicate or shard coarsely across it, so the per-layer gathers ride NVLink and only the per-step gradient reduction crosses the slower network. Use per-parameter sharding so whole-matrix optimisers (Shampoo, Muon) and FP8 scaling factors can work without ad hoc gathers. Compress collectives: FP8 parameter gathers and low-precision gradient reductions with error feedback are now routine. Treat the number of collectives, not just bytes, as a first-class cost and fuse small layers into larger gather units automatically.\n\n**Integrate** with the rest of the mesh: tensor and sequence parallelism for activations, pipeline parallelism (with schedules like Zero Bubble) across slower links, expert parallelism for mixtures of experts, and ZeRO-style sharding on whatever data-parallel axis remains. A planner should pick the sharding degree per axis from profiled bandwidth and memory, as Alpa-style systems attempted.\n\n**Open problems** remain in operations rather than arithmetic: resharding checkpoints across world sizes cheaply, recovering from a lost shard without a global restart (in-memory checkpoint replicas, as in GEMINI), and keeping thousands of ranks in lock-step collectives when any one can straggle.",
+ "refs": [
+  "megatron-lm-at-scale-2021",
+  "gpipe-2019",
+  "pytorch-fsdp-2023",
+  "scaling-distributed-ml-with-the-parameter-server-2014",
+  "reducing-activation-recomputation-2023",
+  "llama-3-infrastructure-2024",
+  "zero-bubble-2024",
+  "megascale-2024",
+  "deepseek-v3-insights-2025",
+  "megablocks-2023",
+  "gemini-2023",
+  "roce-at-meta-2024",
+  "alibaba-hpn-2024"
+ ],
  "terms": [
   {
    "term": "Model states",
-   "meaning": "Optimiser states, gradients and parameters, which dominate memory for large models."
+   "meaning": "Parameters, gradients and optimiser state: everything whose size scales with the parameter count. With mixed-precision Adam, 16 bytes per parameter."
   },
   {
    "term": "Residual states",
-   "meaning": "Activations, temporary buffers and fragmented memory."
+   "meaning": "Activations, temporary fused buffers and memory lost to fragmentation: memory that scales with batch, sequence and allocator behaviour rather than with parameter count."
   },
   {
-   "term": "ZeRO-DP stages",
-   "meaning": "Pos shards optimiser states, Pg adds gradients, Pp adds parameters, all across data-parallel ranks."
+   "term": "K (optimiser memory multiplier)",
+   "meaning": "Bytes of optimiser state per parameter; 12 for mixed-precision Adam (fp32 master weight, momentum and variance)."
+  },
+  {
+   "term": "P_os, P_os+g, P_os+g+p",
+   "meaning": "The three cumulative ZeRO-DP stages: partition optimiser state; also gradients; also parameters. Commonly called ZeRO-1, ZeRO-2 and ZeRO-3."
   },
   {
    "term": "Reduce-scatter",
-   "meaning": "A collective where each rank receives the sum of one slice of the data."
+   "meaning": "A collective that sums inputs across ranks and leaves each rank with a different slice of the result; the first half of a ring all-reduce and how ZeRO delivers each gradient slice to its owner."
   },
   {
    "term": "All-gather",
-   "meaning": "A collective where each rank ends up with the concatenation of all ranks' slices."
+   "meaning": "A collective in which every rank contributes a slice and receives the concatenation; the second half of an all-reduce and how ZeRO reassembles full parameters."
   },
   {
-   "term": "Mixed-precision training",
-   "meaning": "Computing in fp16 while keeping fp32 master weights and optimiser state."
+   "term": "Communication volume",
+   "meaning": "In this paper, elements sent and received per rank per step, ignoring latency and collective count. 2 Psi for data parallelism and ZeRO stages 1 and 2, 3 Psi for stage 3."
+  },
+  {
+   "term": "ZeRO-R",
+   "meaning": "The residual-memory optimisations: partitioned activation checkpoints (P_a, optionally offloaded to CPU as P_a+cpu), constant-size buffers (C_B) and memory defragmentation (M_D)."
+  },
+  {
+   "term": "Partitioned activation checkpointing",
+   "meaning": "Storing each tensor-parallel rank's slice of a layer's checkpointed input instead of a full replica, all-gathered just before recomputation in the backward pass."
+  },
+  {
+   "term": "ZeRO-100B",
+   "meaning": "The implementation evaluated in the paper: stages 1 and 2 plus ZeRO-R, not stage 3."
+  },
+  {
+   "term": "Super-linear speedup",
+   "meaning": "Here, throughput growing faster than GPU count because sharding frees memory for larger per-GPU batches; it depends on growing the global batch."
+  },
+  {
+   "term": "Critical batch size",
+   "meaning": "The batch size beyond which larger batches stop reducing the number of optimisation steps proportionally, so extra throughput no longer shortens training."
+  },
+  {
+   "term": "Hybrid sharding",
+   "meaning": "A later refinement (FSDP HYBRID_SHARD, MiCS, ZeRO++ hpZ): shard state within a fast group such as a node and replicate across groups, trading memory for cheaper collectives."
   }
  ],
  "questions": [
-  "Work out the bytes per parameter for mixed-precision Adam and show what each ZeRO-DP stage leaves on each GPU.",
-  "Why do stages one and two add no communication, while stage three adds 50%?",
-  "Why does ZeRO scale super-linearly in the 64 to 400 GPU range?",
-  "When might you still combine ZeRO with model parallelism, according to the paper?",
-  "What does ZeRO-R fix that ZeRO-DP does not, and why is partitioning activation checkpoints cheap in communication?"
+  {
+   "q": "Derive the per-GPU memory for a 7.5B-parameter model on 64 GPUs under each ZeRO stage.",
+   "a": "Mixed-precision Adam needs 2 bytes of fp16 parameter, 2 of fp16 gradient and 12 of fp32 optimiser state per parameter, so 16 x 7.5 = 120 GB replicated. Stage 1 shards the 12: 4 x 7.5 + 12 x 7.5 / 64 is about 31.4 GB. Stage 2 also shards gradients: 2 x 7.5 + 14 x 7.5 / 64 is about 16.6 GB. Stage 3 shards everything: 120 / 64 is about 1.9 GB. All of this excludes activations, buffers and fragmentation, which in practice add 20% or more, as the paper's Table 2 shows."
+  },
+  {
+   "q": "Why do stages 1 and 2 cost no extra communication, and when does that stop being true?",
+   "a": "A ring all-reduce is a reduce-scatter (each rank gets the summed slice it owns) followed by an all-gather. ZeRO puts the optimiser step between the halves: reduce-scatter gradients, update the owned slice, all-gather the updated parameters, the same 2 Psi in total. It stops being true with gradient accumulation under stage 2, which cannot hold full gradients and so reduce-scatters every micro-batch, multiplying traffic by the accumulation count. It also changes if gradients are reduced in fp32 while parameters are gathered in bf16 or FP8, since the two halves are then different sizes."
+  },
+  {
+   "q": "The paper reports super-linear speedup from 64 to 400 GPUs. Is that real, and what would you ask for?",
+   "a": "It is real throughput but not super-linear parallel efficiency. Appendix Table 6 shows the per-replica batch rising from 16 to 64 and the global batch from 64 to 1,600; sharding frees memory, bigger micro-batches run closer to peak, so samples per second rise faster than GPU count. I would ask for a fixed-global-batch scaling curve and for time to a target loss, because past the critical batch size the extra samples buy little progress."
+  },
+  {
+   "q": "With ZeRO-3 available, why do large training runs still use tensor and pipeline parallelism?",
+   "a": "Three reasons. The global batch is capped by optimisation, so at thousands of GPUs each rank's batch is too small to hide two parameter all-gathers per layer per micro-batch over the full data-parallel group. Tensor and sequence parallelism also divide activation memory, which ZeRO-DP does not touch. Pipeline parallelism sends only boundary activations point to point, which suits slower cross-node links far better than full-group gathers. The standard recipe is tensor parallelism inside the node, pipeline across nodes, and ZeRO-style sharding on the remaining data-parallel axis, often hybrid within a node."
+  },
+  {
+   "q": "Where does ZeRO-3's 1.5x communication figure break down in practice?",
+   "a": "It counts bytes for one forward and one backward per optimiser step over an idealised ring. With k accumulated micro-batches, parameters are gathered 2k times, so the overhead grows with k, which is why Llama 3 kept parameters unsharded between forward and backward when using pipeline parallelism. It ignores the latency of issuing two collectives per layer over hundreds or thousands of ranks, which dominates for small layers. It also ignores overlap: the gathers must be prefetched while the previous layer computes, which needs a predictable execution order and extra memory for the in-flight layer."
+  },
+  {
+   "q": "Can ZeRO-3 train a model of arbitrary size given enough GPUs?",
+   "a": "No. Each rank must still materialise one full layer's parameters and gradients while it runs, plus the prefetched next layer and that layer's activations. A dense trillion-parameter model with hidden size around 25,000 has about 7.5 billion parameters per layer, 15 GB in fp16, so the working set is bounded by the largest layer. ZeRO-Infinity added memory-centric tiling to split such operators. Activation memory, which ZeRO-DP does not shard, is the other bound."
+  },
+  {
+   "q": "How would you critique the paper's comparison with Megatron-LM?",
+   "a": "The baseline stretches tensor parallelism across up to 16 nodes at per-replica batches of 2 to 4, while ZeRO keeps tensor parallelism inside one node and runs global batches 10 to 150 times larger (appendix Table 5). Megatron's own authors would never run it that way. There is no pipeline-parallel baseline, though GPipe and PipeDream existed. A fair test would be Megatron inside the node plus data parallelism, or tensor plus pipeline parallelism, at the same global batch, reporting time to a target loss."
+  },
+  {
+   "q": "What operational problems does sharding training state introduce that the paper does not mention?",
+   "a": "Checkpoints become sharded by world size, so resuming on a different GPU count needs resharding (DeepSpeed's universal checkpoint, PyTorch distributed checkpoint). Every rank holds unique state, so a single failure stalls all collectives and loses a shard unless it is checkpointed or replicated in memory, as GEMINI later did. Code that reads weights outside the forward pass needs explicit gathers. Debugging is harder because no single rank has the full model, and the frequent collectives make stragglers more costly."
+  }
  ],
  "related": [
   {
    "id": "pytorch-fsdp-2023",
-   "why": "PyTorch's native implementation of ZeRO stage three, with production lessons."
+   "why": "Reimplements ZeRO-3 inside PyTorch with flat parameters, hybrid sharding, prefetching and a gather rate limiter, and reports the production lessons this paper lacks."
   },
   {
    "id": "megatron-lm-at-scale-2021",
-   "why": "The tensor and pipeline parallel baseline that ZeRO is compared against and combined with."
+   "why": "The strongest critique by experiment: combined tensor, pipeline and data parallelism outperformed ZeRO-3 at 175B and 530B, and its distributed optimiser is ZeRO stage 1."
   },
   {
    "id": "gpipe-2019",
-   "why": "Pipeline parallelism, the other way to split a model across devices."
+   "why": "The pipeline-parallel approach ZeRO argued against on memory grounds; in practice the two are combined along different axes."
   },
   {
    "id": "reducing-activation-recomputation-2023",
-   "why": "Further reduces activation memory beyond checkpointing."
+   "why": "Sequence parallelism and selective recomputation solved the activation memory problem that ZeRO-R's partitioned checkpoints only partly addressed."
   },
   {
    "id": "scaling-distributed-ml-with-the-parameter-server-2014",
-   "why": "An earlier design that also sharded model state, but across servers rather than workers."
+   "why": "An earlier design that also sharded parameters across machines, with dedicated server processes instead of symmetric ranks and collectives."
+  },
+  {
+   "id": "zero-bubble-2024",
+   "why": "Improves the pipeline schedules that run alongside ZeRO-style sharding and cites ZeRO as the data-parallel alternative it complements."
+  },
+  {
+   "id": "llama-3-infrastructure-2024",
+   "why": "A recent production recipe that uses FSDP-style sharding with tensor, pipeline and context parallelism and keeps parameters unsharded between forward and backward."
   },
   {
    "id": "megascale-2024",
-   "why": "Reports training at 10,000-GPU scale with a ZeRO-style optimiser among its techniques."
+   "why": "Shows what large-scale training efficiency looks like with 12,288 GPUs and how sharded data parallelism fits into a full parallelism and overlap plan."
   }
  ]
 }

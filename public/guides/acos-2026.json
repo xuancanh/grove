@@ -1,273 +1,511 @@
 {
  "id": "acos-2026",
- "tldr": "ACOS is Apple's S3-compatible object store, in production for over a decade and holding several exabytes. ACOS 1.0 protects data inside a datacentre with Local Reconstruction Codes and between two regions with full copies. ACOS 2.0 splits every object into four data segments plus an XOR parity across five regions, which cuts the replication factor from 2.40 to 1.50 at the cost of higher read latency.",
- "why": "Apple needs a store for photos, video, backups, music, maps and internal data, with objects from tens of kilobytes to many gigabytes and a strong need for durability. Full replication across regions is expensive at exabyte scale, and ACOS 1.0 also left clients managing many separate stores and fighting a Cassandra metadata system that hot-spotted. The paper is an unusually frank account of a two-generation redesign, the migration, and the cost, latency and availability trade-offs.",
+ "version": 2,
+ "tldr": "ACOS is Apple's object store behind iCloud, Apple TV, Music and Maps, holding several exabytes for over a decade. Its second generation replaces a full copy of every object in a second region with four data segments plus one XOR parity segment spread over five North American regions, layered on a (20,2,2) local reconstruction code inside each region, which cuts the replication factor from 2.4 to 1.5 at the price of reading from several regions on every GET. Strongly consistent metadata across regions, speculative prefetch from a local metadata replica, and latency-aware choice of which four segments to read keep that price to roughly one inter-region round trip. Verdict: a credible, well-engineered industrial data point that confirms where the field converged, with a durability and availability analysis too idealised to support its own numbers.",
+ "why": "It is the clearest public example of moving erasure coding up from disks and racks to whole regions, and of what that costs in latency, repair traffic and modelled durability. For interviews it is the reference answer to \"cut the cost of geo-redundancy without losing a region's worth of availability\", and its numbers make the trade concrete: 37.5% less raw capacity for about 50 ms more GET latency.",
+ "context": "Large object stores had settled on a common recipe well before this paper. Haystack (2010) showed how to store billions of photos with tiny per-object metadata; Windows Azure Storage (SOSP 2011) organised capacity into **stamps**, wrote to replicated extents and sealed them into erasure-coded form, and its **LRC** paper (ATC 2012) introduced local parities so most repairs read six fragments rather than twelve. Facebook's **f4** (OSDI 2014) split warm blobs from hot ones and protected them across regions by XORing two volumes into a third region, and Tectonic (FAST 2021) consolidated Facebook's storage into one exabyte-scale file system with metadata sharded in a key-value store. Public clouds converged on the same pieces: S3 spreads erasure-coded data across availability zones within a region, and offers cross-region protection as an asynchronous full copy.\n\nApple's needs grew with iCloud (launched 2011), Photos, device backups and streaming media. ACOS 1.0 went into production in 2013 as an S3-compatible store for internal services: a **store** was a pair of stamps in two regions, active-active, with LRC inside each stamp and asynchronous full replication between them, and metadata in Cassandra. That gives a replication factor of 1.2 x 2 = 2.4 with the later (20,2,2) code, and 2.67 with the original (12,2,2). It also made every store a fixed-capacity silo: large clients had to shard themselves across stores with separate endpoints, credentials and quotas, and retiring a store meant migrating every object out of it. Cassandra brought hot spots, slow LIST and weak cross-stamp consistency. Apple's own security documentation has long noted that some iCloud data is stored with third-party providers, so the economics of in-house storage were presumably under scrutiny too, though the paper is silent on that.\n\nThe bet behind ACOS 2.0 is that a geo-redundant copy does not have to be a full copy. If five regions are all on one continent, a few tens of milliseconds apart, and reads mostly pass through CDNs that hide latency from users, then each object can be cut into four segments plus an XOR parity, one per region, so that any four regions can serve it. The regional overhead drops from 2 to 1.25, and the total from 2.4 to 1.5, which on several exabytes is of the order of an exabyte or more of disks saved. The cost is that every full GET touches four regions, every lost region must be rebuilt by reading four others across the WAN, and the design now depends on a metadata system that is strongly consistent across all five regions. The paper is the story of making that trade work in production and migrating exabytes into it without downtime.",
  "contributions": [
-  "Design of two generations of a geo-replicated object store, with two-layer coding: LRC inside a stamp and XOR parity across regions.",
-  "A strongly consistent, geo-distributed metadata store (ClassVI, Raft over RocksDB) that makes cross-region segments possible, plus a unified endpoint and elastic stamps.",
-  "Production comparison of the two generations: GET latency, replication lag and the cost of reconstruction.",
-  "Latency tricks for geo-distributed reads: DNS geo-routing, optimistic data prefetch after an inconsistent metadata read, and choosing the nearest four of five segments.",
-  "A model of durability (MTTDL), availability and replication factor for several coding layouts, and lessons from a multi-exabyte live migration."
+  "A production two-level redundancy scheme: a (20,2,2) LRC within each region and a bitwise XOR across five regions, giving a 1.5 replication factor while surviving the loss of any one region.",
+  "Contiguous object segmentation that lets range reads touch one segment, with parity reconstruction for unavailable segments and a 4-of-5 write quorum completed by background repair.",
+  "A cross-region, row-level Raft metadata store (ClassVI) combined with speculative data prefetch from a local, possibly stale metadata replica, validated before any byte is returned.",
+  "Latency techniques for geo-erasure-coded reads: DNS geo-routing with spill-over, reading the parity on purpose to skip the farthest region, and bypassing stamp load balancers for internal traffic.",
+  "A decade of operational lessons, including a multi-year, several-exabyte migration from the per-store design to a single elastic endpoint, and Markov and binomial models of the durability, availability and cost trade-off."
  ],
  "sections": [
   {
-   "title": "1 Introduction and 2 Workloads",
+   "title": "Abstract and 1 Introduction",
    "page": 1,
-   "summary": "ACOS serves iCloud, media services, Maps and internal platforms through an S3-style API. These workloads differ widely in object size, read-write mix and deletion patterns. The design goals are availability and durability, cost, and scalability.",
+   "summary": "The paper sets out three goals (durability and availability, cost, scalability) and the workloads that drive them, from tens-of-kilobyte thumbnails to multi-gigabyte videos. It introduces the two generations: 1.0 with local LRC plus full cross-region copies, and 2.0 with local LRC plus cross-region XOR. The contributions are framed as an experience paper: two designs, a comparison of them in production, and lessons from migration and operation. Nothing in the design is claimed to be new in isolation; the value is the combination at exabyte scale and the decade of evidence.",
    "notes": [
     {
      "page": 1,
-     "quote": "extreme variance in object sizes, ranging from small metadata and thumbnails (tens of KBs) to large videos (several GBs)",
-     "kind": "context",
-     "note": "One store has to handle both tiny and huge objects, so large objects are split into parts and parts into containers. The coding scheme must be economical for small writes too, which is why new data is replicated first and coded after sealing."
-    },
-    {
-     "page": 2,
-     "quote": "The content stored from media services only grows with size, as new media files are added.",
-     "kind": "context",
-     "note": "Media is write-once, never deleted and read through a CDN, so for these tenants storage cost per byte is the main lever. iCloud has high delete and download rates just after upload, which stresses metadata and compaction."
-    },
-    {
-     "page": 1,
-     "quote": "enhances regional replication by using XOR coding, a more storage-efficient",
+     "quote": "enhances regional replication by using XOR coding, a more",
      "kind": "key",
-     "note": "The central idea in one line: replace the second full copy with a parity segment spread over more regions. Overall replication factor falls to 1.5, since the local code gives 1.2 and the regional code gives 1.25."
+     "note": "Work the arithmetic, because the whole paper hangs on it. Inside a region, (20,2,2) LRC stores 24 containers for 20 of data, a factor of 1.2. ACOS 1.0 then keeps a second full copy in another region, so 1.2 x 2 = 2.4. ACOS 2.0 stores five segments for every four segments of data, 5/4 = 1.25, so 1.2 x 1.25 = 1.5. That is 37.5% less raw disk for the same logical data, and almost all of the saving comes from the cross-region layer, which is why the paper spends its design effort there rather than on the local code.",
+     "refs": [
+      "windows-azure-storage-2011"
+     ]
     }
    ]
   },
   {
-   "title": "3 ACOS 1.0",
+   "title": "2 Workloads",
+   "page": 2,
+   "summary": "ACOS serves iCloud (photos, videos, mail, backups), media services, Maps and internal analytics, without caching of its own: CDNs and points of presence sit in front of most downloads. Table 1 shows iCloud dominating GET throughput (52%) and deletes (81%), while miscellaneous internal workloads dominate PUTs. Photos and videos are downloaded and deleted heavily soon after upload, media files are large, never deleted and rarely read past the CDN, and backups are written asynchronously and seldom read. The section explains why one system must handle a wide range of sizes and lifetimes, and why latency matters less than it would for a serving store.",
+   "notes": [
+    {
+     "page": 2,
+     "quote": "videos have a high download and delete rate immediately",
+     "kind": "critique",
+     "note": "This sentence quietly undermines the 1.5 headline. New objects land in replicated clusters, five-way replicated in every region, so until sealing an ACOS 2.0 object occupies 5 x 1.25 = 6.25 times its size. Objects deleted soon after upload either die in that expensive state or get sealed into containers along with their deleted neighbours, which compaction must later rewrite. The steady-state replication factor of sealed, live data is 1.5; the effective factor across all bytes on disk is higher and depends on churn and compaction lag. The paper never reports it, and it is the number that determines the bill."
+    }
+   ]
+  },
+  {
+   "title": "3.1 Store Overview",
    "page": 3,
-   "summary": "A store is two active-active stamps in different regions. Within a stamp, stateless request handlers talk to storage hosts that keep objects in large containers. New writes go to five-way replicated containers and are later sealed into LRC erasure-coded clusters. A coordinator handles placement, compaction and repair, and a second stamp receives asynchronous copies.",
+   "summary": "A store is two stamps in different regions; each stamp is a self-contained deployment with public load balancers that terminate TLS, stateless request handlers that do checksums, encryption, authentication and quota checks, a coordinator for placement, repair and garbage collection, a rate limiter, a Cassandra-backed metadata system, and storage hosts attached to JBODs of hard disks. Internal connections use TLS with connection pools to avoid repeated handshakes. The stamp is the same unit of deployment and failure as in Windows Azure Storage.",
+   "notes": [
+    {
+     "page": 3,
+     "quote": "This prevents Direct Server Return (DSR) as the request",
+     "kind": "context",
+     "note": "Terminating TLS at the load balancer means every response byte flows back through it, which is expensive for an object store whose responses are mostly large. Software load balancers such as Google's Maglev (NSDI 2016) are designed around direct server return precisely so that the balancer sees only the small inbound packets. Apple accepted the cost for simplicity of certificate handling, and section 6.3 shows the bill arriving: once ACOS 2.0 multiplied internal traffic by segmenting objects, the load balancers became the bottleneck and had to be bypassed.",
+     "refs": [
+      "maglev-2016"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "3.2 to 3.3 Storage Layer and Container Lifecycle",
+   "page": 3,
+   "summary": "Objects are split into parts of at most 64 MiB, streamed in 256 KiB chunks into containers of 4 to 32 GiB, which are grouped into clusters. A cluster starts five-way replicated through a custom transaction log, and a PUT completes when a quorum of replicas holds the whole object and the metadata is written. Full clusters are sealed: replicas are dropped and LRC parity containers are computed, first (12,2,2) and later (20,2,2). The coordinator places containers across disks, hosts and racks, compacts clusters with the most deleted data, and repairs failed containers after a 30-minute grace period, with background scrubbers checking object and segment checksums.",
    "notes": [
     {
      "page": 4,
-     "quote": "Objects from client PUT operations are written to a replicated cluster until it reaches capacity, after which it undergoes the sealing process.",
-     "kind": "method",
-     "note": "A hot and cold split inside the layer: fast replicated writes first, then sealing deletes the replicas and builds parity containers. This is the same pattern Tectonic uses for blobs.",
+     "quote": "ter is initially five-way replicated (Figure 3a). Objects from",
+     "kind": "key",
+     "note": "Replicate-then-seal is the standard answer to a basic tension: erasure coding is cheap at rest but awkward for small appends, because every write would need parity updated across many disks. Writing to replicas first gives simple, low-latency durable appends; sealing converts full containers to parity in bulk, once. Azure's stream layer, f4 and Tectonic all do the same. Five replicas is generous (WAS used three), probably chosen so a write quorum of three survives two failures during the window before sealing. The cost is that hot, recent data, which is also the data most often read and deleted, lives in the most expensive form.",
      "refs": [
+      "windows-azure-storage-2011",
+      "f4-2014",
       "tectonic-2021"
      ]
     },
     {
      "page": 4,
-     "quote": "The (12, 2, 2) LRC consists of two local and two global parity containers",
+     "quote": "four container failures per cluster in 86.15% of cases and from",
      "kind": "definition",
-     "note": "LRC adds local parities so a single failed container is rebuilt from a small group rather than the whole stripe. The (12,2,2) code survives four failures in 86.15% of patterns and three in the rest. The later (20,2,2) layout lowers the in-stamp factor from 1.33 to 1.2.",
+     "note": "This is the defining property of the Azure LRC rather than an ACOS result. With two local parities, one per group of six (or ten) data containers, and two global parities, any three failures can be decoded, and four failures can be decoded unless they fall in a pattern that defeats both local groups, which is the 13.85% the figure excludes. The design point of LRC is repair cost, not fault tolerance: a single failed container is rebuilt from its local group alone, reading 6 containers in (12,2,2) or 10 in (20,2,2) instead of 12 or 20. Widening the code to (20,2,2) cut storage overhead from 1.33 to 1.2 but nearly doubled that single-failure repair read."
+    },
+    {
+     "page": 4,
+     "quote": "transaction log based on ZAB [34] for data flow but uses",
+     "kind": "critique",
+     "note": "A custom replication protocol that takes its data flow from ZooKeeper's ZAB and its leader election from Raft is exactly the kind of hybrid where subtle bugs live, because each protocol's safety argument depends on invariants the other may not preserve, for example how a new leader learns which log entries are committed. The paper gives no correctness argument, testing approach or incident history for it. Compare Amazon's ShardStore paper (SOSP 2021), which shows the effort S3 spends checking its storage node with lightweight formal methods. The two listed optimisations, fewer flushes and tracking aborted writes, are the places most likely to need such checking.",
+     "refs": [
+      "zookeeper-2010",
+      "raft-2014",
+      "shardstore-2021"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "3.4 to 3.5 Data Availability and Limitations of ACOS 1.0",
+   "page": 4,
+   "summary": "Each stamp asynchronously copies every object to its twin, which allows a whole stamp to be put into failover, proxying all requests to the other, for maintenance. Reads escalate through sources: the data container, then a degraded read from local and then global parities, then the other stamp, with each new source started while earlier ones keep running and the first complete answer streamed back. The section ends with the three reasons 1.0 could not scale: a 2.4 replication factor, fixed-capacity stores that clients had to manage and that were slow to retire, and a metadata system with hot spots, slow listing, no predicates and weak cross-stamp consistency.",
+   "notes": [
+    {
+     "page": 5,
+     "quote": "tential data source is initiated, existing sources continue to",
+     "kind": "method",
+     "note": "This escalating read is a form of hedging in the sense of Dean and Barroso's \"The Tail at Scale\" (2013): rather than waiting for a slow or failed source to time out, start the next one and take whichever finishes first. Because earlier sources are not cancelled, a disk that is merely slow still gets its chance, and the cost is extra I/O only on the rare requests that escalate. The fall-through order is also a cost order, from one container read to an LRC decode to a cross-region fetch, so the expensive paths run only when the cheap ones have already stalled.",
+     "refs": [
+      "the-tail-at-scale-2013"
+     ]
+    },
+    {
+     "page": 5,
+     "quote": "ing aging stores requires a per-object migration to another",
+     "kind": "hindsight",
+     "note": "Read the limitations carefully: two of the three are about operability, not cost. Fixed-size, isolated stores pushed sharding onto clients and made hardware retirement a per-object migration, which is the same lesson Tectonic drew from Facebook's per-cluster HDFS deployments in 2021. ACOS 2.0 reverses that decision with a single endpoint over an elastic set of stamps and a rebalancer that moves sealed containers. The replication-factor saving gets the headlines, but the unified endpoint is probably what made 2.0 worth a multi-year migration for client teams.",
+     "refs": [
+      "tectonic-2021"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "4 ACOS 2.0 and 4.1 Cross-Region Segmentation",
+   "page": 5,
+   "summary": "ACOS 2.0 keeps the stamp structure and the local LRC but deploys across five regions, each a set of stamps of about 500 PiB raw. Every object (or each part of a multipart object) is cut into four contiguous, equal-sized data segments plus a parity segment equal to their bitwise XOR, and the five go to segment handlers in five regions, where they are stored like any other object. Full GETs fetch the four data segments and reconstruct from parity if one is missing; range GETs fetch only the matching bytes of the relevant segment, or the same range from all four others if it is unavailable. The object length must be known at PUT time so segment boundaries can be fixed before streaming.",
+   "notes": [
+    {
+     "page": 5,
+     "quote": "ACOS 2.0 spans five regions, close to client workloads",
+     "kind": "critique",
+     "note": "Consider what losing a region permanently would mean. With several exabytes stored and each region holding a fifth of every object, rebuilding a region's segments requires reading four times that volume from the other four regions across the WAN. Taking an illustrative 3 EB logical, a lost region holds about 0.75 EB of segment data, so roughly 3 EB must cross the WAN; at a sustained 10 Tb/s that is about four weeks, and at 1 Tb/s most of a year. During the rebuild a second region failure loses data. The paper models a one-year repair time, which looks absurd for disks but may be honest for this case; it never discusses the scenario directly."
+    },
+    {
+     "page": 5,
+     "quote": "contiguous equal-sized data segments and computes a parity",
+     "kind": "key",
+     "note": "Choosing contiguous segments rather than fine interleaved stripes is a deliberate trade. It makes range reads cheap: a video player seeking into a file touches one region, not four. It makes first-byte latency depend on wherever segment one lives, since the object's opening quarter is only there or reconstructible from all four others, which is why TTFB rises in 2.0. And it forces buffering on writes: byte i of the parity needs byte i of all four quarters, so the handler must hold most of a part before it can emit parity. The 64 MiB part limit bounds that buffer, and the requirement that clients send the object length up front exists to fix segment boundaries in advance."
+    }
+   ]
+  },
+  {
+   "title": "4.1 (continued) Reads and 4.2 Consistent Metadata System",
+   "page": 6,
+   "summary": "Segments in five regions mean any region must see an object's metadata immediately after a PUT in another. ClassVI, Apple's Bigtable-like store on RocksDB, keeps replicas in all five regions and makes single-row reads and writes strongly consistent with Raft; it offers no multi-row transactions. It also allows fast reads from a single local replica, which may be stale. A PUT writes one metadata row listing every segment's cluster, container and offset after the segments are stored; a GET reads that row and asks segment handlers for what it needs.",
+   "notes": [
+    {
+     "page": 6,
+     "quote": "bytes of each remaining segment to reconstruct the requested range",
+     "kind": "critique",
+     "note": "Degraded range reads are where the XOR layer is least kind. A healthy range read touches one region; if that segment is unavailable, the same range must be fetched from four regions, so a 10-byte read becomes four cross-region requests and the latency is set by the slowest of them. For small objects and thumbnails, which dominate counts if not bytes, the fan-out cost per request is larger than the data itself. This is the general weakness of geo erasure coding that Pando (NSDI 2020) studies, and it is why such schemes usually reserve wide geo coding for cold or warm data.",
      "refs": [
       "f4-2014"
      ]
     },
     {
-     "page": 4,
-     "quote": "Replicated containers use a custom distributed transaction log based on ZAB",
-     "kind": "method",
-     "note": "Data flow follows ZAB while Raft is used for leader election, tuned for object stores by minimising flushes for multi-chunk objects and tracking aborted partial writes. A write is acknowledged when a quorum of replicas has the full object and the metadata is stored.",
+     "page": 6,
+     "quote": "While ClassVI does not provide multi-row distributed",
+     "kind": "critique",
+     "note": "Row-level Raft across five regions means every metadata write, so every PUT and every rebalancing move, pays a cross-region consensus round, and every consistent read must go through the leader or a read-index check. Without multi-row transactions, anything spanning rows, such as committing a multipart upload or consistent LIST over a prefix, has to be built from single-row atomicity, and the paper does not say how LIST, one of 1.0's named pain points, became consistent. Compare Colossus moving its metadata onto Spanner-class storage, and Mantle (SOSP 2025) pulling the directory tree onto one replicated node to make path operations cheap.",
      "refs": [
-      "raft-2014"
+      "bigtable-2006",
+      "spanner-2012",
+      "mantle-2025"
      ]
-    },
-    {
-     "page": 5,
-     "quote": "The request handler first attempts to retrieve the data from the container.",
-     "kind": "method",
-     "note": "A GET falls back through degraded reads: local parity, then global parity, then the other stamp. All sources run concurrently once started and the first to deliver streams to the client."
-    },
-    {
-     "page": 5,
-     "quote": "High storage cost. ACOS combines full cross-stamp replication",
-     "kind": "limitation",
-     "note": "1.0 had three problems: cost (2.40), a lifecycle where capacity is per store so clients juggle endpoints and decommissioning means per-object migration, and a metadata system that hot-spots, lists slowly and lacks cross-stamp consistency."
     }
    ]
   },
   {
-   "title": "4 ACOS 2.0",
-   "page": 5,
-   "summary": "2.0 keeps stamps but spreads each object across five regions as four equal data segments and one XOR parity. It needs a metadata store that is strongly consistent across regions (ClassVI), a unified DNS endpoint, weighted stamp selection and a rebalancer for elastic growth.",
+   "title": "4.3 High Availability System and 4.4 Multi-tenant Scalable Design",
+   "page": 6,
+   "summary": "ACOS 2.0 survives any one region failure for both reads and writes; with two or more down, requests needing the missing segments fail, though metadata-only operations still work. A PUT succeeds once four of five segments are stored, the fifth being attempted in the background, and a repair scan in two of the five regions regenerates any missing segment. A single DNS endpoint resolves to load balancers in the client's region; per-region weights based on free disk steer new segments to emptier stamps; a rebalancer copies sealed containers between stamps as files; and rate limiting happens per deployment before segmentation and per stamp after it.",
    "notes": [
     {
-     "page": 5,
-     "quote": "ACOS 2.0 splits all objects into four contiguous equal-sized data segments and computes a parity segment",
-     "kind": "key",
-     "note": "Any one of the five segments can be rebuilt from the other four by XOR, so one region can fail with no data loss. The regional factor is N/(N-1), 1.25 for five regions, and it improves as regions are added. Cost: reads need segments from several regions and PUTs must know the object length up front."
-    },
-    {
      "page": 6,
-     "quote": "Distributing segments across regions requires a metadata system that guarantees strong consistency across regions.",
+     "quote": "the request successfully if at least four of the five segments",
      "kind": "key",
-     "note": "A PUT in one region must be visible to a GET in another immediately, or the reader cannot find the segments. ClassVI (Bigtable-like, RocksDB with Raft) gives row-level strong consistency but no multi-row transactions.",
-     "refs": [
-      "bigtable-2006"
-     ]
-    },
-    {
-     "page": 6,
-     "quote": "completes the request successfully if at least four of the five segments are stored.",
-     "kind": "method",
-     "note": "A PUT tolerates one slow or failed region. The last segment is best effort, and a background process on two of the five regions regenerates it later via XOR. With two regions down, requests needing their segments fail."
+     "note": "A 4-of-5 write quorum keeps PUT latency from being set by the slowest region, which matters when regions are a continent apart. The cost is that for the short window before the fifth segment lands, the object has no spare: losing any of the four regions holding it makes it unreadable until that region returns, and loses it if the region is gone for good. Section 5.2 says this applies to 0.01% of objects, so the exposure is small, but it is the same trade as acknowledging a replicated write at a bare quorum, and the model in section 6.4 does not account for it."
     },
     {
      "page": 7,
-     "quote": "The rebalancer sends a file-level copy of sealed data and parity containers to a target storage node",
+     "quote": "with fetching a segment, this process runs only on two out of",
      "kind": "method",
-     "note": "New stamps start empty and old ones fill first. Stamp weights steer new writes, and the rebalancer moves sealed containers wholesale, avoiding transaction log writes and erasure coding. It also drains old stamps for decommissioning, which fixes 1.0's lifecycle pain."
+     "note": "Why two regions? An object missing a segment still has four of its five, so among any two regions at least one holds a segment of it and will find the object when scanning its own containers. Running the scan in two regions instead of five cuts the scanning I/O by 60% while guaranteeing every incomplete object is seen at least once. It is a small, neat use of the code's structure, and an example of the kind of reasoning that keeps background maintenance from eating the HDD I/O budget the conclusion worries about."
+    },
+    {
+     "page": 7,
+     "quote": "and parity containers to a target storage node in the destina-",
+     "kind": "method",
+     "note": "Moving sealed containers as files avoids both the replicated write path and re-encoding, so a move costs one sequential read and one sequential write per container, the cheapest operation HDDs offer. The hidden cost is metadata: segment locations name the cluster, container index and offset, so every object in a moved container needs its metadata row rewritten through cross-region Raft. That is also why rebalancing is one of the two sources of stale local metadata in section 6.2. Ceph's CRUSH (2006) avoids per-object location records entirely by computing placement, at the price of data movement whenever the cluster map changes.",
+     "refs": [
+      "ceph-2006"
+     ]
     }
    ]
   },
   {
-   "title": "5 Production results",
+   "title": "5 Production Results",
    "page": 7,
-   "summary": "One month of live traffic compares the two systems. TTFB is a little higher in 2.0, full-object GET is about 50 ms slower (one inter-region round trip), PUT is similar, and asynchronous replication lag drops by orders of magnitude.",
+   "summary": "A month of live server-side metrics from both systems compares time to first byte and full-object latency for GETs and PUTs at 1 MiB and 10 MiB, replication lag, and the latency cost of each recovery path. TTFB is slightly higher in 2.0; full GETs are about 50 ms slower, the average inter-region round trip, while PUTs are similar because segments are written in parallel from a server-side buffer. Replication in 2.0 completes within the PUT for 99.99% of objects, so lag is orders of magnitude lower than 1.0's asynchronous copy. Cross-region reconstruction costs 0.3 ms of CPU at p90 and about 10 ms of latency (up to 50 ms during stamp failover), while intra-stamp LRC degraded reads add 30 ms at the median and hundreds of milliseconds above it.",
    "notes": [
     {
      "page": 8,
-     "quote": "the observed latency difference of 50 ms between the two systems corresponds to the average network latency between two regions.",
-     "kind": "result",
-     "note": "This is the price of coding across regions: reading needs at least one remote segment. PUT latency is unchanged because the handler buffers the object and sends segments in parallel."
+     "quote": "In ACOS 2.0, in 99.99995% of requests, fetching",
+     "kind": "critique",
+     "note": "Compare this with section 6.2, where the local and consistent metadata reads disagree for about 0.001% of requests. 99.99995% would mean a mismatch rate of 0.00005%, twenty times lower. The two may measure different things, or different periods, but the paper does not reconcile them. More important is what \"only requires an inconsistent read\" means: section 6.2 says data streams only after the consistent read returns and matches, so the consistent read is still on the critical path for every GET. The optimisation hides disk latency behind metadata latency; it does not remove the cross-region read."
     },
     {
      "page": 8,
-     "quote": "the replication is done as part of the PUT request flow in 99.99% of cases.",
+     "quote": "of 50 ms between the two systems corresponds to the average",
      "kind": "result",
-     "note": "Since all five segments are written in the PUT path, only 0.01% of objects need asynchronous repair. Replication lag falls from seconds (90% within 10 s in 1.0) to far smaller, which shortens the window of reduced durability."
+     "note": "This is the price of the design in one number, and its honesty is welcome: full GETs wait for the slowest of four regions, and on a continent that costs about one round trip. For a 1 MiB object whose 1.0 latency was tens of milliseconds, that may double the server-side time. It is acceptable because most user-facing reads hit a CDN first and the rest are uploads, backups and analytics. Note that Figure 6 is measured after the latency work in section 6.2 and that the two systems served different workload mixes, so the curves compare deployments, not designs on equal traffic."
     },
     {
      "page": 8,
-     "quote": "Segment reconstruction between regions incurs a computational overhead of 0.3ms at p90.",
+     "quote": "of the PUT request flow in 99.99% of cases. As such the",
      "kind": "result",
-     "note": "XOR is cheap, so reconstruction cost is network, not CPU: about 10 ms extra normally, up to 50 ms when failing over to farther regions. Local LRC reconstruction costs 2 ms of CPU at p90, but waits up to 500 ms before falling back to global parity."
+     "note": "This is 2.0's most underrated improvement. In 1.0, an object was in one region only until asynchronous replication finished, 10 seconds at p90 with a long tail in Figure 7a, so a region loss could destroy recently written data, a recovery point of seconds or more. In 2.0, cross-region redundancy is created during the PUT for nearly every object, so the recovery point is effectively zero. Making geo-redundancy synchronous is affordable here precisely because each region receives a quarter of the object rather than all of it."
+    },
+    {
+     "page": 9,
+     "quote": "favors local parities and falls back to global parities after a",
+     "kind": "result",
+     "note": "Figures 7b and 7c contain an inversion worth noticing. Rebuilding a segment from four other regions adds about 10 ms, while rebuilding a container from local LRC parities within a stamp adds 30 ms at the median and hundreds of milliseconds above it, partly because of the 500 ms timeout before falling back to global parities. Local decoding reads many HDD-backed containers and waits for the slowest disk, so its tail is set by disk queues, not distance. A policy that treats the remote regions as just another parity source, and picks whichever path is fastest, could cut those tails."
     }
    ]
   },
   {
-   "title": "6 Discussion",
+   "title": "6.1 Migration from 1.0 to 2.0",
    "page": 9,
-   "summary": "The authors describe the multi-exabyte migration, three latency optimisations, a load balancer bottleneck, and a model of durability and availability trade-offs across coding layouts.",
+   "summary": "Migration ran in five phases: copy client configuration, copy objects in the background while the source store kept serving, verify each object's data and metadata by checksum, proxy requests from the old store to the new deployment while copying and verifying new writes, and finally switch DNS. Some clients migrated themselves; the rest, several exabytes, took a few years with no downtime.",
    "notes": [
     {
      "page": 9,
-     "quote": "This migration amounted to several exabytes over the course of a few years.",
-     "kind": "context",
-     "note": "A five-phase plan: move client config, copy objects asynchronously while serving traffic, verify by checksum, proxy requests, then cut over DNS. No downtime and no client changes, but years of effort."
-    },
-    {
-     "page": 10,
-     "quote": "the request handler immediately triggers both a consistent and inconsistent metadata read.",
-     "kind": "method",
-     "note": "An optimistic trick. The inconsistent local read returns in single-digit ms and is almost always right, so segment reads start at once. The consistent read confirms it, and a mismatch (about 0.001% of requests) discards the prefetched data."
-    },
-    {
-     "page": 10,
-     "quote": "In most cases, this means that the parity segment will be read and a XOR reconstruction will be required.",
-     "kind": "method",
-     "note": "Any four of five segments suffice, so the handler reads the four nearest regions even if that includes parity. A bit of CPU saves cross-country transfers."
-    },
-    {
-     "page": 10,
-     "quote": "Faced with this limitation and constrained by cost and data center space considerations",
-     "kind": "limitation",
-     "note": "Segmentation multiplied inter-stamp traffic and overloaded the stamp load balancers. Bypassing them for inter-stamp traffic cut latency by 22% at p50 and 32% at p90, but request handlers had to re-implement health checks and connection handling."
-    },
-    {
-     "page": 11,
-     "quote": "ACOS 1.0 with (12, 2, 2) LRC achieves better durability compared to ACOS 2.0 in XOR-5",
+     "quote": "This migration amounted to several exabytes over the",
      "kind": "result",
-     "note": "Table 3 shows the trade: durability falls from about 10^23 to 10^21 years MTTDL, but remains above the 11 nines target. Yearly unavailability grows with the number of regions, from 0.0032 s at two to 0.0316 s at five, while replication falls from 2.40 to 1.50."
+     "note": "The phase structure (copy, verify, proxy, then cut over DNS) is the textbook online migration, and doing it for exabytes without downtime is a real achievement. The paper gives none of the numbers an engineer planning a similar move would want: copy bandwidth and how it was throttled against client traffic, verification failure rates, how long both systems ran side by side and at what cost, or what went wrong. During the overlap, data exists in both systems at a combined replication factor near 3.9, which for a multi-year migration is a substantial temporary cost."
     }
    ]
   },
   {
-   "title": "7 Related work",
+   "title": "6.2 Latency Optimizations and 6.3 Load Balancer Bypass",
+   "page": 9,
+   "summary": "Three techniques limited 2.0's latency penalty. DNS geo-routing sends clients to the nearest region, spilling excess traffic elsewhere near a threshold, with separate endpoints for latency-sensitive and for bulk traffic. Each GET issues a consistent and an inconsistent metadata read together and starts disk reads from the fast local answer, discarding them if the consistent answer differs. And the handler reads the four segments from the nearest regions, often reconstructing from parity to avoid the farthest. Separately, segmenting objects multiplied internal traffic through the stamp load balancers, which were bypassed for inter-stamp traffic at the cost of reimplementing health checking and connection management.",
+   "notes": [
+    {
+     "page": 10,
+     "quote": "which happens for about 0.001% of requests today, the request",
+     "kind": "key",
+     "note": "This is speculative execution validated before commit, the same shape as optimistic concurrency control. Metadata changes only on PUT and rebalancing, so a local replica that lags by a few hundred milliseconds is almost always right; starting disk reads from it overlaps the slow consistent read with the slow disk seek. Safety comes from never streaming a byte until the consistent read agrees, so a stale answer costs wasted I/O, not wrong data. The technique generalises to any system with rarely changing location metadata and a slow authoritative lookup."
+    },
+    {
+     "page": 10,
+     "quote": "parity segment will be read and a XOR reconstruction will",
+     "kind": "key",
+     "note": "Reading the parity on purpose is the cleverest idea in the paper. Any four of five segments suffice, and XOR costs a fraction of a millisecond, so the handler can pick the four nearest regions and skip the farthest, turning the erasure code from a recovery mechanism into a latency tool. Because the regions sit on opposite coasts, the farthest is often 60 ms or more away, so this saves real time. The same any-k-of-n flexibility could also be used for hedging: request all five and use the first four to arrive, which would also tolerate a slow region, at 25% more read traffic."
+    },
+    {
+     "page": 10,
+     "quote": "improvements of 22% at p50, 32% at p90, and 26% at p95",
+     "kind": "result",
+     "note": "Gains this size from removing a hop mean the load balancers were queueing, not just adding a hop's latency. The lesson generalises: changing a redundancy scheme changes the traffic matrix. In 1.0 a PUT wrote one stream locally plus one asynchronous copy; in 2.0 each PUT and GET fans out to five regions, multiplying east-west traffic through components sized for the old pattern. The paper's fix, having request handlers talk directly and reimplement health checks and connection handling, is reasonable, but it is the kind of decision that tends to reappear as a source of incidents later."
+    }
+   ]
+  },
+  {
+   "title": "6.4 Durability and Availability Tradeoffs",
+   "page": 10,
+   "summary": "The authors compute mean time to data loss with Gibson-style Markov chains: a local chain for a (20,2,2) LRC cluster and a regional chain for XOR-5, whose failure rate is derived from the local chain's MTTDL. They assume independent, exponentially distributed failures, a container failure rate of 0.02 per year and a repair time of one year. Availability is modelled as a binomial over N independent regions, each at 99.999%. Table 3 shows the trade across layouts: wider XOR lowers the replication factor but lengthens degraded time and reduces modelled durability, and the authors justify XOR-5 by cost and data-centre constraints.",
+   "notes": [
+    {
+     "page": 11,
+     "quote": "We use typical parameters to compute the durability of",
+     "kind": "critique",
+     "note": "The absolute MTTDL figures in Table 3 (10 to the 21 years and beyond) carry no physical meaning. A one-year mean repair time is wildly pessimistic for a disk repair that begins after 30 minutes, yet the result is still astronomically large, and the figures are per cluster: with millions of clusters in the fleet, the time to the first local data loss anywhere is millions of times shorter. Greenan, Plank and Wylie's \"Mean time to meaningless\" (HotStorage 2010) argued that MTTDL from Markov chains is unsuitable for exactly these reasons. Only the ranking of layouts, under the stated assumptions, is informative."
+    },
+    {
+     "page": 10,
+     "quote": "For simplicity, the model assumes independent and iden-",
+     "kind": "critique",
+     "note": "Independence is the assumption real storage systems most often violate. Ford et al. (OSDI 2010), which this paper cites, found that correlated failures (rack, power, software rollouts) dominate unavailability in Google's storage and that models ignoring them can overestimate durability by large factors. The same applies to the availability model: five regions at an independent 99.999% ignore the shared risks that actually take regions down together, such as a bad global deploy, a DNS mistake, or a ClassVI failure, which affects all regions at once since every request needs metadata."
+    },
+    {
+     "page": 10,
+     "quote": "the failure rate derived from the local model",
+     "kind": "critique",
+     "note": "This is the model's deepest flaw. The regional chain's failure rate is the rate at which a local LRC cluster loses data, so the only way the model lets a region lose a segment is through enough disk failures inside one cluster. Whole-region events, the fire, flood, power loss or operator error that cross-region redundancy exists to survive, are not in the model at all. The regional MTTDL therefore measures protection against coincident local data loss, not against disasters, and the rows comparing XOR widths say nothing about how they behave when a region disappears."
+    },
+    {
+     "page": 11,
+     "quote": "better durability compared to ACOS 2.0 in XOR-5 with",
+     "kind": "result",
+     "note": "By the paper's own model, ACOS 2.0 is about ten times less durable than 1.0 with the same (20,2,2) code, and over 300 times less than 1.0 with (12,2,2). It also spends 2.5 times as long per year with a region down (1,578 seconds against 631) and ten times as long unavailable. The authors are candid that both clear the eleven-nines target, which is the real requirement, but the table is a reminder that the 37.5% cost cut is paid in margin, not obtained for free. Wider layouts in Table 3 continue the trend, which is why XOR-5 was chosen rather than XOR-6."
+    }
+   ]
+  },
+  {
+   "title": "7 Related Work and 8 Conclusion",
    "page": 11,
-   "summary": "ACOS is placed beside commercial object stores, Ambry, Walnut, Facebook's Haystack, f4 and Tectonic, and geo-replicated stores such as Pando. It differs in combining exabyte scale, strong consistency across regions and cross-region XOR coding.",
+   "summary": "Related work places ACOS among commercial and in-house object stores, geo-replicated systems, metadata services and erasure-coding research, naming f4 as the closest analogue for cross-region XOR and Tectonic for unified exascale storage. The conclusion restates the 2.4 to 1.5 reduction and names the next challenge: larger disks, which keep growing data while maintenance operations compete for a shrinking budget of I/O per terabyte.",
    "notes": [
     {
      "page": 12,
-     "quote": "Similar to Tectonic, ACOS targets unified exascale storage, while adding geo-replication.",
+     "quote": "geo-replicated XOR-based erasure coding scheme for warm",
      "kind": "context",
-     "note": "Tectonic keeps fault tolerance inside a datacentre and leaves geo-replication to tenants. ACOS builds geo-replication into the store itself.",
+     "note": "The comparison with f4 is the right one, and the difference is instructive. f4 XORs two different volumes stored in two regions into a third region, so a normal read touches one region and only recovery touches two; ACOS stripes one object across five regions, so a normal full read touches four. f4 kept its scheme for warm data, where reads are rare; ACOS applies the costlier read pattern to all data. Microsoft's Giza (ATC 2017) erasure-coded objects across data centres with Paxos-replicated metadata and is the closest prior design, but is not cited. The section also lists Dynamo as strongly consistent, which it is not.",
      "refs": [
-      "tectonic-2021"
-     ]
-    },
-    {
-     "page": 12,
-     "quote": "Meta’s f4 [28] uses a geo-replicated XOR-based erasure coding scheme for warm data over multiple regions.",
-     "kind": "context",
-     "note": "f4 used XOR across datacentres for warm data only. ACOS applies the idea to all data and makes it work with strong metadata consistency.",
-     "refs": [
-      "f4-2014"
+      "f4-2014",
+      "dynamo-2007"
      ]
     }
    ]
   }
+ ],
+ "evaluation": "The evaluation reports one month of server-side metrics from both production systems, at a scale no academic testbed can match. It measures GET time to first byte, full-object latency at 1 MiB and 10 MiB, replication lag, and the latency of each recovery path (cross-region reconstruction, reconstruction during stamp failover, intra-stamp LRC degraded reads). Durability and availability are not measured but modelled in section 6.4.\n\nThe numbers that matter:\n- **About 50 ms** more full-object GET latency in 2.0, one inter-region round trip, and slightly higher TTFB. PUT latency is unchanged because segments are written in parallel.\n- **99.99% of objects** fully geo-redundant at PUT completion, against 1.0's asynchronous copy at 10 seconds p90. This is a real durability gain the cost headline obscures.\n- **Recovery costs**: 0.3 ms of CPU for XOR at p90, about 10 ms of latency for cross-region reconstruction, up to 50 ms during stamp failover, and 30 ms to hundreds of milliseconds for local LRC degraded reads.\n- **Load-balancer bypass**: 22% to 32% lower client latency.\n\nThreats to validity are substantial. The two systems served different workload mixes because clients had migrated, as Figure 6a shows, so the latency curves compare deployments, not designs on equal traffic. All latency figures are server-side and measured after the optimisations of section 6.2, whose \"up to 60%\" and \"up to 87%\" gains have no baseline or percentile attached. Two figures for metadata staleness (99.99995% and 0.001%) do not agree.\n\nWhat is missing is mostly cost and failure behaviour, the paper's own motivating concerns:\n- **Effective replication factor** including replicated clusters, delete grace periods and compaction lag.\n- **WAN traffic** for writes, degraded reads and repair, and the time to rebuild a lost region.\n- **Throughput and request rates**, and per-workload tail latency for small objects, where cross-region fan-out costs most.\n- **Real failure data**: region or stamp outages in production, data-loss incidents (or their absence), repair rates.\n- **Metadata latency**: the cost of cross-region Raft writes on PUT and consistent reads on GET.\n\nThe durability model's absolute values are not meaningful (one-year repair time, independent failures, per-cluster rather than fleet-wide figures, and no term for losing a region). The claims that follow: 2.0 cuts steady-state storage overhead from 2.4 to 1.5, costs about one round trip on reads, and creates geo-redundancy synchronously. The claim that it meets durability goals rests on the model, not on evidence.",
+ "strengths": [
+  {
+   "point": "A concrete, quantified trade",
+   "detail": "The paper puts numbers on both sides of geo erasure coding: 2.4 to 1.5 replication factor against about 50 ms of GET latency, 0.3 ms of XOR CPU and specific degraded-read costs. Few industrial papers are this direct about what their main design decision costs."
+  },
+  {
+   "point": "Reading parity as a latency tool",
+   "detail": "Choosing the four nearest of five segments and reconstructing on purpose turns redundancy into a way to avoid the farthest region. It is simple, cheap and broadly applicable to any any-k-of-n layout."
+  },
+  {
+   "point": "Safe speculation on stale metadata",
+   "detail": "Prefetching data from a local, possibly stale metadata replica and validating against the consistent read before returning anything hides disk latency without risking wrong answers. The design is easy to reason about and the mismatch rate is tiny."
+  },
+  {
+   "point": "Synchronous geo-redundancy",
+   "detail": "Because each region receives only a quarter of an object, 2.0 can make cross-region protection part of the PUT for 99.99% of objects, removing 1.0's window of single-region exposure. This durability gain is as significant as the cost saving."
+  },
+  {
+   "point": "A decade of industrial evidence",
+   "detail": "Two generations, a multi-exabyte zero-downtime migration and real latency distributions confirm that an independent team converged on the same building blocks as Azure, Meta and Google: stamps, replicate-then-seal, LRC and separate metadata."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Durability model detached from reality",
+   "detail": "One-year repair times, independent exponential failures and per-cluster MTTDL make the absolute figures meaningless, and the regional chain derives its failure rate from local data loss, so it never models losing a region. Ford et al. (2010), which the paper cites, showed why such models mislead."
+  },
+  {
+   "point": "Region loss and repair traffic unexamined",
+   "detail": "Rebuilding a lost region requires reading four times its data across the WAN, plausibly weeks to months at exabyte scale, during which a second loss destroys data. The paper neither measures nor discusses it."
+  },
+  {
+   "point": "Headline replication factor excludes overheads",
+   "detail": "Five-way replicated clusters for new data, delete grace periods and compaction lag all raise the real bytes-on-disk ratio above 1.5, especially for iCloud's write-then-delete pattern. The effective figure is not reported."
+  },
+  {
+   "point": "Comparisons confounded by workload migration",
+   "detail": "1.0 and 2.0 served different traffic during the measurement month, and results were taken after targeted optimisations, so latency differences mix design, workload and tuning."
+  },
+  {
+   "point": "Correlated, continental risk",
+   "detail": "All five regions are in North America and share one metadata system, so the independence assumed by the availability model is doubtful, and the design tolerates only one region down at a time. A global deploy bug or a ClassVI outage affects every region together."
+  },
+  {
+   "point": "Thin on mechanisms an implementer would need",
+   "detail": "The ZAB-and-Raft hybrid log, consistent LIST without multi-row transactions, and placement that balances IOPS rather than only space are each described in a sentence, with no correctness argument or measurements."
+  }
+ ],
+ "hindsight": "ACOS appeared at FAST 2026 describing systems in production since 2013 and for several years in their second form, so its hindsight is mostly about where it sits in a lineage that is already well understood. The main thing it shows is convergence. Windows Azure Storage (2011) introduced stamps and replicate-then-seal; its LRC (2012) became the default local code across the industry; f4 (2014) showed cross-region XOR for warm data; Tectonic (2021) showed the value of a single elastic namespace over per-cluster silos. ACOS 1.0 to 2.0 retraces that path inside Apple, ending in the same place, which is good evidence that these choices are right rather than fashionable.\n\nWhere ACOS goes further than most is in putting erasure coding across regions for all data, not just cold data. Public clouds have mostly not done this. S3 and Google Cloud Storage erasure-code across availability zones within a region, which are milliseconds apart, and provide cross-region protection as an optional asynchronous full copy (S3 cross-region replication, Azure's geo-redundant tiers, GCS dual-region buckets). Their customers are spread worldwide, regions are farther apart, and latency and egress pricing make four-region reads expensive. Apple can make the trade because its five regions are on one continent, its reads go through CDNs, and it owns the WAN. Microsoft's Giza (ATC 2017) had shown the cross-data-centre design with strongly consistent metadata; ACOS is the first public account of running it at exabyte scale for years.\n\nThe ideas likely to age best are the small, general ones: reading parity on purpose to skip a far region, speculative prefetch validated by a consistent read, and the two-region repair scan. The parts most likely to be revised are the durability analysis, which repeats the Markov-chain MTTDL style that the storage community has criticised since 2010, and the assumption that one region down at a time is the only case worth surviving.\n\nThe pressure the conclusion names is already reshaping designs. Heat-assisted recording drives of 30 TB and more began shipping in 2024 and 2025, so I/O per terabyte keeps falling, and maintenance work (sealing, compaction, repair, rebalancing, scrubbing) competes with clients for a shrinking budget. Work the paper cites, such as disk-adaptive redundancy (HeART 2019, Pacemaker 2020, Tiger 2022) and file-lifetime redundancy (Morph, SOSP 2024), and Google's practical analysis of wide LRCs (2023), points toward codes and layouts chosen per disk population and per data age. ACOS's fixed (20,2,2) plus XOR-5 is likely to become one point in such a tiered scheme rather than the whole answer.",
+ "future": "Keep the two-level structure, synchronous geo-redundancy at PUT time, latency-aware segment selection and validated speculative prefetch. They are sound and general.\n\nChange the cross-region code. XOR tolerates one region and nothing more. A Reed-Solomon code such as (6,2) over eight sites would keep the regional overhead near 1.33 while surviving two region failures, or a regional LRC would let a single region be rebuilt from fewer sites, cutting the WAN read volume of a regional rebuild. Regenerating codes (Clay codes, Hitchhiker-style piggybacking) reduce repair bandwidth further and matter most when repair crosses a WAN.\n\nTier by age and access. New photos and videos are read and deleted heavily in their first days; keep them in a regional replicated tier and segment them across regions only when they cool, as f4 did by temperature. That reduces the 6.25x raw footprint of fresh data in five-way replicated clusters, avoids compacting short-lived objects, and keeps hot reads local.\n\nPlace by I/O, not only space. With HDD capacity rising faster than IOPS, placement should weight stamps by I/O headroom and mix data ages so the newest hardware does not absorb all the hottest data. Flash for fresh data and metadata is now affordable at this scale.\n\nMeasure what the model guesses. Report effective replication factor, repair times, WAN bytes for repair and degraded reads, and real failure correlations, and replace per-cluster MTTDL with fleet-wide simulation that includes region-level events and correlated failures. Open problems remain in making five-region strongly consistent metadata cheap enough for metadata-heavy workloads, and in surviving a lost region without months of exposure during rebuild.",
+ "refs": [
+  "windows-azure-storage-2011",
+  "f4-2014",
+  "tectonic-2021",
+  "haystack-2010",
+  "ceph-2006",
+  "maglev-2016",
+  "zookeeper-2010",
+  "raft-2014",
+  "shardstore-2021",
+  "the-tail-at-scale-2013",
+  "bigtable-2006",
+  "spanner-2012",
+  "mantle-2025",
+  "dynamo-2007",
+  "cassandra-2009",
+  "gfs-2003"
  ],
  "terms": [
   {
    "term": "Stamp",
-   "meaning": "A standalone storage service in one datacentre, with compute hosts (handlers, coordinator) and storage hosts with JBODs. A stamp holds about 500 PiB raw in ACOS 2.0."
+   "meaning": "A self-contained storage deployment in one data centre (load balancers, request handlers, coordinator, metadata, storage hosts), of about 500 PiB raw in ACOS 2.0."
   },
   {
-   "term": "Container and cluster",
-   "meaning": "A container is a 4 to 32 GiB file holding many objects. A cluster groups containers for replication, then sealing into an LRC erasure-coded set."
+   "term": "Store",
+   "meaning": "In ACOS 1.0, a pair of stamps in two regions with its own endpoint and capacity, which clients had to manage individually."
   },
   {
-   "term": "LRC (k, l, r)",
-   "meaning": "Local Reconstruction Code with k data containers, l local parities and r global parities. Local parities allow cheap repair of one failure."
+   "term": "Container",
+   "meaning": "A 4 to 32 GiB file holding many object parts; the unit of replication, sealing, repair and rebalancing."
   },
   {
-   "term": "XOR-5 layout",
-   "meaning": "Each object becomes four data segments plus their bitwise XOR parity, placed in five regions. Any four rebuild the fifth."
+   "term": "Cluster",
+   "meaning": "A group of containers protected together, first five-way replicated and then sealed into data plus LRC parity containers."
+  },
+  {
+   "term": "Sealing",
+   "meaning": "Converting a full replicated cluster into an erasure-coded one by dropping replicas and computing parity; afterwards its containers are immutable."
+  },
+  {
+   "term": "LRC (k,l,r)",
+   "meaning": "Local Reconstruction Code with k data containers, l local parities (one per group) and r global parities; single failures are repaired from one group."
+  },
+  {
+   "term": "Segment",
+   "meaning": "One of the four contiguous, equal-sized quarters of an object (or part), or the XOR parity of all four, stored one per region."
+  },
+  {
+   "term": "XOR-N layout",
+   "meaning": "The cross-region scheme with N-1 data segments and one XOR parity across N regions, giving a regional replication factor of N/(N-1)."
+  },
+  {
+   "term": "Replication factor",
+   "meaning": "Raw bytes stored per logical byte: local LRC overhead times regional overhead, 2.4 for ACOS 1.0 and 1.5 for 2.0 in steady state."
   },
   {
    "term": "ClassVI",
-   "meaning": "Apple's Bigtable-like metadata store on RocksDB, replicated across regions with Raft for strongly consistent row operations."
+   "meaning": "Apple's Bigtable-like metadata store on RocksDB, replicated across all five regions with row-level Raft and optional single-replica reads."
   },
   {
-   "term": "TTFB",
-   "meaning": "Time to first byte: from receiving a GET to sending the first response byte, independent of object size."
+   "term": "Inconsistent read",
+   "meaning": "A metadata read from one local ClassVI replica, fast but possibly stale; used to start data prefetch before the consistent read returns."
+  },
+  {
+   "term": "Degraded read",
+   "meaning": "Serving an object whose container or segment is unavailable by decoding it from parity, locally via LRC or across regions via XOR."
+  },
+  {
+   "term": "Regional preference",
+   "meaning": "Choosing the four segments in the regions with the lowest round-trip time, often reading parity and reconstructing to avoid the farthest region."
   },
   {
    "term": "MTTDL",
-   "meaning": "Mean time to data loss, derived from a Markov model of failures and repairs."
+   "meaning": "Mean time to data loss from a Markov chain of failures and repairs; useful for ranking layouts under stated assumptions, not as an absolute prediction."
   }
  ],
  "questions": [
-  "How does moving from two full copies to four data segments plus XOR parity change the replication factor, and what does it cost in latency and availability?",
-  "Why does ACOS 2.0 need a metadata system with strong cross-region consistency, and how does the inconsistent-read prefetch reduce the latency penalty?",
-  "Why are new objects first written to five-way replicated containers and only later sealed into LRC clusters?",
-  "In Table 3, what happens to durability, unavailability and replication factor as the layout moves from XOR-3 to XOR-6, and why did Apple choose XOR-5?",
-  "What problem did the load balancers cause after segmentation, and what did bypassing them cost?"
+  {
+   "q": "Derive ACOS 1.0's and 2.0's replication factors, and say what else determines the real storage cost.",
+   "a": "Inside a region, (20,2,2) LRC stores 24 containers per 20 of data, 1.2. 1.0 keeps a full second copy, 1.2 x 2 = 2.4; 2.0 stores five segments per four of data, 1.25, so 1.2 x 1.25 = 1.5, a 37.5% saving. The real cost is higher than 1.5 because new data sits in five-way replicated clusters (6.25x raw in 2.0) until sealed, deleted objects occupy space until compaction, and objects missing a segment are temporarily cheaper but less safe. For iCloud's write-then-delete pattern these effects matter, and the paper does not report the effective figure."
+  },
+  {
+   "q": "Why read the parity segment on purpose when all four data segments are available?",
+   "a": "Any four of five segments reconstruct the object and XOR costs about 0.3 ms at p90, so the handler can choose the four nearest regions and skip the farthest, which may be a coast away. That trades negligible CPU for a large cut in the slowest fetch, which sets full-object latency. The same flexibility could support hedging: request all five and use the first four. It works only because the code is cheap to decode and the regions differ widely in distance."
+  },
+  {
+   "q": "What does ACOS 2.0 give up relative to 1.0?",
+   "a": "About 50 ms more GET latency and higher TTFB, because a full read waits for four regions. Modelled durability falls about tenfold for the same local code, and time with a region down rises from 631 to 1,578 seconds a year. Degraded range reads fan out to four regions, and rebuilding a lost region needs four times its data across the WAN. In return it gains a 37.5% cost cut, synchronous geo-redundancy, a single elastic endpoint and strongly consistent metadata."
+  },
+  {
+   "q": "Critique the durability model in section 6.4.",
+   "a": "It assumes independent, exponentially distributed failures, though Ford et al. (2010), which it cites, showed correlated failures dominate. It uses a one-year mean repair time, which makes the absolute MTTDL numbers meaningless, and reports per-cluster figures without scaling to millions of clusters. Most seriously, the regional chain's failure rate comes from local LRC data loss, so a region being destroyed is not modelled at all. Only the ordering of layouts under these assumptions is informative; a fleet simulation with correlated and region-level events would be needed for real numbers."
+  },
+  {
+   "q": "Why prefetch data using an inconsistent metadata read, and is it safe?",
+   "a": "Metadata changes only on PUT and rebalancing, so a local replica is almost always right; starting disk reads from it overlaps the HDD seek with the slower consistent metadata read. It is safe because no byte is streamed until the consistent read returns and matches; a mismatch (about 0.001% of requests) just discards the prefetched data. Note that it hides disk latency behind metadata latency rather than removing the consistent read from the critical path."
+  },
+  {
+   "q": "Compare ACOS's cross-region XOR with f4's.",
+   "a": "f4 XORs two different volumes held in two regions into a third, so normal reads touch one region and only recovery needs two; ACOS splits each object across five regions, so a normal full read touches four. ACOS's regional overhead is lower (1.25 against 1.5 for f4's XOR) and geo-redundancy is created synchronously, but every read pays cross-region latency. That is why f4 restricted the scheme to warm data while ACOS can apply it everywhere only because its regions are on one continent and reads pass through CDNs."
+  },
+  {
+   "q": "A region is lost permanently. Walk through what happens.",
+   "a": "Reads and writes continue: GETs reconstruct the missing segment from the other four, and PUTs succeed with four of five segments. Every object now has no spare, so a second region failure makes data unreadable or lost. Rebuilding requires reading four segments per object across the WAN for a fifth of all stored data, several exabytes at Apple's scale, which could take weeks to months depending on WAN capacity and how hard repair can compete with client traffic. A wider code tolerating two regions, or a regional LRC that repairs from fewer sites, would shorten or remove that exposure."
+  },
+  {
+   "q": "Why did ACOS 2.0 need a strongly consistent cross-region metadata store, and what does it cost?",
+   "a": "A GET in any region must find all segment locations immediately after a PUT in another, or it would read missing or stale segments. ClassVI provides this with row-level Raft across five regions, which puts a cross-region consensus round on every metadata write and makes consistent reads go through a leader. Without multi-row transactions, multipart commits and consistent listings must be built from single-row operations. The prefetch trick hides some of the read cost, but the metadata system is also a shared dependency whose failure affects all regions at once."
+  },
+  {
+   "q": "Why did segmenting objects break the load balancers, and what is the general lesson?",
+   "a": "TLS was terminated at the stamp load balancers, so every byte passed through them, and segmentation turned each request into five cross-region streams, multiplying internal traffic beyond what the balancers were sized for. Bypassing them for internal traffic cut client latency by 22% to 32%, showing they had been queueing. The general lesson is that a change in redundancy scheme changes the network traffic matrix, so capacity plans for every component on the path must be redone, not just for storage."
+  }
  ],
  "related": [
   {
-   "id": "tectonic-2021",
-   "why": "Another exabyte storage system with replicated writes then Reed-Solomon coding, but datacentre-local."
-  },
-  {
    "id": "f4-2014",
-   "why": "Facebook's warm storage with XOR coding across datacentres, the closest precursor to ACOS 2.0."
-  },
-  {
-   "id": "haystack-2010",
-   "why": "Facebook's small-object store, part of the lineage the related work cites."
+   "why": "Introduced cross-region XOR for warm blobs; ACOS generalises it to all data by striping each object across five regions."
   },
   {
    "id": "windows-azure-storage-2011",
-   "why": "A geo-replicated cloud storage design with stamps, the term ACOS also uses."
+   "why": "Source of the stamp architecture and replicate-then-seal pattern, and its team's LRC is the local code ACOS uses."
   },
   {
-   "id": "bigtable-2006",
-   "why": "The model for ClassVI, the metadata store behind ACOS 2.0."
+   "id": "tectonic-2021",
+   "why": "Meta's move from per-cluster silos to one exabyte-scale namespace parallels ACOS's move from per-store capacity to a single elastic endpoint."
   },
   {
-   "id": "raft-2014",
-   "why": "Consensus used in the replicated containers' leader election and in ClassVI."
+   "id": "haystack-2010",
+   "why": "The earlier generation of photo storage at scale, with full replication and minimal per-object metadata."
+  },
+  {
+   "id": "ceph-2006",
+   "why": "Computes placement with CRUSH instead of storing per-object locations, the opposite trade to ACOS's metadata-heavy design."
   },
   {
    "id": "mantle-2025",
-   "why": "Another recent paper on metadata for cloud object storage at billion-object scale."
+   "why": "Another recent take on metadata for large object stores, focused on hierarchical namespaces rather than cross-region consistency."
+  },
+  {
+   "id": "shardstore-2021",
+   "why": "Shows how S3 validates its storage node with lightweight formal methods, the kind of assurance ACOS's custom replication log lacks in the paper."
+  },
+  {
+   "id": "spanner-2012",
+   "why": "The model of strongly consistent geo-replicated metadata that ClassVI approximates at row level."
   }
  ]
 }

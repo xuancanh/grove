@@ -1,248 +1,474 @@
 {
  "id": "spfresh-incremental-in-place-update-for-billion-2023",
- "tldr": "SPFresh keeps a billion-vector, disk-based cluster index (SPANN) fresh under continuous inserts and deletes without ever rebuilding it globally. Its LIRE protocol splits and merges partitions as they grow or shrink, and only re-checks the small set of vectors near a split that might now belong to a different partition.",
- "why": "Production vector search needs fresh data, but graph indices are costly to update in place and existing systems batch updates into a side index and rebuild the whole thing periodically. For a billion vectors, that rebuild needs hundreds of GB of memory for days and makes latency and recall swing. SPFresh shows that updates can stay local if the index starts well balanced, and that this removes the rebuild.",
+ "version": 2,
+ "tldr": "SPFresh keeps a SPANN-style SSD vector index (many small balanced clusters on disk, their centroids in an in-memory graph) fresh under continuous inserts and deletes without ever rebuilding it globally. Its protocol, LIRE, splits a cluster when it grows too long, merges one that shrinks too far, and then moves only the few vectors near the changed boundary whose nearest centroid could have changed, all in background threads over a raw-NVMe block store. On 100M-vector workloads it holds P99.9 search latency near 4 ms for 100 simulated days with a fraction of the memory and threads that FreshDiskANN's merges need. Verdict: the right update model for partitioned indexes, demonstrated under gentle, random churn, with a billion-scale run that has no comparator and a recall level that should not be glossed over.",
+ "why": "Every production vector database has to answer the freshness question, and the choice between out-of-place deltas with periodic rebuilds and in-place local repair shapes its cost, tail latency and recall drift. SPFresh is the clearest statement of the in-place, split-and-reassign approach for cluster indexes, the direct ancestor of Quake's adaptive maintenance, and a good interview paper because its mechanism is simple to explain while its evaluation leaves several questions worth arguing about.",
+ "context": "By 2023 vector search had moved from offline recommendation pipelines into online products, and retrieval-augmented generation made users expect a document to be searchable minutes after it was written. The disk-resident indexes of the previous few years were designed to be built once. **DiskANN** (NeurIPS 2019) stores a Vamana graph on SSD with compressed vectors in RAM; **SPANN** (NeurIPS 2021, from the same Microsoft Research Asia group as this paper) stores the vectors as many small, balanced clusters called postings on SSD, keeps one centroid per posting in an in-memory SPTAG graph, and replicates vectors near a boundary into several postings so a query that probes a few dozen postings rarely misses a neighbour. Both reach high recall at a few milliseconds, and both assume the data does not change.\n\nThe industry answer to change was out-of-place updates. **FreshDiskANN** (2021) puts new vectors in small in-memory graphs, records deletes in a set, and periodically runs StreamingMerge to fold them into the SSD graph. **Milvus** writes new data into growing segments and seals them into indexed segments that compaction rebuilds. **Vearch** at JD appends to the nearest cluster in memory and rebuilds weekly. All of these borrow the log-structured merge pattern: writes are cheap, reads must consult several structures, and a large background job restores quality. For a billion-vector SSD index that job is big. The paper's Table 1 quotes 1,100 GB of RAM and 32 vCPUs for two days to rebuild DiskANN at a billion points, five days if RAM is capped at 64 GB, and 260 GB with 45 cores for four days for SPANN.\n\nThe naive in-place alternative for a cluster index, appending each new vector to its nearest posting as FAISS IVF and Vearch do, degrades in two ways. Postings grow unevenly, so a query that reads a fixed number of postings reads more bytes, and the centroids stop representing the vectors they hold, so the nearest centroid no longer points at the nearest data. The authors' Figure 2 shows both effects after only half a million updates to a 1.5M-vector index.\n\nThe bet of the paper is that a well-partitioned index can be repaired locally. A B-tree handles growth by splitting one node and adjusting its parent; it never rebuilds the tree. The authors argue that the same works in high dimensions if you split an overgrown posting and then move only the vectors near the affected boundary, because in a balanced index a small change can only perturb a small neighbourhood. The engineering bet is that this repair can run in the background on a few threads without hurting foreground search, given a storage layer built for appends to postings rather than a general-purpose file system or key-value store.",
  "contributions": [
-  "LIRE, a protocol with insert, delete, merge, split and reassign operations that keeps partition sizes even and vectors in their nearest partition.",
-  "Two necessary conditions that identify the small set of vectors needing reassignment after a split, plus a convergence proof for cascading splits.",
-  "A pipeline design: foreground in-place updater plus background local rebuilder, with a version map for cheap deletes and replica cleanup.",
-  "A user-space SPDK block controller with append-optimised postings on raw NVMe, plus snapshot and WAL crash recovery.",
-  "Evaluation on SIFT and SPACEV up to one billion vectors, with stable tail latency and a fraction of the memory and CPU of DiskANN global rebuild."
+  "LIRE, a rebalancing protocol for cluster indexes with five operations (insert, delete, split, merge, reassign) that keeps postings within size bounds without any global rebuild.",
+  "Two necessary conditions, derived from the nearest-posting-assignment invariant, that limit which vectors must be re-checked after a split to those whose nearest centroid could have changed.",
+  "A termination argument showing that cascades of split and reassign stop, because each split adds exactly one centroid and centroids cannot outnumber vectors.",
+  "A foreground Updater and background Local Rebuilder pipeline with a one-byte per-vector version map, posting-level write locks and compare-and-swap, so rebalancing stays off the insert and search paths.",
+  "A Block Controller on SPDK that stores postings as lists of raw NVMe blocks, appends by copy-on-write of the last block, and recovers from crashes with snapshots plus a write-ahead log.",
+  "An evaluation over 100 simulated days of 1% daily churn at 100M vectors against FreshDiskANN and an append-only SPANN, plus a 20-day billion-vector stress test on one NVMe drive."
  ],
  "sections": [
   {
-   "title": "1 Introduction and 2 Background",
+   "title": "Abstract and 1 Introduction",
    "page": 1,
-   "summary": "Explains why fresh updates matter, why graph and cluster indices differ in update cost, and why current systems rely on periodic global rebuild. Sets the goal of in-place updates for a disk-based index.",
+   "summary": "The introduction frames the problem as keeping the shortcuts of a vector index good while the data changes. It contrasts graph indexes, where an update must rewire many edges, with cluster indexes, where an update touches one partition but quality decays as partitions skew. Existing systems therefore update out of place and rebuild periodically, which costs a great deal of memory and compute and makes latency fluctuate. SPFresh instead repairs the index locally with LIRE, and the authors list four challenges: keep partitions evenly sized, find the smallest set of vectors to move, do it cheaply, and keep it off the foreground path.",
    "notes": [
     {
+     "page": 1,
+     "quote": "on global rebuild, with only 1% of DRAM and less than 10%",
+     "kind": "critique",
+     "note": "Trace where these ratios come from before quoting them. The 1% compares SPFresh's roughly 10 GB with the 1,100 GB a full DiskANN rebuild needs in Table 1, and the cores figure compares 2 background threads with 32 rebuild cores. But the DiskANN baseline in the evaluation never runs a full rebuild: it runs FreshDiskANN's StreamingMerge, which is far cheaper, and the measured memory advantage in section 5.2 is 5.3 times, not 100 times. The like-for-like claim is 2.41 times lower P99.9 latency and about a fifth of the memory at 100M vectors."
+    },
+    {
      "page": 2,
-     "quote": "Graph-based indices have inherent high cost to update vectors in place",
-     "kind": "context",
-     "note": "Adding a vector to a graph means finding and linking hundreds of neighbours, and deleting one means scanning for in-edges. Cluster indices only append to one partition, so they are the natural base for in-place updates.",
+     "quote": "removal of vector datum often requires examining the entire",
+     "kind": "critique",
+     "note": "This overstates the cost of graph updates. A FreshDiskANN or HNSW insert runs one greedy search to find candidate neighbours, prunes them, and adds a bounded number of back-edges; it touches hundreds of vertices, not the whole graph. Deletion is the genuinely hard case, because every in-neighbour of the deleted vertex must be found and repaired, and graphs usually store only out-edges. IP-DiskANN (2025, from the DiskANN group) later showed in-place deletes for Vamana graphs that avoid batch consolidation, so the clean split between update-friendly clusters and update-hostile graphs is less absolute than the paper suggests.",
      "refs": [
-      "diskann-fast-accurate-billion-point-nearest-neig-2019"
+      "diskann-fast-accurate-billion-point-nearest-neig-2019",
+      "efficient-and-robust-ann-search-using-hierarchic-2018"
      ]
     },
     {
      "page": 2,
-     "quote": "memory usage of 1100GB for 2 days",
-     "kind": "result",
-     "note": "The cost of the status quo. Rebuilding a billion-vector DiskANN index needs 1100 GB of memory for 2 days, or 5 days with 64 GB. The rebuild can cost more than serving the index."
+     "quote": "a Log-Structured-Merge (LSM) style for updates [53], which",
+     "kind": "context",
+     "note": "The LSM comparison is apt and explains the whole design space. An LSM tree takes writes cheaply into a small structure and pays later with compaction and with reads that probe several levels. FreshDiskANN and Milvus do exactly this for vectors, and for vectors the merge is not a sorted-run merge but an index build, which is why it costs days. The paper later calls LIRE a compaction in high-dimensional space; a better analogy is the B-tree, which never compacts globally because splits keep each node within bounds as data arrives.",
+     "refs": [
+      "the-lsm-tree-1996",
+      "organization-and-maintenance-of-large-ordered-in-1979"
+     ]
     },
     {
      "page": 2,
-     "quote": "The key design rationale behind LIRE is to leverage a",
+     "quote": "vector updates to a high-quality vector partition may only",
      "kind": "key",
-     "note": "The bet: if the index is already well partitioned, a small batch of updates only disturbs the partition and its neighbours, so rebalancing can be local and cheap."
-    },
-    {
-     "page": 5,
-     "quote": "updating one-third of the vectors degrades the query recall by",
-     "kind": "result",
-     "note": "Figure 2: naive in-place append on SPANN loses over a point of recall and raises tail latency about 4 times. Posting lists grow and the fixed centroids stop matching shifting data, so append alone is not enough."
+     "note": "This locality assumption is the whole paper. It holds when updates look like the existing data: a new vector lands near existing centroids and a split moves a boundary by a small amount. It fails when the distribution moves wholesale, for example after an embedding model upgrade, where every vector changes and no local repair helps; that case still needs a full re-embed and rebuild, which the paper does not discuss. It also weakens under heavy skew, where one region absorbs most inserts and splits cascade through its neighbours, the regime Quake (OSDI 2025) later targeted.",
+     "refs": [
+      "quake-adaptive-indexing-for-vector-search-2025"
+     ]
     }
    ]
   },
   {
-   "title": "3 LIRE protocol",
+   "title": "2 Background and Related Work",
+   "page": 2,
+   "summary": "The background sorts vector indexes into fine-grained graphs (HNSW, DiskANN, HM-ANN) and coarse-grained clusters (IVF, hashing, SPANN) and argues that only a few of either were designed for SSDs. Cluster indexes are friendlier to updates because an insert or delete touches one partition. Section 2.3 then makes the case that every existing approach, in place or out of place, ends in a periodic global rebuild, using Table 1's rebuild costs and Figure 2's measurement of what happens when SPANN simply appends updates.",
+   "notes": [
+    {
+     "page": 4,
+     "quote": "rebuilding a 1-billion vector index [56] for DiskANN, a",
+     "kind": "result",
+     "note": "Table 1 is about build cost, not update cost. The 1,100 GB and two days are the figures for building DiskANN from scratch, taken from the DiskANN paper, and SPANN's 260 GB and four days are its build. FreshDiskANN's StreamingMerge exists precisely to avoid paying this per merge: it patches the SSD graph using the in-memory delta and a delete list in a fraction of the memory. The table is a fair statement of what a periodic full rebuild would cost, and an unfair picture of what the strongest out-of-place system actually pays."
+    }
+   ]
+  },
+  {
+   "title": "3.1 SPANN and 3.2 LIRE",
    "page": 5,
-   "summary": "Starts from SPANN's balanced postings and defines LIRE: keep each vector in its nearest posting (NPA), split large postings, merge small ones, and reassign only vectors that a split or merge may have placed wrongly.",
+   "summary": "SPANN keeps postings balanced by hierarchical balanced clustering and replicates boundary vectors into several postings to protect recall. LIRE adds an invariant, nearest partition assignment: every vector should sit in the posting whose centroid is nearest. Inserts append to the nearest posting and deletes mark a tombstone. A split replaces one centroid with two and can break the invariant for vectors in the split posting and in its neighbours (Figure 4), so it triggers reassignment. A merge deletes the smaller posting, appends its vectors to the nearest one, and reassigns only those moved vectors.",
    "notes": [
     {
      "page": 5,
-     "quote": "SPANN divides the vectors evenly into a",
-     "kind": "context",
-     "note": "SPANN keeps centroids in memory and postings on disk, and balances postings so each query reads a similar amount. LIRE inherits this and only has to preserve it.",
-     "refs": [
-      "diskann-fast-accurate-billion-point-nearest-neig-2019"
-     ]
+     "quote": "SPANN replicates a few vectors in boundaries across",
+     "kind": "critique",
+     "note": "Replication sits awkwardly with the invariant LIRE introduces next. NPA says each vector belongs in its single nearest posting, but SPANN puts boundary vectors into up to eight postings, and section 5.2 reports 5.47 copies per vector on average. The reassignment conditions are derived for the nearest-centroid assignment only, and the paper never states how replicas are chosen when a vector is reassigned or whether still-correct replicas survive the version bump. The protocol as written describes a single-assignment index, which SPFresh is not, and each reassigned vector costs several appends rather than one."
     },
     {
      "page": 5,
-     "quote": "A key property of a well-partitioned vector index is the",
+     "quote": "nearest partition assignment (NPA): each vector should be",
      "kind": "definition",
-     "note": "NPA, nearest partition assignment: each vector lives in the posting whose centroid is closest. A naive split breaks it, because new centroids make nearby vectors, including ones in neighbouring postings, closer to a different centroid."
-    },
-    {
-     "page": 6,
-     "quote": "Reassignments will not induce splits of the merged posting",
-     "kind": "method",
-     "note": "Merge appends the smaller posting to its nearest neighbour and reassigns only the vectors of the removed posting. A reassigned vector can still trigger a split elsewhere, which is why convergence is proved later."
-    },
+     "note": "NPA is defined against centroids, not cluster means, and that distinction matters. Appends do not move a posting's centroid, so between splits a centroid can drift away from the mean of what it holds without violating NPA. Only a split recomputes centroids, by running balanced two-way clustering on the posting's current members. So LIRE maintains a weaker property than k-means quality: every vector is filed under its nearest representative, but the representatives are refreshed only where postings overflow. Regions that receive deletes but few inserts never get new centroids."
+    }
+   ]
+  },
+  {
+   "title": "3.3 Reassigning Vectors",
+   "page": 6,
+   "summary": "This is the technical core. After a merge only the vectors of the deleted posting can be misfiled, because removing a centroid cannot make another centroid worse for anyone else. After a split, two conditions bound the damage. A vector from the old posting needs checking only if the old centroid was at least as close as both new ones, since otherwise one new centroid beats everything the old one beat. A vector in a neighbouring posting needs checking only if some new centroid is closer to it than the old centroid was, since otherwise the new centroids lose to the vector's current home. Candidates are gathered only from a fixed number of nearby postings, then each gets an exact nearest-posting test before moving.",
+   "notes": [
     {
      "page": 6,
      "quote": "Note that this is a necessary condition",
      "kind": "key",
-     "note": "Two conditions give the reassignment candidates: vectors in the split posting that were closer to the old centroid than to both new ones, and vectors in nearby postings closer to a new centroid than to the old one. Anything else cannot have changed its best posting. Checking is a filter, so false positives are dropped at execution."
+     "note": "The two conditions are cheap filters, not decisions. Each argument uses the triangle of distances between a vector, its old centroid and the new ones, and each leans on NPA having held before the split: a vector in B was closer to B than to the old centroid A_o, so new centroids farther than A_o cannot beat B. That gives a sound pruning rule only if the invariant was intact. If earlier reassignments were skipped because they fell outside the scanned neighbourhood, the premise is false and the conditions can miss vectors. Errors therefore compound silently rather than being caught by the next split."
     },
     {
-     "page": 7,
-     "quote": "Experiments in Section 5 show empirically that only a small",
+     "page": 6,
+     "quote": "assuming the high-dimensional vector space",
      "kind": "limitation",
-     "note": "The conditions are exact, but scanning the whole dataset for them is not affordable. LIRE only checks the nearest postings, so some violations may be missed. Section 5.5 argues the nearest 64 are enough."
+     "note": "The derivation compares distances to centroids, which is meaningful for Euclidean distance and for cosine on normalised vectors. For maximum inner product search, the common metric for unnormalised text embeddings, the nearest centroid by inner product is not a Voronoi assignment in the usual sense and favours centroids with large norms, so the conditions do not carry over directly. Systems that use SPFresh-style maintenance with inner product normally normalise or transform the vectors first. The paper evaluates only L2 on SIFT and SPACEV."
     },
     {
      "page": 7,
-     "quote": "Each split action will delete an old centroid",
-     "kind": "method",
-     "note": "Convergence proof: each split adds one net centroid, and the number of centroids cannot exceed the number of vectors, so a cascade of splits must end."
+     "quote": "only examines nearby postings for reassignment check by",
+     "kind": "critique",
+     "note": "This sentence turns a sound argument into a heuristic. A vector anywhere in the index could in principle satisfy condition 2, and the paper limits the check to the nearest postings of the old centroid, 64 by default after Figure 11. That is a reasonable bet in a balanced index, but there is no bound on what is missed, and the miss rate is never measured directly, only inferred from recall. A useful missing experiment would compare the assignment after many days of LIRE with an exact nearest-centroid assignment over the same centroids."
     }
    ]
   },
   {
-   "title": "4.1 to 4.2 Architecture and local rebuilder",
+   "title": "3.4 Split-Reassign Convergence",
    "page": 7,
-   "summary": "Describes the updater, local rebuilder and block controller, the version map used for stale replicas and deletes, and how concurrency is handled during rebuilds.",
+   "summary": "Because a reassigned vector can overflow its new posting and trigger another split, the authors prove that cascades end. The index state is the set of centroids, which determines every vector's membership. Each split removes one centroid and adds two, so the count rises by exactly one, and the count can never exceed the number of vectors, so only finitely many splits can follow one insert.",
+   "notes": [
+    {
+     "page": 7,
+     "quote": "Therefore the split action must",
+     "kind": "critique",
+     "note": "The proof shows termination and nothing more. A bound of |V| minus the current centroid count allows hundreds of millions of splits after one insert, which says nothing about latency or I/O. It also sets merges aside with the remark that they obviously terminate, but merges reduce the centroid count, so the monotone argument fails once splits and merges interleave; an oscillation between a split and a merge of the same region is not ruled out by this argument. The useful evidence is empirical: section 5.2 reports a maximum cascade length of 3 and at most 160 splits from one event."
+    }
+   ]
+  },
+  {
+   "title": "4.1 Overall Architecture and 4.2 Local Rebuilder",
+   "page": 7,
+   "summary": "SPFresh keeps SPANN's in-memory centroid index and searcher and adds three modules. The Updater appends a vector to its nearest posting, bumps a version for deletes, and hands oversized postings to the Local Rebuilder. The Local Rebuilder runs split, merge and reassign jobs on background threads, garbage-collecting deleted vectors before deciding whether a split is still needed. Concurrency uses posting-level write locks for append, split and merge, lock-free reads, and compare-and-swap on a one-byte per-vector version to stop two threads reassigning the same vector. The Block Controller stores postings on raw NVMe.",
    "notes": [
     {
      "page": 7,
      "quote": "A vector is stale if the in-memory version number is greater",
      "kind": "method",
-     "note": "Deletes and reassignments do not touch the old copy. A one-byte in-memory version marks old replicas stale and searches drop them. Garbage collection is batched later, so removal I/O is deferred."
+     "note": "This is the trick that makes reassignment cheap. Moving a vector does not delete its old copies, which would mean rewriting every posting that holds one; it increments the vector's in-memory version and appends a new copy tagged with that version. Old copies stay on disk, are filtered out at search time by comparing versions, and are physically removed only when their posting is next rewritten. It is the same move as multiversion storage engines and log-structured file systems: make the write path an append and push cleanup into a background pass.",
+     "refs": [
+      "the-design-and-implementation-of-a-log-structure-1992"
+     ]
     },
     {
      "page": 8,
-     "quote": "uses the raw block interface of SSD directly",
-     "kind": "method",
-     "note": "Bypassing file systems and LSM-style stores avoids read and write amplification. Postings are immutable except for appends, so a purpose-built layer beats a general key-value store."
+     "quote": "Rebuilder first garbage collects deleted vectors in the post-",
+     "kind": "critique",
+     "note": "Garbage collection is tied to the split path, so dead data is reclaimed only in postings that keep receiving inserts. A posting in a region where data is being deleted, or where vectors have been reassigned away, keeps its stale copies on disk and every query that probes it reads them. Merges eventually catch postings that fall below the minimum, but only if the length the Searcher sees excludes tombstones, which the paper does not specify. Under delete-heavy or churn-in-one-region workloads, read amplification can grow quietly; the evaluation's uniform 1% random deletes do not exercise this."
     },
     {
      "page": 8,
      "quote": "seven bits for re-assign version and one bit for deletion label",
-     "kind": "definition",
-     "note": "The version map packs a 7-bit reassign counter and a delete bit into one byte per vector. A compare-and-swap on this byte makes concurrent reassignments of one vector safe."
-    },
-    {
-     "page": 8,
-     "quote": "Our experiments show that even in a skewed workload",
-     "kind": "result",
-     "note": "Posting-level write locks suffice: contention is under 1 percent, since few postings are edited at once, and aborted reassigns hit under 0.001 percent of inserts."
+     "kind": "critique",
+     "note": "One byte per vector is a sensible budget, 1 GB for a billion vectors, but 7 bits means the version wraps after 128 reassignments. If a vector is moved 128 times before an old copy is collected, that stale copy would look current again; with compare-and-swap on the version there is also a theoretical ABA window. Both are unlikely at 1% daily churn and become less unlikely in a hot region that splits repeatedly. The paper does not discuss wraparound, and a production design would want either a wider version or a bound on uncollected copies."
     }
    ]
   },
   {
-   "title": "4.3 to 4.4 Block controller and recovery",
+   "title": "4.3 Block Controller and 4.4 Crash Recovery",
    "page": 9,
-   "summary": "The storage layer on SPDK: block mapping, free block pool, async I/O queue, and Get, ParallelGet, Append and Put calls. Recovery uses periodic snapshots plus a write-ahead log.",
+   "summary": "The Block Controller bypasses the kernel through SPDK. An in-memory dense array maps each posting ID to its block list (40 bytes per entry, about 4 GB for 0.1 billion postings), a free pool tracks unused blocks, and an SPDK ring issues asynchronous I/O. GET and ParallelGET read postings, APPEND copies the last block with the new vector into a fresh block and swaps the mapping with compare-and-swap, and PUT writes a whole new posting. Recovery combines periodic snapshots of the in-memory structures with a write-ahead log of updates, and freed blocks are held back until the next snapshot so the previous one stays valid.",
    "notes": [
     {
      "page": 9,
-     "quote": "APPEND only involves read-modify-write of the last block",
-     "kind": "method",
-     "note": "An append reads and rewrites only the last block of a posting, written copy-on-write to a new block, then swaps the mapping with CAS. That keeps insert write amplification low."
+     "quote": "involves read-modify-write of the last block of a posting,",
+     "kind": "critique",
+     "note": "Appending one roughly 110-byte SPACEV vector rewrites a 4 KB block, a write amplification of about 37 times at the device interface, and with five or so replicas per vector an insert writes around 20 KB. Reassignment and split add more. At 2K inserts per second that is tens of megabytes per second of small random writes, comfortable for a datacenter NVMe drive, but the paper reports neither bytes written nor SSD endurance. Batching appends per posting in memory before writing, as LSM memtables do, would cut this sharply at the cost of a slightly larger recovery window."
     },
     {
      "page": 9,
-     "quote": "block mapping only consumes about 4GB of memory",
-     "kind": "result",
-     "note": "A billion vectors become about 0.1 billion postings at 40 bytes each, so the mapping is small enough for RAM. This is what lets the disk layer stay simple."
-    },
-    {
-     "page": 9,
-     "quote": "combines snapshot and write-ahead log",
-     "kind": "method",
-     "note": "Snapshots of in-memory structures are cheap (a few seconds), and block-level copy-on-write with a delayed release of old blocks lets disk contents roll back to the last snapshot before the WAL is replayed."
+     "quote": "combines snapshot and write-ahead log (WAL). Specifically, an",
+     "kind": "limitation",
+     "note": "The recovery design is reasonable and entirely unevaluated: there is no measurement of snapshot cost under load, log size, replay time, or behaviour if a crash interrupts a split. Replaying the log reruns inserts whose rebalancing depends on timing and thread interleaving, so the recovered index is a valid index but not the one that crashed, which is fine for approximate search and worth stating. The 2 to 3 second snapshot for 40 GB of in-memory state is also a pause or a copy-on-write fork that the paper does not describe.",
+     "refs": [
+      "aries-1992"
+     ]
     }
    ]
   },
   {
-   "title": "5 Evaluation",
+   "title": "5.1 Experimental Setup",
    "page": 10,
-   "summary": "Compares against DiskANN with streaming merge and SPANN+ (append only) over 100 days of 1 percent daily updates, then stress tests at a billion vectors on one NVMe SSD, and ablates split and reassign.",
+   "summary": "Everything runs on one Azure Lsv3 VM with 16 vCPUs, 128 GB of RAM and local NVMe. Workloads A and B take two disjoint 100M subsets of SPACEV and SIFT, use one as the base index and the other as an insert pool, and each simulated day delete 1% of the base at random and insert 1% from the pool, for 100 days. Workload C runs both datasets at a billion vectors for 20 days. Baselines are DiskANN with FreshDiskANN's StreamingMerge every 30M updates and SPANN+, which appends without splitting or reassigning. Every search has a hard 10 ms cut-off.",
    "notes": [
     {
      "page": 10,
-     "quote": "a modified version of SPANN",
-     "kind": "context",
-     "note": "SPANN+ is the ablation baseline: in-place append without split or reassign. Comparing it to SPFresh isolates what LIRE adds."
+     "quote": "DiskANN requires several TBs of DRAM to run 1-billion",
+     "kind": "critique",
+     "note": "This is an honest constraint with a large consequence: the comparison happens at 100 million vectors, and the billion-scale run in section 5.3 has no baseline at all, not even SPANN+ or a static SPANN rebuilt at the end. The title's billion-scale claim is therefore a stability claim, not a comparative one. A static index built on the day-20 data would have been the natural yardstick for how much quality 20 days of local repair gave up."
+    },
+    {
+     "page": 10,
+     "quote": "daily update epoch deletes 1% of vectors randomly from",
+     "kind": "critique",
+     "note": "Random 1% churn per day is the gentlest realistic workload. Deletions are uniform, so no region empties out, and inserts come from a pool sampled from the same corpus, so any distribution shift is whatever separates the two 100M subsets, which the paper never characterises. Real churn is clustered: a news event, a new product line, a customer onboarding millions of documents of one kind. The Big ANN 2023 streaming track later used runbooks that insert and delete by cluster precisely because uniform churn hides the failure modes of update schemes.",
+     "refs": [
+      "results-of-the-big-ann-neurips-23-competition-2025"
+     ]
+    },
+    {
+     "page": 10,
+     "quote": "we have a hard cut of 10ms for SPFresh and all",
+     "kind": "critique",
+     "note": "A hard cut-off couples latency and recall. A DiskANN search that hits the limit during a merge returns whatever it has, so part of DiskANN's recall loss over time may be cut-off truncation rather than graph decay, and its measured tail latency is clipped near 10 ms plus queueing. The paper reports P99.9 above 20 ms for DiskANN anyway, which implies queueing behind blocked threads. Without the fraction of truncated queries per system, neither the recall curves nor the latency curves can be read on their own."
+    }
+   ]
+  },
+  {
+   "title": "5.2 Real-World Update Simulation",
+   "page": 10,
+   "summary": "Over 100 days on SPACEV, SPFresh keeps P99.9 search latency near 4 ms while DiskANN spikes above 20 ms during merges and SPANN+ drifts from 4 to over 10 ms as postings grow. Recall is highest for SPFresh, rising slowly over time, while DiskANN's declines. Insert latency averages 1.5 ms. Memory stays under 20 GB against DiskANN's extra 75 GB for merging and its delta index. Only 0.4% of inserts trigger rebalancing, each evaluating about 5,000 vectors and moving 79. On nearly uniform SIFT, SPANN+ does about as well as SPFresh.",
+   "notes": [
+    {
+     "page": 11,
+     "quote": "due to its high insert latency, we set its number of insert",
+     "kind": "critique",
+     "note": "Thread budgets are matched for search (2 each) but not for updates: DiskANN gets 3 insert and 10 merge threads, 16 in total, against 6 for SPFresh. The paper argues 10 is the minimum to keep up, which is itself a finding about the cost of out-of-place merging. But it means the systems are compared at different CPU budgets and the merge threads compete with search for the same 16 vCPUs, which partly explains DiskANN's latency spikes. A cleaner design would fix total cores and report each system's sustainable update rate."
     },
     {
      "page": 11,
      "quote": "Overall, SPFresh maintains 2.41x lower P99.9 latency to",
      "kind": "result",
-     "note": "SPFresh holds P99.9 around 4 ms for the whole run. DiskANN spikes beyond 20 ms during rebuilds and SPANN+ climbs past 10 ms as postings grow and skew."
+     "note": "This is the number to quote, with its conditions: 100M SPACEV vectors, 1% daily churn, 2 search threads, averaged over 100 days. The average hides that DiskANN's latency is periodic, low between merges and far higher during them, so the more telling comparison is SPFresh's flat 4 ms line against DiskANN's spikes in Figure 7. Note also that the search load is light, two threads, so these are latencies of a lightly loaded system; the paper does not show how either system behaves with search and update both near capacity at 100M."
     },
     {
      "page": 11,
-     "quote": "only 0.4% insertion will cause rebalancing",
-     "kind": "result",
-     "note": "This is why the approach is cheap: few inserts trigger a split, and on average only 79 of about 5,000 examined vectors are actually moved."
+     "quote": "found that only 0.4% insertion will cause rebalancing",
+     "kind": "key",
+     "note": "These locality numbers are the real validation of LIRE's premise. One insert in 250 triggers a split, a split examines about 5,000 vectors in nearby postings, and only 79 of them move, so the two necessary conditions plus the exact check discard over 98% of candidates. Merges are rarer still. The maximum of 160 splits with a cascade depth of 3 is the tail worth noting: it shows cascades happen and stay shallow on this data. All of this is for random churn; clustered inserts would raise the split rate in one region and lengthen cascades."
     },
     {
      "page": 12,
-     "quote": "achieves as low as 5.30X lower memory usage",
-     "kind": "result",
-     "note": "Memory stays under 20 GB against much more for DiskANN, which needs extra memory for its background merge and second in-memory index. SPFresh also used far fewer threads."
+     "quote": "the accuracy of SPANN+ and SPFresh grows gradually since",
+     "kind": "critique",
+     "note": "Recall that rises over 100 days of churn is a warning about the measurement, not a feature. The explanation offered is that new vectors cluster in a subset of postings that queries reach easily, which implies the ground truth increasingly consists of newly inserted vectors near the query set. That makes the benchmark non-stationary: later days are easier than earlier ones, so a flat or rising curve does not prove the index is as good as a fresh build. Recall relative to a static index rebuilt on each day's data would answer the real question."
     },
+    {
+     "page": 12,
+     "quote": "on average, one vector has 5.47 replicas, which is similar to",
+     "kind": "critique",
+     "note": "Keeping the replication factor near the static build is good for recall, but it means the SSD holds about five and a half copies of every vector, and every insert or reassignment writes several of them. For a 100-byte vector that is tolerable on local NVMe; with 768 float32 dimensions, 3 KB per vector, the same factor turns a 3 TB billion-vector dataset into 17 TB. Starling (SIGMOD 2024) rejects SPANN-style layouts for exactly this reason under Milvus's fixed per-segment disk budget.",
+     "refs": [
+      "starling-an-i-o-efficient-disk-resident-graph-in-2024"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "5.3 Billion-Scale Stress Test",
+   "page": 12,
+   "summary": "At a billion vectors on one Lsv3 VM, with 8 search threads, 4 update threads and 3 background threads, SPFresh reaches about 4K search QPS and 2K update QPS for 20 simulated days. The NVMe device runs at or above its 400K guaranteed IOPS throughout, P99.9 latency stays between roughly 4 and 6 ms, memory sits near 74 GB, and recall10@10 holds above 0.862 on SIFT and 0.807 on SPACEV when probing 64 postings.",
+   "notes": [
     {
      "page": 13,
      "quote": "SPFresh always fully utilizes the NVMe",
-     "kind": "result",
-     "note": "At a billion vectors the bottleneck is SSD IOPS, not CPU or memory, with stable latency and accuracy. Recall is 0.86 on uniform and 0.81 on skewed data at the chosen settings, so it is not tuned for peak recall."
+     "kind": "critique",
+     "note": "Saturating the device is presented as a virtue, but it is a statement about where the bottleneck is, not about efficiency. 4K queries per second at about 400K IOPS means roughly 100 random 4 KB reads per query, which is what probing 64 postings of three or four blocks each costs. DiskANN-family indexes need tens of reads per query at similar recall, and Starling and PipeANN cut that further. The headroom the paper reports is for CPU and memory; the SSD has none left, so any growth in update rate comes straight out of search throughput."
+    },
+    {
+     "page": 13,
+     "quote": "of SPFresh remains stable, which is higher than 0.862 for the",
+     "kind": "critique",
+     "note": "Stable is not the same as good. Recall10@10 of 0.81 on SPACEV1B and 0.86 on SIFT1B is well below the 0.9 and higher that SPANN and DiskANN report on the same billion-point datasets at a few milliseconds in their static evaluations. Some of the gap may be the 64-posting probe budget chosen to fit the IOPS limit, and some may be accumulated drift; the paper provides no static baseline at a billion to separate the two. For a RAG system, losing one in five true neighbours is a quality decision someone should make explicitly."
+    }
+   ]
+  },
+  {
+   "title": "5.4 Distribution Shifting, 5.5 Parameter Study and 6 Conclusion",
+   "page": 13,
+   "summary": "Replaying the Figure 2 setting, Figure 10 adds LIRE's pieces one at a time: append-only has high latency for its recall, adding splits lowers latency, and adding reassignment lowers it further, landing closest to the static index. Figure 11 varies the reassignment scan from 0 to 128 nearby postings and finds little gain beyond 64. Figure 12 shows a single background thread keeps up with two foreground threads, so the default is a 2:1 ratio. The conclusion names a distributed version as future work.",
+   "notes": [
+    {
+     "page": 14,
+     "quote": "64 to 128. Consequently, we chose 64 as SPFresh’s default",
+     "kind": "hindsight",
+     "note": "Both this knob and the search-side probe count are fixed, and that is what later work attacked. Quake (OSDI 2025) found that on a skewed Wikipedia workload LIRE's recall drifts because splits multiply the postings while each query still probes a fixed number of them, so it covers a shrinking share of the data. LIRE also splits on size alone, which grew the partition count about ten times where Quake's cost model, which weighs access frequency as well as size, grew it two and a half times. Quake adds per-query probe counts targeted at a recall level.",
+     "refs": [
+      "quake-adaptive-indexing-for-vector-search-2025"
+     ]
     },
     {
      "page": 14,
-     "quote": "Reassignment only requires",
-     "kind": "limitation",
-     "note": "Gains from widening the reassign range flatten beyond 64 postings. The design depends on this locality, so heavily adversarial update patterns could behave differently from the tested workloads."
+     "quote": "interference. SPFresh’s solid single-node performance builds",
+     "kind": "hindsight",
+     "note": "The distributed version did not appear as a paper, but the design spread in another form. Centroid-based indexes that split and reassign locally became a common choice for cloud vector stores that keep postings as objects on S3 with an NVMe cache, because an append-and-split posting fits immutable object storage better than a graph whose edges change everywhere. The SPDK block store did not travel: managed services run on cloud block or object storage, where the unit of I/O is far larger than 4 KB and the copy-on-write append would be rewritten as object versions."
     }
    ]
   }
  ],
+ "evaluation": "The evaluation asks whether in-place local repair can match out-of-place merging on latency, recall and cost over a long run. It uses one Azure Lsv3 VM (16 vCPUs, 128 GB RAM, local NVMe), two datasets of 100-dimensional and 128-dimensional byte vectors (SPACEV from Bing and SIFT), and two baselines: DiskANN with FreshDiskANN's StreamingMerge every 30M updates, and SPANN+, the same engine without split and reassign.\n\nThe numbers worth keeping:\n- **Tail latency at 100M:** SPFresh's P99.9 holds near 4 ms for 100 days; DiskANN exceeds 20 ms during merges; SPANN+ drifts past 10 ms. Average gain over DiskANN 2.41 times.\n- **Cost at 100M:** under 20 GB of RAM and 6 threads against DiskANN's 16 threads and an extra 75 GB.\n- **Locality of repair:** 0.4% of inserts split; about 5,094 vectors checked and 79 moved per rebalance; cascades at most 3 deep.\n- **Billion scale:** 4K search QPS plus 2K update QPS on one SSD at about 400K IOPS and 74 GB of RAM, recall10@10 of 0.81 to 0.86.\n\nWhat the evidence supports: under uniform, gentle churn on SSD-resident cluster indexes, local split and reassign keeps latency flat and recall at or above the start, with modest CPU, and does better than periodic graph merging at 100M.\n\nWhat is missing or weak:\n- **No comparator at a billion,** not even a static SPANN on the final data, so the headline scale is a stability result.\n- **Recall that rises over time** signals a non-stationary benchmark; recall relative to a fresh build per day is never shown.\n- **The 10 ms hard cut-off** truncates searches and couples the recall and latency curves; truncation rates are not reported.\n- **Workload realism:** random 1% churn, uncharacterised drift, no clustered or bursty inserts, no delete-heavy phase, no embedding-model change.\n- **Write cost:** no bytes written per insert, no SSD wear, no measure of disk space growth from stale copies.\n- **Recovery and concurrency at scale:** snapshot pauses, log replay time and contention under skew are asserted, not measured.\n- **Unequal thread budgets** for the update path, and search measured with only two threads at 100M.\n\nThe ablation in Figure 10 and the SIFT result are the most convincing parts: they isolate what split and reassign each contribute and show that the benefit tracks distribution shift. The headline ratios in the abstract mix full-rebuild costs from Table 1 with measured StreamingMerge costs and should not be quoted.",
+ "strengths": [
+  {
+   "point": "Local repair with a stated invariant",
+   "detail": "Defining nearest posting assignment and deriving which vectors a split can affect turns ad hoc rebalancing into a protocol you can reason about. The measured locality, 79 vectors moved out of 5,094 checked per rebalance, shows the pruning works. Later systems, Quake most explicitly, describe their maintenance as a generalisation of this procedure."
+  },
+  {
+   "point": "Flat tail latency over a long run",
+   "detail": "Figure 7's 100-day time series is the right kind of evidence for an update scheme, because the failure of out-of-place designs is periodic and invisible in short runs. SPFresh's P99.9 line stays near 4 ms while DiskANN's spikes during merges, which is what an operator cares about."
+  },
+  {
+   "point": "Clean ablation of the mechanism",
+   "detail": "Figure 10 adds splitting and then reassignment to an append-only baseline and moves the recall-latency curve toward the static index at each step. Together with the SIFT result, where SPANN+ already matches SPFresh, it tells you both what each piece buys and when the whole protocol is unnecessary."
+  },
+  {
+   "point": "Updates kept off the critical path",
+   "detail": "Versioned copies, background garbage collection, lock-free reads and compare-and-swap on a one-byte version let reassignment happen without rewriting every posting that holds a stale copy. Insert latency stays at about 1.5 ms and one background thread serves two foreground threads."
+  },
+  {
+   "point": "Storage layer matched to the access pattern",
+   "detail": "Postings are read whole and grow at the tail, so a block list per posting with copy-on-write of the last block avoids the read amplification of an LSM key-value store and the overhead of a file system. It is a good example of designing the storage engine around the index's I/O pattern."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "No baseline at the advertised scale",
+   "detail": "The billion-vector run compares SPFresh only with itself. Without a static SPANN built on the final data, there is no way to know whether 0.81 to 0.86 recall reflects the probe budget or accumulated drift, and the title's claim rests on the 100M comparison."
+  },
+  {
+   "point": "Gentle, uniform churn",
+   "detail": "One per cent of vectors replaced per day, deletes at random and inserts from the same corpus, is close to the best case for local repair. Clustered inserts, regional deletes and bursts, which the Big ANN 2023 streaming runbooks later used, would stress cascades, contention and garbage collection that this evaluation never reaches."
+  },
+  {
+   "point": "Fixed search parameters after restructuring",
+   "detail": "Splits multiply postings while queries keep probing 64 of them, so the fraction of data each query covers shrinks over time. Quake (OSDI 2025) measured LIRE's recall drifting for this reason on a skewed workload and replaced the fixed probe count with a per-query recall target."
+  },
+  {
+   "point": "Replication and write amplification",
+   "detail": "About 5.5 copies per vector and a 4 KB block rewrite per append make SPFresh heavy on disk space and write volume. The paper reports neither bytes written nor wear, and the space cost rules the design out for budgeted segments, as Starling argues."
+  },
+  {
+   "point": "Weak formal guarantees",
+   "detail": "The convergence proof bounds cascades only by the number of vectors and sets aside interleaved merges. The necessary conditions assume the invariant held before each split, yet the neighbourhood restriction means it may not, and nothing bounds how far the assignment drifts from exact."
+  },
+  {
+   "point": "Headline numbers mix sources",
+   "detail": "The abstract's 1% of DRAM and under 10% of cores compare SPFresh with a full DiskANN rebuild from Table 1, a cost the evaluated baseline never pays. The measured advantages, 5.3 times less memory and 2.41 times lower P99.9 at 100M, are smaller and are the ones to cite."
+  },
+  {
+   "point": "Tied to local NVMe through SPDK",
+   "detail": "Raw-device access gives low latency but needs an exclusive local drive, polling cores and a custom recovery path. Managed vector databases run on cloud block or object storage, so the storage half of the design does not carry over, and the paper does not discuss how the protocol would map onto immutable objects."
+  }
+ ],
+ "hindsight": "The central idea aged well. Treating a partitioned vector index like a B-tree, which splits and repairs locally instead of rebuilding, is now the default way to think about maintaining cluster indexes, and SPFresh is the paper people cite for it. The code was released as open source, and centroid-based indexes with incremental split and reassign became a common choice in cloud vector stores that keep postings on object storage with an SSD cache, because posting appends and occasional splits suit immutable objects better than graph edges that change everywhere.\n\nThe main critique came from **Quake** (OSDI 2025). Its authors describe their split refinement as a generalisation of LIRE's reassignment and use LIRE as a baseline, then show two problems. First, LIRE splits on size alone, so a skewed workload produces many more partitions than needed (about ten times the starting count in their experiment, against two and a half for Quake's cost model that also weighs how often each partition is read). Second, queries keep probing a fixed number of partitions while the partition count grows, so recall drifts down. Quake estimates per query how many partitions to scan to hit a recall target. Ada-IVF, from the same group, made a similar argument for incremental IVF maintenance.\n\nThe **Big ANN 2023** competition (NeurIPS, results paper 2025) added a streaming track with runbooks that insert and delete by cluster, exactly the workload SPFresh did not test, and its own streaming results needed correction after submission, a reminder that streaming evaluation is easy to get wrong.\n\nGraph indexes did not stay as update-hostile as the paper claims. FreshDiskANN's batch consolidation was followed by work on in-place deletes for Vamana graphs (IP-DiskANN, 2025), and HNSW libraries support marking deletes and reusing slots. The gap narrowed for inserts and remains real mainly for heavy deletes.\n\nThe storage choices aged less well. **Starling** (SIGMOD 2024) rejected SPANN-style replication for Milvus segments with fixed disk budgets, and quantised codes such as **RaBitQ** (SIGMOD 2024) made it attractive to store compact codes in postings and fetch full vectors only for re-ranking, which cuts both the replication cost and the bytes per probe. SPDK raw-device storage did not spread beyond research systems; production engines use io_uring or object storage.\n\nWhat industry learned that the paper did not anticipate: the largest distribution shift in practice is an embedding model upgrade, which changes every vector at once and needs a shadow index and a cutover, not local repair. And most deployments chose to keep segment-based out-of-place designs because they distribute, replicate and recover more simply, using in-place maintenance within a segment where it helps.",
+ "future": "Keep the core: a balanced partitioned index, local split and merge, the two pruning conditions for reassignment, versioned copies with background cleanup, and the 100-day time-series style of evaluation.\n\nChange the parameters that stay fixed. Make the per-query probe count adaptive, estimated from partition statistics against a recall target, so restructuring cannot silently lower recall. Split and merge on a cost model that includes access frequency, not only size, as Quake does. Track recall online by sampling queries against exact search and use the drift signal to trigger wider reassignment.\n\nChange the storage. Store compact codes (scalar, PQ or RaBitQ) in postings and keep full vectors in a separate store read only for re-ranking; that shrinks the cost of replication and of every probe. Bound replication explicitly per segment budget. Target object storage plus a local NVMe cache, with postings as immutable objects and LIRE's rewrites as new object versions, and batch appends per posting in memory to avoid 4 KB rewrites per vector.\n\nTest the hard cases: clustered inserts and regional deletes from streaming runbooks, delete-heavy phases, inner-product metrics, high-dimensional float embeddings, and concurrent search and update at saturation.\n\nOpen problems remain. There is still no guarantee on how far a locally maintained index drifts from a fresh build, no cheap way to handle an embedding model change in place, and no agreed method for combining local repair with filtered search, where partitions may need balancing by attribute as well as by geometry.",
+ "refs": [
+  "diskann-fast-accurate-billion-point-nearest-neig-2019",
+  "quake-adaptive-indexing-for-vector-search-2025",
+  "starling-an-i-o-efficient-disk-resident-graph-in-2024",
+  "results-of-the-big-ann-neurips-23-competition-2025",
+  "rabitq-quantizing-high-dimensional-vectors-with-2024",
+  "the-lsm-tree-1996",
+  "efficient-and-robust-ann-search-using-hierarchic-2018"
+ ],
  "terms": [
   {
    "term": "Posting",
-   "meaning": "A partition of nearby vectors stored as one list on disk, with its centroid kept in memory."
+   "meaning": "One cluster of nearby vectors stored contiguously on SSD; the paper uses posting and partition interchangeably, borrowing the word from inverted indexes."
   },
   {
-   "term": "NPA (nearest partition assignment)",
-   "meaning": "The invariant that every vector sits in the posting with the closest centroid."
+   "term": "Centroid index",
+   "meaning": "The in-memory SPTAG graph over posting centroids that a query searches first to pick which postings to read from disk."
+  },
+  {
+   "term": "Nearest partition assignment (NPA)",
+   "meaning": "The invariant that each vector sits in the posting whose centroid is nearest to it; LIRE's operations exist to restore it after centroids change."
   },
   {
    "term": "LIRE",
-   "meaning": "Lightweight Incremental REbalancing: the split, merge and reassign protocol that keeps NPA and balanced posting sizes after updates."
+   "meaning": "Lightweight Incremental REbalancing: the protocol of insert, delete, split, merge and reassign that keeps postings bounded in size and vectors in their nearest posting."
   },
   {
-   "term": "Global rebuild",
-   "meaning": "Periodically merging a side index of updates into the main index by rebuilding it entirely."
+   "term": "Split",
+   "meaning": "Replacing an overlong posting with two produced by balanced two-way clustering, after first removing deleted and stale vectors."
+  },
+  {
+   "term": "Reassign",
+   "meaning": "Moving a vector to a different posting after a split or merge changed which centroid is nearest, done by appending a new versioned copy and invalidating the old ones."
+  },
+  {
+   "term": "Necessary conditions",
+   "meaning": "The two distance tests that rule out most vectors from reassignment after a split; passing them only means a vector must be checked, not that it moves."
+  },
+  {
+   "term": "Reassign range",
+   "meaning": "How many postings near the split one are scanned for reassignment candidates; 64 by default."
   },
   {
    "term": "Version map",
-   "meaning": "An in-memory byte per vector that tracks delete and reassign state so stale copies can be ignored and cleaned up later."
+   "meaning": "One byte per vector in memory, 7 bits of reassignment version and 1 deletion bit, used to filter stale copies at search time and to make reassignment atomic with compare-and-swap."
+  },
+  {
+   "term": "Boundary replication",
+   "meaning": "SPANN's practice of storing a vector near a cluster boundary in several postings so a query probing a few postings still finds it; about 5.5 copies per vector here."
+  },
+  {
+   "term": "SPANN+",
+   "meaning": "The paper's append-only baseline: SPANN that appends inserts to the nearest posting and garbage-collects deletes but never splits or reassigns."
+  },
+  {
+   "term": "StreamingMerge",
+   "meaning": "FreshDiskANN's batch procedure that folds the in-memory delta index and pending deletes into the SSD graph without a full rebuild."
+  },
+  {
+   "term": "Block Controller",
+   "meaning": "SPFresh's SPDK-based storage engine mapping each posting to a list of raw NVMe blocks, with copy-on-write appends to the last block."
+  },
+  {
+   "term": "Recall10@10",
+   "meaning": "The fraction of the true 10 nearest neighbours that appear in the 10 results returned."
   }
  ],
  "questions": [
-  "Why does a naive posting split violate the nearest partition assignment, and how do the two necessary conditions limit the work needed to repair it?",
-  "Why are graph indices harder to update in place than cluster indices, and what does SPFresh still need from the cluster index to make LIRE cheap?",
-  "How does the version map let SPFresh delete and reassign vectors without rewriting old postings?",
-  "What does the convergence proof rely on, and what could still make a cascade of splits expensive in practice?",
-  "Which results show that both split and reassign are needed, rather than split alone?"
+  {
+   "q": "Why are cluster indexes easier to update in place than graph indexes?",
+   "a": "An insert into a cluster index touches one posting, the nearest, and a delete is a tombstone. A graph insert must search for candidate neighbours and add back-edges to tens or hundreds of vertices, and a delete must find and repair every in-neighbour, which is expensive because graphs usually store only out-edges. The catch for clusters is quality decay: postings grow unevenly and centroids stop representing their members, which is what LIRE fixes with local splits and reassignment."
+  },
+  {
+   "q": "Walk through why a split can make a vector in a neighbouring posting misfiled, and how LIRE bounds the search for such vectors.",
+   "a": "A split replaces centroid A_o with two new centroids, one of which may lie closer to a vector currently in neighbour B than B's own centroid. Such a vector must have been closer to B than to A_o before, so it is at risk only if some new centroid is closer to it than A_o was. That is the second necessary condition. LIRE applies it only to vectors in the 64 postings nearest the split, then runs an exact nearest-posting check before moving anything. The neighbourhood limit is what makes it cheap and what makes it a heuristic."
+  },
+  {
+   "q": "The convergence proof says splits terminate. Is that enough?",
+   "a": "No. It bounds the number of splits by the number of vectors, which permits an absurd number of steps and says nothing about latency, I/O or recall. It also sets merges aside, though merges reduce the centroid count and break the monotone argument. The useful evidence is empirical, a maximum cascade depth of 3 in the 100M run, and it comes from random churn. A stronger result would bound expected cascade length under a stated insert distribution."
+  },
+  {
+   "q": "SPANN+ performs about as well as SPFresh on SIFT. What does that tell you?",
+   "a": "That split and reassign only matter when the data distribution shifts. On SIFT, inserts look like existing data, so appending to the nearest posting and collecting deletes keeps postings balanced enough. On SPACEV, where the inserted subset differs, postings skew and recall and latency degrade without LIRE. In practice you should measure drift in your own workload; with stable data the simpler append path is cheaper and nearly as good."
+  },
+  {
+   "q": "How would you check whether recall is really holding up over 100 days, given that the paper's recall curve rises?",
+   "a": "Rising recall under churn suggests the ground truth is drifting toward easier, recently inserted vectors near the query set, so absolute recall is not comparable across days. I would rebuild a static index on each checkpoint's data with the same probe budget and report recall relative to it, and also report the fraction of vectors whose stored assignment differs from the exact nearest centroid. Online, I would sample live queries, run exact search on them, and alert on drift."
+  },
+  {
+   "q": "What is the write amplification of an SPFresh insert, and how would you reduce it?",
+   "a": "An append rewrites the posting's last 4 KB block to add one vector of about 100 bytes, and with roughly 5.5 replicas an insert writes about 20 KB, before any split or reassignment. Buffering appends per posting in memory and flushing several at once, protected by the write-ahead log that already exists, would cut that by an order of magnitude. Storing compressed codes in postings and bounding replication would reduce it further."
+  },
+  {
+   "q": "Would you build a managed vector database on SPFresh's design?",
+   "a": "On its protocol, yes; on its storage layer, no. Local split and reassign is a good maintenance model and fits postings stored as immutable objects. But SPDK on a local NVMe drive does not exist in most managed deployments, and five-fold replication of full vectors is costly on object storage. I would keep LIRE, store compact codes in postings, make the probe count adaptive, and run it inside each segment of a segment-based architecture so that distribution, replication and recovery stay simple."
+  },
+  {
+   "q": "How does SPFresh handle an embedding model upgrade?",
+   "a": "It does not, and nothing local can. A new model changes every vector and usually the geometry of the space, so all centroids and assignments are invalid at once. The standard approach is to re-embed the corpus into a shadow index, built from scratch or from a sample of new centroids, dual-write during the transition and switch reads once recall is validated. SPFresh's premise, that updates are small relative to a well-partitioned index, covers ordinary churn, not this."
+  }
  ],
  "related": [
   {
    "id": "diskann-fast-accurate-billion-point-nearest-neig-2019",
-   "why": "DiskANN is the main graph-based baseline whose streaming merge SPFresh is compared against."
-  },
-  {
-   "id": "product-quantization-for-nearest-neighbor-search-2011",
-   "why": "Quantisation is the standard way both SPANN-style and graph indices compress vectors."
-  },
-  {
-   "id": "pipeann-low-latency-graph-based-vector-search-vi-2025",
-   "why": "Another SSD-oriented vector search design that tunes I/O behaviour for disk-resident indices."
-  },
-  {
-   "id": "starling-an-i-o-efficient-disk-resident-graph-in-2024",
-   "why": "A disk-resident graph index approach that tackles the same billion-scale, I/O-bound setting."
+   "why": "The SSD graph index whose out-of-place update path (FreshDiskANN with StreamingMerge) is SPFresh's main baseline."
   },
   {
    "id": "quake-adaptive-indexing-for-vector-search-2025",
-   "why": "Also adapts a partitioned index to skewed and changing data with local maintenance."
+   "why": "Generalises LIRE's split and reassign with a cost model and per-query adaptive probing, and shows where fixed parameters let LIRE's recall drift."
   },
   {
-   "id": "vbase-unifying-online-vector-similarity-search-a-2023",
-   "why": "From the same research group; it uses SPANN as one of its integrated indices."
+   "id": "starling-an-i-o-efficient-disk-resident-graph-in-2024",
+   "why": "Optimises an SSD graph inside fixed-budget database segments and rules out SPANN-style replication on disk-space grounds."
+  },
+  {
+   "id": "results-of-the-big-ann-neurips-23-competition-2025",
+   "why": "Its streaming track tests clustered inserts and deletes, the workload SPFresh's evaluation leaves out."
+  },
+  {
+   "id": "product-quantization-for-nearest-neighbor-search-2011",
+   "why": "IVF with a coarse quantiser is the in-memory ancestor of SPANN's postings, and its append-only updates show the decay LIRE repairs."
+  },
+  {
+   "id": "the-lsm-tree-1996",
+   "why": "The out-of-place pattern that FreshDiskANN and Milvus apply to vectors, and that SPFresh argues against."
+  },
+  {
+   "id": "rabitq-quantizing-high-dimensional-vectors-with-2024",
+   "why": "Compact codes with error bounds that would cut the replication and probe cost of storing full vectors in every posting."
   }
  ]
 }

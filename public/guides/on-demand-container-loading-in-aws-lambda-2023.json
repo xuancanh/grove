@@ -1,270 +1,456 @@
 {
  "id": "on-demand-container-loading-in-aws-lambda-2023",
- "tldr": "How AWS Lambda lets customers deploy 10 GiB container images and still start in tens of milliseconds. Images are flattened deterministically into a block device, cut into 512 KiB chunks, deduplicated through convergent encryption, and loaded lazily through a three-tier cache that uses erasure coding to cut tail latency.",
- "why": "Lambda originally took zip files up to 250 MB and unpacked them on each new sandbox. Customers wanted container tooling and far bigger images, but copying 10 GiB to each of 15,000 containers per second would need 150 Pb/s. The paper explains how three properties, cacheability, commonality and sparsity, plus a security-first design, make this practical.",
+ "version": 2,
+ "tldr": "AWS Lambda supports container images of up to 10 GiB while keeping cold starts fast by never copying whole images: at function creation it flattens the image into a deterministic ext4 file system, cuts it into 512 KiB chunks, encrypts each chunk with a key derived from its own content, and stores it under a content-derived name in S3; at start the microVM's block reads are served lazily from a worker cache, an erasure-coded AZ-level cache and S3. The idea that ties it together is that deterministic flattening plus convergent encryption makes identical content produce identical encrypted chunks across customers, so deduplication and caching work without anyone sharing keys. In production the worker and AZ caches serve all but 0.06% of chunks. Verdict: an unusually candid and well-reasoned experience paper whose design choices are convincing, but whose evidence stops at cache metrics and never shows the end-to-end cold-start times customers actually experience.",
+ "why": "This is the most complete public description of how a hyperscale serverless platform moves code to machines, and its ideas (lazy block loading, content-addressed chunks, convergent encryption, erasure-coded caches, constant work, metastability control) recur in snapshot restore, model-weight loading for LLM inference and container streaming everywhere. It is a favourite in interviews for questions about cold starts, cache tail latency and secure deduplication, and its operational sections are a compact course in how AWS reasons about failure.",
+ "context": "Lambda launched in 2014 with functions shipped as zip archives of at most 250 MB unpacked, downloaded from S3 and extracted into each new microVM before the function could run. That was fine for small Node.js or Python handlers, but customers increasingly wanted larger applications, ML libraries and the container tooling they already used for everything else. In December 2020 AWS added container images up to 10 GiB, and the promise was that cold starts would not regress. The platform's scale makes that hard: up to 15,000 new containers per second for one customer, millions of invocations per second, millions of distinct functions, and starts as fast as 50 ms. Copying whole images is out of the question at that rate.\n\nThe container world had already shown where the slack was. Harter et al.'s **Slacker** (FAST 2016) found that pulling images dominated container start time while only 6.4% of image data was read at start, and served layers lazily over NFS. Google's CRFS and the containerd **eStargz** format (2019 to 2020) made individual files in a layer fetchable on demand. Alibaba's **DADI** (USENIX ATC 2020) served images as block devices with peer-to-peer distribution, and **FaaSNet** (ATC 2021) built distribution trees for Alibaba's function service. Starlight (NSDI 2022) optimised lazy loading across wide-area links. Deduplication had an even longer history: LBFS (SOSP 2001), Venti (FAST 2002) and Farsite (OSDI 2002), the last of which introduced **convergent encryption** so that identical files could be deduplicated even when encrypted.\n\nLambda's constraints rule out reusing any of these directly. Its security model, set out in the **Firecracker** paper (NSDI 2020), lets untrusted guest code reach shared host components only through a small, formally verified virtio implementation; a file-level lazy loader would put a file-system parser on the host side of that boundary. Customer data must stay encrypted with customer-specific control, yet popular base layers (AWS's own runtimes, Alpine, Ubuntu) appear in a large share of images and are worth storing and caching once. And the existing invoke path (frontend, Worker Manager, workers running thousands of microVMs) had to stay unchanged to limit risk.\n\nThe authors bet on three properties of the workload: **cacheability**, because large scale-up spikes come from a small number of images; **commonality**, because most images share base layers; and **sparsity**, because a start touches little of the image. The design follows from making each property exploitable at the block level, below the guest's file system, without weakening isolation.",
  "contributions": [
-  "Block-level lazy loading: flatten the layered image into one ext4 image deterministically, chunk it, and serve chunks to the MicroVM through a FUSE-backed block device.",
-  "Deduplication without trust using convergent encryption with a rotating salt, so identical chunks share storage across customers without sharing keys and the blast radius of a bad chunk is limited.",
-  "A generational, root-based garbage collector with an expired state that raises alarms on any access to data thought to be dead.",
-  "A tiered cache (worker, AZ-level, S3) using 4-of-5 erasure coding for tail latency and constant work, with LRU-k eviction and Five Minute Rule sizing.",
-  "Production lessons on metastability, multi-modal latency, Rust autovectorisation and the cost of FUSE."
+  "Block-level lazy loading of container images through the existing virtio-blk path: images are flattened at creation into a deterministic ext4 file system, cut into 512 KiB chunks and fetched on demand, with guest writes kept in a local copy-on-write overlay.",
+  "Secure cross-customer deduplication using convergent encryption with a content-derived key, ciphertext-derived chunk names and per-customer encrypted manifests, plus a varying salt that trades deduplication against blast radius.",
+  "A generational, root-based garbage collector for content-addressed chunks that needs no reference counts and uses an expired state that alarms and halts deletion on unexpected access.",
+  "A three-tier cache (worker, AZ-level, S3) in which the AZ tier stores 4-of-5 erasure-coded stripes so that a slow or failed node costs neither latency nor hit rate, an application of the constant-work principle.",
+  "Production data and operating lessons: deduplication rates, per-tier hit rates, latency distributions, metastability risks of high-hit-rate caches, multimodal latency, FUSE overheads and brittle Rust autovectorisation."
  ],
  "sections": [
   {
-   "title": "1 Introduction and existing architecture",
+   "title": "Abstract and 1 Introduction",
    "page": 2,
-   "summary": "The core problem is data movement at scale. Three properties make it tractable: popular images dominate spikes, many images share base layers and most of an image is not touched at start-up. The existing invoke path uses a frontend, a Worker Manager and workers running Firecracker MicroVMs.",
+   "summary": "The introduction frames cold-start time as the metric customers judge FaaS by and the move from 250 MB zip archives to 10 GiB container images as a data-movement problem: at 15,000 new containers a second, copying whole images is impossible. The authors name three properties that make it tractable, cacheability, commonality and sparsity, and state that the solution combines caching, deduplication, erasure coding and sparse loading without adding customer-visible complexity. The abstract adds the operating record: hundreds of trillions of invocations for over a million customers.",
    "notes": [
     {
      "page": 2,
-     "quote": "would require 150Pb/s of network bandwidth",
-     "kind": "key",
-     "note": "Moving a full 10 GiB image to each of 15,000 containers a second would need that bandwidth. The whole design is about not moving that data."
+     "quote": "require 150Pb/s of network bandwidth. To achieve scalability",
+     "kind": "critique",
+     "note": "Check the arithmetic: 10 GiB times 15,000 per second is about 150 terabytes per second, which is roughly 1.2 petabits per second, not 150. The unit looks like a slip, and the conclusion stands either way, since no AZ network can deliver even a fraction of that for one customer. The deeper point is that transfer per start must scale with the bytes a start reads, not with image size. Everything that follows, lazy loading, deduplication and tiered caches, is a way of making per-start cost proportional to the working set."
     },
     {
      "page": 2,
-     "quote": "Harter et al [15] found that on",
-     "kind": "context",
-     "note": "Sparsity: only about 6.4 percent of a container's data is read at start-up, so loading on demand avoids most of the transfer.",
+     "quote": "average only 6.4% of container data is needed at startup.",
+     "kind": "critique",
+     "note": "The whole design rests on sparsity, and this figure comes from Slacker's 2016 study of 57 Docker Hub images started with simple benchmark commands. Lambda's population differs: Python and Java functions import many modules at start, and ML inference images often read their model weights from the image during initialisation, which touches most of the bytes. For those, lazy loading only reorders the transfer. The paper never reports the fraction of image bytes actually read per start on Lambda, which is the number that decides how well the design works. ServerlessLLM (OSDI 2024) is what happens when sparsity fails: loading must be made fast instead of avoided.",
      "refs": [
-      "firecracker-2020"
-     ]
-    },
-    {
-     "page": 3,
-     "quote": "To reduce risk and optimize time-to-market, we wanted to introduce these new capabilities",
-     "kind": "method",
-     "note": "The team changed storage and loading and kept the invoke path, Worker Manager and MicroVM model unchanged. The security stance remains that customer code is untrusted and talks to the host only over simple virtio.",
-     "refs": [
-      "firecracker-2020"
+      "serverlessllm-2024"
      ]
     }
    ]
   },
   {
-   "title": "2 Block-level loading",
+   "title": "1.1 Existing Architecture Overview",
    "page": 3,
-   "summary": "Rather than lazy-load at the filesystem level as Slacker and Starlight do, Lambda keeps the host interface at the block level and does all filesystem work inside the guest. Images are flattened at function creation into an ext4 image and split into fixed chunks stored by content.",
+   "summary": "Invokes arrive at a stateless frontend that authenticates and asks the Worker Manager for capacity. The Worker Manager is a stateful, sticky load balancer that tracks warm capacity per function and, when there is none, picks a worker with free CPU and memory to start a new sandbox. Each worker runs a Micro Manager, monitoring agents and many Firecracker microVMs, each holding one function for one customer, with only virtio-net and virtio-blk between guest and host. In the first-generation design a new microVM downloaded and unpacked the whole zip before running anything, which is what this work replaces.",
    "notes": [
     {
      "page": 3,
-     "quote": "We believed that the inherent complexity of filesystems",
-     "kind": "key",
-     "note": "A security-driven choice. Filesystem code and overlay logic in shared components would widen the attack surface, so the host sees only a virtio-blk device and sparse loading must be done on blocks."
-    },
-    {
-     "page": 4,
-     "quote": "Function creation is a low-rate control-plane process",
-     "kind": "method",
-     "note": "Flattening costs time but happens rarely, while invokes number millions per second. Doing the work at creation keeps the hot path simple."
-    },
-    {
-     "page": 4,
-     "quote": "The flattening process is designed so that blocks of the",
-     "kind": "method",
-     "note": "Flattening is serial and deterministic, including timestamps, so unchanged files give identical blocks. That is what lets chunks from images with the same base layers deduplicate."
-    },
-    {
-     "page": 4,
-     "quote": "Each fixed-size chunk is 512KiB.",
-     "kind": "method",
-     "note": "Smaller chunks dedupe better and suit random access. Larger ones reduce metadata and requests and give natural read-ahead. The authors expect to revisit the value."
-    },
-    {
-     "page": 5,
-     "quote": "This page-level copy-on-write approach allows the Mi-",
-     "kind": "method",
-     "note": "Writes go to an encrypted per-worker overlay with a page-granularity bitmap. The chunks themselves are immutable, so they can be cached and shared among many guests."
+     "quote": "Worker Manager is a stateful, sticky, load balancer.",
+     "kind": "context",
+     "note": "Placement decides how well the worker cache can work, and the paper treats it as given. A sticky scheduler that keeps sending a function to workers that already ran it will find its chunks locally; one that places by free CPU and memory alone will miss more often. The 67% worker hit rate reported later is a joint property of the cache and this scheduler, but no cache-aware placement is described. Later work found the control plane itself can dominate cold starts under churn: Dirigent (SOSP 2024) and Fork in the Road (OSDI 2025) both moved attention from bytes to scheduling and initialisation.",
+     "refs": [
+      "dirigent-lightweight-serverless-orchestration-2024",
+      "fork-in-the-road-2025"
+     ]
     }
    ]
   },
   {
-   "title": "3 Deduplication without trust",
+   "title": "2 Block-Level Loading",
+   "page": 3,
+   "summary": "To exploit sparsity, Lambda loads at block rather than file granularity. File-level approaches such as Slacker and Starlight would place overlay file systems in shared host components, enlarging the attack surface, so the file system stays inside the guest and the host serves blocks through virtio-blk. At function creation, a low-rate control-plane step, the OCI layers are applied in order by a serial, deterministic ext4 implementation, so unchanged files yield identical blocks across images. The result is cut into 512 KiB chunks named by content. At start, a per-function local agent exposes a FUSE-backed file to Firecracker as a block device, serving reads from the worker cache or the tiered cache and writes to an encrypted page-granular copy-on-write overlay, so cached chunks stay immutable and shareable.",
+   "notes": [
+    {
+     "page": 3,
+     "quote": "Instead, we decided to keep the block-level virtio-",
+     "kind": "key",
+     "note": "This is the decision that shapes the rest of the paper, and it comes from the security boundary, not from performance. A file-level lazy loader must parse layer formats and file metadata in a host process shared across tenants; at block level the host serves opaque byte ranges and the untrusted ext4 parsing happens in the guest kernel, which is already inside the isolation boundary. The price is lost semantics: the loader cannot prefetch by file, cannot skip unused files in a chunk, and depends on the guest's readahead. AWS's own SOCI for Fargate (2022) chose file-level lazy loading, which suggests the choice depends on where the trust boundary sits.",
+     "refs": [
+      "firecracker-2020"
+     ]
+    },
+    {
+     "page": 4,
+     "quote": "Function creation is a low-rate control-plane process, that is typically only triggered",
+     "kind": "method",
+     "note": "Moving work from the invoke path to the creation path is the most reusable idea here. Flattening, chunking, encryption and upload happen once per deployment, at most every few minutes even with aggressive CI, while starts happen up to millions of times a second, so almost any per-image cost is affordable at creation. The cost is that a newly created image function is not instantly runnable, and the first starts after a deploy meet cold caches, which is the left tail of the AZ hit-rate distribution in Figure 8. The authors' suggestion of priming the AZ cache at creation is the obvious next step."
+    },
+    {
+     "page": 4,
+     "quote": "Ours is serial, and deterministically chooses",
+     "kind": "method",
+     "note": "Determinism is what turns layer sharing into block sharing. Normal file-system writers vary block allocation and timestamps from run to run, so two images built on the same base would produce different blocks even for identical files. A serial writer with fixed choices makes the base portion byte-identical. There is a subtle limit: ext4 allocation depends on the order and size of earlier files, so a change in a lower layer can shift the placement of everything written after it, while changes in upper layers leave the base intact. That matches how images are usually built, base first and application last."
+    },
+    {
+     "page": 4,
+     "quote": "Each fixed-size chunk is 512KiB. Smaller chunks lead to",
+     "kind": "critique",
+     "note": "Fixed-size chunking only deduplicates when content stays aligned, which deterministic flattening provides for shared bases. LBFS, which the paper cites, introduced content-defined boundaries precisely to survive insertions that shift offsets, and the paper does not say why that was rejected. Size also matters for latency: a 4 KiB guest read that misses fetches, decrypts and verifies a whole 512 KiB chunk, up to 128 times amplification on random access. Large chunks suit sequential reads and keep the manifest small (under 3 MiB for 16 GiB), and the authors admit the value may change, but no data on access patterns or alternatives is shown."
+    }
+   ]
+  },
+  {
+   "title": "3 Deduplication Without Trust (3.1-3.3)",
    "page": 5,
-   "summary": "Many images share chunks, so deduplication saves a lot, but encryption normally defeats it. Convergent encryption keys each chunk by its own hash, while a customer-keyed manifest controls access. A salt lets operators tune the trade-off, and a root-based GC deletes safely.",
+   "summary": "Popular base images make deduplication valuable: about 80% of new function uploads add no unique chunks, mostly CI re-uploads, and the rest add a mean of 4.3% and a median of 2.5% unique chunks, cutting storage by up to 23 times plus a further 5 times from re-uploads. To deduplicate without shared keys, each chunk is encrypted with AES-CTR under a key derived from the SHA-256 of its content and a fixed IV, and named by a hash of the ciphertext; a manifest lists offsets, keys and hashes, with only the key table encrypted under a per-customer KMS key so that garbage collection can read chunk lists. Chunks are not compressed, to avoid latency and a compression side channel. A salt mixed into key derivation, varied by time, popularity and placement, limits how many customers depend on any one chunk.",
    "notes": [
     {
      "page": 5,
      "quote": "Approximately 80% of newly uploaded Lambda functions",
      "kind": "result",
-     "note": "80 percent of uploads create no new chunks, mostly CI/CD re-uploads. For the rest, a median of 2.5 percent of chunks are unique. Deduplication cuts storage by up to 23 times, with another 5 times from the trivial re-uploads."
+     "note": "Read the deduplication figures for what they include. The 80% of uploads with no unique chunks are mostly CI pipelines re-uploading the same image, which deduplicates within one customer and needs no cryptographic cleverness. The figure that justifies convergent encryption is how much sharing happens across customers, for example through AWS base images, and the paper does not separate it from within-customer reuse of earlier versions. Storage savings of 23 times and then 5 times are about S3 capacity; the more important effect, on cache hit rates, is acknowledged to depend on correlations the paper does not measure."
     },
     {
      "page": 6,
-     "quote": "A cryptographic hash of",
-     "kind": "method",
-     "note": "Each chunk is encrypted with a key derived from its SHA256 digest, using AES-CTR with a zero IV, which is safe because each key encrypts one plaintext. The manifest holds each chunk's key and is encrypted per customer through KMS, so only workers running that customer's functions can decrypt chunks."
+     "quote": "and then encrypts the block using AES-CTR (with the derived",
+     "kind": "definition",
+     "note": "A fixed IV in counter mode is normally a serious error: two plaintexts under the same key and IV produce the same keystream, and XORing their ciphertexts leaks the XOR of the plaintexts. It is safe here only because the key is a hash of the plaintext, so each key ever encrypts exactly one plaintext. The text's phrasing that the same ciphertext leads to the same plaintext states the property backwards; what deduplication needs is that the same plaintext always yields the same ciphertext and therefore the same name. Any change that let one key cover two chunk versions would break the scheme."
     },
     {
      "page": 6,
-     "quote": "Instead, only the key table (the",
-     "kind": "method",
-     "note": "Authenticating the whole manifest while encrypting only the key table lets the garbage collector read chunk names without being able to decrypt data."
+     "quote": "derives a key from it by computing its SHA256 digest,",
+     "kind": "critique",
+     "note": "Convergent encryption has a well-known leak: anyone who can guess a chunk's plaintext can compute its key, its ciphertext and its name, and then test whether that chunk exists. Storer et al. (2008) and the message-locked encryption work of Bellare et al. (2013) formalised this, and DupLESS (2013) added a key server to stop offline guessing. Lambda's threat model limits the exposure: only internal services and workers can probe the chunk store, and the salt changes names across roots and placements. But the salt is not a per-customer secret, and the paper argues the security properties rather than analysing them. It is the same confirmation risk that memory page deduplication in hypervisors later showed."
     },
     {
      "page": 6,
-     "quote": "Our system does not compress chunk plaintexts prior to encryption.",
-     "kind": "limitation",
-     "note": "Compression helps little at their network speeds, makes random access harder, and compressed sizes leak plaintext information. Only all-zero chunks are elided."
+     "quote": "commonly provide collision resistance against attackers who know the data",
+     "kind": "key",
+     "note": "This footnote explains why the manifest stores a SHA-256 of each chunk instead of relying on an AEAD tag. In convergent encryption the uploader knows the key of every chunk it uploads, and AES-GCM is not key-committing: a crafted ciphertext can authenticate under two different keys, the invisible salamanders attack of Dodis et al. (2018). A malicious customer could then upload a chunk that decrypts validly to different content for different manifests and poison a shared name. A collision-resistant hash checked by the reader closes this. It is a sharp example of why standard modes need re-examination when the adversary holds keys."
+    },
+    {
+     "page": 6,
+     "quote": "Second, compression before encryption",
+     "kind": "hindsight",
+     "note": "Skipping compression was reasonable for image chunks: the network between worker and AZ cache is fast, random access into compressed data is awkward, and compressed sizes can leak content, as CRIME did for TLS. The calculation changes when transfer, not decryption, dominates. Sabre (OSDI 2024) compressed microVM snapshot pages with the IAA accelerator on Sapphire Rapids and decompressed while streaming, gaining most on slower storage. Ecosystem formats such as zstd:chunked compress per file for the same reason. Whether to compress depends on which resource is scarce, and the paper's own latency data suggests CPU on the worker, not bandwidth, is the constraint.",
+     "refs": [
+      "sabre-hardware-accelerated-snapshot-compression-2024"
+     ]
     },
     {
      "page": 6,
      "quote": "To solve this problem, we include a varying salt in the key",
      "kind": "key",
-     "note": "A popular chunk becomes a hot spot and a single point of failure. A salt that varies by time or availability zone makes the same data encrypt differently, so rotation trades deduplication efficiency against blast radius."
-    },
-    {
-     "page": 7,
-     "quote": "Instead of deleting roots immediately after data migration",
-     "kind": "method",
-     "note": "A root is a self-contained manifest and chunk namespace. Active roots rotate to retired, still-referenced data is copied forward, then roots become expired, where any read raises an alarm and stops deletion. Reference counting was infeasible without a central index."
+     "note": "Deduplication creates correlated dependencies: if a Python base-layer chunk sits in a large share of images, its corruption, unavailability or hot-spotting hits many customers at once. Varying the salt by time, popularity and placement splits one popular plaintext into several independent chunks, each with its own cache placement and failure fate. This is AWS's cell and shuffle-sharding thinking applied to data: give up some efficiency so that no single object can take down a large fraction of the fleet. The elegance is that only the chunk creator knows about the salt; everything downstream just sees different names."
     }
    ]
   },
   {
-   "title": "4 Tiered caching",
-   "page": 7,
-   "summary": "Chunks come from a per-worker cache, an AZ-level cache of memory and flash, and finally S3. Erasure coding fixes tail latency and node loss. Metastability and eviction choices are discussed.",
+   "title": "3.4 Garbage Collection",
+   "page": 6,
+   "summary": "With no central reference table, exact reference counting is infeasible, and garbage collection is the one place where the system deletes customer data. The authors use roots: self-contained namespaces of manifests and chunks. New images go into the active root; periodically a new root becomes active and the old one is retired, serving reads only while live manifests and their chunks are copied forward. Including the root in the salt prevents new chunks from deduplicating into a retiring root. A retired root then enters an expired state in which any read triggers an alarm and halts further deletion, before it is finally deleted.",
    "notes": [
     {
      "page": 7,
-     "quote": "a median of 67% of chunks were loaded from the on-worker",
+     "quote": "Unlike traditional GC roots, in our",
+     "kind": "method",
+     "note": "This is a copying generational collector at storage scale, in the spirit of a semispace collector: instead of tracking what is dead, periodically copy what is live into a fresh space and drop the old space whole. It avoids distributed reference counts, which are error-prone under concurrent creation, at the cost of rewriting live data each cycle; the paper notes most data is never migrated because customers update functions often. The expired state is the most transferable idea: a soft delete in which unexpected access raises an alarm and stops deletion, turning a silent data-loss bug into a page. It is a production canary for the riskiest code path."
+    }
+   ]
+  },
+  {
+   "title": "4 Tiered Caching (4, 4.1)",
+   "page": 7,
+   "summary": "Chunks missing on the worker come from an AZ-level cache, a custom HTTP/2 service with a memory tier for hot chunks and a flash tier for colder ones, LRU-K eviction and consistent hashing with bounded-load improvements; misses go to S3, and the worker then fills the cache. An AZ hit takes 550 microseconds at the median against 36 ms for S3 (3.7 ms against 175 ms at the 99.9th percentile). Over a week in one region, a median of 67% of chunks came from worker caches, 32% from the AZ cache and 0.06% from S3. Because a start fetches many chunks, the cache's tail becomes the start's typical case, so instead of replication the AZ cache stores erasure-coded stripes: a 4-of-5 code, with readers requesting five stripes and decoding from the first four, which also keeps hit rates up during failures and deployments without retries.",
+   "notes": [
+    {
+     "page": 7,
+     "quote": "level cache takes a median time of 550 μs , versus 36 ms for a",
      "kind": "result",
-     "note": "Over a week, 67 percent of chunks came from the worker, 32 percent from the AZ cache and 0.06 percent from S3. An AZ hit takes about 550 microseconds against 36 ms for S3."
+     "note": "The AZ cache is about 65 times faster than S3 at the median and about 47 times at the 99.9th percentile, which is why a 99.9% AZ hit rate matters so much. Compare this figure with two others in the paper. The cache server answers a GET in under 50 microseconds (Figure 10), so most of the 550 is network and client work. And the local agent sees L2 hits at around 2.75 ms (Figure 11), after reconstruction and decryption. The chain from server to guest multiplies latency about fifty times, and the largest step is on the worker, not the network."
+    },
+    {
+     "page": 7,
+     "quote": "a median of 67% of chunks were loaded from the on-worker",
+     "kind": "critique",
+     "note": "These are medians over one-minute buckets for one week in one region, weighted by chunk fetches. Busy, popular functions dominate that weighting, and they are the ones that start often enough to stay cached. The customer-visible problem is the opposite case: a new deployment or a rarely invoked function, which the paper admits forms the left tail of Figure 8. No end-to-end cold-start distribution by image size, age or popularity is given, and there is no comparison with the zip path or with eager pulls. The cache is shown to work; the user outcome is inferred."
     },
     {
      "page": 8,
      "quote": "a start which fetches 1000 chunks will experience the 99.9th",
      "kind": "key",
-     "note": "A container start fetches many chunks, so rare slow reads become common: with 1000 chunks, 63 percent of starts see at least one 99.9th-percentile latency. Tail latency, not the median, is the target."
-    },
-    {
-     "page": 8,
-     "quote": "Our current production deployment uses a 4 of 5 code",
-     "kind": "method",
-     "note": "Chunks are stored as five stripes, any four rebuild a chunk, and clients ask for extra stripes and use the first four back. Overhead is 25 percent in storage and requests, against 100 percent for replication. It follows EC-Cache.",
+     "note": "This is the tail-at-scale argument applied inside one start: with 1,000 sequentially needed fetches, the probability that none hits the 99.9th percentile is 0.999 to the 1,000th power, about 37%, so 63% of starts see the slow path at least once. With a median of 500 microseconds and a 99.9th percentile of 4 ms, the tail sets the start time. Note also the size: 1,000 chunks of 512 KiB is about 500 MiB read during a start, far above the 6.4% sparsity figure for small images, which suggests the example describes large images.",
      "refs": [
-      "google-wide-profiling-2010"
+      "the-tail-at-scale-2013"
      ]
     },
     {
      "page": 8,
-     "quote": "Erasure coding allows us to achieve a similar",
-     "kind": "key",
-     "note": "Retries hide failures but add work exactly when the system is struggling, which can trigger metastable failure. Erasure coding does the same work in success and failure, which the authors call constant work."
+     "quote": "Instead, we chose erasure coding, following",
+     "kind": "critique",
+     "note": "The design is sound but the evidence is thin. Figure 9 compares the 4-of-5 code with a hypothetical 4-of-4 read computed from the same latency samples, not with the standard alternative of two replicas plus a hedged request, which costs 100% storage but only a small fraction of extra requests if hedges fire late. Listing 2 shows the parity is a plain XOR, a single-parity code that tolerates one slow or missing stripe per chunk; correlated slowness on the client's own host or network path is untouched. EC-Cache (OSDI 2016) had argued this approach in research, and this is a rare production confirmation."
     },
     {
      "page": 8,
-     "quote": "this downstream traffic increase could be up to 500",
-     "kind": "limitation",
-     "note": "With a 99.8 percent hit rate, an empty cache means 500 times more load on S3. The risk is metastability: slow starts raise concurrency, which raises load. Lambda is concurrency-limited and tested from an empty cache at full load."
-    },
-    {
-     "page": 9,
-     "quote": "which tracks the last",
-     "kind": "method",
-     "note": "Cron-driven bursts of many rarely-used functions would flush hot chunks from an LRU cache. LRU-k keeps the last k uses so one-time scans do not evict popular data. Size is the larger of the hit-rate goal and the Five Minute Rule cost break-even."
+     "quote": "level of resiliency while performing the same amount of work",
+     "kind": "critique",
+     "note": "Constant work is a strong principle: if success and failure take the same work, failures cannot trigger load spikes, and retries, a classic metastability amplifier, are unnecessary. But it holds only for single node failures inside the cache. A cache miss changes the work completely (fetch from S3, then encode and upload five stripes), and a cold or flushed cache multiplies S3 load by up to 500 times, as the next section says. The erasure code makes the cache's own failures cheap; it does not make the system's work constant across hit-rate regimes, which is where the real risk lives.",
+     "refs": [
+      "retry-bugs-and-wasabi-2024"
+     ]
     }
    ]
   },
   {
-   "title": "5-7 Implementation, experience, related work and lessons",
-   "page": 9,
-   "summary": "The agent and caches are in Rust. Latency is multi-modal across local, L2 and origin hits. FUSE proved costly and is being replaced by userfaultfd and mmap. Lessons cover containers as static linking, cache risks and MicroVMs.",
+   "title": "4.2-4.3 Stability, eviction and sizing",
+   "page": 8,
+   "summary": "High hit rates hide a risk: with end-to-end hit rates above 99.8%, an emptied cache or a sudden workload change could send up to 500 times normal traffic to S3. S3 can absorb it, but slower starts raise concurrency through Little's law, demand more new sandboxes and change the working set, so the cache may never refill: a metastable state, like the thrashing Denning described for paging in 1968. Lambda bounds this by being concurrency limited, rejecting new starts when too many are in flight, and by regularly testing cold starts from an empty cache at maximum concurrency. LRU-K eviction resists scans by the many cron-like functions that start once per hour or day, and caches are sized to the larger of the five-minute-rule cost optimum and the size needed to meet a hit-rate goal.",
    "notes": [
     {
-     "page": 9,
-     "quote": "are nearly 5x faster when performed 64 bytes at a time",
-     "kind": "result",
-     "note": "Parity for erasure coding is about 5 times faster with wide SIMD than 8 bytes at a time and 10 times faster than byte-wise, but the compiler only autovectorised after careful code shaping."
-    },
-    {
-     "page": 10,
-     "quote": "GET latency is very consistent, with a median of below 50",
-     "kind": "result",
-     "note": "On the L2 cache, GET median is under 50 microseconds and PUT median 125 microseconds, with a 99.99th percentile near 413 microseconds. HTTP/2 overhead was low enough that they did not replace it."
-    },
-    {
-     "page": 11,
-     "quote": "Multi-modality like this is the norm in storage systems",
-     "kind": "limitation",
-     "note": "End-to-end reads have modes under 100 microseconds (local), about 2.75 ms (L2 plus decryption) and rare origin fetches. Summary statistics hide this and make it hard to choose what to optimise."
-    },
-    {
-     "page": 11,
-     "quote": "We are moving away from FUSE for this application, primarily due to this",
-     "kind": "limitation",
-     "note": "A read crosses the guest kernel, Firecracker, host FUSE and the agent, needing four threads to be scheduled, which adds jitter under load. The replacement uses userfaultfd and mmap. FUSE still gave a good isolation story and fast delivery."
-    },
-    {
-     "page": 12,
-     "quote": "Containers are most popularly used by Lambda customers as “static linking in the large”",
-     "kind": "context",
-     "note": "Customers want one atomic bundle of code and dependencies, and containers are an inefficient way to get it, hence the need for dedup and sparse loading. The authors call for lighter dependency closures.",
+     "page": 8,
+     "quote": "ing 99.8%, this downstream traffic increase could be up to 500",
+     "kind": "key",
+     "note": "This is the most important operational insight in the paper. A cache with a 99.8% hit rate turns into a 500 times load multiplier on its backing store the moment it empties, and the feedback loop through Little's law (slower starts, more concurrent sandboxes, larger working set) can keep it empty. The mitigations are the right ones: admission control that caps in-flight starts, and routine testing of the cold-cache path at full load so it is known to recover. Bronson et al. (HotOS 2021) and Huang et al. (OSDI 2022) gave this failure class its name; the paper is a clear production instance.",
      "refs": [
+      "metastable-failures-2022"
+     ]
+    },
+    {
+     "page": 9,
+     "quote": "of periodic cron job functions. These functions are large in",
+     "kind": "hindsight",
+     "note": "The workload detail matters more than the algorithm. Thousands of cron functions start at the top of each hour, each once, and plain LRU or FIFO would let them flush the hot set. LRU-K (1993) fixes this by ranking on the K-th most recent access, so one-hit chunks are evicted first. Later work showed simpler structures do as well or better: TinyLFU-style admission filters reject one-hit items at the door, and S3-FIFO (SOSP 2023) gets scan resistance from a small probationary FIFO queue. Serverless in the Wild had shown how many functions are invoked rarely and on timers, which is exactly this population.",
+     "refs": [
+      "tinylfu-a-highly-efficient-cache-admission-polic-2017",
+      "fifo-queues-are-all-you-need-for-cache-eviction-2023",
       "serverless-in-the-wild-2020"
      ]
     }
    ]
+  },
+  {
+   "title": "5 Implementation and Production Experience",
+   "page": 9,
+   "summary": "The local agent, worker cache and cache server are written in Rust on tokio, hyper and reqwest. The authors report that erasure-code parity is about 5 times faster with 32- or 64-byte SIMD than with 8-byte operations, but the obvious loop compiled to byte-at-a-time code, and only a contorted version vectorised reliably, guarded by build-time benchmarks. Cache-server GETs take under 50 microseconds at the median; PUTs show multimodal latency from host writeback but stay under 300 microseconds at the 99th percentile. Reads seen by the local agent are multimodal: local hits under 100 microseconds, L2 hits around 2.75 ms including decryption, and rare origin fetches, which makes percentiles misleading. The FUSE path needs four threads scheduled per read and causes jitter, so the system is moving to userfaultfd and mmap.",
+   "notes": [
+    {
+     "page": 11,
+     "quote": "nificant multi-modality: a mode below 100 μs which represent",
+     "kind": "critique",
+     "note": "Put this next to the cache numbers. A cache server returns a chunk in under 50 microseconds, the network fetch completes in about 550, yet the agent sees L2 hits at about 2.75 ms, with decryption named as part of the gap and an optimised cryptographic scheme in progress. So the security layer and the FUSE path, not the cache or network, set the latency of the common miss. The paper's other point here deserves attention too: with multimodal latency, small shifts in mode frequencies move the mean a lot, and the percentile dashboards operators rely on hide which mode moved."
+    },
+    {
+     "page": 11,
+     "quote": "importantly requires four different threads to be scheduled",
+     "kind": "hindsight",
+     "note": "The FUSE detour, guest to Firecracker to host FUSE to agent and back, costs context switches and, worse, needs four threads scheduled in sequence, which produces jitter under load. The move to userfaultfd and mmap removes two layers by letting the VMM map chunk-backed memory and handle faults directly. That is the same mechanism snapshot-restore research converged on: REAP (ASPLOS 2021) and FaaSnap (EuroSys 2022) used userfaultfd to load guest memory lazily and prefetch recorded working sets. The authors' candour that FUSE let a team without deep kernel experience ship first is a useful counterweight to purity."
+    }
+   ]
+  },
+  {
+   "title": "6 Related work and 7 Conclusion",
+   "page": 11,
+   "summary": "Related work places the system among disk-image movement (Frisbee, EBS snapshot lineage), file-level lazy container loading (Slacker, Starlight, eStargz), block-level and peer-to-peer image services (DADI), FaaS image provisioning (FaaSNet), container content classification (Cntr, Yolo), shared-file-system approaches (Wharf, CFS) and deduplication (LBFS, Venti, Farsite). The conclusion draws three lessons: containers are used as large static-linking dependency closures and a lighter mechanism is needed; caches bring metastability and multimodal latency that need more study; and microVMs are a useful building block for OS research. The same system stores and loads memory snapshots for Lambda SnapStart.",
+   "notes": [
+    {
+     "page": 12,
+     "quote": "tomers as “static linking in the large” dependency clo-",
+     "kind": "hindsight",
+     "note": "This is the paper's most interesting claim about users. Customers adopt container images not for isolation or orchestration but to ship an exact, tested dependency closure, and images are a wasteful way to do it, which is why all this deduplication and lazy loading is needed. The observation fits the success of statically linked Go binaries, reproducible closures in Nix, and WebAssembly components as smaller deployable units. Lambda's own layers and managed runtimes are partial answers. A packaging format that names dependencies by content hash and lets the platform share them would remove much of this system's reason to exist."
+    },
+    {
+     "page": 12,
+     "quote": "start, a feature of AWS Lambda which reduces cold-start",
+     "kind": "hindsight",
+     "note": "SnapStart (2022 for Java, extended to Python and .NET in 2024) restores a microVM from a memory snapshot taken after initialisation, and it reuses this chunk store and cache. Snapshots are a harder case than images: memory is read densely and in fault order, restored VMs must regenerate secrets and random state (Brooker et al.'s 2021 work on restoring uniqueness), and latency budgets are tighter. Research followed on the restore path, compressing snapshots (Sabre, OSDI 2024) and prefetching recorded working sets, while Fork in the Road (OSDI 2025) found user-code initialisation dominating even where sandbox creation is fast.",
+     "refs": [
+      "sabre-hardware-accelerated-snapshot-compression-2024",
+      "fork-in-the-road-2025"
+     ]
+    }
+   ]
   }
+ ],
+ "evaluation": "This is an experience paper, and its evidence is production telemetry rather than experiments. What is measured: deduplication effectiveness at chunk creation (80% of uploads with no unique chunks; mean 4.3% and median 2.5% unique among the rest; Figure 5 split by image size), per-tier hit rates over one week in one large region (Figures 7 and 8), latency of AZ hits versus S3 (550 microseconds against 36 ms at the median, 3.7 ms against 175 ms at the 99.9th percentile), the 4-of-5 erasure code against a hypothetical 4-of-4 read (Figure 9), cache server GET and PUT latency (Figure 10) and read latency at the local agent (Figure 11).\n\nHow to read the key figures. Figure 7's medians describe the fleet weighted by chunk fetches, which favours popular functions; Figure 8's left tail is new functions, the case customers notice. Figures 10 and 11 together show where time goes: under 50 microseconds at the cache server, about 550 microseconds for the round trip, about 2.75 ms by the time the agent has reconstructed, decrypted and verified the chunk. That gap is the most actionable finding in the paper, and the authors are working on it.\n\nWhat is missing:\n\n- **End-to-end cold starts.** No distribution of start times for image functions by size, popularity or age, and no comparison with the zip path the system replaced or with eager image pulls.\n- **Access patterns.** No measurement of how many chunks or bytes a typical start reads, which decides the value of laziness and of the 512 KiB chunk size.\n- **Baselines.** Erasure coding is compared with an unreplicated hypothetical, not with replication plus hedged requests; DADI, FaaSNet and eStargz are described but not measured.\n- **Cross-customer sharing.** Deduplication is not split into within-customer reuse and cross-customer sharing, so the benefit specific to convergent encryption is unquantified.\n- **Security analysis.** Properties of convergent encryption and the salt are argued, not modelled against an explicit adversary.\n- **Breadth.** One region, one week; nothing on behaviour during incidents, though the metastability tests are described.\n\nThreats to validity are mostly of omission rather than distortion: the numbers given are credible and carefully labelled, including inconvenient ones such as multimodal latency and FUSE jitter. The claims that the caches perform well and that deduplication is effective follow from the data. The headline claim, that 10 GiB images start without regressing cold starts, is asserted rather than shown.",
+ "strengths": [
+  {
+   "point": "Design driven by the trust boundary",
+   "detail": "Choosing block-level loading so that no file-system parsing happens in shared host components keeps Firecracker's isolation model intact, and every later choice follows from it. The paper states the reasoning plainly, which makes it a model for how security constraints should shape architecture."
+  },
+  {
+   "point": "Deduplication without shared keys",
+   "detail": "Deterministic flattening, content-derived keys, ciphertext-derived names and per-customer manifests together give cross-customer deduplication, end-to-end integrity and per-customer access control. The footnote on non-committing AEADs shows the cryptographic details were thought through rather than assembled from defaults."
+  },
+  {
+   "point": "Operational reasoning at a level rarely published",
+   "detail": "Blast-radius control through salts, a garbage collector with an alarmed expired state, constant-work erasure coding, metastability analysis and routine empty-cache testing are lessons most systems learn through outages. Having them written down with the reasoning is the paper's lasting value."
+  },
+  {
+   "point": "Candour about what did not work",
+   "detail": "The paper reports multimodal latency that percentiles hide, FUSE jitter that is forcing a rewrite, brittle compiler vectorisation, and a decryption cost that dominates L2 hits. These admissions make the remaining numbers more credible."
+  },
+  {
+   "point": "Proven at extreme scale",
+   "detail": "The system has served hundreds of trillions of invocations for over a million customers, with 0.06% of chunk reads reaching S3. Few designs in the literature come with that operating record."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "No end-to-end cold-start data",
+   "detail": "The paper's goal is cold starts that do not regress, but it shows only cache and component metrics. Without start-time distributions by image size and popularity, the reader cannot tell how image functions compare with zip functions or how bad the new-function tail is."
+  },
+  {
+   "point": "Sparsity assumed, not measured on Lambda",
+   "detail": "The 6.4% figure is from a 2016 study of Docker Hub images. Functions that load large models or many modules at start read most of their image, and the design gives them little; ServerlessLLM and later model-loading work address that case separately."
+  },
+  {
+   "point": "Weak baselines for key choices",
+   "detail": "Erasure coding is compared with a hypothetical unreplicated read rather than replication with hedging, the 512 KiB chunk size and fixed-size chunking are not compared with alternatives, and related systems are discussed without measurement."
+  },
+  {
+   "point": "Convergent encryption's leak is not analysed",
+   "detail": "Content-derived keys allow anyone with chunk-store access to confirm guessed plaintexts. The threat model limits who can probe, and salts vary names, but the paper offers argument rather than an explicit adversary model or quantified exposure."
+  },
+  {
+   "point": "The worker path dominates miss latency",
+   "detail": "L2 hits take about 2.75 ms at the agent against under 50 microseconds at the server, with decryption, reconstruction and a four-thread FUSE path in between. The system's own security and plumbing cost more than its network, which the paper acknowledges but had not yet fixed."
+  },
+  {
+   "point": "Constant work holds only for cache node failure",
+   "detail": "The erasure-coded cache does the same work whether a node is slow or healthy, but a miss storm changes the work by orders of magnitude. Protection against that relies on concurrency limits elsewhere in Lambda, which are described but not evaluated."
+  }
+ ],
+ "hindsight": "The paper was published in 2023, three years after the system shipped, so its hindsight is short but already informative. Its core design, lazy block-level loading of content-addressed, deduplicated chunks through tiered caches, has become the standard description of how a serverless platform moves code, and it is cited by most subsequent cold-start papers.\n\nThe same storage system now backs **Lambda SnapStart**, which launched for Java in 2022 and was extended to Python and .NET in 2024. Snapshots exposed the limits the paper anticipates: memory is read densely and in fault order, restored instances must refresh randomness and secrets, and decryption and FUSE overheads matter more when budgets are tens of milliseconds. The planned move from FUSE to **userfaultfd** matches what snapshot research had converged on, with REAP (ASPLOS 2021) and FaaSnap (EuroSys 2022) prefetching recorded working sets. **Sabre** (OSDI 2024) reversed the decision not to compress, using an on-chip accelerator to compress snapshot pages and decompress while streaming.\n\nThe broader cold-start literature moved past bytes. **Dirigent** (SOSP 2024) showed Kubernetes-style control planes, not sandboxes, limit cold-start throughput under churn. **Fork in the Road** (OSDI 2025), on Ant Group's platform, found runtime shims and user-code initialisation dominate once sandbox creation is fast. Meta's **XFaaS** (SOSP 2023) avoided the problem for trusted internal code by pushing all code to all workers and sharing runtimes, an option unavailable to a public multi-tenant provider. In the container ecosystem, AWS's own **SOCI** for Fargate (2022), GKE Image Streaming (2021) and Nydus pursued lazy loading at file or chunk level where the trust boundary allows it.\n\nThe largest new consumer of these ideas is **model loading**. LLM inference images and checkpoints run to tens or hundreds of gigabytes, are read almost entirely at start and must reach GPU memory, so sparsity fails and bandwidth, prefetch order and multi-tier caching become central. ServerlessLLM (OSDI 2024) and later model-streaming systems apply chunked, tiered, locality-aware loading to weights, which is this paper's design with its sparsity assumption removed.\n\nWhat aged less well is the implied claim that image size no longer matters. In practice AWS still advises small images and minimal initialisation for fast starts, SnapStart exists because loading bytes was not the whole cost, and the paper's own lesson that containers are an inefficient form of static linking points to packaging, not caching, as the long-term fix.",
+ "future": "Starting this design today, I would keep the control-plane flattening, content-addressed chunks, convergent encryption with a committing integrity check, salts for blast radius, root-based garbage collection with an alarmed expired state, and an erasure-coded AZ cache. Those choices are well argued and proven.\n\nI would change four things. First, **record and prefetch**: log which chunks each function version reads during its first starts and fetch them in parallel at the next placement decision, before the guest asks, as REAP does for snapshots. Second, **remove the worker bottleneck**: map chunks directly with userfaultfd or a vhost-user block backend, use hardware-accelerated AES-GCM-SIV or similar with a separate committing hash, and decrypt in place, since the paper shows the worker path, not the network, dominates L2 hits. Third, **adapt chunk size** per image from observed access patterns, and consider content-defined boundaries for images whose lower layers change. Fourth, **cache-aware placement**: let the Worker Manager prefer workers that already hold a function's hot chunks, and prime the AZ cache at creation so new deployments do not form the left tail.\n\nBeyond that, the same pipeline should serve images, memory snapshots and model weights, with GPU-direct paths for inference functions where weights are read in full.\n\nOpen problems remain: quantifying the confirmation leak of convergent encryption under realistic insider threats, reasoning formally about cache-induced metastability rather than testing for it, and the packaging question the authors raise themselves, a dependency format compact and shareable enough that most of this machinery becomes unnecessary.",
+ "refs": [
+  "firecracker-2020",
+  "serverlessllm-2024",
+  "dirigent-lightweight-serverless-orchestration-2024",
+  "fork-in-the-road-2025",
+  "sabre-hardware-accelerated-snapshot-compression-2024",
+  "xfaas-hyperscale-and-low-cost-serverless-functio-2023",
+  "the-tail-at-scale-2013",
+  "metastable-failures-2022",
+  "retry-bugs-and-wasabi-2024",
+  "tinylfu-a-highly-efficient-cache-admission-polic-2017",
+  "fifo-queues-are-all-you-need-for-cache-eviction-2023",
+  "serverless-in-the-wild-2020",
+  "memory-resource-management-in-vmware-esx-server-2002"
  ],
  "terms": [
   {
-   "term": "Sparse loading",
-   "meaning": "Fetching only the parts of an image that the running application actually reads."
+   "term": "Cold start",
+   "meaning": "Starting a new function instance when no warm sandbox is available; here the time includes fetching whatever image data the start reads."
+  },
+  {
+   "term": "Deterministic flattening",
+   "meaning": "Applying an image's tar layers once, at function creation, with a serial ext4 writer that fixes timestamps and allocation, so identical files produce identical blocks across images."
+  },
+  {
+   "term": "Chunk",
+   "meaning": "A fixed 512 KiB slice of the flattened file system, encrypted and stored under a content-derived name; the unit of caching, deduplication and transfer."
+  },
+  {
+   "term": "Local agent",
+   "meaning": "The per-function host process that backs the microVM's block device, serving reads from caches and writes to a local copy-on-write overlay; initially via FUSE, moving to userfaultfd."
   },
   {
    "term": "Convergent encryption",
-   "meaning": "Encrypting each block with a key derived from its own contents, so identical plaintexts give identical ciphertexts and can be deduplicated."
+   "meaning": "Encrypting data under a key derived from its own content, so identical plaintexts produce identical ciphertexts and can be deduplicated without sharing keys; from Farsite (2002)."
   },
   {
-   "term": "Flattening",
-   "meaning": "Applying the layers of a container image in order into one filesystem image, done deterministically so unchanged files give identical blocks."
+   "term": "Manifest",
+   "meaning": "The per-image list of chunk offsets, keys and hashes; only its key table is encrypted under the customer's KMS key, and the whole is authenticated, so garbage collection can read chunk lists without keys."
   },
   {
-   "term": "Erasure coding (4 of 5)",
-   "meaning": "Splitting a chunk into five stripes so any four rebuild it, giving fault and tail-latency tolerance for 25 percent overhead."
+   "term": "Key commitment",
+   "meaning": "The property that a ciphertext authenticates under only one key; AES-GCM lacks it, which is why the manifest also stores a collision-resistant hash per chunk."
+  },
+  {
+   "term": "Salt",
+   "meaning": "A value mixed into key derivation and varied by time, popularity, placement and root, so the same plaintext can map to several chunks; it trades deduplication for blast radius."
+  },
+  {
+   "term": "Blast radius",
+   "meaning": "The share of customers affected when one component or object fails; deduplication enlarges it by making popular chunks shared dependencies."
+  },
+  {
+   "term": "Root",
+   "meaning": "A self-contained namespace of manifests and chunks used by the generational garbage collector; live data is copied from retiring roots to the active one and old roots are dropped whole."
+  },
+  {
+   "term": "Erasure-coded cache",
+   "meaning": "A cache that stores k-of-n coded stripes of each item and lets readers reconstruct from the first k replies, hiding one slow or missing node; Lambda uses 4-of-5 XOR parity."
   },
   {
    "term": "Constant work",
-   "meaning": "A design philosophy where the system does the same amount of work whether or not failures occur, avoiding retry storms."
+   "meaning": "An AWS design principle: the system does the same amount of work in success and failure, so failures do not cause load spikes or retry storms."
   },
   {
    "term": "Metastable failure",
-   "meaning": "A state where an overloaded system keeps itself overloaded, for example a cache that cannot refill because of the load caused by its misses."
+   "meaning": "A state where a trigger such as a cache flush starts a self-sustaining overload, here slower starts raising concurrency and working-set size so the cache cannot refill."
+  },
+  {
+   "term": "LRU-K",
+   "meaning": "An eviction policy that ranks items by the time of their K-th most recent access, resisting scans by items used only once."
+  },
+  {
+   "term": "Five-minute rule",
+   "meaning": "Gray and Putzolu's 1987 rule for when caching an item is cheaper than refetching it; used here as the minimum cache size, raised further to meet a hit-rate goal."
   }
  ],
  "questions": [
-  "Why does Lambda load images at the block level rather than the file level, and what security reasoning supports it?",
-  "How does convergent encryption allow deduplication across customers without letting one customer decrypt another's data?",
-  "Why does the salt in key derivation exist, and what does rotating it trade off?",
-  "Why is erasure coding preferred to replication or retries for the AZ cache?",
-  "What makes a high-hit-rate cache a metastability risk, and how does Lambda mitigate it?"
+  {
+   "q": "Why does Lambda load images at block level rather than file level, as Slacker or eStargz do?",
+   "a": "The constraint is security. Lambda's host components shared across tenants talk to untrusted guests only through a small verified virtio interface, and a file-level loader would need to parse layers and file metadata on the host. At block level the host serves opaque byte ranges, and the guest kernel, already inside the isolation boundary, parses ext4. The cost is lost file semantics: no per-file prefetch, read amplification from 512 KiB chunks, and dependence on guest readahead. AWS's Fargate uses file-level SOCI where the trust boundary differs, which shows the choice follows from the threat model."
+  },
+  {
+   "q": "Explain how convergent encryption lets two customers share a chunk without sharing a key, and what it leaks.",
+   "a": "Each chunk's key is derived from a hash of its content plus a salt, the chunk is encrypted with that key and a fixed IV, and it is named by a hash of the ciphertext. Two customers uploading the same base layer therefore produce the same ciphertext and name, so it is stored and cached once, while each customer's manifest holding the keys is encrypted under that customer's own KMS key. The leak is confirmation: anyone who can guess a plaintext can compute its name and check whether it exists. Lambda limits who can query the store and varies the salt, but does not eliminate the property."
+  },
+  {
+   "q": "Why use erasure coding in a cache, where durability is not needed?",
+   "a": "Because the problem is tail latency, not durability. A start that needs 1,000 chunks almost surely hits the cache's 99.9th percentile at least once, so one slow node sets the start time. Reading five stripes and decoding from the first four hides one slow or failed node at 25% extra storage and requests, cheaper than replicating an in-memory cache. It also keeps hit rates up during deployments without retries, which avoids retry-driven metastability. The weakness in the paper's evidence is that it compares against an unreplicated read rather than replication with hedged requests."
+  },
+  {
+   "q": "The AZ cache hit rate is 99.9%. Why is that dangerous, and what does Lambda do about it?",
+   "a": "At that hit rate the backing store sees a tiny fraction of traffic, so if the cache empties, S3 load rises up to 500 times. S3 can take it, but starts slow down, and by Little's law slower starts mean more concurrent sandboxes, more new starts and a different working set, which can keep the cache from refilling. Lambda caps in-flight starts, rejecting new ones beyond the limit, and regularly tests cold starts from an empty cache at maximum concurrency. The general lesson is that a high-hit-rate cache is a load multiplier whose failure mode must be tested, not assumed."
+  },
+  {
+   "q": "What does the salt trade off, and why is it placed in key derivation?",
+   "a": "Deduplication makes a popular chunk a dependency of many customers, so its corruption, unavailability or hot-spotting has a wide blast radius. Mixing a salt into key derivation, varied by time, popularity, availability zone and root, makes the same plaintext produce several distinct chunks with independent fates, at the cost of storing and caching duplicates. Putting it in key derivation means only the chunk creator needs to know about it; caches, garbage collection and workers just see different names. It also lets the collector ensure new chunks never deduplicate into a root being retired."
+  },
+  {
+   "q": "The paper reports cache hit rates and latencies but not cold-start times. How would you evaluate the system properly?",
+   "a": "I would measure end-to-end start time for image functions, split by image size, bytes read at start, function age and invocation frequency, and compare with the zip path and with eager image pulls on the same workers. I would record which chunks each start reads to test the sparsity assumption and to evaluate chunk sizes. For the cache I would compare 4-of-5 coding with two replicas plus hedged requests at equal cost. And I would break down a miss into network, reconstruction, decryption and FUSE time, since the paper's own numbers suggest the worker path dominates."
+  },
+  {
+   "q": "Why might the 512 KiB chunk size be wrong for some workloads?",
+   "a": "Large chunks reduce metadata, request counts and give free readahead for sequential reads, which suits starts that scan libraries. But a 4 KiB random read that misses must fetch, decrypt and verify the whole chunk, up to 128 times amplification, and large chunks deduplicate worse because one changed file dirties the whole chunk. Workloads with scattered small reads, such as Python importing many small modules, pay this repeatedly. An adaptive size per image, or prefetch driven by recorded access traces, would serve both patterns."
+  },
+  {
+   "q": "How would you extend this system to serverless LLM inference?",
+   "a": "Model weights break the sparsity assumption: they are tens of gigabytes and read in full at start, so laziness only reorders the transfer. The useful parts carry over: content-addressed chunks deduplicate shared base models, tiered caches keep hot weights near GPUs, and erasure-coded or striped reads raise bandwidth. I would add locality-aware placement so functions land where weights are already in host memory or local NVMe, stream chunks in the order the loader consumes them, and load directly into GPU memory. ServerlessLLM follows this path with a multi-tier checkpoint store and locality-aware scheduling."
+  }
  ],
  "related": [
   {
    "id": "firecracker-2020",
-   "why": "The MicroVM layer this system plugs into, with the same untrusted-code security model."
-  },
-  {
-   "id": "serverless-in-the-wild-2020",
-   "why": "Characterises cold starts and keep-alive, the problem that fast image loading reduces from the other side."
-  },
-  {
-   "id": "cloud-programming-simplified-a-berkeley-view-on-2019",
-   "why": "Names start-up time and package size as serverless limits."
+   "why": "The microVM and security boundary this system plugs into; its virtio-only interface is why loading happens at block level."
   },
   {
    "id": "sabre-hardware-accelerated-snapshot-compression-2024",
-   "why": "Another approach to loading snapshots quickly for serverless microVMs."
+   "why": "Revisits the decision not to compress, using an on-chip accelerator to compress microVM snapshots on the restore path."
+  },
+  {
+   "id": "serverlessllm-2024",
+   "why": "Applies tiered, locality-aware loading to model checkpoints, the case where this paper's sparsity assumption fails."
+  },
+  {
+   "id": "fork-in-the-road-2025",
+   "why": "Shows that once sandboxes and bytes are fast, runtime shims and user-code initialisation dominate cold starts in production."
+  },
+  {
+   "id": "xfaas-hyperscale-and-low-cost-serverless-functio-2023",
+   "why": "Meta's opposite strategy for trusted code: push all code to every worker and share runtimes instead of loading images on demand."
+  },
+  {
+   "id": "metastable-failures-2022",
+   "why": "Names and analyses the failure class the paper guards against when a high-hit-rate cache empties."
+  },
+  {
+   "id": "occupy-the-cloud-distributed-computing-for-the-9-2017",
+   "why": "PyWren worked around Lambda's 250 MB packages with a prebuilt runtime; container images and this loader removed the need."
   },
   {
    "id": "dirigent-lightweight-serverless-orchestration-2024",
-   "why": "Redesigns the orchestration path to cut sandbox creation latency."
-  },
-  {
-   "id": "gray-failure-2017",
-   "why": "Partial failures such as slow cache nodes are the motivation for erasure-coded reads."
+   "why": "Moves the cold-start question from data movement to the control plane, which this paper treats as fixed."
   }
  ]
 }

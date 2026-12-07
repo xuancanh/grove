@@ -1,289 +1,455 @@
 {
  "id": "kflex-2024",
- "tldr": "KFlex extends eBPF so kernel extensions can have their own heap, arbitrary data structures and unbounded loops while the kernel stays safe. The one idea: kernel safety is two separate properties, kept apart and enforced by different tools, with the eBPF verifier checking kernel interface use and cheap runtime checks guarding the extension's own memory and termination.",
- "why": "eBPF is fast and widely deployed, but the verifier cannot reason about arbitrary data structures or loops, so extensions are limited to kernel-provided maps and bounded loops. Earlier alternatives either needed a new language and OS (SPIN) or paid heavy runtime checks (VINO). Applications that want to offload a fast path, such as Memcached SETs or Redis sorted sets, hit these limits. KFlex shows a way to widen what can be offloaded without widening and complicating the verifier.",
+ "version": 2,
+ "tldr": "KFlex extends Linux eBPF so that extensions can build their own data structures in a private heap and run loops with no provable bound. It splits safety in two: eBPF's verifier still checks every use of kernel objects and functions, while the extension's own memory is sandboxed by one-instruction address masking and runaway loops are cancelled by faulting on a poisoned load, with cleanup tables the verifier computed ahead of time. Offloading all of memcached or Redis's ZADD into the kernel then beats user space by 1.6 to 3x. Verdict: the decomposition is right and parts are already upstream, but the application numbers mostly measure kernel bypass, and cancellation is too slow and too coarse for production fast paths as built.",
+ "why": "eBPF is now how Linux is customised in production (networking, observability, security, and since 2024 CPU scheduling through sched_ext), and its verifier's restrictions are the daily pain point of everyone who writes it. KFlex is the clearest statement of how to relax them without a new language or a bigger verifier, and its pieces (exceptions, arenas, timed loop exits, recoverable locks) map directly onto what upstream BPF did in 2023 to 2025. For interviews it is a compact case study in choosing a different enforcement mechanism for each part of a safety property.",
+ "context": "Downloading code into a running kernel is an old idea. **SPIN** (SOSP 1995) let applications install Modula-3 extensions and relied on the type-safe language and a trusted compiler; **VINO** (OSDI 1996) took arbitrary C and wrapped it in software fault isolation plus transactions that could abort a misbehaving extension; Necula and Lee's proof-carrying code (OSDI 1996) attached machine-checkable safety proofs; and the exokernel (SOSP 1995) used downloaded packet filters and handlers as one of its secure-binding techniques. None of these reached a mainstream kernel. The language route needed a new OS, the SFI route cost too much with 1990s instrumentation, and proofs were too hard to produce.\n\nWhat did reach production was BPF, first as a packet-filter virtual machine and, from Linux 3.18 (2014) onwards, as **eBPF**: a small register ISA, a JIT, and an in-kernel **verifier** that symbolically executes every path of a program before it is attached to a hook. Because the check happens once at load time, extensions run with no per-instruction overhead, and because the input is bytecode, any compiler that targets it works. By 2024 eBPF carried load balancers (Katran, Cilium), observability, security policy (LSM hooks) and Windows had its own port. The price is expressiveness. To keep verification tractable the verifier rejects loops it cannot bound, allows a program one lock at a time, and offers only kernel-defined data structures (maps). Each relaxation has been a separate kernel feature with its own proof technique: bounded loops (5.3), `bpf_loop` (5.17), kernel-provided linked lists and red-black trees with `bpf_obj_new` (6.1 to 6.2), open-coded iterators (6.4). That makes the verifier, already tens of thousands of lines of the most security-sensitive code in the kernel, bigger and more bug-prone; Jia et al. argued at HotOS 2023 that kernel extension verification in this style is untenable.\n\nThe workload pressure came from microsecond-scale services. BMC (NSDI 2021) showed that a memcached GET cache at the XDP hook could beat the kernel network stack by a large factor, but it could not handle SETs, because inserting into a cache needs dynamic allocation and pointer-based structures that eBPF forbids. Kernel-bypass systems such as IX and Arrakis (OSDI 2014) got similar speed by leaving the kernel, at the cost of dedicated cores and a separate stack.\n\nKFlex's bet is that the verifier is doing two different jobs, and only one of them needs it. Checking that an extension uses kernel memory, kernel references and kernel functions correctly does require semantic knowledge of kernel invariants, so keep the verifier there. Checking that an extension stays inside its own memory and eventually stops requires no semantics at all, so do it with cheap runtime mechanisms: masking-based SFI in the style of Wahbe et al. (SOSP 1993), and a cancellation scheme that turns a watchdog decision into a page fault. Keeping the eBPF ISA and helper interface means existing programs and toolchains keep working, which is the practicality argument against SPIN-style designs.",
  "contributions": [
-  "A split of kernel safety into kernel-interface compliance (checked statically by the eBPF verifier) and extension correctness (checked at runtime for memory bounds and termination).",
-  "A lightweight software fault isolation scheme for an extension-owned heap, using address masking and eliding guards when the verifier's range analysis proves an access safe.",
-  "Extension cancellations: a way to terminate a stuck extension and release every kernel object it holds, at close to zero cost for well-behaved extensions.",
-  "Shared heaps mapped into user space with pointer translation and time slice extension, so extensions and applications can co-design.",
-  "An implementation in Linux 6.9 (15k lines), with parts already upstreamed, and offloads of Memcached (GET and SET) and Redis (including ZADD) that beat user space."
+  "A decomposition of extension safety into kernel-interface compliance, enforced by the existing eBPF verifier, and extension correctness (own-memory safety and termination), enforced at run time.",
+  "Extension heaps of up to many gigabytes, mapped size-aligned so every pointer can be sandboxed with one AND plus base-register addressing, with guards removed wherever the verifier's range analysis already proves the access in bounds (76% of guards in the paper's data structures).",
+  "Extension cancellations: unbounded loops get a load of a shared terminate word on each back edge, a watchdog nulls that word to force a fault, and per-cancellation-point object tables computed by the verifier release the kernel references the extension held.",
+  "A shared heap between kernel extension and user process, with pointer translation on store and an rseq-based time-slice extension so a user thread holding a shared spin lock is not preempted mid-critical-section.",
+  "Full in-kernel offloads of memcached (GET and SET) and Redis (including ZADD with an on-demand skiplist) that run 1.6 to 3x faster than user-space baselines, plus partial upstreaming of exceptions and stack unwinding."
  ],
  "sections": [
   {
    "title": "1 Introduction",
    "page": 1,
-   "summary": "States the four properties wanted from an extension framework (safety, flexibility, performance, practicality), shows that existing approaches give three at most, and introduces the KFlex split of safety into two properties.",
+   "summary": "The paper sets out four properties for an extension framework (safety, flexibility, performance, practicality) and claims every prior approach gives up one of the last three. Its central observation is that safety itself has two parts with different requirements: what an extension does to kernel-owned state needs semantic checks, while what it does to its own memory needs only bounds and termination. KFlex therefore keeps eBPF's verifier for the first and adds SFI and cancellation for the second, retaining the eBPF ISA and helper interface so existing programs run. The introduction previews the memcached, Redis and data-structure results and notes partial upstreaming.",
    "notes": [
     {
      "page": 1,
-     "quote": "Ideally, a framework for kernel extensibility must pro-",
-     "kind": "definition",
-     "note": "Safety, flexibility, performance and practicality are the yardsticks for the whole paper. Practicality means no new language or toolchain, which is what has blocked safe-language approaches."
-    },
-    {
-     "page": 1,
-     "quote": "KFlex divides kernel safety into (1) kernel-interface",
+     "quote": "based on the observation that kernel safety comprises two",
      "kind": "key",
-     "note": "Accesses to kernel-owned objects need semantic checks, such as keeping invariants on kernel data structures, so a verifier suits them. Accesses to the extension's own memory only need bounds and termination, which simple runtime checks give cheaply and for any code."
-    },
-    {
-     "page": 2,
-     "quote": "KFlex’s use of distinct mechanisms to guarantee safety",
-     "kind": "key",
-     "note": "The two mechanisms help each other. Verifier guarantees reduce the runtime checks needed, and runtime checks remove the need to teach the verifier about arbitrary code, which keeps the verifier smaller and safer."
-    }
-   ]
-  },
-  {
-   "title": "2 Background and motivation",
-   "page": 2,
-   "summary": "Defines what a kernel extension is and compares safe languages, software fault isolation and static verification against the four properties. It then explains the eBPF restrictions that limit flexibility.",
-   "notes": [
-    {
-     "page": 3,
-     "quote": "Software Fault Isolation (SFI). This approach—first pro-",
-     "kind": "context",
-     "note": "VINO sandboxes extensions with bounds checks and a transaction-style abort. It works with any language but runtime checks on every access made it slow.",
+     "note": "This is the exokernel's separation of protection from management applied inside one kernel: the kernel polices only what touches its own state and leaves the rest to the extension. The split works only because the two kinds of memory never alias, which section 3 guarantees by placing the heap in its own virtual region. The cost the paper does not dwell on follows directly: anything the verifier tracks, such as a referenced socket, cannot be stored in the heap, because a pointer in sandboxed memory is just an integer the verifier no longer follows. Heap data structures can index kernel objects only by value or by IDs looked up again later.",
      "refs": [
       "exokernel-1995"
      ]
     },
     {
+     "page": 2,
+     "quote": "statically compute the set of kernel resources acquired by",
+     "kind": "key",
+     "note": "This is the less obvious half of the design and the one most worth understanding. Aborting arbitrary kernel code midway is normally unsafe because locks and reference counts are left dangling; VINO needed transactions and undo logs to do it. KFlex avoids rollback by aborting only inside extension code, never inside a helper, and by knowing in advance, from the verifier's symbolic execution, exactly which kernel references are live at every point where an abort can happen. The cleanup becomes a lookup in a table, not a runtime log, which is why a correct extension pays nearly nothing for the ability to be cancelled."
+    }
+   ]
+  },
+  {
+   "title": "2 Background and Motivation",
+   "page": 2,
+   "summary": "The section defines the four target properties and reviews three prior approaches. Safe-language systems (SPIN, Singularity, Tock) are flexible and fast but require a new OS and language. SFI systems (VINO) accept arbitrary code but are said to be too slow. Static verification (proof-carrying code, eBPF) is fast and language-neutral but cannot handle arbitrary data structures or unbounded loops, so eBPF restricts programs to kernel maps, provably bounded loops and a single lock. Extending the verifier one feature at a time is slow to upstream and enlarges a security-critical component, which motivates a more general fix.",
+   "notes": [
+    {
      "page": 3,
-     "quote": "eBPF prevents exten-",
-     "kind": "limitation",
-     "note": "eBPF forbids extension-defined data structures and loops without a provable bound. Even walking a linked list is rejected, and extensions may hold only one lock because the verifier cannot prove deadlock freedom."
+     "quote": "to prohibitive performance overheads, which prevents these",
+     "kind": "critique",
+     "note": "This judgement leans on VINO's 1996 numbers and is out of date. Masking-based SFI has cost a few per cent to perhaps 20% for two decades: Native Client (2009), WebAssembly engines with guard regions, and LFI (ASPLOS 2024, which the paper cites) all run untrusted native code close to full speed. KFlex's own memory sandbox is exactly this kind of SFI. The real distinction from VINO is not that runtime checks are slow, but that the verifier lets KFlex skip checks on kernel-interface accesses entirely and elide many heap checks. Table 1's tick-and-cross framing overstates how far apart the three approaches really are.",
+     "refs": [
+      "native-client-2009",
+      "bringing-the-web-up-to-speed-with-webassembly-2017"
+     ]
+    },
+    {
+     "page": 3,
+     "quote": "extensions today can only acquire a single lock because the",
+     "kind": "hindsight",
+     "note": "This restriction is a good example of the treadmill the paper complains about, and of how upstream eventually answered it. In 2025 Kumar Kartikeya Dwivedi (this paper's first author) and Alexei Starovoitov merged resilient queued spin locks (rqspinlock, Linux 6.15), which detect deadlock and time out instead of requiring the verifier to prove deadlock freedom. That lets a BPF program hold more than one lock. It is the KFlex idea of tolerating misbehaviour at run time and recovering, applied at the granularity of one lock acquisition rather than cancelling the whole extension."
     },
     {
      "page": 4,
      "quote": "Second, it leads to an increase in the complexity of the veri-",
-     "kind": "limitation",
-     "note": "The usual fix, teaching the verifier more, is slow to merge and makes the verifier bigger, and the verifier is part of the trusted code. Prior work has found bugs in it. KFlex avoids this path."
+     "kind": "critique",
+     "note": "The argument is sound, but KFlex does not escape it. It adds about 2,500 lines to the verifier and JIT, and its cancellation safety rests on the verifier's resource tracking being exactly right; a bug there now leaks a reference or leaves a lock held on abort, rather than only accepting a bad program. The trusted base shrinks in one dimension (no new proof rule per data structure) and grows in another (instrumentation, guard elision, object tables). A fair comparison would count both, and the paper does not attempt it."
     }
    ]
   },
   {
-   "title": "3.1-3.2 Programming model and memory safety",
+   "title": "3 KFlex Design and 3.1 Programming Model",
    "page": 4,
-   "summary": "Extensions declare a heap and use malloc, free and spin locks. The runtime masks every heap pointer so it stays inside the heap, and removes the mask when the verifier proves it unnecessary.",
+   "summary": "KFlex runs in three steps: the unchanged eBPF verifier checks kernel-interface compliance, the instrumentation engine (Kie) adds heap guards and loop instrumentation using the verifier's range and loop analyses to keep them few, and the extended JIT emits native code that the runtime executes. Programmers declare a heap with a size, allocate and free from it, write unbounded loops, and use a queue-based spin lock shared with user space. Listing 1, a linked-list key-value store at the XDP hook, exercises all of these. The one new rule is that any kernel resource acquired inside a loop iteration must be released in the same iteration.",
    "notes": [
     {
-     "page": 4,
-     "quote": "KFlex allocates the extension-",
-     "kind": "method",
-     "note": "Extension memory lives in its own region of kernel virtual address space, so it cannot alias kernel memory. That is what lets simple masking replace complex checks."
+     "page": 5,
+     "quote": "KFlex requires that loops in the extension code",
+     "kind": "limitation",
+     "note": "The constraint is what makes object tables finite: if each iteration releases what it took, the set of held kernel resources at a cancellation point does not depend on the iteration count. It rules out loops that gather references, such as collecting a batch of sockets or tasks to act on after the loop, or taking a reference per node while walking a kernel structure. The evidence that this rarely matters is the authors' own seven workloads, all of which keep kernel interaction minimal by design. Tracing and scheduling extensions that walk kernel objects are the users most likely to hit it."
     },
+    {
+     "page": 5,
+     "quote": "can safely hold multiple instances of KFlex’s spin lock",
+     "kind": "critique",
+     "note": "Safe here means safe for the kernel, not deadlock-free. An ABBA deadlock between two invocations, or between the extension and user space, is resolved only when the watchdog cancels the extension, which takes seconds and unloads it on every CPU. The paper also does not say what happens to KFlex spin locks the extension holds at the moment of cancellation: they live in extension memory, so the object table does not cover them, and a user-space thread waiting on one could spin indefinitely. Upstream's rqspinlock took the more contained route of failing the single acquisition."
+    }
+   ]
+  },
+  {
+   "title": "3.2 Memory Safety Using Lightweight SFI",
+   "page": 5,
+   "summary": "The heap is mapped at an address aligned to its size and populated lazily from a per-CPU allocator. Every heap dereference is guarded by masking the pointer down to its offset bits and adding the heap base, so any pointer, however corrupt, lands inside the heap. The authors chose masking over bounds-check-and-trap because it is one instruction and never branches. Guards are removed where the verifier's range analysis already proves an access in bounds. An optional performance mode skips read guards, giving up confidentiality of kernel memory but not integrity, on the argument that most eBPF is loaded by privileged users anyway.",
+   "notes": [
     {
      "page": 5,
      "quote": "First, KFlex masks the pointer’s address, keeping only the",
      "kind": "method",
-     "note": "A heap of size 2^n is aligned to its size, so masking to the low n bits and adding the base always lands inside the heap. With a 256 byte heap, address 524 becomes 12 and then 268. A valid pointer is unchanged."
-    },
-    {
-     "page": 5,
-     "quote": "We chose to sanitize heap accesses using address masking,",
-     "kind": "key",
-     "note": "Masking costs about one instruction, while trapping on out-of-bounds needs extra instructions for every access. The kernel does not care about semantics inside extension memory, so a wrong pointer being redirected is acceptable."
+     "note": "Masking gives a weaker guarantee than people often assume. A buggy pointer is not caught; it is silently redirected to some other heap location, so a use-after-free or overflow corrupts unrelated extension data instead of faulting. That is acceptable for kernel safety, which is all KFlex promises, but it makes extension bugs harder to find and means the heap's contents cannot be trusted after a bug. It also has a security side benefit the paper does not mention: a masked address cannot be steered outside the heap by speculation either, which is why WebAssembly engines and the BPF arena use the same style of check."
     },
     {
      "page": 6,
-     "quote": "Finally, KFlex’s SFI also supports a “performance mode”",
-     "kind": "limitation",
-     "note": "Performance mode skips masking on reads, so a malicious extension can read kernel memory. Writes stay checked. It suits trusted settings such as tracing or extensions loaded by privileged users."
+     "quote": "sanitize read instructions, which reduces overhead but leads",
+     "kind": "critique",
+     "note": "Unsanitised reads can touch any kernel address; safety then rests on the fault-handling path catching bad ones and cancelling, the same exception-table trick BPF already uses for probe reads. The trade looks poor on the paper's own data: Figure 5 shows performance mode saving only 1 to 4% of latency, while the cost is that the extension can read any kernel secret, including through speculation. It only makes sense where loaders are root and the code is trusted, which the authors acknowledge; there, the arguably better option is a plain kernel module."
     }
    ]
   },
   {
-   "title": "3.3 Safe termination by extension cancellations",
+   "title": "3.3 Safe Termination Using Extension Cancellations",
    "page": 6,
-   "summary": "A stuck extension must be stopped without leaving locks or reference counts held. KFlex defines cancellation points and a per-point table of kernel objects held there, computed by the verifier.",
+   "summary": "Cancellation points are the back edges of loops the verifier cannot bound and every heap access (since a heap page may be unbacked). KFlex folds both into one mechanism by inserting a load through a terminate pointer on each unbounded back edge: the watchdog cancels an extension by zeroing that pointer, so the next iteration faults. For each cancellation point the verifier's symbolic execution yields an object table of the kernel references held there and their destructors; on a fault the runtime unwinds, runs those destructors and returns. Extensions are never interrupted inside kernel helpers, so no kernel code needs rolling back.",
    "notes": [
     {
      "page": 6,
-     "quote": "Class 1 ( 𝐶 1) consists of all back",
-     "kind": "method",
-     "note": "Cancellation points are loop back edges that cannot be proved to terminate, and heap accesses, because heap pages are populated lazily and a fault must also end the extension. Extensions are never stopped inside kernel helpers, so no kernel code needs rollback."
+     "quote": "that the kernel is restored to a quiescent state from which",
+     "kind": "critique",
+     "note": "The guarantee stops at the kernel boundary. A cancelled extension can leave its own heap half-updated, a linked list with a dangling next pointer or a hash bucket partly rehashed, and that heap is shared with a user-space process that will keep reading it. VINO aborted extensions transactionally; KFlex deliberately does not, and leaves repair to the application. For a cache that is tolerable (drop the heap and rebuild), but for anything stateful the application needs its own crash-consistency discipline, and the paper offers no help with it."
     },
     {
      "page": 6,
-     "quote": "KFlex reduces the two classes of Cps",
+     "quote": "by inserting a heap access ( *terminate ) in its body before",
      "kind": "method",
-     "note": "A loop is turned into a heap access to a flag address. To cancel, the runtime zeroes that address, the next access faults, and the handler walks the object table and calls each destructor. Normal runs pay only one extra cached load per iteration."
-    },
-    {
-     "page": 6,
-     "quote": "Since KFlex requires all loop iterations",
-     "kind": "limitation",
-     "note": "Kernel resources acquired inside a loop must be released within the same iteration. This makes each object table independent of iteration count. The authors needed no exception for Memcached, Redis or five data structures."
+     "note": "The trick converts a timing decision made on another CPU into a synchronous fault on the extension's own CPU, without polling a clock or counting instructions. It also reuses one path for both cancellation causes, since a heap access to an unbacked page already faults. Its weaknesses are the trigger, not the mechanism: the terminate word is shared across all CPUs, so the cancellation is global, and it fires only when a watchdog notices. Upstream later chose a per-program counter (may_goto, Linux 6.9) and then a timed variant, which bound each invocation rather than the whole extension."
     }
    ]
   },
   {
-   "title": "3.4 Communication with user space",
+   "title": "3.4 Low Overhead Communication with User Space",
    "page": 7,
-   "summary": "User space can map the extension heap directly, giving shared state without system calls. Two problems arise: pointers must be valid in both address spaces, and extensions can preempt user code inside a lock.",
+   "summary": "Real applications cannot run entirely in the kernel, so KFlex lets a user process map the extension heap. Two problems follow. Pointers stored by the extension are kernel addresses, so Kie rewrites heap pointers to their user-space equivalents whenever they are stored, and re-sanitises them on the next kernel-side load. And an extension can preempt a user thread inside a critical section on a shared spin lock, so a user thread holding such a lock can ask for a single 50 microsecond time-slice extension before it is forcibly preempted.",
    "notes": [
     {
      "page": 7,
-     "quote": "Kie translates pointers to",
+     "quote": "the shared heap into a valid user-space address whenever",
      "kind": "method",
-     "note": "When the extension stores a pointer into the shared heap, it is rewritten to the user-space address using the same masking trick with a different base. Unmodified applications can then follow pointers. The check on the next dereference keeps this safe."
+     "note": "Translate-on-store means the heap is always laid out in user-space addresses, and the kernel side, which masks every loaded pointer anyway, gets the right address for free when it rebases. The cost is an extra operation on every pointer store, and stores of pointers computed outside the heap are mangled. The upstream BPF arena (2024) avoids per-store work differently: kernel and user mappings share the same lower 32 bits, so a pointer is valid in both after a cheap address-space cast. That scheme is simpler but is the reason arenas stop at 4 GB."
     },
     {
      "page": 7,
-     "quote": "request a temporary time slice extension",
-     "kind": "method",
-     "note": "A kernel extension can interrupt a user thread holding a lock and then spin on it. KFlex lets user code request a 50 microsecond time slice extension while holding such a lock. If the user thread still stalls, the extension is cancelled."
+     "quote": "a single time slice extension—which we set to 50 μ s—",
+     "kind": "hindsight",
+     "note": "Letting a user thread briefly defer preemption while holding a lock is an old idea (Symunix in the 1980s, Solaris schedctl), and Linux has argued about it for years. Steven Rostedt proposed an rseq-based slice extension in 2023, and a revised rseq time-slice-extension series from Thomas Gleixner circulated in 2025. The kernel concern is the one KFlex skirts: any process can request the extra slice, so its length must be small enough that it cannot be used to hog a CPU, which is why KFlex grants only one."
     }
    ]
   },
   {
    "title": "4 Implementation",
    "page": 7,
-   "summary": "KFlex is 15k lines on Linux 6.9, built on eBPF maps, the JIT and the verifier. Section 4 covers heap layout, the x86 SFI code, watchdog-based monitoring and upstream status.",
+   "summary": "KFlex is about 15,000 lines on Linux 6.9 and passes the eBPF selftests. Heaps are eBPF maps allocated in the vmalloc region with size alignment and 32 KB guard pages covering eBPF's signed 16-bit offsets, and charged to the owner's memory cgroup. The allocator's backend is jemalloc in user space feeding per-CPU caches that a user-space thread refills. The SFI reserves two x86 registers for base and mask. Stalls are detected by Linux's soft- and hard-lockup watchdogs, cancellation returns a hook-specific default verdict, and cancellation is global across CPUs. Exceptions and stack unwinding were upstreamed; eBPF arenas appeared in parallel.",
    "notes": [
     {
      "page": 8,
-     "quote": "Unfortunately, while such guard pages are necessary, they",
+     "quote": "cause fragmentation in kernel memory since KFlex’s SFI",
      "kind": "limitation",
-     "note": "Size-aligned heaps plus 32KB guard pages on both sides fragment kernel address space, so many large heaps do not fit. The paper suggests Intel MPK to pack heaps more densely."
+     "note": "Size alignment is what makes the mask a single AND, and it is expensive in address space. Two 4 GB heaps cannot sit next to each other because the guard pages push the second to the next 4 GB boundary, so each large heap can waste nearly its own size. x86-64 with four-level paging has a vmalloc area of about 32 TB, so a few dozen 16 GB heaps would exhaust usable aligned slots. The proposed fix, striping heaps with protection keys (Segue and ColorGuard, 2022), brings in hardware that kernel mode only gets through PKS."
     },
     {
      "page": 8,
-     "quote": "KFlex reserves the unused x86 registers R12 and R9",
-     "kind": "method",
-     "note": "Keeping the heap base and mask in reserved registers means each guarded access is an AND plus indexed addressing mode, with no loads."
+     "quote": "A user-space thread spawned by the KFlex runtime monitors",
+     "kind": "critique",
+     "note": "This makes the in-kernel fast path depend on a user-space thread for memory. If that thread is starved or descheduled during a burst of SETs, the per-CPU caches drain and kflex_malloc presumably fails on the hot path, at exactly the load where the offload is meant to help. The paper does not evaluate allocator pressure, large values or fragmentation, all of which the 32-byte-value workloads avoid. Charging heap pages to the owner's memory cgroup, on the other hand, is a careful choice that many kernel-memory schemes miss."
     },
     {
      "page": 8,
-     "quote": "The KFlex runtime implements passive watchdog-driven monitoring",
-     "kind": "limitation",
-     "note": "Stuck extensions are noticed only at second granularity, using Linux soft and hard lockup watchdogs. Metering instructions would be faster to react but too costly. Cancelling on one CPU cancels the extension everywhere."
+     "quote": "implements passive watchdog-driven monitoring of extensions",
+     "kind": "critique",
+     "note": "Linux's lockup detectors run at a default threshold of 10 seconds for hard lockups and 20 for soft lockups. An XDP extension stuck in a loop therefore stalls packet processing on its CPU for that long before KFlex intervenes. For a microsecond-scale service that is an outage, not a hiccup. The paper treats this as tuning for future work, but it is the main reason the cancellation design, as built, guarantees kernel survival rather than service quality."
+    },
+    {
+     "page": 8,
+     "quote": "cancellation on one CPU due to non-termination also leads",
+     "kind": "critique",
+     "note": "Because every CPU shares the terminate word, one pathological input cancels the extension everywhere and unloads it. For the in-kernel memcached there is no user-space server behind it, so a single crafted request that makes a list walk run long takes the whole cache offline until an operator reloads it. Per-invocation cancellation, which the authors list as future work, is a requirement rather than a refinement for any extension that processes untrusted input."
     },
     {
      "page": 9,
      "quote": "Alexei Starovoitov contributed eBPF arenas [19] upstream,",
-     "kind": "context",
-     "note": "Linux now has eBPF arenas with similar features but a 4GB limit due to a different SFI scheme. KFlex aims to bring its scheme upstream for larger heaps."
+     "kind": "hindsight",
+     "note": "Arenas shipped in Linux 6.9 (2024): a sparse, user-mappable region up to 4 GB, sandboxed by 32-bit arithmetic rather than a 64-bit mask, with pointers valid in both address spaces. They became the heap behind sched_ext schedulers, merged in 6.12, which build queues and trees there. So the extension-heap idea won upstream, but in a cheaper and smaller form designed by the subsystem maintainer. KFlex's larger heaps and translation scheme have not, as far as I know, been merged."
     }
    ]
   },
   {
    "title": "5 Evaluation",
    "page": 9,
-   "summary": "Tests offloaded Memcached and Redis against user space and BMC, offloaded data structures against kernel modules, a co-designed Memcached with garbage collection, and how much the verifier reduces SFI guards.",
+   "summary": "On two 96-core Xeon machines with 10 Gbps NICs, a 2,000-line memcached extension at XDP beats BMC and user-space memcached, and a 3,100-line Redis extension at sk_skb beats KeyDB. Five data structures implemented in KFlex cost 9% throughput and 31.7% latency on average against the same code as an unsafe kernel module. Offloading Redis's ZADD, which needs a skiplist allocated on the fast path, gives 1.65x throughput. A memcached variant with garbage collection in user space keeps most of its gain. Static counts show the verifier removes 76% of SFI guards.",
    "notes": [
     {
-     "page": 10,
-     "quote": "We observe that KFlex-Memcached sus-",
-     "kind": "result",
-     "note": "KFlex Memcached gets 1.23 to 2.83 times the throughput of BMC and 2.33 to 3.01 times user space. The gap to BMC widens with more SETs because BMC can only offload GETs. Gains over user space come from skipping the TCP stack and context switches."
+     "page": 9,
+     "quote": "we implement support in Linux to handle TCP’s fast path at",
+     "kind": "critique",
+     "note": "This one sentence hides a large part of the result. Memcached SETs run over TCP, so the authors built a TCP fast path at the XDP hook, ahead of the kernel's real TCP stack. The comparison against user-space memcached is then between a request handled before the network stack and one that traverses full TCP, a socket and a context switch. That is kernel bypass, and it says little about KFlex's safety mechanisms. The paper also does not describe how the XDP TCP path handles loss, reordering or retransmission, which matter for whether it is deployable."
+    },
+    {
+     "page": 9,
+     "quote": "we set key and value sizes to be 32B each",
+     "kind": "critique",
+     "note": "Values were shrunk to 32 bytes because BMC cannot store values larger than keys, so the baseline's limitation sets the workload for everyone. Production cache traces (the Twitter study the paper cites, OSDI 2020) show many values in the hundreds of bytes and up, where copying cost, allocator behaviour and heap fragmentation would start to matter. Combined with a closed-loop client, Zipf 0.99 skew, 30-second runs and a 10 Gbps NIC, the setup favours a lean in-kernel fast path and tells us little about memory pressure.",
+     "refs": [
+      "memcache-at-facebook-2013"
+     ]
     },
     {
      "page": 10,
-     "quote": "We observe that KFlex-Redis sustains",
+     "quote": "difference is that the former does not pay the overhead of",
      "kind": "result",
-     "note": "KFlex-Redis reaches 1.61 to 2.14 times KeyDB throughput. The gain is lower than for Memcached because Redis runs over TCP, so requests must pass the Linux TCP stack before the extension runs."
+     "note": "Read Figure 2 as two separate comparisons. Against user-space memcached, the 2.3 to 3x gap is the stack and context-switch cost; any in-kernel or bypass fast path would get most of it. Against BMC, the gap grows from 1.23x at 90% GETs to 2.83x at 90% SETs, and that growth is the real KFlex contribution: BMC must send every SET to user space while KFlex handles it in the kernel. The fair headline is that KFlex makes write-heavy offloads possible, not that it makes memcached three times faster."
+    },
+    {
+     "page": 10,
+     "quote": "1.61 × -2.14 × greater throughput than KeyDB while providing",
+     "kind": "result",
+     "note": "This is the more honest application number, because the Redis extension sits at sk_skb after the kernel's TCP stack, so stack costs are paid on both sides and the gain comes mainly from avoiding the socket layer and context switches. The tail-latency range starts at 0.97x, meaning one workload got slightly worse, which the authors call an outlier without explanation. Using KeyDB rather than Redis is reasonable for thread parity, but KeyDB has its own locking costs, so this compares two different concurrency designs as well as two placements."
     },
     {
      "page": 11,
-     "quote": "Figure 5 illustrates the performance of the KFlex-based",
+     "quote": "throughput and a latency overhead of 31.7% when perfor-",
      "kind": "result",
-     "note": "Against hand-written kernel modules with no safety, offloaded data structures cost about 9% throughput and 31.7% latency without performance mode. The paper argues this is small next to end-to-end gains such as 1.65 times for Redis ZADD."
+     "note": "This is the clean measurement of what KFlex's safety costs, and it is larger than the application results suggest: about a third more latency per operation than unsafe kernel code. The authors attribute part of it to the eBPF ISA (only ten general registers, a weak memcpy) rather than to guards. What is missing is a comparison against the eBPF way of doing the same thing, a BPF hash map or the kernel-provided rbtree, which would show whether the custom-structure path is even slower than the restricted one for operations eBPF already supports."
     },
     {
      "page": 12,
-     "quote": "KFlex allows developers to run garbage collection in user",
-     "kind": "result",
-     "note": "A co-designed Memcached runs its GC in user space over the shared hash table. It keeps 2.2 to 2.9 times user-space throughput, down slightly from contention."
-    },
-    {
-     "page": 13,
-     "quote": "Table 3 details the results.",
-     "kind": "result",
-     "note": "The verifier's range analysis removes 76% of guards on average, and all of them for several operations. Hashmap lookup keeps both guards because the pointer scalar may exceed the heap size."
+     "quote": "identical, the number of guard instructions elided serves as",
+     "kind": "critique",
+     "note": "Static guard counts are a weak proxy for runtime cost. A guard inside a loop body executes thousands of times, one in setup code once, and Table 3 weights them equally. The row that matters most for key-value work, hashmap lookup, shows none of its two guards elided, and the skiplist operations keep a third to a half. A runtime ablation, the same code with and without elision, would have taken little effort and answered the question directly."
     }
    ]
   },
   {
-   "title": "6-7 Discussion and related work",
+   "title": "6 Discussion",
    "page": 13,
-   "summary": "Lists eBPF pain points (few registers, no SIMD, no memory model), the limit imposed by Linux's narrow interface, and design alternatives. Related work covers VINO, driver isolation, user-space kernels and SFI.",
+   "summary": "The authors list what they would change in eBPF itself (register pressure, no SIMD, no formal memory model) and admit that Linux's narrow extension interface, not KFlex, now bounds flexibility: an in-kernel web server in the style of SPIN is impossible because extensions cannot read files or block. They suggest stacking stronger safety on top, such as writing extensions in Rust or verifying them with Dafny, and sketch faster stall detection using clock reads at loop back edges and denser heap packing with protection keys.",
    "notes": [
     {
      "page": 13,
-     "quote": "KFlex’s flexibility limitations due to Linux’s interface.",
+     "quote": "currently infeasible using eBPF (or KFlex) since Linux does",
      "kind": "limitation",
-     "note": "Extensions cannot read files or do blocking I/O, so SPIN's classic example of an in-kernel web server is still out of reach. KFlex widens what an extension can compute, not what kernel services it can reach."
+     "note": "This is the honest limit of the whole approach. KFlex relaxes what an extension may compute, but what it can do is still bounded by hooks and helpers that kernel maintainers choose to expose, one patch at a time, which is the same incremental process the paper criticised for the verifier. Upstream has widened the interface substantially since (sched_ext in 6.12, struct_ops for TCP congestion control and other subsystems, FUSE-BPF proposals), but each widening is a negotiated kernel ABI. SPIN's flexibility came from designing the kernel for extension; KFlex inherits a kernel that was not."
     },
     {
      "page": 13,
-     "quote": "While this work addresses",
-     "kind": "limitation",
-     "note": "KFlex protects the kernel, not the extension from its own bugs. Memory safety inside the heap is left to the source language, so Rust or verified code can be stacked on top."
+     "quote": "We chose against runtime metering, as",
+     "kind": "hindsight",
+     "note": "Upstream disagreed in practice. Linux 6.9 added may_goto, a loop exit driven by a per-program counter decremented on each back edge, and in 2025 a timed variant that checks elapsed time every so many iterations. The cost turned out small because metering is needed only on unbounded back edges, which KFlex instruments anyway, not on every instruction. A counter-based budget bounds each invocation in microseconds to milliseconds instead of seconds and needs no watchdog. The paper's dismissal applied to full instruction metering, not to back-edge counting."
     },
     {
-     "page": 14,
-     "quote": "Nooks [71] achieves isolation for device drivers through hardware page",
+     "page": 13,
+     "quote": "written in Rust (as supported by eBPF) would have stronger",
      "kind": "context",
-     "note": "Driver isolation systems put checks around a wide kernel interface and so pay high costs. KFlex exploits the narrow eBPF interface and the separation of extension memory to be cheaper.",
+     "note": "Treating language safety as a layer above kernel safety is the right framing, and later work took it further in the opposite direction. Rex (Jia et al., 2025) drops the verifier for extensions written in safe Rust, enforcing kernel-interface rules through a trusted Rust binding library and handling termination with a watchdog, which reopens the SPIN trade-off of trusting a compiler. KFlex's position, verify bytecode from any language, keeps the trusted base out of rustc and LLVM at the cost of the verifier's limits on what kernel-facing code may look like.",
      "refs": [
-      "hongmeng-2024"
+      "rust-for-linux-study-2024",
+      "asterinas-2025"
      ]
     }
    ]
+  },
+  {
+   "title": "7 Related work",
+   "page": 14,
+   "summary": "The authors compare KFlex with VINO's transactions, arguing that VINO's side effects were immediately visible anyway, so its abort guarantees reduce to releasing resources and restoring invariants, which cancellations also provide. They position it against hardware-isolated drivers (Nooks), byte-granularity SFI (BGI), SafeDrive, user-space extension models (exokernel, microkernels), classic SFI lineage (Wahbe, PittSFIeld, XFI, NaCl) and earlier heap approximations for BPF, including arenas.",
+   "notes": [
+    {
+     "page": 14,
+     "quote": "Therefore, as detailed in §3.3, KFlex’s extension cancellations",
+     "kind": "critique",
+     "note": "The equivalence holds for releasing references and locks, but not for side effects. VINO's accessors logged undo actions for kernel state they changed, so an abort could reverse them. KFlex's object tables only release what is held; if an extension has already updated a BPF map, redirected a packet or changed socket state through a helper before cancellation, those effects stand. Both systems leave the kernel consistent, but VINO could also restore it to the state before the extension ran, and KFlex cannot."
+    }
+   ]
   }
+ ],
+ "evaluation": "The testbed is two identical 96-core Xeon Platinum 8468 machines with 10 Gbps Intel X710 NICs, a closed-loop client with 64 threads and 16 connections each, a server using 8 (or 16) threads, Zipf 0.99 keys, 32-byte keys and values, 30-second runs, throughput and p99 measured at the client. Baselines are user-space memcached, BMC (an XDP GET cache) and KeyDB (multithreaded Redis), plus an unsafe kernel module for the data-structure microbenchmarks.\n\nThree kinds of claim are made, and they deserve different weight.\n\n- **Application speedups** (2.3 to 3x over memcached, 1.6 to 2.1x over KeyDB, 1.65x for ZADD). These mostly measure where the code runs. The memcached extension sits at XDP with a TCP fast path the authors wrote, ahead of the kernel stack; user space pays the stack and context switches. The KFlex-specific gain is the growth of the advantage over BMC as SETs increase (1.23x to 2.83x), because BMC cannot offload SETs.\n- **Safety overhead** (9% throughput, 31.7% latency against a kernel module). This is the clean number, and a third more latency is not trivial. It is not split into guard cost, loop instrumentation and eBPF ISA inefficiency, and there is no comparison with eBPF's own maps or kernel-provided rbtree for operations eBPF already supports.\n- **Guard elision** (76%). A static count, not a runtime measurement, and the hottest key-value operation (hashmap lookup) gets no elision.\n\nWhat is missing matters more for a production reader than what is shown. Nothing measures cancellation: not its latency, not the behaviour of a system during the seconds before the watchdog fires, not the effect of global unload on traffic. There is no adversarial input, no fuzzing of the instrumentation or object-table logic, and no security argument beyond the design. Workloads are tiny-value and short; allocator pressure, heap fragmentation and large heaps are untested. The 10 Gbps NIC and closed-loop clients limit both peak load and the credibility of tail-latency figures, since closed-loop generators under-report queueing delay. One tail-latency number (0.97x) is a regression that goes unexplained.\n\nThe claims that follow are that KFlex can express offloads eBPF cannot, and that its per-operation tax is moderate. The claim that safe extensibility delivers 3x for applications is really a claim about in-kernel fast paths, which BMC and IX had already made.",
+ "strengths": [
+  {
+   "point": "A decomposition that changes the engineering",
+   "detail": "Separating kernel-interface compliance from extension correctness tells you which checks need semantics and which need only bounds and liveness. That lets the verifier stay as it is for kernel-facing code while extension-owned memory gets cheap, general runtime enforcement, instead of a new proof rule per data structure. The same split shows up in upstream arenas and recoverable locks."
+  },
+  {
+   "point": "Cancellation without rollback",
+   "detail": "Aborting only at points in extension code, never inside helpers, and precomputing per-point cleanup tables from the verifier's resource tracking gives safe termination with one cache-resident load per loop iteration. It avoids VINO's undo logs and needs no rollback of kernel code. The idea was upstreamed as BPF exceptions and stack unwinding."
+  },
+  {
+   "point": "Backward compatible and practical",
+   "detail": "KFlex keeps the eBPF ISA, helpers, toolchain and verifier, and passes the eBPF selftests, so existing programs run unchanged. That is the property SPIN, Singularity and VINO lacked, and the reason parts of KFlex could be merged rather than remaining a research kernel."
+  },
+  {
+   "point": "Real offloads that eBPF cannot express",
+   "detail": "Write-heavy memcached, Redis ZADD with on-demand skiplists, and user-space garbage collection over a shared heap are convincing demonstrations of expressiveness. The ZADD case in particular needs allocation and pointer-based structures on the fast path."
+  },
+  {
+   "point": "Careful systems details",
+   "detail": "Charging heap pages to the owner's memory cgroup, sizing guard pages from eBPF's 16-bit offsets, choosing hook-specific default verdicts on cancellation, and handling object-table conflicts by spilling to distinct stack slots show attention to the ways such a system fails in practice."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Application results are mostly kernel bypass",
+   "detail": "Memcached runs at XDP with a custom TCP fast path ahead of the network stack, so the headline 3x over user space measures stack placement, not KFlex. Only the growing gap over BMC as SETs increase is attributable to KFlex's flexibility."
+  },
+  {
+   "point": "Cancellation is slow and global",
+   "detail": "Stalls are detected by lockup watchdogs with thresholds of 10 to 20 seconds, and one runaway invocation unloads the extension on every CPU. For untrusted input to a microsecond service this turns a bug into an outage. Upstream later used per-invocation counters (may_goto) and timed loop exits instead."
+  },
+  {
+   "point": "Extension state is left inconsistent",
+   "detail": "Cancellation releases kernel references but not the extension's own spin locks, and does not repair half-updated heap structures that user space shares. Masking also turns memory bugs into silent heap corruption. KFlex keeps the kernel safe and leaves application integrity to the developer."
+  },
+  {
+   "point": "No kernel references in the heap",
+   "detail": "Because heap memory is not tracked by the verifier, heap data structures cannot hold referenced kernel objects, and loops must release any kernel resource within the same iteration. Extensions that index or batch kernel objects, common in tracing and scheduling, gain less than the key-value examples suggest."
+  },
+  {
+   "point": "Missing measurements",
+   "detail": "No cancellation experiments, no comparison with eBPF maps or kernel-provided collections, guard elision reported as static counts, 32-byte values only, and closed-loop load. The 31.7% latency overhead against unsafe code is reported but not decomposed."
+  },
+  {
+   "point": "Address-space cost of alignment",
+   "detail": "Size-aligned heaps with guard pages fragment vmalloc space, so many large heaps cannot coexist. Upstream arenas accepted a 4 GB limit to avoid this; KFlex's proposed fix needs protection-key hardware."
+  },
+  {
+   "point": "The trusted base moves rather than shrinks",
+   "detail": "KFlex adds about 2,500 lines to the verifier and JIT, and cancellation correctness depends on the verifier's resource tracking being exact. The paper criticises verifier growth but does not account for its own."
+  }
+ ],
+ "hindsight": "KFlex's influence is easiest to see in mainline Linux, partly through its first author, who is an active BPF maintainer.\n\n**Exceptions landed first.** The verifier support for `bpf_throw` and `bpf_assert`, with the stack unwinding that makes them work, merged in Linux 6.7 (early 2024). The follow-on piece the paper depends on, releasing held kernel resources at a throw site using verifier-computed tables, was posted in 2024 and discussed on LWN; as far as I know it had not merged in the form described here by late 2025, so mainline exceptions still require the program to hold no references when it throws.\n\n**Arenas won the heap.** Alexei Starovoitov's BPF arena merged in 6.9 (2024): a sparse region up to 4 GB, mappable by user space, sandboxed with 32-bit pointer arithmetic so that the same lower bits are valid in both address spaces. It gives most of KFlex's heap and shared-pointer functionality with less address-space waste and no translate-on-store, at the cost of size. When sched_ext merged in 6.12 (late 2024), arena-backed data structures became the standard way to build schedulers in BPF. KFlex's larger heaps and 64-bit mask scheme have not, to my knowledge, followed.\n\n**Termination went to counters, not watchdogs.** The paper rejects runtime metering, but upstream chose a cheap form of it: `may_goto` (6.9) decrements a hidden per-program counter on loop back edges and exits when it runs out, and a timed variant added in 2025 checks elapsed time periodically. Both bound each invocation instead of cancelling the extension globally after seconds. Resilient queued spin locks (rqspinlock, 6.15, 2025) applied the same detect-and-recover idea to locking, letting programs hold several locks with deadlock detection and timeouts. These are KFlex's ideas made finer-grained.\n\n**The threat model shifted.** Unprivileged BPF has been off by default in major distributions since about 2022, after a run of verifier CVEs and Spectre variants. Almost all extensions are now loaded by root, so the safety that matters is protection from bugs and stability of the kernel, not confinement of attackers. That makes KFlex's performance mode more defensible than it looks, and makes liveness (fast, contained cancellation) more important than confidentiality.\n\n**Competing routes stayed alive.** Rex (Jia et al., 2025) replaces the verifier with safe Rust plus a trusted binding layer; Moat (USENIX Security 2024) and other work isolate BPF programs with protection keys or memory tagging instead of software checks; Agni (CAV 2023) formally checks the verifier's range analysis that KFlex relies on for guard elision. Asterinas (2025) and the Rust-for-Linux effort push language safety into the kernel itself. None has displaced the bytecode verifier, which suggests KFlex's bet on keeping it, and relaxing only what it does not need to check, was the practical one.",
+ "future": "Keep the decomposition and the cleanup-table approach to cancellation; both have proved their worth upstream. Change the rest around the mechanisms Linux now has.\n\n- **Build on arenas** rather than a parallel heap, and add a 64-bit masking mode or protection-key striping for workloads that need more than 4 GB.\n- **Bound each invocation, not the extension.** Use back-edge counters with a time check (as `may_goto` and its timed variant do) so a runaway invocation is aborted in microseconds, with a hook-specific default verdict, while the extension stays loaded for other traffic. Global unload should be a policy for repeat offenders, not the only response.\n- **Give extension state crash consistency.** An undo log or versioned updates for heap writes inside an invocation would let cancellation roll back half-finished structure changes, which is what applications sharing the heap with user space actually need. Release extension-owned locks on cancellation too.\n- **Allow tracked kernel references in heap structures,** in the style of BPF kptrs with exchange semantics, so extensions can index kernel objects.\n- **Use hardware where it is cheaper.** Supervisor protection keys, Arm MTE or CHERI capabilities could replace software masking and remove alignment waste; per-architecture cost differs, so keep masking as the portable fallback.\n- **Verify the instrumenter.** Guard elision and object-table generation are now trusted; a translation validator, as VeriWasm did for WebAssembly, would keep the trusted base honest.\n\nOpen problems remain the narrowness and stability of the kernel interface exposed to extensions, and the functional correctness of the extensions themselves, which no amount of kernel-side safety addresses.",
+ "refs": [
+  "exokernel-1995",
+  "native-client-2009",
+  "bringing-the-web-up-to-speed-with-webassembly-2017",
+  "ix-2014",
+  "arrakis-2014",
+  "rust-for-linux-study-2024",
+  "asterinas-2025",
+  "memcache-at-facebook-2013"
  ],
  "terms": [
   {
    "term": "Kernel-interface compliance",
-   "meaning": "The extension touches kernel memory and calls kernel functions only as the interface allows. KFlex checks this with the eBPF verifier."
+   "meaning": "The property that an extension touches kernel-owned memory, references and functions only as the kernel's interface permits; KFlex enforces it with the unmodified eBPF verifier."
   },
   {
    "term": "Extension correctness",
-   "meaning": "The extension accesses its own memory within bounds and terminates. KFlex enforces this with runtime SFI and cancellations."
+   "meaning": "In this paper, only that an extension accesses its own memory within bounds and terminates; it says nothing about whether the extension computes the right answer."
   },
   {
    "term": "Extension heap",
-   "meaning": "A size-aligned region of kernel virtual memory owned by one extension, with its own allocator and optionally mapped into user space."
+   "meaning": "A size-aligned region of kernel virtual memory owned by one extension, allocated with kflex_malloc and kflex_free, populated on demand and optionally mapped into a user process."
   },
   {
    "term": "Kie",
-   "meaning": "KFlex's instrumentation engine, which adds heap guards and loop cancellation points to eBPF bytecode and computes object tables."
+   "meaning": "KFlex's instrumentation engine, which inserts heap guards and loop-cancellation loads into verified bytecode and uses the verifier's analyses to remove unnecessary ones."
   },
   {
-   "term": "Cancellation point and object table",
-   "meaning": "A cancellation point is an instruction where an extension can be stopped. Its object table lists the kernel resources held there and their destructors."
+   "term": "Address masking (SFI guard)",
+   "meaning": "Keeping only a pointer's offset bits and adding the heap base, so any pointer lands inside the heap; it prevents escape but does not detect the bug."
+  },
+  {
+   "term": "Cancellation point",
+   "meaning": "An instruction in extension code where KFlex may abort it: a back edge of a loop the verifier cannot bound, or a heap access that may hit an unbacked page."
+  },
+  {
+   "term": "Object table",
+   "meaning": "For one cancellation point, the stack slots and registers that hold kernel references at that point and the destructor for each, computed statically from the verifier's symbolic execution."
+  },
+  {
+   "term": "Quiescent state",
+   "meaning": "A kernel state in which all invariants on kernel-owned objects hold, so the system can continue; KFlex guarantees this after cancellation but not for extension state."
   },
   {
    "term": "Performance mode",
-   "meaning": "A KFlex option that skips masking on reads, trading confidentiality for speed while keeping writes checked."
+   "meaning": "A KFlex option that leaves heap reads unguarded, giving up confidentiality of kernel memory while keeping writes sandboxed and faults recoverable."
+  },
+  {
+   "term": "Translate on store",
+   "meaning": "Rewriting heap pointers into user-space addresses whenever the extension stores them, so a user process mapping the heap can follow them directly."
+  },
+  {
+   "term": "BPF arena",
+   "meaning": "The upstream Linux (6.9) extension heap, up to 4 GB, user-mappable and sandboxed with 32-bit pointer arithmetic; developed in parallel with KFlex."
+  },
+  {
+   "term": "XDP and sk_skb hooks",
+   "meaning": "XDP runs a program on a received packet in the driver before the network stack; sk_skb runs on socket data after TCP processing, which is why Redis gains less than memcached."
+  },
+  {
+   "term": "may_goto",
+   "meaning": "A BPF instruction added in Linux 6.9 that exits a loop when a hidden per-program iteration budget runs out, upstream's alternative to watchdog cancellation."
   }
  ],
  "questions": [
-  "Why does KFlex use a verifier for kernel-owned resources but runtime checks for the extension's own heap? What would go wrong using one mechanism for both?",
-  "Why does address masking on a size-aligned heap work, and why does the paper prefer it to trapping on out-of-bounds accesses?",
-  "How do extension cancellations release locks and references safely, and why must loop iterations release what they acquire?",
-  "Why does offloading SET requests make KFlex Memcached beat BMC by more as the SET ratio grows?",
-  "What problems arise when an extension and a user thread share a heap and lock, and how does KFlex handle each?"
+  {
+   "q": "Why not just make the eBPF verifier smarter instead of adding runtime checks?",
+   "a": "Each new capability (lists, trees, iterators, more locks) has needed its own proof technique, its own upstream negotiation and its own share of verifier complexity, and the verifier has a long CVE history. Arbitrary pointer-based data structures and unbounded loops are beyond what any practical static analysis can prove safe in general. KFlex observes that the kernel does not need proofs about memory it does not own: it only needs the extension to stay inside its region and to stop. Those two properties are enforceable at run time cheaply, so verification can be spent only where kernel semantics are involved."
+  },
+  {
+   "q": "Why sanitise heap pointers by masking rather than bounds-check and trap?",
+   "a": "Masking is one AND plus base-register addressing and has no branch, while bounds checking needs a compare, a branch and a cancellation path on every access. The kernel only needs the access to land in the heap, not to be the intended address, so the weaker guarantee suffices. The cost is that extension bugs become silent heap corruption instead of faults, and the heap must be size-aligned, which wastes address space. Masking also resists speculative out-of-bounds access, which a branch does not."
+  },
+  {
+   "q": "How can KFlex abort an extension midway without corrupting the kernel?",
+   "a": "It only aborts at points in extension code, loop back edges and heap accesses, never inside kernel helpers, so no kernel code is ever half executed. At each such point the verifier has already computed which kernel references are live and how to release them, the object table. The rule that kernel resources acquired in a loop iteration are released in that iteration keeps each table independent of how many iterations ran. On a fault the runtime unwinds, calls the destructors and returns a hook-specific default verdict."
+  },
+  {
+   "q": "The paper reports 3x over user-space memcached. How much of that is due to KFlex?",
+   "a": "Little of the absolute gap. The extension handles requests at XDP, ahead of the network stack, with a TCP fast path the authors wrote, while user-space memcached pays full TCP, sockets and context switches; any in-kernel or bypass fast path would get most of that. The KFlex-attributable effect is that SETs can be offloaded too: the advantage over BMC grows from 1.23x at 90% GETs to 2.83x at 90% SETs. The cleanest number about KFlex itself is the 9% throughput and 31.7% latency overhead against an unsafe kernel module."
+  },
+  {
+   "q": "What is wrong with watchdog-driven, global cancellation for a production fast path?",
+   "a": "Lockup watchdogs fire after about 10 to 20 seconds by default, so a runaway loop at XDP stops packet processing on that CPU for that long before recovery. Because the terminate word is shared, cancellation unloads the extension on every CPU, so one crafted request can take an in-kernel cache offline. The guarantee is kernel survival, not service quality. Per-invocation budgets checked at back edges, which upstream adopted with may_goto and its timed variant, bound damage to one request in microseconds."
+  },
+  {
+   "q": "What does performance mode give up, and when would you use it?",
+   "a": "It stops sanitising reads, so an extension can read any kernel memory (directly or speculatively), while writes remain sandboxed and bad reads fault into cancellation via SMAP and exception handling. Integrity holds, confidentiality does not. It fits deployments where root loads trusted code, such as tracing, which since unprivileged BPF was disabled by default is most deployments. On the paper's own data it saves only 1 to 4% of latency, so outside those settings the trade is poor."
+  },
+  {
+   "q": "How does KFlex compare with SPIN, VINO and the exokernel?",
+   "a": "SPIN trusted a type-safe language and compiler, so it was flexible and fast but required Modula-3 and a new OS. VINO accepted arbitrary C with SFI and transactional aborts that could undo kernel side effects, but paid heavily for 1990s instrumentation. The exokernel downloaded code as one form of secure binding, checked against hardware resources. KFlex keeps eBPF's bytecode verifier as the secure binding for kernel resources, uses modern cheap SFI only for extension memory, and replaces transactions with cleanup tables, which is cheaper but cannot undo side effects already performed through helpers."
+  },
+  {
+   "q": "Upstream chose 4 GB arenas with 32-bit sandboxing instead of KFlex's heaps. Was that the right call?",
+   "a": "For the main users, yes. Arenas avoid size-alignment waste, need no translate-on-store because kernel and user pointers share their low 32 bits, and a 4 GB region covers schedulers and most networking state. KFlex's design matters for large in-kernel caches, where tens of gigabytes per extension is plausible; there the 64-bit mask and alignment cost is the price. A combined design, arenas by default with an opt-in large-heap mode, is the natural endpoint."
+  },
+  {
+   "q": "If an extension shares its heap with user space and gets cancelled, what can go wrong?",
+   "a": "The kernel is fine, but the shared data may not be. A list insert or rehash can be half done, KFlex spin locks held by the extension are extension state that the object table does not release, and user threads may spin on them or follow inconsistent pointers. Masking may also already have silently corrupted heap data if the extension had a bug. Applications need their own recovery: rebuild the structure, use designs that are always consistent between single writes, or add an undo log, which KFlex does not provide."
+  }
  ],
  "related": [
   {
-   "id": "rust-for-linux-study-2024",
-   "why": "Another route to safer kernel code: a safe language for drivers, where KFlex adds checks around bytecode extensions."
-  },
-  {
    "id": "exokernel-1995",
-   "why": "Part of the lineage of letting applications customise the kernel; KFlex cites it for moving functionality to user space."
+   "why": "KFlex's split between kernel protection and extension-managed state is the exokernel's secure-binding idea applied to downloaded code inside Linux."
   },
   {
-   "id": "hongmeng-2024",
-   "why": "Isolates services in microkernel style, an alternative to running extensions inside the kernel behind checks."
+   "id": "native-client-2009",
+   "why": "NaCl showed masking-style SFI could sandbox native code cheaply, undercutting the paper's claim that runtime checks alone are prohibitively slow."
+  },
+  {
+   "id": "bringing-the-web-up-to-speed-with-webassembly-2017",
+   "why": "WebAssembly's linear memory with guard regions is the user-space analogue of KFlex's size-aligned extension heap, and Wasm runtimes faced the same metering versus interruption choice."
+  },
+  {
+   "id": "ix-2014",
+   "why": "IX gets microsecond key-value performance by moving the data path out of the kernel; KFlex gets it by moving the application into the kernel, and much of its measured gain is the same stack avoidance."
+  },
+  {
+   "id": "rust-for-linux-study-2024",
+   "why": "The language-safety route to safer kernel code that KFlex calls complementary; the study shows how much unsafe code that route still needs."
   },
   {
    "id": "asterinas-2025",
-   "why": "Pursues kernel safety through Rust and a small trusted base rather than by sandboxing extensions."
+   "why": "A Rust framekernel that relies on the type system for isolation, the opposite bet from KFlex's language-neutral bytecode verification."
+  },
+  {
+   "id": "on-kernel-construction-2013",
+   "why": "Liedtke argued for moving services out of the kernel with fast IPC; KFlex moves application code into the kernel, the other answer to the cost of crossing the boundary."
   }
  ]
 }

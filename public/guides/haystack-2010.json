@@ -1,327 +1,496 @@
 {
  "id": "haystack-2010",
- "tldr": "Haystack is Facebook's photo store. It packs millions of photos into a few huge append-only files, so the in-memory index is about 10 bytes per photo and a read needs a single disk operation. The core idea is that the real cost of serving small immutable objects at scale is metadata lookups on disk, not the bytes themselves.",
- "why": "Facebook first stored each photo as a file on NAS appliances over NFS, where finding a file took several disk operations (directory, inode, then data) before any bytes were read. CDNs served popular photos but not the long tail of older ones, which are most of the storage reads. Haystack showed that a purpose-built, minimal-metadata object store beats a general file system for write-once, read-often blobs, and it inspired later blob stores such as f4.",
+ "version": 2,
+ "tldr": "Haystack is the object store Facebook built in 2007 and 2008 to replace one-file-per-photo storage on NFS-mounted NAS appliances. It appends photos as needles to 100 GB volume files and keeps a compact per-volume index in RAM, so finding a photo costs no disk I/O and reading it costs about one seek. Replication is three copies of whole volumes, routing is baked into the photo URL, and a small internal cache shields the machines taking new uploads. Verdict: the right diagnosis and the template for every later blob store, paid for with a 3.6x storage overhead and an IOPS-per-terabyte assumption that larger drives broke within a few years.",
+ "why": "Packing small immutable objects into large append-only files with an in-memory index is the standard answer to 'design photo storage' and the starting point of most production blob stores, from f4 and Tectonic at Facebook to Ambry and SeaweedFS. The paper is short and honest about operational detail, so it is a good place to practise the critique interviewers want: where the metadata lives, what the replication really costs, and which assumptions were about 2010 hardware rather than about the problem.",
+ "context": "Facebook launched photos in 2005 and by 2009 was the largest photo site in the world. Every upload was stored at four sizes, and the store held about 260 billion images and 20 PB, growing by a billion photos a week. The first design followed the textbook: each image was a file on commercial NAS appliances, a tier of Photo Store servers mounted those volumes over NFS, and Akamai's CDN served most views. In 2010 that was what most large sites did with static content.\n\nThe design failed on a property of social networks rather than of storage. CDNs handle the head of the popularity distribution well, profile pictures and photos posted in the last day or two, but people also browse friends' old albums, and those requests for older photos are individually rare and collectively large. They miss the CDN and land on the storage tier as random reads. On NAS, each such read paid for **metadata before data**: a directory lookup, an inode read and then the file read, three disk operations at best and more than ten when directories held thousands of files. Disks of that era delivered on the order of 100 random operations per second, so two thirds of the spindle time was spent finding photos rather than reading them.\n\nFacebook tried the obvious remedies first. It shrank directories, cached NFS file handles in memcache, and added a kernel system call to open files by handle. These help only for photos that are already in some cache, which is exactly what long-tail photos are not, and keeping every inode in RAM would have needed hundreds of bytes per photo across billions of photos. General-purpose distributed file systems did not fit either: GFS and HDFS were built for large files and batch scans, and a single master tracking billions of small files has the same metadata problem in a different place. MySQL held the social graph but was no place for 20 PB of blobs.\n\nThe bet was to stop treating photos as files. If the storage layer knows nothing about permissions, directories or timestamps, the per-photo metadata needed to locate bytes on disk shrinks to an id, an offset and a size, small enough to keep entirely in memory. Everything a file system gave for free (allocation, deletion, crash recovery, integrity checks) then has to be rebuilt, and the paper's wager was that for write-once, read-mostly, rarely deleted data that rebuild is simple. The same instinct appeared at the same time in Basho's Bitcask (2010), a log-structured hash table with an in-memory key directory, which shows how natural the idea was once RAM per server reached tens of gigabytes. Haystack had been in production for about two years when the paper was written, and an engineering blog post had described it in 2009.",
  "contributions": [
-  "Diagnosis that per-file filesystem metadata, not bandwidth, limited photo read throughput on NFS and that caching alone did not fix the long tail.",
-  "A design of Directory, Cache and Store, where the Store appends photos as 'needles' to large volume files and keeps an in-memory map to find them.",
-  "Practical mechanisms for index files, compaction, delete flags, failure detection (pitchfork) and bulk sync.",
-  "Production workload characterisation and results: about 28% lower cost and 4x more reads per terabyte than the NAS design."
+  "A measured diagnosis that the bottleneck of NAS-based photo serving was metadata disk I/O for long-tail reads, and that caching file handles or inodes could not remove it.",
+  "The needle-in-volume design: photos appended to large preallocated volume files, with a per-volume in-memory map from (key, alternate key) to offset and size, so a read is one seek.",
+  "A simple control layer: logical volumes replicated as whole files on three machines, a Directory that maps them and marks full or failing machines read-only, and URLs that encode the whole routing path.",
+  "An internal Cache with an admission rule (direct browser requests, photos on write-enabled machines) aimed at protecting the machines that take writes rather than at maximising hit rate.",
+  "Practical machinery for an append-only store: asynchronous index checkpoints with orphan recovery, flag-based deletes, online compaction, batched multi-writes and a health checker.",
+  "A production characterisation of photo traffic by age, size and feature, plus Store benchmarks and three weeks of per-machine production data."
  ],
  "sections": [
   {
    "title": "1 Introduction",
    "page": 1,
-   "summary": "States the scale (260 billion images, 20 PB) and the key finding that disk operations spent on metadata limit read throughput. Lists four goals: high throughput, fault tolerance, low cost and simplicity.",
+   "summary": "States the scale (65 billion uploads, four sizes each, 20 PB, a million images a second at peak) and the diagnosis: per-file metadata in a POSIX file system is unused for photos and, worse, must be read from disk before the photo can be found. The four goals are high throughput with low latency through at most one disk operation per read, fault tolerance through geographic replication, lower cost than NAS, and simplicity. The headline economic claim, 28% cheaper and four times the reads per usable terabyte, is given here and never derived later.",
    "notes": [
     {
      "page": 1,
-     "quote": "design incurs an excessive number of disk operations",
+     "quote": "of photos and petabytes of data, accessing metadata is",
      "kind": "key",
-     "note": "The paper's thesis is that a photo read costs mostly metadata I/O. Shrinking per-photo metadata until it fits in RAM turns three or more disk reads into one."
+     "note": "This is the whole paper in one clause. The bytes of a photo must be read anyway; the waste was the extra seeks to find them. At roughly 100 random I/Os per second per SATA disk, a three-operation read path spends two thirds of every spindle's capacity on directory blocks and inodes. The fix is therefore not faster disks or more caching but less metadata: if locating a photo needs no disk access, each disk serves about three times as many photos. Keep this framing when you read the rest, because every later mechanism is judged by whether it keeps the locate step in memory.",
+     "refs": []
     },
     {
      "page": 1,
-     "quote": "limiting factor for our read throughput",
-     "kind": "context",
-     "note": "Facebook was also depending on CDNs to hide the problem, which is costly and has diminishing returns. The storage layer had to be fixed, not just fronted."
-    },
-    {
-     "page": 1,
-     "quote": "Haystack achieves high throughput and low latency",
-     "kind": "definition",
-     "note": "The goal is at most one disk operation per read. That is only possible if the machine already knows file, offset and size for every photo in memory."
-    },
-    {
-     "page": 2,
-     "quote": "In Haystack, each usable terabyte costs",
-     "kind": "result",
-     "note": "Headline result: about 28% cheaper per usable terabyte and about 4x more reads per second per terabyte than the NAS-based design."
+     "quote": "by requiring at most one disk operation per read",
+     "kind": "critique",
+     "note": "Read 'at most one' as a design target, not a guarantee. Section 3.4.5 admits reads that cross an XFS extent or a RAID stripe unit, and with 256 KB stripe units a randomly placed 64 KB needle straddles a boundary about a quarter of the time, touching a second spindle. Deletes are in-place writes, compaction re-reads whole volumes, and the benchmark in Table 4 shows Haystack at 85% of raw device throughput, not 100%. For the small images that dominate real traffic the claim is close to true; for the largest sizes it is not.",
+     "refs": []
     }
    ]
   },
   {
-   "title": "2 Background and the previous NFS design",
+   "title": "2 Background and previous design",
    "page": 2,
-   "summary": "Describes the web server, CDN and storage flow, then the NFS-based design with a file per photo and why directories, inodes and caching of file handles did not remove the long-tail problem.",
+   "summary": "Walks through the CDN-fronted serving path and the NFS design it replaced. The lesson the authors draw is that CDNs and caches cannot carry a social network's long tail, because older photos are individually unpopular but collectively a large share of traffic. Tuning directory sizes cut a read from ten or more disk operations to about three, and a memcache of NFS file handles plus a custom open-by-handle system call removed little more, since tail photos miss every cache. Section 2.3 explains why GFS, Hadoop, NAS and MySQL were each wrong for this workload and frames the decision as reducing metadata per photo until memory is cheaper than more appliances.",
    "notes": [
     {
      "page": 2,
-     "quote": "the major lesson we learned is that CDNs by themselves",
+     "quote": "Requests from the long tail account for a",
      "kind": "context",
-     "note": "CDNs handle hot photos well, but a social network has a heavy tail of old photos requested rarely, and those requests all reach storage. Caching the tail would cost too much."
+     "note": "The paper never quantifies 'significant' here, but Table 3 does indirectly: of 80 to 100 billion photo views a day, about 10 billion reach Haystack, so the CDN and browser caches absorb roughly nine in ten. A later Facebook study (Huang et al., SOSP 2013) instrumented the full stack from browser cache to backend and found a similar split. The tenth that remains is the hard part because it has no locality to exploit: it is spread over billions of old photos, so its cost scales with disk seeks, which is why the design attacks seeks per read rather than hit rate.",
+     "refs": []
     },
     {
      "page": 3,
-     "quote": "We initially stored thousands of files in each directory",
-     "kind": "result",
-     "note": "With thousands of files per directory, it took over 10 disk operations to read one image. Cutting to hundreds per directory still took about 3: directory metadata, inode, and the data."
-    },
-    {
-     "page": 3,
-     "quote": "we added to the kernel. Regrettably, this file handle",
-     "kind": "limitation",
-     "note": "Caching file handles with an open-by-filehandle system call barely helped, because less popular photos are exactly the ones that miss the cache."
-    },
-    {
-     "page": 3,
-     "quote": "the NAS approach is that focusing only on caching",
-     "kind": "key",
-     "note": "More cache cannot fix a workload dominated by the tail. The remaining fix is to make each cold read cheap."
-    },
-    {
-     "page": 3,
-     "quote": "However, there is no right ratio. The system just",
+     "quote": "photo requests in the long tail represents a problem for",
      "kind": "context",
-     "note": "The problem was not a bad RAM-to-disk ratio, but that file-per-photo needs hundreds of bytes of inode per photo. Cutting per-photo metadata makes memory cost-effective.",
+     "note": "The dismissal of a GFS-like system is brief but correct for a reason the paper does not spell out. GFS and HDFS keep all file metadata in one master's memory, about 150 bytes per file or block in HDFS, and assume files of hundreds of megabytes. Hundreds of billions of 10 to 100 KB photos would make the master the bottleneck the NAS inodes were. Haystack's answer is to aggregate objects below the cluster metadata layer, so the cluster tracks volumes and each storage node tracks its own photos, which is the same split Tectonic later formalised with a sharded metadata store.",
      "refs": [
-      "gfs-2003"
+      "gfs-2003",
+      "tectonic-2021"
+     ]
+    },
+    {
+     "page": 3,
+     "quote": "However, there is no right ratio",
+     "kind": "critique",
+     "note": "There is a right ratio, and Haystack is built on one. The memory a node needs is metadata bytes per object times objects per disk, so the design holds only while objects stay large relative to their index entry: about 10 bytes against an average image of tens of kilobytes. Shrink the objects (thumbnails, small JSON blobs) or grow the disks (Haystack-era 1 TB drives became 10 TB and later 20 TB and more) and the ratio moves. The sentence is really saying that the NAS products had the wrong ratio for their metadata format, which is a narrower and more useful claim.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "3.1 Overview",
+   "page": 4,
+   "summary": "Introduces the three components. The Store holds physical volumes (for example 100 volumes of 100 GB on a 10 TB machine), and physical volumes on different machines are grouped into logical volumes that are written in full to every member. The Directory holds the logical-to-physical mapping and application metadata; the Cache is an internal CDN keyed by photo id. The core move is stated plainly: store many photos per file so file system metadata stays tiny. A photo URL encodes CDN, Cache, Store machine, logical volume and photo id, and each tier strips its own part on a miss and forwards the rest.",
+   "notes": [
+    {
+     "page": 4,
+     "quote": "it stores multiple photos in a single file and therefore",
+     "kind": "key",
+     "note": "Packing is the idea; the consequence is that Haystack takes over the file system's job for photos. Allocation becomes appending, deletion becomes a flag plus later compaction, crash recovery becomes an index checkpoint plus a scan, and integrity becomes magic numbers and checksums in each needle. All of this is cheap only because photos are immutable and rarely deleted. The same pattern is Bitcask's (2010) log plus in-memory key directory, and it is close to WiscKey's (2016) separation of keys from values, which keeps the index on flash in an LSM tree once keys no longer fit in RAM.",
+     "refs": [
+      "wisckey-2016"
+     ]
+    },
+    {
+     "page": 4,
+     "quote": "When Haystack stores a photo on a logical",
+     "kind": "critique",
+     "note": "Replication by whole volume keeps the Directory's state proportional to volumes, not photos, and makes repair a file copy. The write protocol is the weak point: the web server appends to every replica and the paper never says what happens if one append fails or the server crashes midway. The likely answer is to retry on another logical volume and leave the partial needles as garbage, since a URL is only issued after success, but that is inference. There is no quorum or consensus, so the slowest of three machines sets upload latency, and a replica that silently missed a needle is found only when a read fails over to it.",
+     "refs": []
+    },
+    {
+     "page": 4,
+     "quote": "The CDN can lookup the photo",
+     "kind": "method",
+     "note": "Encoding the route in the URL makes every tier stateless on the read path: neither the CDN, the Cache nor the Store asks the Directory anything when serving a photo, so the Directory is off the critical path for reads and can be a plain replicated MySQL database with memcache. The cost is that a URL names a physical machine. Moving a volume, or failing over to another replica, means issuing new URLs at page-render time, and old URLs held in browsers and CDN caches keep pointing at the old place. That is acceptable for data that never moves after it is written and awkward for anything that rebalances.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "3.2 Haystack Directory and 3.3 Haystack Cache",
+   "page": 5,
+   "summary": "The Directory maps logical to physical volumes, balances writes across logical volumes and reads across physical replicas, decides per photo whether the URL points at the CDN or the internal Cache, and marks volumes read-only at machine granularity once they fill or fail. New machines are write-enabled until full. The Cache is a distributed hash table keyed by photo id that caches a photo only when the request comes straight from a browser and the photo lives on a write-enabled machine. Both rules follow from the age profile of traffic: new photos are read heavily, and machines that take writes perform worse when also serving reads.",
+   "notes": [
+    {
+     "page": 5,
+     "quote": "We mark volumes as read-only at",
+     "kind": "critique",
+     "note": "Write-enabling whole machines creates a moving hot spot. The newest machines receive every upload and therefore the newest photos, which are also the most read, so a small set of boxes carries the peak of both writes and reads while full machines sit nearly idle. The paper responds with the Cache admission rule and with deliberate over-provisioning of write-enabled machines (Section 4.4.3). The pattern got worse as drives grew: fewer, larger new machines absorb all fresh data on the same number of spindles. Tectonic (2021) reports that Haystack ended up IOPS-bound and had to buy drives for IOPS rather than capacity.",
+     "refs": [
+      "tectonic-2021"
+     ]
+    },
+    {
+     "page": 5,
+     "quote": "the request comes directly from a user and",
+     "kind": "key",
+     "note": "This is an admission policy, and it is the interesting part of the Cache. A request arriving from the CDN has already missed a much larger cache, so the chance that a smaller cache behind it gets a hit soon is low; caching it only evicts something useful. Restricting admission to photos on write-enabled machines turns the Cache into a shield for the boxes that most need it rather than a general hit-rate maximiser. The broader lesson, that deciding what to admit often matters more than the eviction order, was later formalised in TinyLFU (2017) and in flash-cache work such as Baleen (2024).",
+     "refs": [
+      "tinylfu-a-highly-efficient-cache-admission-polic-2017",
+      "baleen-ml-admission-prefetching-for-flash-caches-2024"
      ]
     }
    ]
   },
   {
-   "title": "3 Design: Directory, Cache and Store",
-   "page": 4,
-   "summary": "Photos are stored many to a file. The Store holds physical volumes grouped into logical volumes across machines, the Directory maps logical to physical volumes, and the Cache shelters write-enabled machines from reads.",
-   "notes": [
-    {
-     "page": 4,
-     "quote": "Haystack takes a straight-forward approach:",
-     "kind": "key",
-     "note": "Many photos per file means few files and tiny block maps, so filesystem metadata stays in memory. The simplicity is deliberate and allowed a deployment in months."
-    },
-    {
-     "page": 4,
-     "quote": "The first part of the URL specifies from which CDN",
-     "kind": "method",
-     "note": "The URL carries the whole route: CDN, Cache, Store machine, logical volume and photo. Each tier strips its own part, so no tier does extra lookups on the read path."
-    },
-    {
-     "page": 5,
-     "quote": "Next, that server requests a write-enabled",
-     "kind": "method",
-     "note": "On upload, the web server asks the Directory for a write-enabled logical volume, assigns a photo ID and writes to every physical volume mapped to it. Replication is done by the web server, not a storage protocol."
-    },
-    {
-     "page": 5,
-     "quote": "We organize the Cache as a distributed hash table and use a",
-     "kind": "method",
-     "note": "The Cache is an internal CDN keyed by photo ID. It admits a photo only if the request came directly from a user and the photo came from a write-enabled Store machine."
-    },
-    {
-     "page": 5,
-     "quote": "This knowledge is the keystone of",
-     "kind": "key",
-     "note": "A Store machine finds a photo from the logical volume plus an in-memory offset and size, without any disk read for metadata. Everything else in the design supports that one property."
-    }
-   ]
-  },
-  {
-   "title": "3.3 Haystack Store",
+   "title": "3.4 Haystack Store: needles, reads, writes and deletes",
    "page": 5,
-   "summary": "Each volume is a large file of needles. A machine keeps a map from (key, alternate key) to flags, size and offset, and supports only read, write (append) and delete.",
+   "summary": "Each Store machine keeps open file descriptors for its physical volumes and an in-memory map per volume from (key, alternate key) to flags, offset and size. A needle carries magic numbers, a random cookie, the 64-bit photo id, a 32-bit alternate key for the size variant, flags, size, data and a checksum. A read looks up the offset, reads the whole needle in one operation and checks the cookie and checksum. Writes are synchronous appends to every replica; modifications append a new needle with the same keys and the one at the highest offset wins. Deletes set a flag in memory and synchronously in the volume file, and the space stays lost until compaction.",
    "notes": [
-    {
-     "page": 6,
-     "quote": "a sequence of needles . Each needle represents a photo",
-     "kind": "definition",
-     "note": "A needle holds a header, key, alternate key (image size), cookie, flags, data, checksum and padding. The key is the photo ID, and each of the four sizes is a separate needle with the same key."
-    },
     {
      "page": 6,
      "quote": "attacks aimed at guessing valid URLs for photos",
-     "kind": "method",
-     "note": "A random cookie stored in the Directory is embedded in the URL and verified when the needle is read. Without it, anyone could walk through photo IDs."
+     "kind": "critique",
+     "note": "The cookie turns the URL into an unguessable bearer capability, which defeats enumeration of sequential photo ids but is not access control: anyone holding the URL can fetch the photo forever, and URLs leak through shares, logs and caches. It also makes deletion depend on purging every cache that saw the URL; press reports between 2009 and 2012 found deleted Facebook photos still reachable by direct CDN link years later. A subtler cost: Section 3.6.2 drops cookies from memory, so a request with a valid key and a wrong cookie still costs a disk seek before it is rejected. Facebook's CDN URLs now carry a signature and an expiry time.",
+     "refs": []
     },
     {
      "page": 6,
      "quote": "As Haystack disallows overwriting needles, photos can",
-     "kind": "limitation",
-     "note": "Append-only writes make modification awkward. An updated photo is a new needle with the same key, and the highest offset in a volume wins, or the Directory points to another volume."
-    },
-    {
-     "page": 6,
-     "quote": "Deleting a photo is straight-forward. A Store machine",
-     "kind": "method",
-     "note": "Delete sets a flag in the in-memory map and in the needle on disk. Space is not freed until compaction."
-    },
-    {
-     "page": 7,
-     "quote": "Store machines maintain an index file for each of",
-     "kind": "method",
-     "note": "The index file is a checkpoint of the in-memory map, so a restart does not have to scan terabytes of volume data. It is written asynchronously, so writes and deletes avoid an extra synchronous disk write."
-    },
-    {
-     "page": 7,
-     "quote": "We refer to needles without corresponding index",
-     "kind": "method",
-     "note": "On restart, orphan needles (written but not yet indexed) are found after the last indexed needle and added. Stale index entries for deleted photos are corrected when the needle is read and its flag seen."
-    },
-    {
-     "page": 7,
-     "quote": "stripe sizes so that in practice we encounter these cases",
-     "kind": "limitation",
-     "note": "XFS with preallocated 1 GB extents keeps block maps small, but 'one disk operation per read' is not a guarantee: reads that cross extents or RAID stripes need more."
+     "kind": "critique",
+     "note": "Highest-offset-wins is a neat way to version within an append-only file, and it means index rebuilds must process records in file order. What the paper skips is caching. If the new needle keeps the same key and logical volume, the URL is unchanged, so the CDN and the internal Cache keep serving the old bytes until they expire. A rotated photo can therefore look unrotated for an unbounded time unless the application mints a new photo id or cache-busting URL, which is presumably what happened in practice. Immutable storage works cleanly only when new content gets a new name.",
+     "refs": []
     }
    ]
   },
   {
-   "title": "3.4-3.6 Failures, compaction and memory",
-   "page": 8,
-   "summary": "A health checker marks bad machines read-only, bulk sync rebuilds a machine from a replica, compaction reclaims space, and fields are trimmed so about 10 bytes of memory are used per photo.",
+   "title": "3.4.4 The Index File and 3.4.5 Filesystem",
+   "page": 7,
+   "summary": "Rebuilding the in-memory maps by scanning terabytes of volume files would make restarts take hours, so each volume has an index file that checkpoints the map. Index records are appended asynchronously after the needle write and deletes never touch the index, so after a crash some needles have no record (orphans) and some records describe deleted photos. Restart scans only the tail of the volume after the last indexed needle, and deletes are caught by reading the flag in the needle at read time. The Store runs on XFS because its extent maps for a few huge preallocated files fit in memory; 1 GB extents and 256 KB RAID stripe units keep most reads to one operation.",
    "notes": [
     {
-     "page": 8,
-     "quote": "To proactively find Store machines that are having",
+     "page": 7,
+     "quote": "index files are updated asynchronously, meaning that",
      "kind": "method",
-     "note": "Pitchfork probes machines and, after repeated failures, marks all their logical volumes read-only. Repair is manual, and bulk syncs are slow, taking hours because data far exceeds NIC speed."
+     "note": "The design is correct because the index is only a hint. The volume file is authoritative and self-describing (magic numbers, keys, sizes and flags in each needle), so a stale or missing index record can always be repaired from it, the same role Bitcask's hint files play. Orphans are found cheaply because index records are in volume order, so the last record marks where scanning should start. Two assumptions are left implicit: that a torn final index record is detected rather than trusted, and that the read path always reads the whole needle and checks the flag, which is why reads fetch entire needles rather than just the data.",
+     "refs": []
     },
     {
-     "page": 8,
-     "quote": "Compaction is an online operation that reclaims the",
-     "kind": "method",
-     "note": "Compaction copies live needles into a new file, sends deletes to both files meanwhile, then atomically swaps. About 25% of photos are deleted within a year, so it matters."
-    },
-    {
-     "page": 8,
-     "quote": "Currently, Haystack uses on average 10 bytes of main",
-     "kind": "result",
-     "note": "A 64-bit key, a 32-bit alternate key, a 16-bit size and an offset per needle, about 40 bytes for the four sizes of a photo once hash-table overhead is added, against an XFS inode of hundreds of bytes. This is why a machine's full index fits in RAM."
-    },
-    {
-     "page": 8,
-     "quote": "users upload entire albums to Facebook instead of single",
-     "kind": "method",
-     "note": "Uploads are batched, using albums and the four sizes per photo, so many needles are written with one sync. Disks prefer large sequential writes."
-    }
-   ]
-  },
-  {
-   "title": "4 Evaluation",
-   "page": 8,
-   "summary": "Characterises Facebook's photo traffic, shows Directory and Cache behaviour, then measures Store throughput on synthetic and production workloads.",
-   "notes": [
-    {
-     "page": 8,
-     "quote": "Two features are responsible for 98% of Facebook’s",
-     "kind": "context",
-     "note": "News Feed and albums drive nearly all traffic. Popularity decays sharply with age, so CDNs and Cache work for hot photos while the long tail remains.",
-     "refs": [
-      "f4-2014"
-     ]
-    },
-    {
-     "page": 9,
-     "quote": "The number of Haystack photos written is 12 times the",
-     "kind": "result",
-     "note": "Each upload is 4 sizes times 3 replicas, so 120 million uploads a day becomes 1.44 billion writes. Haystack serves about 10 billion reads a day, about 10% of views, since the rest are served by CDNs."
-    },
-    {
-     "page": 9,
-     "quote": "Figure 9 shows the hit rate for the Haystack Cache.",
-     "kind": "result",
-     "note": "A hit rate near 80% for photos from write-enabled machines shows the Cache is sheltering the machines that are busiest with new uploads."
-    },
-    {
-     "page": 10,
-     "quote": "The results show that Haystack delivers 85%",
-     "kind": "result",
-     "note": "On random 64 KB reads, a Store machine reaches 85% of the raw device throughput. The remainder is filesystem, whole-needle reads, RAID stripe crossings and CPU."
-    },
-    {
-     "page": 11,
-     "quote": "The table shows that amortizing the fixed cost of writes over 4 and 16",
-     "kind": "result",
-     "note": "Batching writes into multi-writes of 4 and 16 gives 30% and 78% more throughput. In production, the average multi-write has 9.27 images."
-    },
-    {
-     "page": 12,
-     "quote": "The CPU utilization on the Store machines is low.",
-     "kind": "result",
-     "note": "CPU is idle 92 to 96% of the time, so a Store machine is disk-bound, which is the intended outcome of the design."
-    }
-   ]
-  },
-  {
-   "title": "5 Related work",
-   "page": 12,
-   "summary": "Compares Haystack to log-structured file systems, small-file systems, NASD, GFS and Ceph.",
-   "notes": [
-    {
-     "page": 12,
-     "quote": "Haystack obviates these problems since it maintains",
-     "kind": "context",
-     "note": "Work on grouping small files stores related metadata together. Haystack sidesteps this by keeping all metadata in memory and making files big.",
-     "refs": [
-      "gfs-2003"
-     ]
-    },
-    {
-     "page": 12,
-     "quote": "Managing metadata Weil et al. [26, 27] address",
-     "kind": "context",
-     "note": "Ceph computes placement with generating functions instead of storing mappings. The authors call this future work for Haystack, which keeps explicit Directory mappings.",
+     "page": 7,
+     "quote": "allocates 1 gigabyte extents and uses 256 kilobyte RAID",
+     "kind": "hindsight",
+     "note": "Haystack shows that a stock file system is a fine backend if you give it a few huge preallocated files and ask nothing else of it: XFS's extent map for a 100 GB file is tiny, so the file system adds no metadata I/O. Ceph drew the opposite conclusion from a different workload. Its SOSP 2019 retrospective on BlueStore argued that local file systems are poor storage backends because Ceph needed transactions, many small objects per directory and fast enumeration, and it moved to raw block devices. Both are right: Haystack avoided every file system feature that hurt Ceph. On the 256 KB stripe unit, a random 64 KB needle crosses a boundary about a quarter of the time, a real share of the benchmark overhead.",
      "refs": [
       "ceph-2006"
      ]
     }
    ]
+  },
+  {
+   "title": "3.5 Recovery from failures and 3.6 Optimizations",
+   "page": 8,
+   "summary": "A background checker called pitchfork probes each Store machine and marks all its logical volumes read-only when checks keep failing; humans diagnose offline, and in the worst case a bulk sync rebuilds the machine from a replica, which takes hours because one NIC must carry terabytes. Compaction copies live needles into a new file and swaps it in atomically; about a quarter of photos are deleted within a year, mostly young ones. Memory is trimmed by encoding deletion as offset zero and not keeping cookies, giving about 10 bytes per image. Uploads of whole albums are batched into multi-writes.",
+   "notes": [
+    {
+     "page": 8,
+     "quote": "marks all logical volumes that reside on that",
+     "kind": "critique",
+     "note": "Detection is a synthetic probe and the response is to stop writes, not to restore redundancy. While a machine is out, every logical volume on it runs with two copies, and repair waits for a human. Probes also miss partial failures: a disk that returns some reads slowly, or a controller that corrupts data while answering health checks, passes pitchfork and hurts real traffic, the pattern later named gray failure (2017). Because placement is by whole volume, one bad machine degrades about a hundred volumes at once, and recovery is a machine-to-machine copy rather than a parallel repair spread across the cluster.",
+     "refs": [
+      "gray-failure-2017"
+     ]
+    },
+    {
+     "page": 8,
+     "quote": "bottleneck is that the amount of data to be bulk synced is",
+     "kind": "result",
+     "note": "The phrasing compares a quantity of data to a speed, but the arithmetic is easy to supply. A blade holds about 9 TB; over a single gigabit NIC, common on storage machines in 2010, that is around 20 hours of transfer at line rate, and longer if the source replica is also serving reads. The window in which a volume has fewer copies is set by one NIC. Later systems repair at chunk or stripe granularity so that many machines rebuild a failed node in parallel; f4's erasure-coded cells and Tectonic both work this way, turning mean time to repair from hours to minutes.",
+     "refs": [
+      "f4-2014",
+      "tectonic-2021"
+     ]
+    },
+    {
+     "page": 8,
+     "quote": "about 25% of the photos get deleted",
+     "kind": "hindsight",
+     "note": "Deletes are concentrated in young photos, so they land on write-enabled machines that are already the busiest, and reclaiming a quarter of a volume means reading and rewriting all of it. Log-structured file systems faced the same cleaning problem and chose segments by cost-benefit; Haystack compacts whole volumes. f4 (2014) sidestepped the problem for older data: each blob is encrypted with its own key held outside the volume, and deleting the key makes the bytes unreadable at once, with space reclaimed lazily. That crypto-shredding approach also answers the compliance question the flag-based delete leaves open.",
+     "refs": [
+      "the-design-and-implementation-of-a-log-structure-1992",
+      "f4-2014"
+     ]
+    },
+    {
+     "page": 8,
+     "quote": "Haystack uses on average 10 bytes of main",
+     "kind": "critique",
+     "note": "The accounting does not close. The listed fields (one 64-bit key, four 32-bit alternate keys, four 16-bit sizes) add up to 32 bytes per image group, but the map must also hold an offset for each needle, and offsets into a 100 GB file need at least 32 bits even at 8-byte alignment. Some compact encoding is presumably used and not described. The order of magnitude is what matters and is safe: even at 20 bytes per image, a 9 TB blade's index is a few gigabytes out of 48 GB, against tens of gigabytes for inodes. The 20% saving from dropping flags and cookies was nice but not decisive.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "4.1 to 4.3 Characterising photo requests, Directory and Cache",
+   "page": 8,
+   "summary": "News Feed and albums drive 98% of photo requests. The cumulative distribution of requests by photo age rises steeply in the first days, because Feed stories age out after about two days, and then has a long tail. Table 3 gives daily volumes: 120 million uploads become 1.44 billion needle writes (four sizes, three replicas), 80 to 100 billion views, about 10 billion Haystack reads, and small images make up 84% of views. Figure 8 shows writes spread evenly across nine new machines, and Figure 9 shows an 80% hit rate for the Cache on photos eligible for it.",
+   "notes": [
+    {
+     "page": 9,
+     "quote": "approximately 10% of all photo requests from CDNs",
+     "kind": "result",
+     "note": "Turn this into rates. Ten billion Haystack reads a day is about 116,000 reads per second on average, and Table 4 puts one Store machine at roughly 800 random reads per second, so a few hundred machines' worth of IOPS covers the average load. Capacity needs far more machines: 20 PB with three copies on 9 TB blades is several thousand of them. In 2010 the fleet was capacity-bound overall and IOPS-bound only where new data concentrated, which is why the Cache and the write-enabled over-provisioning matter. Also note the intro's 'over one million images per second at peak' is below the daily average implied by 80 to 100 billion views.",
+     "refs": []
+    },
+    {
+     "page": 9,
+     "quote": "Figure 9 shows the hit rate for the Haystack Cache",
+     "kind": "critique",
+     "note": "The 80% is a hit rate over a self-selected population: direct browser requests for photos on write-enabled machines, which are by construction young and popular. It does not tell you what fraction of all Store reads the Cache removed, how large the Cache is, or how the hit rate would change with size. A reader cannot compute the load reduction on write-enabled machines from this figure, which is the number that would justify the design. Huang et al. (2013) later measured the whole caching stack and showed that smarter eviction at the edge and origin caches would have cut backend traffic further.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "4.4 Haystack Store",
+   "page": 9,
+   "summary": "Store machines are 2U blades with two quad-core Xeons, 48 GB of RAM, a RAID controller with 256 to 512 MB of NVRAM used only for writes, and twelve 1 TB SATA drives in RAID-6, about 9 TB usable. Randomio measures the raw device and a custom tool, Haystress, drives the Store over HTTP. Random 64 KB reads reach 85% of raw throughput; batching 4 and 16 images per multi-write lifts write throughput by 30% and 78%; mixed workloads keep about 700 reads per second. Production data over three weeks shows multi-write latency of 1 to 2 ms thanks to NVRAM, stable reads on read-only machines, and CPUs that are 92% to 96% idle.",
+   "notes": [
+    {
+     "page": 10,
+     "quote": "The results show that Haystack delivers 85%",
+     "kind": "result",
+     "note": "The raw number is the one to remember: 902 random 64 KB reads per second from twelve spindles, about 75 per disk, or under 60 MB/s from a box with twelve drives. Photo serving from disk is pure IOPS, and everything in the design exists to avoid spending those IOPS on anything but data. The latencies (33 to 39 ms average with a standard deviation of about 30 ms) are measured at saturation, so they are mostly queueing and say nothing about latency at production load. No percentiles are reported, here or anywhere in the paper.",
+     "refs": []
+    },
+    {
+     "page": 11,
+     "quote": "amortizing the fixed cost of writes over 4 and 16",
+     "kind": "result",
+     "note": "The fixed cost being amortised is mostly the fsync and the HTTP round trip, and the NVRAM write-back cache in the RAID controller is what makes it small: production multi-writes finish in 1 to 2 ms because the fsync returns once data is in battery-backed controller memory, not on disk. Durability therefore rests on that NVRAM and its battery, with disk write caches disabled to keep the guarantee honest. Batching comes almost free from the product, four sizes per photo and whole albums per upload, averaging 9.27 images per multi-write in production. Few workloads batch this naturally.",
+     "refs": []
+    },
+    {
+     "page": 11,
+     "quote": "their average utilization is low",
+     "kind": "critique",
+     "note": "This is the cost the headline economics leave out. Write-enabled machines are bought in larger numbers than their capacity requires so that per-second spikes of reads and writes do not hurt latency, and the paper gives neither the size of that margin nor whether the 28% cost saving accounts for it. Over-provisioning one class of machines for IOPS while another class has idle IOPS is exactly the stranding that Tectonic later consolidated away, by putting hot and cold data on the same disks so that each disk's IOPS and capacity are both used.",
+     "refs": [
+      "tectonic-2021"
+     ]
+    },
+    {
+     "page": 12,
+     "quote": "CPU idle time varies between 92-96%",
+     "kind": "hindsight",
+     "note": "A storage blade with eight cores and 48 GB of RAM for twelve disks is mostly unused server. Facebook acted on this soon after: its Open Compute storage designs from 2013 onwards (the Knox JBOD and later Bryce Canyon) hung many more drives off each head node to cut the CPU and memory per terabyte. The same observation drives today's dense storage servers with 60 or more drives per host, and erasure coding, which costs CPU at write and repair time, became affordable partly because that CPU was idle anyway.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "5 Related Work",
+   "page": 12,
+   "summary": "Places Haystack against log-structured file systems, small-file and metadata optimisations, object-based storage (NASD, OBFS), metadata management in Ceph, Spyglass and GIGA+, and distributed storage such as Petal, Boxwood, Sinfonia, PNUTS, GFS and Bigtable. The recurring argument is that Haystack needs fewer features and weaker semantics than any of them: no search, no POSIX, no transactions, so a simpler design suffices. Ceph's computed placement is named as future work.",
+   "notes": [
+    {
+     "page": 12,
+     "quote": "Photos are appended to physical volume",
+     "kind": "context",
+     "note": "The comparison with LFS is apt but the differences matter more than the resemblance. LFS logs everything, including inodes, and needs an inode map and a segment cleaner because files are overwritten constantly; its cleaner cost was the main criticism of it in the 1990s. Haystack logs only immutable data, keeps the map in RAM rather than in the log, and deletes rarely, so cleaning is an occasional whole-volume copy. It takes the part of LFS that works well (sequential appends) and avoids the workload that made LFS struggle.",
+     "refs": [
+      "the-design-and-implementation-of-a-log-structure-1992"
+     ]
+    },
+    {
+     "page": 12,
+     "quote": "Implementing this technique in Haystack remains future",
+     "kind": "hindsight",
+     "note": "It stayed future work, and rightly. Computed placement in the style of Ceph's CRUSH pays off when data must move as the cluster changes, because clients recompute locations instead of consulting a table. Haystack data never moves after it is written: a volume is filled once, sealed and served from the same machines, so an explicit table of volumes is small and simple. Facebook's successors kept explicit mappings, f4 in its own metadata and Tectonic in a sharded key-value store (ZippyDB), and S3, Azure and Colossus all do the same.",
+     "refs": [
+      "ceph-2006",
+      "f4-2014",
+      "tectonic-2021"
+     ]
+    }
+   ]
   }
+ ],
+ "evaluation": "The evaluation has three parts of uneven value. The workload characterisation (Figure 7, Table 3) is the most useful: it shows the two-day News Feed spike, the long tail, the 12x write fan-out from four sizes and three replicas, and that Haystack sees about a tenth of views. The Store benchmarks (Table 4) are clean single-machine measurements on the production hardware, a 2U blade with twelve 1 TB SATA drives in RAID-6 behind NVRAM, comparing Haystack against the raw device measured by Randomio. Three weeks of production data (Figures 10 and 11) show daily and weekly patterns, multi-write latency of 1 to 2 ms and stable read latency on read-only machines.\n\nThe numbers worth carrying away are the raw ones. About 900 random reads per second per box, 85% of that through Haystack, and a CPU that is more than 90% idle together describe a system bounded entirely by spindle seeks. Batching 16 images per write raises write throughput by 78%. The Cache's 80% hit rate applies only to the population it chooses to cache.\n\nWhat is missing is substantial:\n\n- **The headline claim is unsupported.** The 28% lower cost and 4x reads per usable terabyte against NAS appear in the introduction with no derivation, no NAS configuration, no pricing and no account of the over-provisioned write-enabled machines.\n- **No comparison against alternatives**, only against the raw disk. A tuned file system with small inodes, or a key-value store on the same disks, is not tried.\n- **No tails.** Latencies are averages and standard deviations; the user-visible percentile latency through CDN, Cache and Store is never shown.\n- **No failure data.** Bulk sync takes 'hours' and happens a few times a month, but there is no measurement of degraded reads, repair time, compaction's effect on foreground latency, or restart time with and without index files.\n- **No durability accounting.** Three copies of RAID-6 volumes is an effective 3.6x replication factor, which f4 made explicit four years later; the paper's per-usable-terabyte framing hides it.\n\nThreats to validity are mostly about generality. Haystress uses fixed 64 KB images (8 KB in one mix) on a machine with 201 volumes, and the production figures come from one read-only and one write-enabled machine. The claims the paper makes about its own system mostly follow; the economic claim and any claim beyond Facebook's photo workload do not.",
+ "strengths": [
+  {
+   "point": "The diagnosis is precise and measured",
+   "detail": "The paper counts disk operations per photo on the old system (more than 10, then about 3) and identifies them as metadata rather than data. That framing makes the solution almost forced and gives readers a reusable test: how many I/Os does it take to locate an object before reading it?"
+  },
+  {
+   "point": "Simplicity that matches the workload",
+   "detail": "Every hard storage problem is sidestepped by an assumption the workload grants: immutability removes overwrites and consistency, rare deletes make compaction cheap, whole-volume replication makes repair a copy. The team built and deployed it in months, and the design is easy to explain in an interview, which is part of why it became the template."
+  },
+  {
+   "point": "Recovery built on a self-describing log",
+   "detail": "Because needles carry their own keys, sizes, flags and checksums, the index file is a disposable hint and any inconsistency can be repaired from the volume. Asynchronous index writes and in-place delete flags are safe for that reason, which is a clean example of choosing one source of truth."
+  },
+  {
+   "point": "An admission rule that targets the real bottleneck",
+   "detail": "The Cache does not try to maximise hit rate; it protects the machines that take writes and serve the hottest photos. Explaining why caching behind a CDN is wasteful, from measured experience with the NFS design, is a lesson many later systems relearned."
+  },
+  {
+   "point": "Honest operational detail",
+   "detail": "Manual diagnosis, hours-long bulk syncs, machine-level read-only marking, corner cases where reads take two operations and the custom kernel call on the old system are all stated plainly. That candour makes the paper more useful than a polished design document."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Expensive redundancy",
+   "detail": "Three full copies of volumes that are already RAID-6 give an effective replication factor of 3.6, high for data most of which is rarely read after its first weeks. f4 (2014) moved older blobs to Reed-Solomon coding with XOR across datacentres and brought the factor to 2.1, which shows how much the original design left on the table."
+  },
+  {
+   "point": "IOPS per terabyte assumed constant",
+   "detail": "One seek per read is cheap only while each disk holds few enough hot photos for its roughly 100 IOPS. As drives grew from 1 TB to many terabytes with the same seek rate, Haystack became IOPS-bound and had to provision drives for IOPS; Tectonic (2021) cites this as a reason for consolidating Haystack and f4 into one file system."
+  },
+  {
+   "point": "Unspecified write protocol",
+   "detail": "Writes go synchronously to all replicas from the web server with no quorum, and the paper does not say how partial failures are handled or detected. Upload latency is set by the slowest replica, and a replica that missed a needle is discovered only when a read fails over to it."
+  },
+  {
+   "point": "Slow, coarse repair",
+   "detail": "Failure detection is a synthetic probe, the response is to mark a machine read-only, diagnosis is manual, and repair copies a whole machine over one NIC in hours. Gray failures pass the probe, and a failed box leaves about a hundred volumes with reduced redundancy at once."
+  },
+  {
+   "point": "Deletion is slow and leaky",
+   "detail": "Deleted needles stay on disk until compaction, and photos stay reachable through cached URLs because the cookie is a non-expiring capability. That was tolerable in 2010 and is not under today's privacy law; f4 moved to per-blob encryption keys and Facebook's CDN URLs now expire."
+  },
+  {
+   "point": "Unverifiable headline economics",
+   "detail": "The 28% cost and 4x throughput claims are not derived, and the deliberate over-provisioning of write-enabled machines is not costed. The evaluation measures Haystack against a raw disk, not against the system it replaced or any alternative."
+  },
+  {
+   "point": "Narrow object model",
+   "detail": "A needle is read in one I/O, which works for images of tens of kilobytes and breaks for large objects that need range reads, streaming or multipart upload. The design says nothing about video, which overtook photos in Facebook's storage within a few years and went to other systems."
+  }
+ ],
+ "hindsight": "**The pattern won.** Packing small immutable objects into large append-only files with a compact in-memory index became the default for blob storage. LinkedIn's Ambry (SIGMOD 2016) uses large append-only partitions with per-partition indexes; Twitter's Blobstore (2012) and Dropbox's Magic Pocket (2016) aggregate blobs into large extents; SeaweedFS describes itself as an implementation of the Haystack paper. Inside storage engines, WiscKey (2016) generalised the idea by keeping values in a log and keys in an LSM tree once indexes outgrew RAM. In interviews, 'design photo storage' is still answered with needles, volumes and an in-memory index.\n\n**The economics did not last.** f4 (OSDI 2014) put a number on Haystack's cost: an effective replication factor of 3.6, three copies of RAID-6 volumes. It split blobs by temperature, kept recent ones in Haystack and moved warm ones, sealed volumes that had cooled, to an RS(10,4) code within a cell plus XOR across datacentres, reaching 2.1. f4 also replaced flag-based deletes with per-blob encryption keys. Seven years later Tectonic (FAST 2021) replaced both: Haystack had become IOPS-bound as drives grew while f4 had spare IOPS and was capacity-bound, so running them as separate fleets stranded resources. Tectonic runs blob storage and the data warehouse on one exabyte-scale file system per datacentre, with metadata sharded in ZippyDB.\n\n**What industry learned that the paper did not anticipate.** First, IOPS per terabyte falls with every drive generation, so any design whose hot reads go to disk degrades over time unless hot data is spread or cached on flash; Facebook later built flash caches for photos (RIPQ, FAST 2015) and the general-purpose CacheLib (OSDI 2020). Second, repair at machine granularity over one NIC is too slow at scale; modern stores repair stripes or chunks in parallel from many sources. Third, deletion became a legal obligation with deadlines, which append-only stores answer with crypto-shredding or bounded compaction rather than flags. Fourth, URLs as permanent capabilities gave way to signed, expiring URLs.\n\n**Claims that were too narrow.** 'There is no right RAM-to-disk ratio' turned out backwards: Haystack depends on one, and object stores serving many small objects (S3's ShardStore, for example) keep indexes in LSM trees on disk precisely because RAM per object is not affordable at their object counts. The intended computed placement from Ceph never arrived and was not needed, because sealed volumes never move. The internal Cache survived as the origin cache tier described in later Facebook caching studies. The core insight, that you should count I/Os to locate an object before counting I/Os to read it, aged perfectly.",
+ "future": "Keep the needle and volume format, the self-describing log with a disposable index, URL-based routing for immutable content, and the admission-focused cache. They are cheap and correct for write-once blobs.\n\nChange the redundancy first. Replicate only the open volume being appended to, and erasure-code each volume once it is sealed, within a cell (Reed-Solomon or a locally repairable code) and across regions (XOR in the style of f4, or wide geo-distributed codes as in Apple's ACOS, 2026). That moves the overhead from 3.6x to somewhere between 1.5x and 2.1x.\n\nChange the hardware split. Large HDDs now offer roughly the same seek rate as 2010 drives at twenty or more times the capacity, so the hot tier must live on flash or behind a flash cache, with disks reserved for data that is read rarely. Place by measured access rate, not by age alone, and spread fresh writes across many disks rather than filling a few new machines, so no machine class becomes a hot spot. Put the index on NVMe in an LSM or hash index if object counts per node outgrow RAM.\n\nChange repair and deletion. Repair at stripe granularity from many sources so a lost drive is rebuilt in minutes. Encrypt each object with its own key and delete keys to meet erasure deadlines, then reclaim space lazily. Replace cookies with signed, expiring URLs and purge CDNs on delete. Add continuous scrubbing, since silent corruption is found otherwise only on read.\n\nOpen problems remain: compaction cost on dense drives, where rewriting a 20 TB disk takes days; balancing IOPS and capacity in one fleet as drive density keeps rising; and deletion guarantees that cover every replica, cache and backup within a fixed time.",
+ "refs": [
+  "gfs-2003",
+  "ceph-2006",
+  "f4-2014",
+  "tectonic-2021",
+  "wisckey-2016",
+  "the-design-and-implementation-of-a-log-structure-1992",
+  "tinylfu-a-highly-efficient-cache-admission-polic-2017",
+  "gray-failure-2017",
+  "shardstore-2021",
+  "acos-2026",
+  "windows-azure-storage-2011",
+  "memcache-at-facebook-2013"
  ],
  "terms": [
   {
    "term": "Needle",
-   "meaning": "One stored photo in a volume file, with header, key, cookie, flags, data and checksum."
+   "meaning": "One stored image in a volume file: header magic, cookie, 64-bit key, 32-bit alternate key, flags, size, data, footer magic, checksum and padding to 8 bytes."
   },
   {
-   "term": "Physical and logical volume",
-   "meaning": "A physical volume is a large file on one machine; a logical volume groups physical volumes on different machines that hold the same photos."
+   "term": "Physical volume",
+   "meaning": "A single large file (about 100 GB) on one Store machine holding millions of needles."
   },
   {
-   "term": "Directory",
-   "meaning": "The service that maps logical to physical volumes, balances load and decides whether to use the CDN or the Cache."
+   "term": "Logical volume",
+   "meaning": "A group of physical volumes on different machines that hold identical contents; a write to the logical volume is appended to every member."
+  },
+  {
+   "term": "Alternate key",
+   "meaning": "The 32-bit field that distinguishes the four stored sizes of one uploaded photo, which share the same 64-bit key."
+  },
+  {
+   "term": "Cookie",
+   "meaning": "A random number chosen at upload, stored in the Directory and the needle and embedded in the URL, so photo URLs cannot be guessed from ids. It is a bearer capability, not access control."
+  },
+  {
+   "term": "Write-enabled and read-only machines",
+   "meaning": "New Store machines accept uploads until full, then are marked read-only; the marking is per machine for operational ease and also applied to failing machines."
   },
   {
    "term": "Index file",
-   "meaning": "A checkpoint of the in-memory needle map, used to rebuild it quickly after a restart."
+   "meaning": "An asynchronously written checkpoint of a volume's in-memory map, used to restart quickly; it may lag the volume and never records deletes."
+  },
+  {
+   "term": "Orphan",
+   "meaning": "A needle appended to a volume whose index record had not been written before a crash; found at restart by scanning past the last indexed needle."
+  },
+  {
+   "term": "Multi-write",
+   "meaning": "A batched write of several needles (the four sizes of a photo, or an album) followed by one fsync, amortising fixed per-write cost."
   },
   {
    "term": "Compaction",
-   "meaning": "Online rewriting of a volume to drop deleted and duplicate needles."
+   "meaning": "Online copying of a volume's live needles into a new file, skipping deleted and superseded ones, then atomically swapping files and in-memory maps."
+  },
+  {
+   "term": "Pitchfork",
+   "meaning": "The background health checker that probes Store machines and marks a persistently failing machine's volumes read-only."
+  },
+  {
+   "term": "Bulk sync",
+   "meaning": "Rebuilding a Store machine's data by copying volume files from a replica; slow because a single NIC carries terabytes."
+  },
+  {
+   "term": "Effective replication factor",
+   "meaning": "Physical bytes stored per logical byte; for Haystack three copies of RAID-6 volumes, about 3.6, a figure f4 made explicit."
   },
   {
    "term": "Long tail",
-   "meaning": "Requests for older, less popular photos that miss CDN caches and reach storage."
+   "meaning": "Requests for older, individually unpopular photos that miss CDN caches and reach the storage tier as random reads."
   }
  ],
  "questions": [
-  "Why did caching file handles and adding memcache not fix the NFS-based design?",
-  "How does Haystack get down to one disk operation per read, and when does it not?",
-  "Why are index files updated asynchronously, and how does a restart recover from that?",
-  "Why does the Cache admit photos only from write-enabled Store machines and only for direct user requests?",
-  "What does append-only storage make hard, and how does Haystack handle modification, deletion and reclaiming space?"
+  {
+   "q": "What was the real bottleneck in the NFS design, and why did caching not fix it?",
+   "a": "Metadata disk I/O: locating a photo took a directory read and an inode read before the data read, about three seeks per photo and more with large directories. Caches of file handles or inodes help only photos that are already cached, and the long tail is by definition the photos that are not. Keeping every inode in RAM would have needed tens of gigabytes per storage box at 536 bytes per in-kernel XFS inode. The fix was to make per-photo location metadata so small that all of it fits in memory, so a read is one seek."
+  },
+  {
+   "q": "Haystack claims one disk operation per read. When is that false?",
+   "a": "When a needle crosses a RAID stripe unit or an XFS extent boundary; with 256 KB stripe units a random 64 KB needle does so about a quarter of the time, though it then touches a second disk in parallel rather than seeking twice on one. Deletes are in-place writes, compaction rereads volumes, and a cold restart scans orphans. Wrong-cookie requests also cost a seek because cookies are not kept in memory. For the small images that make up most traffic, one operation is the common case."
+  },
+  {
+   "q": "Why replicate whole volumes instead of placing each photo's replicas independently?",
+   "a": "Volume-level replication keeps the Directory's state proportional to volumes rather than photos, makes repair a file copy, and lets a volume be marked read-only, compacted or moved as a unit. Per-object placement would spread load and repair more evenly but needs a per-photo location table, which is the metadata problem again at cluster level. The cost is coarse repair: one failed machine degrades a hundred volumes and is rebuilt over a single NIC. Modern systems keep volume or extent granularity but erasure-code it and repair in parallel."
+  },
+  {
+   "q": "The Cache only stores photos requested directly by browsers and stored on write-enabled machines. Defend or attack the rule.",
+   "a": "Defend: a request that missed a large CDN cache has little chance of hitting a much smaller cache behind it soon, so admitting it pollutes the cache; and write-enabled machines hold the newest, most-read photos while also absorbing writes, so they gain the most from shelter. Attack: the rule is static, so it cannot adapt when the CDN's coverage changes or when an old photo goes viral, and the paper's 80% hit rate is measured only on the admitted population, so the actual load reduction is unknown. A frequency-based admission filter such as TinyLFU would capture the same intent adaptively."
+  },
+  {
+   "q": "How do index files, asynchronous writes and the delete flag fit together after a crash?",
+   "a": "The volume file is authoritative: each needle carries its keys, size, flags and checksum. Index records are appended asynchronously, so after a crash some trailing needles lack records; restart scans from the last indexed needle to rebuild them. Deletes set the flag in the needle but not in the index, so a restarted machine may think a deleted photo exists; the read path reads the whole needle, sees the flag and updates its map. Correctness depends on reads always checking the flag and on a torn index tail being detected."
+  },
+  {
+   "q": "How would you cut Haystack's storage overhead without hurting latency for recent photos?",
+   "a": "Separate by temperature. Keep recent photos in replicated, write-enabled volumes where reads and deletes are frequent, and once a volume is sealed and cooled, erasure-code it: Reed-Solomon within a cell and XOR across regions, as f4 did, taking the effective factor from 3.6 to 2.1. Degraded reads from a coded volume cost more, but cooled data is rarely read. Handle deletes with per-object encryption keys so coded stripes never need rewriting."
+  },
+  {
+   "q": "Why did Haystack become IOPS-bound, and what would you do about it?",
+   "a": "Drive capacity grew several times over while seeks per second stayed near 100, so each disk held more hot photos per unit of IOPS, and machine-level write-enabling concentrated fresh, hot data on the newest boxes. Facebook over-provisioned write-enabled machines while f4's machines had idle IOPS, which Tectonic fixed by putting hot and cold data on the same disks. Today you would also put hot data behind a flash cache and spread new writes across many disks rather than filling a few machines at a time."
+  },
+  {
+   "q": "Is the cookie in the URL a security mechanism? What would you use today?",
+   "a": "It prevents enumeration of photo ids but is a permanent bearer token: whoever has the URL can fetch the photo, and revoking it requires deleting the photo and purging every cache that saw the URL. It does not expire and is checked only after a disk read. Today you would issue signed URLs with an expiry and a key that can be rotated, as Facebook's CDN URLs now do, check the signature at the edge before touching storage, and combine deletion with CDN purges and per-object encryption keys."
+  },
+  {
+   "q": "Haystack sits on XFS while Ceph moved off file systems to raw devices. Who is right?",
+   "a": "Both, for their workloads. Haystack uses a handful of huge preallocated files per disk and needs no file system features beyond reading at an offset, so XFS adds no metadata I/O and saves writing an allocator. Ceph needed atomic multi-object transactions, many small objects, fast enumeration and its own checksums, and its 2019 retrospective found that file systems made those slow or hard, hence BlueStore on raw devices. The rule: a file system is a fine backend if you use it as an extent allocator for a few big files and nothing more."
+  }
  ],
  "related": [
   {
    "id": "f4-2014",
-   "why": "Facebook's follow-up that moves older, rarely read photos from three replicas of Haystack to erasure coding."
-  },
-  {
-   "id": "gfs-2003",
-   "why": "Large-chunk storage with metadata in a master's memory; Haystack applies the same instinct to small immutable objects."
-  },
-  {
-   "id": "ceph-2006",
-   "why": "Computes object placement instead of looking it up, an approach Haystack names as future work."
+   "why": "Facebook's warm tier that took sealed Haystack volumes off triple replication with Reed-Solomon in a cell and XOR across regions, cutting 3.6x to 2.1x."
   },
   {
    "id": "tectonic-2021",
-   "why": "Facebook's later unified storage system that replaced Haystack and f4 with a general file system."
+   "why": "Replaced Haystack and f4 with one multitenant file system after Haystack became IOPS-bound and f4 capacity-bound."
   },
   {
-   "id": "windows-azure-storage-2011",
-   "why": "Another cloud blob store built on append-only replicated storage."
+   "id": "gfs-2003",
+   "why": "The contemporary alternative Facebook rejected: a single metadata master for large files, which would have had Haystack's metadata problem at cluster level."
+  },
+  {
+   "id": "ceph-2006",
+   "why": "Computed placement that Haystack named as future work and never needed, and a later argument (BlueStore) against using local file systems as backends."
+  },
+  {
+   "id": "the-design-and-implementation-of-a-log-structure-1992",
+   "why": "The log-structured ancestor; Haystack keeps the sequential appends and avoids the cleaning problem by logging only immutable data."
+  },
+  {
+   "id": "wisckey-2016",
+   "why": "Generalises the same split of a value log from an index, moving the index into an LSM tree once it no longer fits in RAM."
+  },
+  {
+   "id": "memcache-at-facebook-2013",
+   "why": "The caching layer from the same company and era; Haystack's NFS design cached file handles in memcache before giving up on caching as the fix."
+  },
+  {
+   "id": "acos-2026",
+   "why": "A modern exabyte object store that pushes f4's cross-region coding further, showing where blob-store redundancy went after Haystack."
   }
  ]
 }

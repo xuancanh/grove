@@ -1,243 +1,522 @@
 {
  "id": "orca-2022",
- "tldr": "Orca is a serving system for GPT-style models that schedules work one model iteration at a time instead of one request at a time, so finished requests leave and new ones join after every token. To make that batchable it uses selective batching: only the attention step is split per request, while every other operation runs on all tokens together.",
- "why": "Existing serving stacks such as Triton on top of FasterTransformer fixed a batch and ran it to completion. For a generative model, requests in the batch need different numbers of iterations, so short ones sat idle waiting for long ones and new arrivals queued behind the whole batch. Orca's two ideas became the basis of what is now called continuous batching in LLM serving engines.",
+ "version": 2,
+ "tldr": "Orca serves GPT-style models by scheduling one model iteration at a time instead of one batch of whole requests, so finished requests leave and new ones join after every generated token, the technique now called continuous batching. To batch requests that sit at different positions and phases, it flattens all tokens into one matrix for the token-wise operations and runs attention separately per request, which it calls selective batching. On GPT-3 175B over 16 A100s it reports 36.9 times FasterTransformer's throughput at equal latency. Verdict: the scheduling idea is now in every LLM server, but the memory scheme (reserve KV space for the maximum length) and the mixing of prefill with decode were the paper's weak spots, and its evaluation hides both.",
+ "why": "Iteration-level scheduling is the foundation of every modern LLM inference engine (vLLM, TGI, TensorRT-LLM, SGLang), so this paper defines the vocabulary for discussing LLM serving. Its gaps also map almost exactly onto the next three years of research: vLLM fixed its memory management, Sarathi-Serve and DistServe fixed its prefill-decode interference, and fairness and migration work fixed its FCFS scheduler. Interviewers like it because a strong candidate can explain both why it works and what it left broken.",
+ "context": "GPT-3 (2020) made it clear that generative language models would be served, not just trained, and that serving them would be expensive. Generation is autoregressive: after processing the prompt in one pass, the model produces one token per forward pass until it emits an end token or hits a length limit. Each request therefore needs a different and unknown number of iterations, from a handful to thousands.\n\nThe serving stack of 2021 was built for one-shot models like ResNet and BERT. A general-purpose serving system such as **Triton Inference Server**, TensorFlow Serving or Clipper (2017) accepted requests, formed batches and handed each batch to an execution engine such as **FasterTransformer**, NVIDIA's optimised Transformer library and the only engine of the time with distributed inference. The engine ran the batch to completion and returned all results at once. For generation that is badly wrong: a request that finishes early waits for the longest one in its batch, a request that arrives mid-batch waits for the whole batch, and finished slots keep consuming compute. Since one decode step for one request is a matrix-vector product that reads all the weights for very little arithmetic, batching is the only way to make GPUs efficient, and request-level batching wastes much of the batch.\n\nThe closest prior idea was **cellular batching** in BatchMaker (EuroSys 2018), which batched RNN cells from different requests at each time step because every RNN cell performs the same computation on fixed-size state. That does not carry over directly to Transformers: a token at position t attends to all t previous keys and values, so each position is a different computation on a growing state, and requests at different positions or in different phases cannot be stacked into one tensor.\n\nGyeong-In Yu, Joo Seong Jeong, Geon-Woo Kim, Soojeong Kim and Byung-Gon Chun, at Seoul National University and the start-up FriendliAI, argued that the problem was the interface between scheduler and engine. Their bet had two parts: make the engine run exactly one iteration per call so the scheduler can reshape the batch every step, and observe that the only operation that cares which request a token belongs to is attention, which has no weights to share anyway, so everything else can be batched by flattening tokens. They built Orca as a 13K-line C++ system with tensor and pipeline parallelism for models up to 341B parameters, and the work appeared at OSDI 2022.",
  "contributions": [
-  "Iteration-level scheduling: the scheduler calls the engine for one iteration at a time, so completions return immediately and new requests join after a single iteration.",
-  "Selective batching: batch the token-wise operations over a flattened tensor and split only attention, which makes arbitrary mixes of requests batchable.",
-  "A distributed engine that composes intra-layer and inter-layer parallelism and separates the CPU control channel from the GPU tensor channel.",
-  "A scheduling algorithm with iteration-level first-come-first-served order, a max batch size and up-front reservation of key/value memory.",
-  "A GPT-3 evaluation up to 341B parameters showing 36.9 times the throughput of FasterTransformer at similar latency."
+  "Iteration-level scheduling: the scheduler invokes the engine for one forward pass at a time and can add or remove requests between any two iterations, returning finished requests immediately.",
+  "Selective batching: token-wise operations (linear layers, layer norm, GeLU, residual adds) run on a flattened [total tokens, hidden] tensor, and only attention is split per request and merged back, so any mix of prefill and decode requests can be batched.",
+  "An Attention K/V manager and a scheduler that reserves per-request KV memory for the request's maximum length at admission, avoiding deadlock when memory runs out.",
+  "A distributed engine with intra- and inter-layer parallelism that pipelines successive iterations of different batches across stages without micro-batching, and separates the CPU control plane (gRPC) from the GPU data plane (NCCL).",
+  "An evaluation on GPT-3-shaped models from 13B to 341B parameters showing up to 36.9x FasterTransformer's throughput at equal median normalised latency on synthetic traces."
  ],
  "sections": [
   {
-   "title": "1 Introduction and 2 Background",
+   "title": "1 Introduction",
    "page": 2,
-   "summary": "Generation is autoregressive, so one request needs many model runs, each producing one token. The background explains the initiation phase, the increment phase and the key/value state that attention reuses across iterations.",
+   "summary": "The paper describes the standard deployment of 2021, Triton for batching plus FasterTransformer for execution, and identifies its flaw for generative models: the model runs many iterations per request, but the serving layer schedules whole requests, so early finishers cannot return and late arrivals must wait. The proposed fix is to schedule at iteration granularity. Doing so means batching requests that have processed different numbers of tokens, which ordinary batching cannot do because attention's inputs have per-request shapes; selective batching resolves this.",
+   "notes": [
+    {
+     "page": 2,
+     "quote": "In this case, Triton is mainly responsible for",
+     "kind": "context",
+     "note": "The two-layer split described here, a model-agnostic serving system above a model-specific engine, came from the era of image and BERT-style models, where one forward pass answers a request. The clean interface (hand over a batch, get results back) is exactly what makes iteration-level scheduling impossible, because the scheduler never regains control mid-generation. The paper's deeper claim is architectural: for autoregressive models the scheduler and engine must be fused. Every successful LLM server since has done that, with Triton reduced to a thin front end for TensorRT-LLM's own in-flight batching.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "1 Introduction (continued) and 2 Background",
+   "page": 3,
+   "summary": "Orca schedules the engine one iteration at a time so new requests wait at most one iteration and finished ones return at once. Selective batching splits only attention per request, justified by attention having no parameters to amortise. The background defines an iteration as one pass through all layers, the initiation phase as the first iteration that processes all prompt tokens at once, and the increment phase as the subsequent one-token iterations.",
    "notes": [
     {
      "page": 3,
-     "quote": "Such multi-iteration characteristic calls into question the current design of inference",
+     "quote": "In this paper, we propose to schedule the execution of the",
      "kind": "key",
-     "note": "This is the problem statement. Serving layers were built for models like ResNet or BERT where one request is one model run, so the batch is a natural unit. For generation it is not."
+     "note": "This is the idea that survived intact. The scheduler's decision point moves from 'when a batch finishes' to 'after every forward pass', which turns batching from a static grouping into a continuously refilled pool. The benefit is largest when output lengths vary widely, which is exactly what chat and code generation produce. The industry later named it continuous batching (or in-flight batching at NVIDIA), and it was quickly adopted by Hugging Face TGI, vLLM, TensorRT-LLM and SGLang, usually without naming Orca.",
+     "refs": [
+      "vllm-pagedattention-2023",
+      "sglang-2024"
+     ]
     },
     {
      "page": 3,
-     "quote": "we have to run multiple iterations of the model",
+     "quote": "We observe that the decision not to batch the executions of",
+     "kind": "critique",
+     "note": "The argument is half right. Attention indeed has no weights, so batching it gains no weight reuse; but decode attention is itself memory-bound, reading each request's whole KV cache for one query, and running it as many tiny per-request kernels wastes launches and leaves the GPU underused. At the 32 to 640 token contexts in this evaluation that cost is small. At 8K to 128K contexts, attention dominates decode time, and the field moved to single ragged-batch kernels (FlashAttention's variable-length mode, PagedAttention, FlashInfer) that process all requests in one launch.",
+     "refs": [
+      "flashinfer-2025",
+      "vllm-pagedattention-2023"
+     ]
+    },
+    {
+     "page": 3,
+     "quote": "phase , a procedure responsible for processing the input tokens",
+     "kind": "hindsight",
+     "note": "Orca names the two phases but treats them as the same kind of work. They are not: the initiation phase (now called prefill) is a compute-bound matrix-matrix product over hundreds or thousands of tokens, while the increment phase (decode) is memory-bound and does one token per request. Putting a long prefill in the same iteration as many decodes makes that iteration slow for everyone, a time-between-tokens spike. That interference became the central problem of LLM serving, addressed by chunked prefill (Sarathi-Serve, 2024) and by running the phases on separate machines (DistServe and Splitwise, 2024).",
+     "refs": [
+      "sarathi-serve-2024",
+      "distserve-2024",
+      "splitwise-2024"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "2 Background: Transformer state and serving systems",
+   "page": 4,
+   "summary": "The section walks through a GPT layer (LayerNorm, QKV linear, attention, output linear, residual add, LayerNorm, MLP, residual add) and explains why keys and values of earlier tokens are cached rather than recomputed, citing fairseq's incremental decoding. Unlike an LSTM, whose state is fixed-size, a Transformer's per-request state grows by one key and value per layer per token. That growth is why attention sees differently shaped tensors depending on how many tokens a request has processed.",
+   "notes": [
+    {
+     "page": 4,
+     "quote": "suggests incremental decoding, which saves",
      "kind": "context",
-     "note": "A request costs as many iterations as tokens it generates. Different requests therefore finish at different times, which is the root of the inefficiency."
-    },
-    {
-     "page": 3,
-     "quote": "The first iteration (“iter 1”) takes all the input tokens",
-     "kind": "definition",
-     "note": "The initiation phase processes the whole prompt in parallel and emits the first token. The increment phase then takes one token per iteration. The two phases have different tensor shapes, which matters for batching later."
+     "note": "What the paper calls the Attention K/V state is the KV cache. Caching turns each decode step from quadratic recomputation over the prefix into a single new row of keys and values per layer, which is why decode is cheap in FLOPs and expensive in memory traffic. It also makes requests stateful on the GPU for their whole lifetime, so a serving system is managing a memory resource, not just a compute queue. Orca underestimates how much that second role would matter.",
+     "refs": []
     },
     {
      "page": 4,
-     "quote": "whereas the size of the states",
-     "kind": "context",
-     "note": "Attention keys and values grow with each token, unlike an LSTM's fixed-size state. That growth is why attention inputs have a different shape for every request, and why memory for them needs careful management."
-    }
-   ]
-  },
-  {
-   "title": "3 Challenges and Proposed Solutions",
-   "page": 5,
-   "summary": "Two challenges: requests that finish early or arrive late under request-level scheduling, and the difficulty of batching requests at different token positions. Iteration-level scheduling and selective batching answer them in turn.",
-   "notes": [
-    {
-     "page": 5,
-     "quote": "the engine maintains a batch of requests fixed until all requests in the batch finish",
+     "quote": "main difference is that the size of the states",
      "kind": "key",
-     "note": "A finished request keeps consuming compute as padding and cannot be returned to the client. A newly arrived request waits for the entire batch. Both hurt latency, and the first also wastes throughput."
-    },
-    {
-     "page": 6,
-     "quote": "can detect the completion of a request and immediately return its",
-     "kind": "method",
-     "note": "With one iteration per call, the scheduler regains control after every token. It can drop finished requests, return their output, and admit queued ones, so the batch changes shape every iteration."
-    },
-    {
-     "page": 6,
-     "quote": "Batching is only applicable when the two selected requests",
-     "kind": "limitation",
-     "note": "Naive batching needs identical tensor shapes, so requests must be in the same phase and at the same token index. Iteration-level scheduling alone would rarely find such pairs, and the chance falls fast with batch size."
-    },
-    {
-     "page": 7,
-     "quote": "Operations such as non-Attention matrix multiplication and layer normalization can be made to work",
-     "kind": "key",
-     "note": "Linear layers and layer norm treat each token independently, so tokens from different requests can be concatenated into a [sum of lengths, H] tensor with no batch dimension. Only attention needs to know which tokens belong to which request."
-    },
-    {
-     "page": 7,
-     "quote": "we insert a Split operation and run the",
-     "kind": "method",
-     "note": "Before attention the flattened tensor is split per request, attention runs on each with its own cached keys and values, and a Merge restores the flat tensor. The key/value manager holds the per-request cache."
-    },
-    {
-     "page": 3,
-     "quote": "Since the Attention operation is not associated with any model",
-     "kind": "key",
-     "note": "The reason splitting costs little. Batching helps mainly by reusing weights loaded from GPU memory across requests, and attention has no weights, so there is nothing to amortise."
-    }
-   ]
-  },
-  {
-   "title": "4 Orca Design",
-   "page": 7,
-   "summary": "How the engine scales to models with hundreds of billions of parameters, and the algorithm that picks requests every iteration. It covers memory reservation and keeping pipeline stages full.",
-   "notes": [
-    {
-     "page": 8,
-     "quote": "Orca separates the communication channels",
-     "kind": "method",
-     "note": "Frameworks sent control messages over NCCL, which forces a CPU-GPU synchronisation each iteration. Orca sends control and tokens over gRPC and keeps NCCL for tensors only, so the CPU can issue kernels ahead without stalling the GPUs."
-    },
-    {
-     "page": 9,
-     "quote": "we ensure iteration-level first-come-first-served (FCFS) property",
-     "kind": "definition",
-     "note": "An earlier arrival must have run at least as many iterations as a later one. Later requests may still finish first if they are shorter, so ordering is fair without forcing completion order."
-    },
-    {
-     "page": 9,
-     "quote": "A naïve implementation can",
-     "kind": "limitation",
-     "note": "Key/value buffers cannot be freed until a request finishes. If the scheduler admits too many requests it can deadlock with no room to store the next token. Hence the reservation of max_tokens slots when a request is first scheduled."
-    },
-    {
-     "page": 9,
-     "quote": "it selects at most “max batch size” requests based on the ar-",
-     "kind": "method",
-     "note": "Algorithm 1 sorts by arrival time, stops at max_bs or when reservations would exceed n_slots. Max batch size is the one latency-throughput knob the operator tunes, while n_slots is simply set as large as memory allows."
-    },
-    {
-     "page": 10,
-     "quote": "Orca is free of such a tradeoff",
-     "kind": "key",
-     "note": "FasterTransformer must split a batch into microbatches to fill a pipeline, trading batching efficiency against bubbles. Orca keeps as many batches in flight as there are workers, so no splitting is needed."
-    }
-   ]
-  },
-  {
-   "title": "5 Implementation and 6 Evaluation",
-   "page": 10,
-   "summary": "A 13K-line C++ system tested on GPT models from 13B to 341B parameters against FasterTransformer, first as a bare engine, then end to end with synthetic traces.",
-   "notes": [
-    {
-     "page": 10,
-     "quote": "we go one step further and fuse the kernels of the split Attention",
-     "kind": "method",
-     "note": "Per-request attention would normally launch many small kernels. Orca concatenates their thread blocks into one kernel, recovering GPU utilisation and cutting launch overhead without batching tensors."
-    },
-    {
-     "page": 11,
-     "quote": "we synthesize a trace of",
-     "kind": "limitation",
-     "note": "There was no public trace of generative requests, so inputs are uniform in 32 to 512 tokens, outputs in 1 to 128 and the end-of-sequence token never fires. Real length distributions and early stops would change the gains."
-    },
-    {
-     "page": 11,
-     "quote": "O RCA engine shows a similar (or",
-     "kind": "result",
-     "note": "In the engine-only microbenchmark with equal-length requests Orca roughly matches FasterTransformer, confirming that not batching attention costs little. It wins by up to 47% on the 175B model from the control and data plane split."
-    },
-    {
-     "page": 13,
-     "quote": "which is a 36 . 9 × speedup.",
-     "kind": "result",
-     "note": "At a median normalised latency of 190 ms on GPT-3 175B, FasterTransformer reaches 0.185 requests per second and Orca 6.81. This is the headline number; the gain comes mainly from not stalling on mixed-length batches."
-    },
-    {
-     "page": 13,
-     "quote": "Interestingly, larger max batch size in FasterTransformer",
-     "kind": "result",
-     "note": "Bigger batches in the baseline can make things worse because they mix very different lengths and shrink microbatches. With homogeneous requests the baseline improves and Orca's lead narrows, which isolates the scheduling effect."
-    }
-   ]
-  },
-  {
-   "title": "7 Related Work and Discussion",
-   "page": 13,
-   "summary": "Compares Orca with cellular batching for RNNs and with Transformer engines that sit under a request-level server, and notes the interface problem between serving layer and engine.",
-   "notes": [
-    {
-     "page": 14,
-     "quote": "our key principle in designing O RCA is",
-     "kind": "context",
-     "note": "BatchMaker aligned identical RNN cells, which fails for Transformers because each token position is a different cell. Orca instead aims to do as much work as possible per read of the weights, batching what is batchable and not worrying about the rest."
-    },
-    {
-     "page": 14,
-     "quote": "we design O RCA to tightly integrate the scheduler and the engine",
-     "kind": "limitation",
-     "note": "The usual clean split between serving system and execution engine does not fit multi-iteration models. Orca fuses them and leaves a general interface for future work. Later systems such as vLLM kept this tight coupling.",
+     "note": "This comparison explains both why the RNN-era solution fails and what the next bottleneck will be. An LSTM's state is constant, so cells at any time step are interchangeable and BatchMaker can batch them; a Transformer's state grows with each token, so every position is a different computation and memory per request rises throughout generation. Growing, variable-size, long-lived state is a classic allocation problem, and vLLM's paged KV cache (2023) is the answer to precisely the issue this paragraph describes.",
      "refs": [
       "vllm-pagedattention-2023"
      ]
     }
    ]
+  },
+  {
+   "title": "3 Challenges and proposed solutions: C1 and S1",
+   "page": 5,
+   "summary": "Serving systems batch to keep accelerators busy and to reuse weights loaded from memory. The existing workflow hands a fixed batch to the engine, which runs every iteration until all requests finish. Challenge C1 is early-finished and late-joining requests: finished requests keep consuming slots and cannot return, and new arrivals wait for the whole batch. Training never faces this because teacher forcing processes a whole sequence in one pass.",
+   "notes": [
+    {
+     "page": 5,
+     "quote": "Such extra computation for inactive requests",
+     "kind": "context",
+     "note": "It is worth putting a number on this waste. With output lengths uniform between 1 and 128 tokens, as in the paper's own trace, a batch of 8 runs for about 114 iterations on average (the expected maximum), while the average request needs about 64. Roughly 44% of batch slots therefore do useless work, before counting the queueing delay of new arrivals. Real chat output lengths are more skewed, so the waste is usually larger, which is why the improvement from iteration-level scheduling is so dramatic on realistic workloads.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "3 S1 Iteration-level scheduling and C2 Batching an arbitrary set of requests",
+   "page": 6,
+   "summary": "Orca's scheduler repeatedly selects requests from a pool, runs one iteration and receives one token per request, returning finished requests immediately and admitting new ones at the next iteration (Figure 4). The difficulty, C2, is that two requests can share a batched iteration only if they are in the same phase with the same number of prompt tokens, or in the decode phase at the same position. Requiring that coincidence across a large batch makes batching nearly impossible in practice.",
+   "notes": [
+    {
+     "page": 6,
+     "quote": "Batching is only applicable when the two selected requests",
+     "kind": "key",
+     "note": "The three failure cases (different prompt lengths, different decode positions, different phases) show that the obstacle is a [batch, length, hidden] tensor layout, not anything fundamental. The third case is the most interesting in hindsight: Orca makes mixing prefill and decode possible, and later systems turned it into a deliberate tool. Sarathi-Serve and DeepSpeed-FastGen split long prompts into chunks and fill each iteration up to a token budget with decodes plus a prefill chunk, which keeps iteration time stable while still using the GPU's compute.",
+     "refs": [
+      "sarathi-serve-2024"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "3 S2 Selective batching",
+   "page": 7,
+   "summary": "Instead of a [B, L, H] tensor, Orca concatenates every scheduled token into a [sum of L, H] tensor (7 tokens in the example) for all non-attention operations, which do not need to know which request a token belongs to. Before attention it splits the tensor per request; each request's attention combines its current query, key and value with past keys and values held by the Attention K/V manager; the outputs are merged back to [7, H]. The manager keeps each request's KV state until the scheduler releases it.",
+   "notes": [
+    {
+     "page": 7,
+     "quote": "matrix multiplication and layer normalization can be made to",
+     "kind": "key",
+     "note": "This is the second lasting idea, and arguably as important as the scheduling. Once the batch dimension is dropped and tokens are concatenated, the expensive linear layers see one large matrix of every token from every request, whether a prompt token or a decode token, so weight reads are amortised across the whole iteration. Every modern engine uses this ragged, token-major layout; what differs is only how attention handles the boundaries. It is also what makes chunked prefill and speculative verification easy to add, since any mix of tokens is just more rows.",
+     "refs": []
+    },
+    {
+     "page": 7,
+     "quote": "Attention operation, we insert a Split operation and run the",
+     "kind": "hindsight",
+     "note": "The split-run-merge structure was a pragmatic workaround for the lack of a kernel that understood ragged batches in 2021. It was superseded within about a year: FlashAttention's variable-length interface takes concatenated sequences with an offsets array, PagedAttention reads per-request KV through block tables in one launch, and FlashInfer (2025) generalises both. The concept, attention as the one request-aware operation, holds; the implementation as separate per-request operations does not.",
+     "refs": [
+      "flashattention-2022",
+      "flashinfer-2025"
+     ]
+    },
+    {
+     "page": 7,
+     "quote": "keys and values separately for each request until the scheduler",
+     "kind": "limitation",
+     "note": "The manager stores each request's keys and values in one contiguous region sized at admission, and frees it only when the request finishes. That design has three costs the paper does not discuss: memory reserved for tokens that will never be generated, external fragmentation as regions of different sizes come and go, and no way to share KV between requests with a common prefix, such as a shared system prompt or parallel samples. vLLM's paged allocation addressed all three, and prefix caching (SGLang's RadixAttention, 2024) made the third a major throughput lever.",
+     "refs": [
+      "vllm-pagedattention-2023",
+      "sglang-2024"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "4.1 Distributed architecture",
+   "page": 8,
+   "summary": "Orca uses intra-layer (tensor) and inter-layer (pipeline) parallelism borrowed from training systems such as Megatron-LM, with an equal number of layers per stage. Each worker process owns one pipeline stage and runs one CPU thread per GPU. The engine master sends tokens and a small control message (request ids, positions, prompt lengths) to the first worker, which issues kernels and forwards the message without waiting; only the last worker synchronises to collect output tokens. Control messages travel over gRPC rather than NCCL, avoiding the CPU-GPU synchronisation that FasterTransformer and Megatron-LM incur every iteration.",
+   "notes": [
+    {
+     "page": 8,
+     "quote": "for control messages (plus tokens) and tensor data transfer,",
+     "kind": "hindsight",
+     "note": "This is an early recognition of a problem that became serious later: once batching is per iteration, the CPU must make a scheduling decision and prepare metadata every few tens of milliseconds, and any CPU-GPU synchronisation leaves the GPU idle. As GPUs got faster and models smaller relative to them, CPU overhead grew to a large share of decode time. SGLang's overlapped scheduler (2024), vLLM's V1 engine (2025), which moved scheduling into a separate process, and NanoFlow's intra-device overlap all attack the same gap Orca identified here.",
+     "refs": [
+      "sglang-2024",
+      "nanoflow-2025"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "4.2 Scheduling algorithm",
+   "page": 9,
+   "summary": "The scheduler preserves iteration-level FCFS: an earlier request never has run fewer iterations than a later one, though a short late request may finish first. It caps the batch at a tunable max batch size, trading latency for throughput. To avoid deadlock when KV memory is exhausted, it reserves max_tokens slots of KV memory for each request when first scheduled and admits a request only if the reservation fits in n_slots, a pool sized to the largest value memory allows. Algorithm 1 shows selection by arrival time, reservation and pipelined dispatch.",
+   "notes": [
+    {
+     "page": 9,
+     "quote": "sure iteration-level first-come-first-served (FCFS) property.",
+     "kind": "critique",
+     "note": "FCFS is a reasonable default but leaves real problems open. A burst of long-prompt requests delays every later request's first token, there are no priorities or deadlines, one heavy tenant can starve others, and there is no preemption to rescue a latency-sensitive request. Later work filled each gap: virtual-token-counter fairness across clients (OSDI 2024), Llumnix's live migration and priority scheduling across instances (OSDI 2024), and SLO-aware schedulers that target time-to-first-token and time-between-tokens separately.",
+     "refs": [
+      "fairness-in-serving-llms-2024",
+      "llumnix-2024"
+     ]
+    },
+    {
+     "page": 9,
+     "quote": "make the scheduler fall into a deadlock when the scheduler",
+     "kind": "key",
+     "note": "The danger is real: if every admitted request grows its KV cache each step and memory runs out, no request can take another step and none will ever finish to free memory. Orca's answer is conservative admission, reserving worst-case memory up front so the situation cannot arise. The alternative, adopted by vLLM, is optimistic admission with preemption: allocate as tokens arrive and, when memory runs out, evict a request's KV and later recompute or swap it back. Optimism wins because most requests stop far short of their maximum.",
+     "refs": [
+      "vllm-pagedattention-2023"
+     ]
+    },
+    {
+     "page": 9,
+     "quote": "to reserve max _ tokens slots of GPU memory for storing the",
+     "kind": "critique",
+     "note": "Reserving for max_tokens means memory is sized for the worst case of every request. Users and APIs commonly set generous limits, so a request that stops after 50 tokens may hold space for 2,000. The vLLM paper measured Orca-style reservation at roughly 20% to 38% effective KV utilisation depending on how well the maximum is guessed, and that waste directly shrinks the batch, which in a memory-bound decode loop is throughput. Orca's own evaluation hides this, as the trace notes below explain.",
+     "refs": [
+      "vllm-pagedattention-2023"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "4.2 Pipeline parallelism and 5 Implementation",
+   "page": 10,
+   "summary": "Because the scheduler does not wait for a batch to return before dispatching the next one, as many batches as pipeline stages are in flight, keeping every worker busy without micro-batching (Figure 8). FasterTransformer, constrained by request-level scheduling, must split a batch into micro-batches, losing batching efficiency and leaving bubbles. Orca is 13K lines of C++ with gRPC and NCCL, fused LayerNorm, attention and GeLU kernels, and a further fusion that concatenates the thread blocks of the per-request attention kernels into one launch.",
+   "notes": [
+    {
+     "page": 10,
+     "quote": "The scheduler does not wait for the return of a",
+     "kind": "method",
+     "note": "Iteration-level scheduling makes inference pipelining simple: different batches occupy different stages, and each request re-enters the pipeline once its previous token returns. The hidden cost is that a request can be in only one in-flight batch, so keeping p stages busy needs p times as many concurrent requests, and each token's latency includes a full traversal of all stages plus their communication. That is why production deployments use pipelining mainly to fit very large models across nodes and prefer tensor parallelism within a node for latency.",
+     "refs": [
+      "megatron-lm-at-scale-2021"
+     ]
+    },
+    {
+     "page": 10,
+     "quote": "one step further and fuse the kernels of the split Attention",
+     "kind": "method",
+     "note": "Concatenating the thread blocks of per-request attention kernels into one launch is a hand-built ragged-batch kernel: each block works on a different request with a different context length. The authors note it breaks CUDA convention because blocks have uneven lifetimes, which causes load imbalance when one request's context is much longer than the rest. Later kernels addressed exactly that with split-KV and work-partitioning schemes (FlashDecoding, FlashInfer's load-balanced scheduling), so this footnote-sized optimisation points straight at the next generation of attention kernels.",
+     "refs": [
+      "flashinfer-2025"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "6 Evaluation: setup and engine microbenchmark",
+   "page": 11,
+   "summary": "Experiments run on Azure VMs with 8 A100 40 GB GPUs each, NVLink inside and eight 200 Gb/s InfiniBand adapters between VMs, using up to four VMs. Models are GPT-3-shaped at 13B, 101B, 175B and 341B parameters in FP16, maximum sequence length 2,048. The baseline is FasterTransformer. A microbenchmark feeds identical batches without the scheduler; the end-to-end test uses synthetic traces with Poisson arrivals, random prompt and output lengths, and no end-of-sequence token. Without its scheduler, Orca's engine matches or slightly trails FasterTransformer on a single node because it does not batch attention.",
+   "notes": [
+    {
+     "page": 11,
+     "quote": "client requests because there is no publicly-available request",
+     "kind": "critique",
+     "note": "Lacking production traces in 2021 was a genuine constraint, but it means every number in the evaluation depends on chosen distributions: uniform prompt lengths from 32 to 512 and output lengths from 1 to 128, with Poisson arrivals. Real chat traffic has much longer outputs, heavy tails, bursty arrivals and shared prefixes. Public traces appeared later (ShareGPT conversations, the Azure LLM inference traces released with Splitwise in 2024, Mooncake's traces in 2025), and evaluations on them show continuous batching's gains are real but rarely 37x over a well-configured baseline.",
+     "refs": [
+      "splitwise-2024",
+      "mooncake-2025"
+     ]
+    },
+    {
+     "page": 11,
+     "quote": "make the model never emit the",
+     "kind": "critique",
+     "note": "This detail matters more than it looks. Because no request ends early, every request generates exactly max_gen_tokens, so Orca's reservation of max_tokens KV slots is never wasted. The evaluation therefore measures Orca with a perfect oracle for output length, the one case where its memory scheme has no cost. Real requests stop early and unpredictably, which is where reservation leaves most memory idle; vLLM's comparison against 'Orca (Max)' and 'Orca (Oracle)' variants exposed the gap this choice conceals.",
+     "refs": [
+      "vllm-pagedattention-2023"
+     ]
+    },
+    {
+     "page": 11,
+     "quote": "Note that FasterTransformer cannot use a batch size of 8 or",
+     "kind": "result",
+     "note": "Part of Orca's advantage is memory, not scheduling. FasterTransformer preallocates KV space for the model's full 2,048-token context for every request, so the 13B model runs out of memory at batch 8 on a 40 GB A100, while Orca sizes each request's region by its own max_tokens. That is the same worst-case reservation idea applied less wastefully, and it shows that KV memory, not compute, already capped batch size in 2022. vLLM made that the whole argument a year later.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "6.1 Microbenchmark (175B) and 6.2 End-to-end performance",
+   "page": 12,
+   "summary": "On the 175B model split into two pipeline stages, with pipelining disabled for both systems, Orca's engine is up to 47% faster than FasterTransformer, attributed to separating the control and data planes. The end-to-end experiment samples prompts from U(32, 512) and outputs from U(1, 128), compares Orca at max batch sizes 1 to 32 with FasterTransformer under a custom dynamic-batching scheduler at various batch and micro-batch sizes, and plots median latency normalised per generated token against throughput.",
+   "notes": [
+    {
+     "page": 12,
+     "quote": "engine outperforms FasterTransformer by up to 47%.",
+     "kind": "critique",
+     "note": "The 47% is attributed to the control-data plane separation, but no ablation isolates it: the systems also differ in kernels, memory layout and how pipeline stages hand off. The plausible mechanism is that FasterTransformer synchronises the CPU with the GPU to exchange metadata over NCCL every iteration, leaving GPUs idle at each stage boundary, but the paper asserts this rather than measuring idle time. Treat it as a credible engineering win of uncertain size, not a validated design result.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "6.2 End-to-end results and homogeneous traces",
+   "page": 13,
+   "summary": "Except for the 101B model at low load, where neither system has enough requests to batch, Orca gives higher throughput at lower latency, and for the multi-stage 175B and 341B models it wins at every load. At a median normalised latency of 190 ms per token for 175B, FasterTransformer reaches 0.185 requests per second and Orca 6.81, the 36.9x headline. Raising Orca's max batch size increases throughput without raising latency here. FasterTransformer's best settings were batch and micro-batch sizes (1, 1) or (8, 8). With homogeneous traces, where early-finish waste disappears, larger batches help FasterTransformer, but Orca still wins except at batch size 1.",
+   "notes": [
+    {
+     "page": 13,
+     "quote": "of 0.185 req/s whereas O RCA provides a throughput of 6.81",
+     "kind": "result",
+     "note": "Read the 36.9x carefully. It is the throughput ratio at one latency target, 190 ms per token, which is near the edge of what FasterTransformer can achieve at all: its peak throughput is about 0.49 requests per second. Comparing at a latency the baseline barely meets maximises the ratio. The honest summary is that iteration-level scheduling gives a large multiple, plausibly an order of magnitude on this workload, and that the precise figure depends on the latency chosen and on the spread of output lengths.",
+     "refs": []
+    },
+    {
+     "page": 13,
+     "quote": "find that ( max _ bs , mbs ) = (1, 1) or (8, 8) are the best",
+     "kind": "critique",
+     "note": "When the best baseline configuration is batch size 1, the baseline is not really batching. That shows request-level batching is badly suited to variable-length generation, which is the paper's point, but it also means the comparison is between continuous batching and nearly no batching. A stronger baseline would have bucketed requests by expected length or capped batch duration, as some production systems did. The homogeneous-trace experiment in Figure 11 is the fairer one, and there the gap is much smaller.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "7 Related work and discussion",
+   "page": 14,
+   "summary": "BatchMaker batches RNN cells across requests but cannot batch Transformer cells, because each token position uses different KV state and there are as many distinct cells as positions. Orca's guiding principle is instead to do as much computation as possible per read of the model's weights, since weight reads dominate large-model inference. Specialised engines (FasterTransformer, LightSeq, TurboTransformers, EET) delegate scheduling to the serving layer; Orca argues that the serving-engine interface itself is too narrow for multi-iteration models and fuses the two, leaving a general interface to future work.",
+   "notes": [
+    {
+     "page": 14,
+     "quote": "However, BatchMaker cannot make batches of cells for",
+     "kind": "context",
+     "note": "BatchMaker (Gao et al., EuroSys 2018) is the direct ancestor: it introduced batching at the granularity of a recurrent step so requests could join and leave mid-flight. Orca's insight is that Transformers break BatchMaker's assumption of identical cells but not the underlying idea, if you batch at the operation level rather than the cell level. The lineage matters for interviews: continuous batching is a 2018 RNN idea, adapted for 2022 Transformers, and popularised for LLMs in 2023.",
+     "refs": []
+    },
+    {
+     "page": 14,
+     "quote": "to perform as much computation as possible per each round of",
+     "kind": "key",
+     "note": "This principle explains the whole design. In decode, a single token's linear layers read every weight for two FLOPs per weight, so throughput is set by memory bandwidth divided by model size, and every extra token batched into the same weight read is nearly free. The principle has a limit the paper does not reach: attention reads each request's KV cache, which cannot be shared across requests, so at large batches and long contexts KV reads rather than weight reads dominate. That is why later models cut KV size with grouped-query attention and DeepSeek's latent attention.",
+     "refs": []
+    },
+    {
+     "page": 14,
+     "quote": "that the prevalent interface between the two layers is too",
+     "kind": "hindsight",
+     "note": "The authors leave a general scheduler-engine interface to future work, and the industry largely chose not to build one. LLM serving consolidated into integrated engines (vLLM, SGLang, TensorRT-LLM with its own batch manager, TGI) where scheduling, memory and kernels are co-designed, with general serving systems reduced to routing and API layers. The newest split is different from the one Orca abandoned: cluster-level orchestrators such as NVIDIA Dynamo and llm-d coordinate prefill and decode pools and KV transfer across engines, a layer above iteration scheduling rather than below it.",
+     "refs": [
+      "distserve-2024"
+     ]
+    }
+   ]
   }
+ ],
+ "evaluation": "The evaluation has two parts. A microbenchmark runs Orca's engine without its scheduler on identical batches of requests (32 or 128 prompt tokens, 32 output tokens) for 13B, 101B and 175B models against FasterTransformer, testing kernels and the distributed engine. The end-to-end test drives the full system with synthetic traces: Poisson arrivals, prompts uniform on 32 to 512 tokens, outputs uniform on 1 to 128 tokens, and no early end-of-sequence. Hardware is Azure A100 40 GB VMs, up to four of them (32 GPUs), with 175B on two pipeline stages of eight-way tensor parallelism.\n\nHow to read the results:\n\n- **Engine parity on one node** (Figure 9a, b): selective batching costs little at these short contexts, which supports the claim that unbatched attention is cheap, but only for 2022-era context lengths.\n- **Up to 47% faster on two stages** (Figure 9c): attributed to control-data plane separation without an ablation.\n- **36.9x throughput at 190 ms per token** (Figure 10b): measured where the baseline is close to its saturation point of about 0.49 requests per second, and against a baseline whose best configuration was batch size 1 or 8. The large multiple is real in kind but sensitive to the latency target and the output-length spread.\n- **Homogeneous traces** (Figure 11): with identical requests the early-finish waste disappears, and the gap narrows sharply. This is the fairest comparison of engine and pipelining alone.\n\nWhat is missing:\n\n- **Tail latency and time-to-first-token.** Only median latency normalised per output token is reported. There is no p99, no separation of first-token latency from time between tokens, and no measurement of the latency spikes that occur when a long prefill joins a decode-heavy iteration.\n- **Realistic lengths and early stopping.** Without early end-of-sequence, Orca's max-length reservation is never wasted, so the experiment cannot show its main memory weakness.\n- **Memory utilisation.** No figure shows how much KV memory is reserved versus used, or how batch size is limited by it.\n- **Long contexts.** Maximum context is 640 tokens in the trace, where attention is a small share of time.\n- **Stronger baselines.** No length-bucketed or time-capped request-level batching, and no comparison with DeepSpeed-Inference.\n\nThe claims that follow: iteration-level scheduling removes the waste of request-level batching and yields an order-of-magnitude throughput gain at moderate latency on variable-length workloads. The claims that do not: that selective batching's per-request attention is cheap in general, or that the memory scheme is adequate.",
+ "strengths": [
+  {
+   "point": "Found the right scheduling granularity",
+   "detail": "Scheduling per iteration matches the structure of autoregressive generation and removes both early-finish waste and late-join queueing. Every major LLM server adopted it within about a year, which is as strong a validation as a systems idea gets."
+  },
+  {
+   "point": "Token-major batching for weight-bearing operations",
+   "detail": "Flattening all scheduled tokens into one matrix for linear layers amortises weight reads over every token in the iteration, regardless of request, phase or position. This ragged layout became universal and made later features such as chunked prefill and speculative verification straightforward."
+  },
+  {
+   "point": "Correct diagnosis of the interface problem",
+   "detail": "The paper recognises that the serving-system and engine split itself, not either component, blocks efficient generative serving. The field's move to integrated engines confirmed this."
+  },
+  {
+   "point": "Deadlock-free memory admission",
+   "detail": "Reserving KV memory at admission is simple and guarantees that admitted requests always finish. It is wasteful, but it was a sound first answer to a failure mode that naive continuous batching would hit."
+  },
+  {
+   "point": "Attention to CPU-side overhead",
+   "detail": "Separating control messages from NCCL tensor traffic and avoiding per-iteration CPU-GPU synchronisation anticipated a problem that grew as GPUs got faster, and that later engines spent major rewrites on."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Worst-case KV reservation",
+   "detail": "Reserving memory for each request's max_tokens leaves much of it unused when requests stop early, which is the common case, and limits batch size in a memory-bound workload. vLLM (2023) measured effective utilisation of roughly 20% to 38% for this scheme and replaced it with paged, on-demand allocation plus preemption."
+  },
+  {
+   "point": "Evaluation hides the memory weakness",
+   "detail": "The synthetic trace never emits an end-of-sequence token, so every request uses exactly its reservation. The one setting where the scheme costs nothing is the one tested."
+  },
+  {
+   "point": "Prefill-decode interference ignored",
+   "detail": "Mixing a whole long prompt into an iteration with many decoding requests stalls all of them for that iteration, producing time-between-tokens spikes. The paper reports only median normalised latency, so this never shows; Sarathi-Serve's chunked prefill and DistServe's and Splitwise's disaggregation were the fixes."
+  },
+  {
+   "point": "Per-request attention does not scale with context",
+   "detail": "Splitting attention into per-request operations is cheap at a few hundred tokens and expensive at many thousands, where attention dominates decode and small uneven kernels waste the GPU. Ragged-batch kernels in FlashAttention, PagedAttention and FlashInfer replaced it."
+  },
+  {
+   "point": "Simple FCFS with no preemption",
+   "detail": "There are no priorities, SLOs, fairness between clients or ways to evict a request, so bursts of long requests cause head-of-line blocking. Fairness schedulers, Llumnix-style migration and SLO-aware admission came later."
+  },
+  {
+   "point": "No sharing of KV state",
+   "detail": "Each request's keys and values live in a private region, so common prefixes such as system prompts, few-shot examples or parallel samples are stored and computed repeatedly. Prefix caching became one of the biggest throughput levers in production."
+  },
+  {
+   "point": "A flattering headline comparison",
+   "detail": "The 36.9x is taken at a latency where the baseline is near saturation and against a baseline whose best setting barely batches. The homogeneous-trace results show a much smaller gap from engine and pipelining improvements alone."
+  }
+ ],
+ "hindsight": "**Continuous batching became universal.** Orca itself was not open-sourced; it became the basis of FriendliAI's commercial serving product. The idea spread through others: Hugging Face's Text Generation Inference shipped continuous batching in early 2023, vLLM (released June 2023, SOSP 2023) paired it with paged KV memory, NVIDIA's TensorRT-LLM launched in October 2023 with in-flight batching, and DeepSpeed-FastGen, LightLLM, LMDeploy and SGLang followed. A widely read mid-2023 industry blog post that popularised the term continuous batching reported gains of more than 20x over static batching on real models. Few systems ideas have been adopted so completely and so quickly.\n\n**The memory model was replaced.** vLLM's PagedAttention kept Orca's scheduling and selective-batching structure but allocated KV in fixed blocks on demand, with preemption by swapping or recomputation instead of worst-case reservation, and with copy-on-write sharing. It measured Orca-style reservation at roughly 20% to 38% effective utilisation and reported 2x to 4x higher throughput than Orca variants. Prefix caching (SGLang's RadixAttention, 2024; vLLM's automatic prefix caching) then made shared prompts nearly free.\n\n**The iteration itself was reshaped.** Orca treats prefill and decode uniformly. Sarathi (2023) and Sarathi-Serve (OSDI 2024), and DeepSpeed-FastGen's Dynamic SplitFuse, bound each iteration's cost with a token budget and chunk long prompts, giving stable time between tokens. DistServe (OSDI 2024), Splitwise (ISCA 2024) and Mooncake (FAST 2025) went further and ran the phases on different GPUs, transferring KV between them, which is now common in large deployments.\n\n**Kernels caught up.** Split-and-merge attention gave way to ragged, paged attention kernels (FlashAttention's variable-length mode, PagedAttention, FlashDecoding, FlashInfer), and CUDA graphs and overlapped scheduling reduced the per-iteration CPU cost Orca had noticed.\n\n**Scheduling grew up.** FCFS was followed by fair scheduling across tenants (virtual token counters, OSDI 2024), live migration and load balancing across instances (Llumnix, OSDI 2024), SLO-aware policies, and multi-model GPU sharing.\n\n**Assumptions that changed.** Speculative decoding (2023 onwards, SpecInfer in 2024) broke the one-token-per-iteration model, verifying several tokens per step. Contexts grew from 2K to 128K and beyond, making attention and KV memory dominant, which drove grouped-query and latent attention. And pipeline parallelism, which Orca highlights, is used in inference mainly to fit models across nodes; tensor and expert parallelism carry most latency-sensitive serving.\n\nWhat aged perfectly is the granularity and the token-major batching; what aged badly is everything about memory and the assumption that all tokens in an iteration cost the same.",
+ "future": "Keep iteration-level scheduling and the token-major layout for all weight-bearing operations; they are correct and universal.\n\nChange the memory model completely: paged KV allocation on demand, preemption with swap to host memory or recomputation, copy-on-write sharing, and a prefix cache, extending to a hierarchy of HBM, host DRAM, SSD and remote stores so long conversations and agent histories stay warm.\n\nMake each iteration's cost predictable. Give the scheduler a token budget per step, chunk long prompts to fit it, and mix them with decodes; or, for large deployments, disaggregate prefill and decode onto separate pools and move KV between them over fast interconnects. Use single ragged-batch attention kernels with load balancing for skewed context lengths, and CUDA graphs or a separate scheduling process to keep the CPU off the critical path.\n\nSchedule for objectives, not arrival order: separate targets for time-to-first-token and time between tokens, priorities and fairness across tenants, admission control that sheds or queues load before targets are missed, and cache-aware routing across replicas. Integrate speculative decoding, whose variable accepted length makes per-request progress uneven within an iteration.\n\nOpen problems remain: predicting output length well enough to schedule shortest-job-first without starving long requests; scheduling agentic workloads with tool calls that pause requests for seconds while holding KV memory; balancing expert-parallel mixture-of-experts serving, where per-iteration load varies by expert; and making long-context prefill cheap enough that interference stops mattering.",
+ "refs": [
+  "vllm-pagedattention-2023",
+  "sarathi-serve-2024",
+  "distserve-2024",
+  "splitwise-2024",
+  "mooncake-2025",
+  "sglang-2024",
+  "flashinfer-2025",
+  "llumnix-2024",
+  "fairness-in-serving-llms-2024",
+  "specinfer-2024",
+  "flashattention-2022",
+  "nanoflow-2025",
+  "megatron-lm-at-scale-2021"
  ],
  "terms": [
   {
-   "term": "Iteration-level scheduling",
-   "meaning": "Running the scheduler between every model iteration so the set of requests in flight can change after each generated token."
+   "term": "Iteration",
+   "meaning": "One forward pass through all layers of the model, producing one output token for each request in the batch."
   },
   {
-   "term": "Selective batching",
-   "meaning": "Batching only operations that do not need per-request structure, flattening tokens together, while attention is run per request."
+   "term": "Iteration-level scheduling",
+   "meaning": "Invoking the engine for one iteration at a time so the scheduler can add and remove requests between iterations; now called continuous or in-flight batching."
+  },
+  {
+   "term": "Request-level scheduling",
+   "meaning": "The older approach in which a batch of requests runs every iteration until all of its requests finish before the next batch starts."
   },
   {
    "term": "Initiation phase",
-   "meaning": "The first iteration of a request, which processes all prompt tokens in parallel and emits the first output token."
+   "meaning": "The first iteration, which processes all prompt tokens in parallel and produces the first output token; now usually called prefill."
   },
   {
    "term": "Increment phase",
-   "meaning": "Later iterations, each consuming the previous output token and producing the next one."
+   "meaning": "The subsequent iterations, each taking the previous output token and producing one new token; now usually called decode."
+  },
+  {
+   "term": "Selective batching",
+   "meaning": "Batching token-wise operations over a flattened tensor of all scheduled tokens while running attention separately per request and merging the outputs."
   },
   {
    "term": "Attention K/V manager",
-   "meaning": "The component that stores each request's attention keys and values between iterations until the request completes."
+   "meaning": "Orca's component that stores each request's cached keys and values across iterations until the request finishes; what is now called the KV cache manager."
   },
   {
-   "term": "Max batch size",
-   "meaning": "The cap on requests per iteration, which the operator tunes to balance throughput against latency."
+   "term": "max_tokens",
+   "meaning": "A per-request upper bound on prompt plus generated tokens, used by Orca to reserve KV memory at admission."
+  },
+  {
+   "term": "KV slot",
+   "meaning": "The memory needed to store one token's keys and values across all layers; n_slots is the total pool size."
+  },
+  {
+   "term": "Iteration-level FCFS",
+   "meaning": "The guarantee that an earlier-arriving request has always run at least as many iterations as any later one."
+  },
+  {
+   "term": "Control plane and data plane separation",
+   "meaning": "Sending small scheduling metadata between CPU processes over gRPC while tensors move between GPUs over NCCL, avoiding per-iteration CPU-GPU synchronisation."
+  },
+  {
+   "term": "Cellular batching",
+   "meaning": "BatchMaker's 2018 technique of batching identical RNN cells from different requests at each step, the precursor of iteration-level scheduling."
+  },
+  {
+   "term": "Normalised latency",
+   "meaning": "End-to-end request latency divided by the number of generated tokens, the paper's main latency metric."
   }
  ],
  "questions": [
-  "Why does request-level scheduling hurt both latency and throughput for generative models, and which of the two does iteration-level scheduling fix first?",
-  "Why is it acceptable to run attention per request while batching everything else? What property of attention makes this nearly free?",
-  "Why does Orca reserve max_tokens key/value slots when a request first runs, and what failure does that prevent?",
-  "How does Orca avoid the batching-versus-pipelining trade-off that FasterTransformer faces with microbatches?",
-  "What parts of the evaluation might overstate the gain in production, given how the request trace was built?"
+  {
+   "q": "Explain continuous batching and why request-level batching is so wasteful for LLMs.",
+   "a": "Request-level batching runs a fixed group of requests until the longest finishes, so finished requests keep occupying slots and new arrivals wait for the whole batch. With output lengths spread from 1 to 128 tokens, a batch of 8 runs about 114 iterations while the average request needs 64, wasting over 40% of slots before counting queueing. Continuous batching re-forms the batch after every iteration, returning finished requests immediately and admitting waiting ones, so slots stay full. The gain grows with the variance of output lengths."
+  },
+  {
+   "q": "Why can't you simply stack requests at different positions into one tensor, and how does Orca get around it?",
+   "a": "A [batch, length, hidden] tensor needs every request to have the same number of tokens this step, and attention needs each request's own history of keys and values, which differ in length. Orca notices that linear layers, layer norm, GeLU and residual adds treat each token independently, so all tokens can be concatenated into one [total tokens, hidden] matrix for them. Only attention needs per-request structure, so Orca splits the tensor before attention, runs it per request with that request's cached keys and values, and merges the results."
+  },
+  {
+   "q": "Orca reserves KV memory for each request's maximum length. What does that cost, and what replaced it?",
+   "a": "It guarantees no admitted request runs out of memory, avoiding deadlock, but most requests stop well short of their maximum, so much of the reserved memory sits idle and fewer requests fit in a batch. In a memory-bandwidth-bound decode loop, a smaller batch means lower throughput. vLLM measured effective utilisation around 20% to 38% for this scheme. vLLM's paged KV cache allocates fixed-size blocks on demand and preempts requests by swapping or recomputing when memory runs out, which fits two to four times as many requests."
+  },
+  {
+   "q": "What goes wrong when a long prompt arrives and joins an iteration with 100 decoding requests?",
+   "a": "The prompt's prefill is a large compute-bound matrix multiplication, so that iteration takes much longer than a pure decode step, and all 100 decoding requests wait for it, causing a spike in their time between tokens. Orca does not see this because it reports only median per-token latency. Fixes include chunked prefill with a per-iteration token budget (Sarathi-Serve, DeepSpeed-FastGen), which spreads the prompt over several iterations, and disaggregation (DistServe, Splitwise), which runs prefill on separate GPUs."
+  },
+  {
+   "q": "Is the 36.9x throughput improvement a fair number?",
+   "a": "It is real in kind but generous in size. It compares throughput at a single latency target, 190 ms per token, which is close to what the baseline can achieve at all, and the baseline's best settings were batch sizes of 1 or 8, so it barely batches. The synthetic workload has a wide spread of output lengths, which maximises request-level batching's waste. With homogeneous requests the gap narrows sharply. A fair statement is an order-of-magnitude gain on variable-length workloads at moderate latency."
+  },
+  {
+   "q": "Selective batching runs attention per request. When is that acceptable and when not?",
+   "a": "It is acceptable when attention is a small share of iteration time, which holds at short contexts: attention has no weights, so batching it saves no weight reads. At long contexts decode time is dominated by reading each request's KV cache, and many small, unevenly sized per-request kernels waste launches and leave the GPU underused, especially when one request's context is far longer than the rest. Modern engines use one ragged or paged attention kernel with work partitioning to balance long and short requests."
+  },
+  {
+   "q": "How does Orca pipeline across GPUs without micro-batches, and what does it cost?",
+   "a": "Because the scheduler gets control after each iteration, it can dispatch a new batch into the first stage while earlier batches occupy later stages, keeping as many batches in flight as there are stages. FasterTransformer had to split one batch into micro-batches, shrinking each stage's batch. The cost is that each request can be in only one in-flight batch, so filling p stages needs p times as many concurrent requests, and per-token latency includes a pass through every stage. That is why pipelining in inference is used mainly to fit very large models."
+  },
+  {
+   "q": "If you were extending Orca for a multi-tenant production service, what would you add first?",
+   "a": "Paged KV memory with preemption, so admission is not limited by worst-case reservations and bursts can be absorbed. Then a scheduler with separate time-to-first-token and time-between-tokens targets, per-tenant fairness and priorities, and a per-iteration token budget with chunked prefill to stop long prompts disrupting decodes. Then prefix caching with cache-aware routing across replicas, since shared system prompts are common. Each of these addresses a specific gap in the paper and has a published system to point to."
+  }
  ],
  "related": [
   {
    "id": "vllm-pagedattention-2023",
-   "why": "Keeps iteration-level scheduling but replaces Orca's up-front max_tokens reservation with paged key/value memory."
+   "why": "Keeps Orca's iteration-level scheduling but replaces its worst-case KV reservation with paged, on-demand allocation, sharing and preemption."
   },
   {
    "id": "sarathi-serve-2024",
-   "why": "Builds on continuous batching and tackles the interference between long prefills and ongoing decodes."
-  },
-  {
-   "id": "splitwise-2024",
-   "why": "Separates the initiation and increment phases onto different machines, a step beyond mixing them in one batch."
+   "why": "Fixes the prefill-decode interference Orca's mixed iterations create, by chunking prompts under a per-iteration token budget."
   },
   {
    "id": "distserve-2024",
-   "why": "Also disaggregates prefill and decode, arguing the two phases want different parallelism and goals."
+   "why": "Separates prefill and decode onto different GPUs to optimise goodput under latency targets, the strongest departure from Orca's single shared iteration."
   },
   {
-   "id": "megatron-lm-at-scale-2021",
-   "why": "Source of the intra-layer and inter-layer parallelism that Orca applies to inference."
+   "id": "splitwise-2024",
+   "why": "Independently argues for phase splitting across machines and released production-derived traces of the kind Orca lacked."
   },
   {
-   "id": "gpipe-2019",
-   "why": "The microbatch pipelining that FasterTransformer borrows and that Orca's iteration-level scheduling avoids."
+   "id": "sglang-2024",
+   "why": "A later integrated engine with continuous batching plus radix-tree prefix caching and a low-overhead scheduler."
+  },
+  {
+   "id": "flashinfer-2025",
+   "why": "Provides the ragged, paged attention kernels that replace Orca's split-per-request attention."
+  },
+  {
+   "id": "llumnix-2024",
+   "why": "Adds live migration and priorities across serving instances, addressing Orca's single-instance FCFS scheduling."
+  },
+  {
+   "id": "fairness-in-serving-llms-2024",
+   "why": "Replaces first-come-first-served with fairness across clients measured in tokens served."
   }
  ]
 }

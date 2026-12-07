@@ -1,266 +1,430 @@
 {
  "id": "distserve-2024",
- "tldr": "DistServe runs the prefill and decoding phases of LLM inference on separate GPUs, which removes the interference between them and lets each phase use its own parallelism and replica count. A simulator-driven placement search picks those settings to maximise goodput per GPU, the request rate served within both latency targets.",
- "why": "Colocating prefill and decoding with continuous batching maximises raw throughput, but a long prefill stalls every decoding step in the same batch, and decoding load delays prefills. To meet strict time-to-first-token and time-per-output-token targets, operators over-provision GPUs. The paper reframes the goal as per-GPU goodput under SLOs, and shows that splitting the phases is the cheaper way to meet it. This idea shaped later disaggregated serving systems.",
+ "version": 2,
+ "tldr": "DistServe runs the prefill and decode phases of LLM inference on separate GPU instances and moves each request's KV cache from one to the other, so a long prompt never stalls other requests' token generation and each phase can use its own parallelism and replica count. A simulator-driven search picks those settings to maximise per-GPU goodput, the request rate at which most requests meet both a time-to-first-token and a time-per-output-token target, and a stage-aligned placement keeps KV transfers on NVLink when the cluster network is slow. Verdict: the right architecture for large fleets, and now mainstream, but the evaluation (2K-context OPT models, a 2023 vLLM baseline without chunked prefill, Poisson arrivals, a 90% target on averaged TPOT) overstates the gap to a well-tuned colocated system.",
+ "why": "Prefill-decode disaggregation is how the largest LLM services now run (DeepSeek, Kimi's Mooncake, NVIDIA Dynamo, llm-d), and DistServe is the paper that framed it around goodput under latency SLOs. It is the reference for any interview question about whether the two phases should share GPUs, and for the metric choices (TTFT, TPOT, SLO attainment) that serving papers still use.",
+ "context": "LLM inference has two phases with opposite resource profiles. **Prefill** runs the whole prompt through the model in one pass; with a few hundred tokens or more its matrix multiplications saturate the GPU's arithmetic units, and it determines **time to first token (TTFT)**. **Decode** produces one token per step for each request; each step reads every weight and the request's KV cache to do a tiny amount of arithmetic, so it is limited by memory bandwidth and determines **time per output token (TPOT)**. The only way to use a GPU well in decode is to batch many requests.\n\nBy 2023 the standard engines (Orca's iteration-level scheduling, vLLM with PagedAttention, Hugging Face TGI) ran both phases on the same GPUs and mixed them in one batch stream to maximise tokens per second. That creates **interference**: a 1,000-token prefill joining a batch makes every decode step in that iteration wait for it, so TPOT spikes, and decodes in the batch slow the prefill. vLLM's scheduler at the time ran waiting prefills first, pausing decodes entirely. The first fix was **chunked prefill**: SARATHI (2023) split prompts into chunks and piggybacked decodes onto each chunk, and DeepSpeed-FastGen's Dynamic SplitFuse filled every iteration to a fixed token budget. Sarathi-Serve, published at the same OSDI as DistServe, turned that into a stall-free scheduler.\n\nThe Peking University and UC San Diego authors (Zhong, Liu, Chen, Hu, Zhu, Liu, Jin, Zhang; the group behind AlpaServe and FastServe) argued that chunking only manages interference and cannot remove a second problem: **resource coupling**. On shared GPUs both phases must use the same tensor and pipeline parallelism, the same replica count and the same batch limits, although prefill wants parallelism that shortens execution and decode wants large batches. They also changed the objective. Serving papers had reported throughput; DistServe reports **goodput**, the highest request rate at which a target fraction (90%) of requests meets both TTFT and TPOT SLOs, divided by GPUs used, as a proxy for cost per query. The idea came from cluster schedulers (Pollux, Sia) and from disaggregated hardware research (LegoOS, the tf.data service), where independent resource pools let each component scale on its own.\n\nThe bet was that moving the KV cache between GPUs is cheap enough on modern interconnects to pay for itself. Concurrent work reached the same design: Splitwise from Microsoft (arXiv November 2023, ISCA 2024) split phases across machine pools with different hardware and power caps, and TetriInfer and DéjàVu appeared within months. DistServe's distinctive contributions are the goodput framing, the queueing analysis of parallelism per phase, and a placement search that copes with clusters whose cross-node network is slow.",
  "contributions": [
-  "Identifies prefill-decoding interference and the coupling of their resource and parallelism choices as the main reasons colocated systems over-provision.",
-  "Proposes disaggregation: prefill instances and decoding instances on different GPUs, with KV cache transferred between them.",
-  "Analyses each phase with queueing theory and measurements to derive when to use intra-operator or inter-operator parallelism and how to batch.",
-  "Gives two placement algorithms, for clusters with fast and with slow cross-node networks, driven by a simulator of SLO attainment.",
-  "Shows up to 7.4 times more requests or 12.6 times tighter SLOs than vLLM and DeepSpeed-MII while meeting latency for over 90% of requests."
+  "Identifies two costs of colocating prefill and decode: interference between the phases in shared batches and coupling of their parallelism and resource allocation, and quantifies them on a 13B model.",
+  "Defines per-GPU goodput under joint TTFT and TPOT SLO attainment as the serving objective and argues it tracks cost per query better than throughput.",
+  "Analyses parallelism per phase with an M/D/1 queueing model for prefill and measurements for decode, showing intra-operator parallelism wins at low load or tight SLOs and inter-operator parallelism at high load.",
+  "Designs placement algorithms that search parallelism and instance counts with a fitted latency simulator, including a low-bandwidth variant that colocates matching pipeline stages of prefill and decode instances in one node so KV moves only over NVLink.",
+  "Builds a serving system with pull-based KV transfer, FCFS dispatch and periodic replanning, and reports up to 7.4x more requests or 12.6x tighter SLOs than vLLM and DeepSpeed-MII on OPT-13B to OPT-175B."
  ],
  "sections": [
   {
-   "title": "1 Introduction",
+   "title": "Abstract and 1 Introduction",
    "page": 2,
-   "summary": "Defines the two latency metrics, TTFT and TPOT, and the goodput objective. A single-GPU experiment shows that serving the phases separately gives 2.1 times higher per-GPU goodput than colocation.",
+   "summary": "The introduction argues that LLM services are judged on two latencies, TTFT and TPOT, whose relative importance depends on the application, and that cost should be measured as goodput per GPU. Figure 1 shows that a colocated system on one A100 serves a 13B model at about 1.6 requests per second within SLO, while a prefill-only GPU sustains 5.6 and a decode-only GPU 10, so two prefill GPUs plus one decode GPU would serve 3.3 per GPU. The gap is attributed to interference and to coupled parallelism, both of which disaggregation removes at the cost of moving KV state between GPUs.",
    "notes": [
     {
+     "page": 2,
+     "quote": "and latency requirements, DistServe can serve 7.4 × more",
+     "kind": "critique",
+     "note": "Both headline numbers are maxima over different comparisons. The 7.4x request-rate figure is against DeepSpeed-MII on one chatbot configuration; against vLLM on the same chatbot workload the gains are 2.0 to 4.6x. The 12.6x tighter SLO comes from summarisation against vLLM, where vLLM fails the TPOT target almost entirely because long prefills stall decodes, so a small change in DistServe's operating point becomes a large ratio. The per-figure numbers in section 6.2 are the ones to quote, and the gains over the chunked-prefill baseline (1.6 to 1.8x on 66B) are the most informative."
+    },
+    {
      "page": 3,
-     "quote": "maximize per-GPU goodput , defined as the max-",
+     "quote": "maximize per-GPU goodput",
      "kind": "definition",
-     "note": "Goodput is the highest request rate for which, say, 90% of requests meet both TTFT and TPOT targets, divided by GPUs used. It replaces tokens per second, which can look excellent while users see unacceptable latency."
+     "note": "Goodput here is a specific construct worth unpacking. A request counts as good only if it meets both its TTFT and its TPOT target; goodput is the highest arrival rate at which at least 90% of requests are good, divided by GPUs. TPOT is averaged over a request's output tokens, so a request with one long stall can still pass. Ninety percent is lenient for a user-facing service, and the appendix repeats the runs at 99%. Per-GPU normalisation also assumes capacity scales in arbitrarily small units, which hides that real deployments add whole instances."
     },
     {
      "page": 3,
-     "quote": "is about 1.6 requests per",
-     "kind": "result",
-     "note": "In the motivating 13B example, one colocated GPU sustains 1.6 requests per second. Prefill alone could do 5.6 and decoding alone 10, so 2 prefill GPUs plus 1 decoding GPU give 3.3 per GPU, a 2.1 times gain."
+     "quote": "by allocating 2 GPUs for prefill and 1 GPU for decoding",
+     "kind": "critique",
+     "note": "Figure 1 is the paper's motivating arithmetic and it is idealised in three ways. It adds up single-phase curves as if KV transfer and decode admission cost nothing. It uses one fixed shape (512 input, 64 output tokens), which sets the 2:1 ratio; with longer outputs the decode side would need more GPUs, and the chosen placements in Table 3 indeed give decode more GPUs than prefill on ShareGPT. And the colocated 1.6 rps is vLLM's 2023 scheduler, which prioritised prefills over running decodes and did not chunk them, so it is the worst colocated design rather than the best."
     },
     {
      "page": 3,
-     "quote": "First, colocation leads to strong prefill-decoding interference .",
+     "quote": "First, colocation leads to strong prefill-decoding interfer-",
      "kind": "key",
-     "note": "A prefill step is much longer than a decode step, so putting them in one batch stretches TPOT for every decoding request, and decode work adds to TTFT. Prioritising either phase breaks the other's SLO."
+     "note": "The mechanism is simple once stated in time units. An iteration that contains a prefill takes as long as the prefill, tens to hundreds of milliseconds, while a pure decode iteration takes a few tens. Every request decoding in that iteration sees its next token delayed by the whole prefill, so TPOT inflates in proportion to how often prompts arrive. In the other direction, decodes in the batch add memory traffic and compute to the prefill, raising TTFT. Separate scheduling does not help either: decodes then queue behind prefills on the same GPU. The only fixes are bounding the work per iteration (chunking) or separating the hardware."
     }
    ]
   },
   {
-   "title": "2 Background and motivation",
+   "title": "2 Background and Motivation",
    "page": 3,
-   "summary": "Explains why prefill is compute-bound and decoding is memory-bandwidth-bound, how continuous batching and model parallelism work, and why chunked prefill reduces but does not remove the problem.",
+   "summary": "This section sets out why prefill is compute-bound and decode bandwidth-bound, how continuous batching mixes them, and how intra-operator (tensor) and inter-operator (pipeline) parallelism trade execution time against throughput. It then makes the case against the alternatives: chunked prefill reduces but does not eliminate interference and adds KV reloading, scheduling the phases separately on one GPU just moves the delay into queues, and colocation forces one parallelism plan on both phases. Disaggregation is introduced with prefill and decoding instances, possibly several prefill instances feeding one decoding instance.",
    "notes": [
     {
-     "page": 4,
-     "quote": "only one new token per step, the decoding phase incurs a",
-     "kind": "definition",
-     "note": "A decode step processes one token but still loads all the weights, so it does about as much memory traffic as a prefill and is limited by bandwidth. A 512-token prefill on a 13B model can already saturate an A100."
-    },
-    {
-     "page": 4,
-     "quote": "Intra-operator parallelism partitions computationally intensive operators",
-     "kind": "definition",
-     "note": "Intra-op splits each matrix multiply across GPUs and cuts latency but needs fast links. Inter-op pipelines layers across GPUs, adds a little latency, and scales capacity almost linearly. The trade-off decides each phase's best plan."
-    },
-    {
      "page": 5,
-     "quote": "if a prefill job is split into N equal chunks",
-     "kind": "limitation",
-     "note": "Chunked prefill reloads the KV cache of all earlier chunks for each new chunk, so memory access grows as N squared instead of N. Small chunks leave the GPU underused, large chunks leave no room to piggyback decodes. It trades TTFT for TPOT without removing interference.",
-     "refs": [
-      "sarathi-serve-2024"
-     ]
+     "quote": "of all previous chunks have to be loaded from HBM to SRAM",
+     "kind": "critique",
+     "note": "The quadratic-reload argument against chunked prefill is true but overstated. With a chunk of C tokens, each chunk's attention reads the previous KV once and does work proportional to C for each key loaded, so for chunks of 512 to 2,048 tokens the extra reads are amortised over enough arithmetic to stay compute-bound. Sarathi-Serve measured single-digit overheads at sensible chunk sizes, and FlashAttention-style kernels made reading cached KV during prefill routine. The paper's stronger point is the second one: chunk size trades prefill efficiency against room for decodes in each iteration, and no single size serves both."
     },
     {
      "page": 5,
      "quote": "Because decoding computation often has low",
-     "kind": "method",
-     "note": "Decoding underuses a GPU, so one decode instance can be fed by several prefill instances. This builds the large decode batches that colocated systems cannot afford without hurting TTFT."
+     "kind": "key",
+     "note": "This is where the economics of disaggregation come from. A decoding instance batches requests produced by several prefill instances, so its batch can grow until KV memory or the TPOT target binds, which is impossible on a colocated GPU where every admitted prompt also costs prefill time. The ratio of prefill to decode instances becomes a tuning knob set by prompt and output lengths. The flip side, which the paper underplays, is that each pool wastes the resource it does not need: prefill GPUs hold mostly idle HBM, decode GPUs leave most arithmetic units idle, and both hold a full copy of the weights."
     }
    ]
   },
   {
-   "title": "3 Trade-off analysis",
+   "title": "3 Tradeoff Analysis",
    "page": 5,
-   "summary": "Studies each phase after separation: how to batch it, how to parallelise it and what practical issues arise from variable prompt lengths and KV cache transfer.",
+   "summary": "With the phases separated, each can be analysed on its own. Prefill saturates an A100 at around 512 tokens for a 13B model, so prefill batches stay small and requests are served almost one at a time; an M/D/1 queue then shows tensor parallelism minimising TTFT at low arrival rates and pipeline parallelism winning as queueing dominates. Decode benefits from large batches, which disaggregation makes possible; tensor parallelism cuts TPOT with diminishing returns while pipeline parallelism scales throughput nearly linearly. Practical issues follow: non-uniform prompts cause pipeline bubbles, and a 512-token OPT-66B request carries 1.13 GB of KV, so transfer needs fast links.",
    "notes": [
-    {
-     "page": 6,
-     "quote": "Batching more requests should only be considered when the",
-     "kind": "method",
-     "note": "Once a prefill is compute-bound, adding requests just lengthens everyone's wait. Prefill batches should stay small and be capped at a profiled token count L_m, while decode batches should be as large as memory allows."
-    },
     {
      "page": 6,
      "quote": "Disaggregation enables the prefill phase to function",
-     "kind": "key",
-     "note": "With no decode interference a prefill instance behaves like an M/D/1 queue, so average TTFT is execution time plus a queueing term. Comparing the formulas shows intra-op wins at low load, when execution time dominates, and inter-op wins at high load, when queueing dominates."
+     "kind": "critique",
+     "note": "The M/D/1 model assumes Poisson arrivals, identical service times and FCFS, and it predicts mean TTFT while the SLO is on the 90th percentile. Real prompt lengths are heavy-tailed, so service time varies widely; in an M/G/1 queue the waiting time grows with the variance of service time, and the tail grows faster still. The qualitative conclusion survives (tensor parallelism helps when execution time dominates, pipeline parallelism when queueing does) and Figure 4(a) matches it, but the equations should not be used to size a real deployment. The placement search wisely relies on simulation instead."
     },
     {
      "page": 7,
-     "quote": "intra-op parallelism reduces latency with",
-     "kind": "method",
-     "note": "For decoding, intra-op shortens each step with diminishing returns and inter-op scales throughput almost linearly. So use intra-op until TPOT is met, then inter-op or replication to add capacity."
-    },
-    {
-     "page": 7,
-     "quote": "Transferring KV caches from",
-     "kind": "limitation",
-     "note": "A 512-token request on OPT-66B has a 1.13 GB KV cache, so 10 requests per second needs about 90 Gbps. That is fine on InfiniBand or NVLink but not on slow links, which constrains placement."
-    }
-   ]
-  },
-  {
-   "title": "4 Method: placement and scheduling",
-   "page": 7,
-   "summary": "Two algorithms choose parallelism, instance counts and GPU placement. A simulator estimates SLO attainment from a fitted workload distribution, and runtime scheduling handles bubbles, bursts and drift.",
-   "notes": [
-    {
-     "page": 8,
-     "quote": "We thus resort to building a simulator to estimate the SLO at-",
-     "kind": "method",
-     "note": "There is no closed form for SLO attainment under real length and arrival distributions, and profiling on real hardware is too slow. DNN execution is predictable, so a discrete-event simulator is accurate and its cost does not depend on model size."
-    },
-    {
-     "page": 8,
-     "quote": "we first optimize the par-",
-     "kind": "method",
-     "note": "In the high-bandwidth case each phase is optimised on its own for per-GPU goodput, then replicated to meet the traffic rate. This two-level split keeps the search small, O(NM squared)."
-    },
-    {
-     "page": 9,
-     "quote": "KV cache transfer occurs exclu-",
-     "kind": "key",
-     "note": "When cross-node bandwidth is poor, prefill and decoding segments holding the same layers are kept on one node so the cache moves over NVLink. This is a placement constraint, so Algorithm 2 searches inside it."
-    },
-    {
-     "page": 9,
-     "quote": "decoding instances fetch KV cache from prefill instances as needed",
-     "kind": "method",
-     "note": "A pull model lets the prefill GPU's memory act as the queue during bursts. Decode instances take work at their own pace instead of being flooded by pushes."
-    },
-    {
-     "page": 9,
-     "quote": "DistServe does not implement advanced runtime policies like preemption",
-     "kind": "limitation",
-     "note": "Plain FCFS can cause a convoy effect with long prompts blocking short ones. Disaggregation also adds a failure dependency: one decode instance serving many prefill instances is a bigger blast radius. Both are left for future work."
-    }
-   ]
-  },
-  {
-   "title": "5 Implementation and 6 Evaluation",
-   "page": 10,
-   "summary": "A 14.6K-line system built over Ray and an existing inference engine, tested on OPT 13B to 175B across chatbot, code completion and summarisation, against vLLM and DeepSpeed-MII.",
-   "notes": [
-    {
-     "page": 11,
-     "quote": "DistServe can sustain 2 . 0 × –",
-     "kind": "result",
-     "note": "On ShareGPT chatbot traffic DistServe sustains 2.0 to 4.6 times vLLM's rate and 1.6 to 7.4 times DeepSpeed-MII's. For 175B it chose 3x3 parallelism for prefill and 3x4 for decode, a split that would be hard to find by hand."
-    },
-    {
-     "page": 11,
-     "quote": "Compared to DeepSpeed-MII, DistServe can sustain",
+     "quote": "example, the KV cache size of a single 512-token request",
      "kind": "context",
-     "note": "DeepSpeed-MII's chunked prefill does better on larger models where prefill dominates, but it pays with longer TTFT. The comparison shows chunking is a compromise, not a fix."
+     "note": "The 1.13 GB figure reflects OPT-66B's full multi-head attention, about 2.3 MB per token. Grouped-query attention cut that roughly eightfold (Llama 3 70B stores about 320 KB per token) and DeepSeek's latent attention further still, which makes transfer cheaper per token. But prompts grew from hundreds of tokens to tens of thousands, so a single request can again carry several gigabytes. Production systems therefore stream KV layer by layer while prefill is still running, as Splitwise did, rather than sending it after prefill completes. DistServe's description implies the latter, which puts the transfer on the path to the second token."
+    }
+   ]
+  },
+  {
+   "title": "4 Method",
+   "page": 7,
+   "summary": "DistServe chooses a placement: parallelism for each instance type, how many of each, and where they sit. On clusters with fast cross-node networks (Algorithm 1) it optimises prefill and decode configurations independently using a simulator fitted to profiles and to the workload's historical length and arrival distributions, then replicates each to meet the target rate. On clusters with slow cross-node links (Algorithm 2) it splits each instance into pipeline-stage segments and places the prefill and decode segments of the same stage in one node, so KV for a layer only crosses NVLink. At runtime a controller dispatches FCFS to the shortest prefill queue, decode instances pull KV when they have room, and the plan is recomputed when the workload shifts.",
+   "notes": [
+    {
+     "page": 8,
+     "quote": "We thus resort to building a simulator to estimate the SLO",
+     "kind": "method",
+     "note": "Simulation is the practical heart of the method, and its accuracy rests on two inputs. The latency model in Appendix A has a handful of fitted constants per model and GPU, which works because transformer kernels are highly predictable. The workload model resamples lengths and arrivals from history, which is where error enters: the simulator can only find a placement that is optimal for the traffic it was shown. Each candidate configuration needs a binary search over arrival rates with many simulated runs, which stays tractable only because the parallelism space for 8-GPU nodes is small."
+    },
+    {
+     "page": 8,
+     "quote": "the workload pattern over longer timescales",
+     "kind": "critique",
+     "note": "The placement assumes traffic is stable over hours, with replanning that reloads weights in minutes. LLM traffic shifts faster than that: a product launch, an agent workload with very long prompts, or a batch job can change the prompt-to-output ratio within minutes, and the fixed ratio of prefill to decode instances then wastes one pool while the other queues. Later systems treated the ratio as a live control variable: NVIDIA Dynamo's planner and llm-d resize pools from observed queues, and other work lets instances switch roles. Static placement is the part of DistServe that aged least well."
+    },
+    {
+     "page": 9,
+     "quote": "The key insight is that KV cache transfer occurs",
+     "kind": "key",
+     "note": "This observation is what lets DistServe disaggregate on a cluster with only 25 Gbps between nodes. A decode instance's layer k needs only the KV produced by the prefill instance's layer k, so if both instances are pipelined with stages holding the same layers, each stage pair can share a node and talk over NVLink. The price is coupling again: the two phases must agree on how layers are grouped into stages, and each node's eight GPUs are split between a prefill segment and a decode segment (for OPT-175B, three plus four, leaving one GPU idle). Disaggregation removes interference but not every form of coupling."
+    },
+    {
+     "page": 9,
+     "quote": "instances fetch KV cache from prefill instances as needed",
+     "kind": "method",
+     "note": "Pulling rather than pushing gives natural backpressure: when decode instances are full, finished prefills keep their KV in prefill GPU memory and wait. That protects decode instances from bursts, but it shifts the cost: the prefill instance's memory fills with parked KV, which eventually limits how many prompts it can accept, and the waiting time lands between the first and second token, inside the TPOT average. Under sustained overload the system degrades by growing a hidden queue in prefill memory. The paper gives no measurements of this regime, which is where admission control would matter most."
+    },
+    {
+     "page": 9,
+     "quote": "In DistServe, the FCFS policy can lead to a",
+     "kind": "limitation",
+     "note": "First-come first-served dispatch means a 2,000-token prompt delays every short prompt behind it, which is precisely the tail-TTFT problem a 90th-percentile SLO measures. With prefill instances processing roughly one request at a time, head-of-line blocking is severe for heavy-tailed prompt lengths. The same group's FastServe used skip-join multi-level feedback queues to approximate shortest-job-first, and later systems added length-aware scheduling, priority classes and preemption of prefills. The paper names this as future work; in practice it is the next thing any operator adds."
+    },
+    {
+     "page": 9,
+     "quote": "coding instance mapped to multiple prefill instances could",
+     "kind": "limitation",
+     "note": "Disaggregation creates a dependency graph where colocated replicas were independent: one failed decode instance loses the in-flight KV of requests from several prefill instances, and a slow one backs up all of them through the pull protocol. Production designs treat KV as soft state and recompute it on failure, which wastes prefill work but is simple; Mooncake keeps KV in a distributed CPU-memory and SSD store so it can be re-fetched. The paper offers no failure experiments, and a reader designing a system should count blast radius as a real cost of the architecture."
+    }
+   ]
+  },
+  {
+   "title": "5 Implementation and 6.1 Experiments Setup",
+   "page": 9,
+   "summary": "DistServe has a Python placement module, OpenAI-compatible front end and orchestration layer (6.5K lines) and its own C++/CUDA parallel engine (8.1K lines) using continuous batching, FlashAttention and PagedAttention, with NCCL across nodes and asynchronous memory copies within a node. Experiments use a 32-GPU cluster of four 8xA100 nodes with 25 Gbps between nodes, OPT-13B, 66B and 175B in FP16, and three workloads: ShareGPT chat, HumanEval code completion and LongBench summarisation, each with SLOs chosen by the authors and Poisson arrivals. Baselines are vLLM and DeepSpeed-MII.",
+   "notes": [
+    {
+     "page": 10,
+     "quote": "width is 25Gbps. Due to the limited cross-node bandwidth",
+     "kind": "critique",
+     "note": "Twenty-five gigabits per node is more than a hundred times less than an LLM serving cluster of the time had (eight 400 Gbps InfiniBand links per 8-GPU node). It forces every end-to-end result to use the constrained stage-aligned placement, and the unconstrained algorithm is evaluated only in simulation. It also means the paper never measures cross-node KV transfer, the setting most later deployments use. The upside is that the paper proves disaggregation works on modest networks; the downside is that its transfer-overhead numbers say little about the fast-network case the title implies."
+    },
+    {
+     "page": 10,
+     "quote": "DistServe will show better performance on these models",
+     "kind": "critique",
+     "note": "Only half of this claim follows. Grouped-query and multi-query attention shrink KV transfers, which helps disaggregation. But they also shrink KV memory on colocated GPUs, allowing larger decode batches there too, and interference does not depend on KV size at all: a long prefill stalls decodes whatever the attention variant. So newer models narrow the transfer cost and narrow some of the baseline's weaknesses at the same time. Choosing OPT with classic multi-head attention was presented as stressing transfer, but it equally stresses the colocated baseline's memory."
+    },
+    {
+     "page": 10,
+     "quote": "We capped the input lengths in LongBench because OPT’s absolute",
+     "kind": "critique",
+     "note": "This footnote limits the summarisation results more than the text admits. OPT's learned positional embeddings stop at 2,048 tokens, so the long-document workload averages about 1,700 input tokens, a short prompt by 2024 standards. The 12.6x tighter-SLO result and the discussion of long contexts in section 7 are therefore extrapolations. Prefill for 32K to 128K-token prompts runs for seconds, which strengthens the interference argument, but KV transfers then reach gigabytes per request, which the 2K-token experiments never exercise."
+    },
+    {
+     "page": 11,
+     "quote": "Since vLLM only supports intra-op",
+     "kind": "critique",
+     "note": "The vLLM baseline is the early-2024 release: tensor parallelism only, a scheduler that ran prefills before running decodes, and no chunked prefill (added later in 2024 and made default in vLLM's V1 engine in 2025). DistServe also runs on its own engine, so part of any gap could come from kernel and runtime differences rather than architecture, and there is no run of DistServe's engine in colocated mode on real hardware. DeepSpeed-MII is the only chunked-prefill baseline, and Sarathi-Serve, the strongest colocated design, was concurrent. The architectural gain is real but smaller than the vLLM comparisons suggest."
+    }
+   ]
+  },
+  {
+   "title": "6.2 to 6.5 Results, latency breakdown, ablations and search time",
+   "page": 11,
+   "summary": "Each workload is plotted twice: SLO attainment against per-GPU request rate at fixed SLOs, and against an SLO scale factor at fixed rate. On chat, DistServe sustains 2.0 to 4.6x vLLM's rate and 1.6 to 7.4x DeepSpeed-MII's; on code completion 5.7x and 1.6x; on summarisation 4.3x and 1.8x. KV transmission takes under 0.1% of total latency for OPT-175B with 95% of transfers under 30 ms. The simulator agrees with real runs within 2%, a simulated vLLM with tuned parallelism gains nothing, the unconstrained placement beats the constrained one, and the search finishes in minutes.",
+   "notes": [
+    {
+     "page": 11,
+     "quote": "On the ShareGPT dataset, DistServe can sustain",
+     "kind": "result",
+     "note": "Read Figure 8 left to right: as per-GPU rate rises, attainment falls, and the vertical line marks where each system drops below 90%. The OPT-175B placement uses 9 prefill GPUs (3-way tensor by 3-way pipeline) and 12 decode GPUs (4 by 3), 21 GPUs per replica, so on a 32-GPU testbed the 175B result comes from a single replica, and per-GPU rate is that replica's capacity divided by 21. That is fine for comparing designs, but it means granularity effects (what happens when traffic needs 1.5 replicas) are invisible in these curves."
+    },
+    {
+     "page": 11,
+     "quote": "although vLLM meets the TTFT SLO for most",
+     "kind": "key",
+     "note": "This explains vLLM's failure mode and is the strongest evidence for the paper's diagnosis. vLLM met TTFT because its scheduler admitted prefills eagerly, and failed TPOT because every admitted prefill stalled the running decodes. Sarathi-Serve named this a generation stall and fixed it within one GPU with a token budget per iteration. So the result shows that prefill-first colocation fails TPOT, not that colocation must; the comparison with DeepSpeed-MII, which does chunk, shows the residual advantage of disaggregation is 1.6 to 1.8x on the 66B chat workload, still substantial."
     },
     {
      "page": 12,
-     "quote": "DistServe achieves 4 . 3 × higher request rate and 12 . 6 ×",
-     "kind": "result",
-     "note": "Summarisation has long inputs and a loose TTFT but tight TPOT, the case where colocation hurts most because long prefills disturb decoding. This is where the 12.6 times tighter SLO headline comes from."
-    },
-    {
-     "page": 12,
-     "quote": "KV Cache transmission only accounts for less than 0.1% of the total",
-     "kind": "result",
-     "note": "Even for OPT-175B on a 25 Gbps cross-node link, transfer is under 0.1% of latency, and 95% of requests wait under 30 ms, because placement keeps transfers on NVLink."
+     "quote": "transmission only accounts for less than 0.1% of the total",
+     "kind": "critique",
+     "note": "The number is real but measures the wrong thing for most readers. Transfers here run over NVLink because placement forces them to, so this shows the stage-aligned design works, not that cross-node transfer is cheap. Expressing it as a share of total request latency, which is dominated by many decode steps, also shrinks it: the relevant comparison is against the TPOT budget of the second token, where a 30 ms transfer on a 200 ms SLO is significant. Over the testbed's 25 Gbps links, a single 1 GB KV cache would take about a third of a second to cross nodes."
     },
     {
      "page": 13,
-     "quote": "The error is less than 2% in all cases",
+     "quote": "default parallelism setting (intra-op=4) has the best",
      "kind": "result",
-     "note": "Simulated and real SLO attainment agree within 2%, which justifies using the simulator for planning and for the ablations."
+     "note": "This ablation is the most persuasive single result in the paper. Giving colocated vLLM the same search over parallelism that DistServe gets changes nothing, because interference, not a poor configuration, limits it. Two caveats: it is simulated, since vLLM lacked pipeline parallelism, so it inherits the simulator's assumptions; and the simulated vLLM still uses the prefill-first scheduler. The ablation does not include a simulated chunked-prefill colocated system with tuned parallelism, which is the comparison that would settle how much of the gain is architectural."
     }
    ]
   },
   {
    "title": "7 Discussion and 8 Related Work",
    "page": 13,
-   "summary": "States where disaggregation is not the right tool and compares DistServe with other serving systems and with early disaggregation work.",
+   "summary": "The authors scope the result. For offline, throughput-oriented jobs, chunked prefill that fills every batch is likely better. For small deployments with one or a few GPUs, disaggregation has little room to choose configurations and simpler colocated systems win. For long contexts, transfer grows linearly while prefill compute grows quadratically, so disaggregation should look better. Related work places DistServe among serving systems (Orca, vLLM, SARATHI, FastServe), concurrent disaggregation work (Splitwise, TetriInfer, DéjàVu), goodput-optimised schedulers (Pollux, Sia, Clockwork, AlpaServe) and disaggregated hardware.",
    "notes": [
     {
      "page": 14,
-     "quote": "techniques such as chunked-prefill",
-     "kind": "limitation",
-     "note": "For offline batch jobs with no latency targets, chunked prefill can keep every batch compute-saturated and maximise throughput. DistServe is optimised for goodput under SLOs."
-    },
-    {
-     "page": 14,
-     "quote": "In resource-constrained scenarios, such as environments with only a few or even a",
-     "kind": "limitation",
-     "note": "With one or a few GPUs there is not enough room to give each phase its own parallelism, so simpler colocated systems are easier to run."
-    },
-    {
-     "page": 14,
-     "quote": "Therefore, the disaggre-",
+     "quote": "In this case, techniques such as chunked-prefill",
      "kind": "context",
-     "note": "With long contexts KV transfer grows linearly but prefill grows quadratically, so transfer matters less and interference matters more. This supports disaggregation for long-context serving.",
-     "refs": [
-      "splitwise-2024",
-      "mooncake-2025"
-     ]
+     "note": "This concession turned out to describe the eventual consensus. Chunked prefill became the default inside nearly every engine, disaggregation became the choice for large fleets with strict latency targets, and many deployments do both: chunked prefill within instances and separate pools across them. The debate between the DistServe and Sarathi-Serve camps in 2024 was framed as either-or, but the answer depends on fleet size, SLO tightness and the prompt-to-output ratio, which is the right way to answer the interview question too."
+    },
+    {
+     "page": 14,
+     "quote": "single GPU, the design space for DistServe is significantly",
+     "kind": "limitation",
+     "note": "Granularity is the cost that per-GPU goodput hides. A disaggregated deployment needs at least one prefill and one decode instance per replica, each holding the full weights, and the ratio between them is quantised: if the ideal is 1.4 prefill instances per decode instance, you provision two. For a 70B model needing four GPUs per instance, the smallest replica is eight GPUs. At low traffic or for many small models this wastes capacity, which is why multi-model platforms such as Aegaeon pool GPUs across models rather than dedicating disaggregated pairs."
+    },
+    {
+     "page": 14,
+     "quote": "However, the prefill computation grows quadratically",
+     "kind": "hindsight",
+     "note": "The prediction was right in direction and the field went further. Long-context and agent workloads made prefill the dominant cost, and Mooncake (FAST 2025) built Kimi's service around disaggregated prefill and decode with a cluster-wide KV store in CPU memory and SSD, so long shared prefixes are fetched rather than recomputed. DeepSeek's V3 deployment (December 2024) used 32-GPU prefill units and 320-GPU decode units. What the paper did not anticipate is that prefix caching makes much of the long prompt cached, so the KV-centric store, not the prefill pool, became the central component."
+    },
+    {
+     "page": 14,
+     "quote": "non-autoregressive generation. DistServe is the first work to",
+     "kind": "context",
+     "note": "The priority claim is narrow. Splitwise posted the phase-splitting design about two months earlier and evaluated it on real Azure traces with heterogeneous and power-capped hardware; TetriInfer and DéjàVu appeared at about the same time. DistServe's claim is to be first to optimise goodput for autoregressive serving, which is defensible since AlpaServe, from overlapping authors, targeted non-autoregressive models. The fair summary is that disaggregation was discovered independently by several groups in late 2023, and DistServe contributed the goodput framing and the placement search."
+    }
+   ]
+  },
+  {
+   "title": "Appendices A to C: latency model, placements and 99% attainment",
+   "page": 18,
+   "summary": "Appendix A gives the analytic latency model behind the simulator: prefill time is a fitted constant times the FLOPs of the four large GEMMs plus a term in the sum of squared prompt lengths for attention plus overhead; decode time is a constant for weight reads plus a term linear in total context length for attention. Appendix B lists the placements chosen, and Appendix C repeats the end-to-end runs at 99% attainment, where DistServe's advantage over vLLM remains 3 to 8x in rate.",
+   "notes": [
+    {
+     "page": 18,
+     "quote": "l tokens, the attention kernel needs to perform a total of",
+     "kind": "critique",
+     "note": "The model classifies prefill attention as memory-bound with arithmetic intensity of about 10 to 21, assuming FlashAttention tiles of 16 or 32. Real FlashAttention prefill uses tiles of 64 to 128 rows and is compute-bound at these lengths. It does not matter much here because the constants are fitted from profiles, so only the functional form (a term in the sum of squared lengths) has to be right, and it is. But it is a reminder that the simulator's accuracy comes from fitting, not from the derivation, and it must be refitted for each GPU, kernel version and model architecture."
     }
    ]
   }
  ],
+ "evaluation": "The testbed is four nodes of eight A100-80GB GPUs with NVLink inside nodes and only 25 Gbps between them. Models are OPT-13B, 66B and 175B in FP16, all with full multi-head attention and a 2,048-token context. Workloads are ShareGPT (chat), HumanEval (code completion) and LongBench summarisation capped at 2K tokens, with Poisson arrivals because none of the datasets has timestamps, and SLOs chosen by the authors per application. The metric is SLO attainment, reported as the highest per-GPU rate at 90% attainment and the tightest SLO scale at a fixed rate, with 99% in an appendix.\n\nThe figures to read are the attainment curves (Figures 8 and 9). DistServe sustains 2.0 to 4.6x vLLM's chat rate and 4.3 to 5.7x on the other workloads. Against DeepSpeed-MII, which uses chunked prefill, the gains are 1.6 to 1.8x on OPT-66B and up to 7.4x on OPT-13B. The ablation in Figure 11, where tuning colocated vLLM's parallelism gains nothing, is the cleanest evidence that interference rather than configuration limits colocation.\n\nThreats to validity:\n\n- **Baseline vintage.** vLLM ran prefills ahead of decodes and lacked chunked prefill and pipeline parallelism; Sarathi-Serve, the best colocated design, is absent. There is no colocated run of DistServe's own engine, so engine differences are not separated from architecture.\n- **Short contexts and old models.** At 2K tokens with OPT's large per-token KV, the experiments exercise neither long-prompt prefill nor modern GQA models.\n- **Transfer measured only over NVLink.** The placement forces it, so the 0.1% overhead says nothing about cross-node transfer; the fast-network algorithm is only simulated.\n- **Lenient, averaged metrics.** TPOT is a per-request mean, so stalls can hide inside it; 90% attainment is loose for interactive products.\n- **Synthetic arrivals and static traffic.** Poisson arrivals understate bursts, and no experiment shifts the workload to test replanning, pool imbalance, overload or failures.\n- **Cost.** Per-GPU goodput ignores minimum deployment size and the extra weight copies.\n\nThe central claim, that separating the phases removes interference and lets each be tuned, follows from the evidence. The size of the advantage over a modern colocated engine is not established by this paper.",
+ "strengths": [
+  {
+   "point": "The right objective",
+   "detail": "Goodput under joint TTFT and TPOT attainment captured what operators actually pay for, and it displaced raw throughput as the headline metric in serving papers. It also makes the trade-off between phases explicit, which throughput hides."
+  },
+  {
+   "point": "Clear analysis of each phase",
+   "detail": "Section 3 separates the parallelism preferences of prefill and decode with a queueing model and measurements, giving rules an engineer can apply: tensor parallelism for tight TTFT, pipeline parallelism for rate, large batches for decode. These rules still guide placement decisions."
+  },
+  {
+   "point": "Works on ordinary clusters",
+   "detail": "Stage-aligned placement keeps KV transfers on NVLink, so disaggregation is shown to work even with 25 Gbps between nodes. That widened the design's applicability beyond InfiniBand-equipped clusters."
+  },
+  {
+   "point": "Automated placement",
+   "detail": "The simulator plus enumeration finds non-obvious configurations, such as 9 prefill and 12 decode GPUs with different tensor degrees for OPT-175B, in minutes. The simulator's agreement with real runs within 2% makes the search credible."
+  },
+  {
+   "point": "Honest scoping",
+   "detail": "The discussion names where the design loses (offline throughput, small deployments) and what it omits (preemption, fault tolerance), which matches how the community now uses disaggregation."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Weak colocated baselines",
+   "detail": "vLLM's 2023 scheduler prioritised prefills and did not chunk them, so it shows the worst case of interference. Sarathi-Serve and vLLM with chunked prefill were not compared, and DistServe ran on its own engine without a colocated control, so architectural gains are not isolated."
+  },
+  {
+   "point": "Unrepresentative models and contexts",
+   "detail": "OPT models cap prompts at 2,048 tokens and use full multi-head attention. The long-context summarisation workload is short, and GQA-era KV sizes and 32K to 128K prompts, which change both interference and transfer costs, are untested."
+  },
+  {
+   "point": "Static placement",
+   "detail": "The plan assumes workload patterns stable over hours and replans by reloading weights. Shifts in prompt-to-output ratio leave one pool idle while the other queues; later systems (Dynamo's planner, llm-d) adjust the split continuously."
+  },
+  {
+   "point": "Transfer cost understated",
+   "detail": "The 0.1% overhead is over NVLink and is expressed as a fraction of total latency. Cross-node transfer, which most deployments use, and its effect on the second token's latency are not measured on hardware."
+  },
+  {
+   "point": "No scheduling beyond FCFS",
+   "detail": "FCFS prefill dispatch causes head-of-line blocking for heavy-tailed prompts, and there is no preemption, priority or admission control. Pull-based transfer hides overload as a growing queue in prefill memory."
+  },
+  {
+   "point": "Fault isolation and granularity ignored",
+   "detail": "A failed decode instance takes down requests from several prefill instances, and the minimum deployment needs two weight copies per replica. Per-GPU goodput hides both, which matter for small fleets and multi-model platforms."
+  }
+ ],
+ "hindsight": "**Adoption.** Disaggregation went from research to the default architecture for large-scale LLM serving within about eighteen months. Moonshot's Mooncake (paper June 2024, FAST 2025) runs Kimi with separate prefill and decode pools around a KV cache spread over CPU memory and SSD. DeepSeek's V3 report (December 2024) describes prefill units of 32 GPUs and decode units of 320 GPUs with large expert parallelism. NVIDIA released Dynamo in March 2025 with disaggregated serving and a planner that rebalances pools, Red Hat, Google and IBM launched llm-d in May 2025 around the same idea, and vLLM and SGLang added disaggregated modes with KV transfer libraries such as NIXL and Mooncake's transfer engine. The authors' own retrospective in 2025 counted most major providers as using some form of it.\n\n**What changed in the design.** The KV cache became the central object rather than a message between pools: Mooncake, LMCache and Dynamo's KV manager store and route KV across GPUs, host memory and SSD, and schedulers send requests to wherever their prefix is cached. Transfers stream layer by layer during prefill, as Splitwise proposed, instead of after it. Pool ratios became dynamic. And disaggregation spread to other boundaries: ByteDance's MegaScale-Infer (2025) separates attention from MoE expert layers, and multi-model platforms such as Aegaeon use disaggregated scheduling to switch models quickly.\n\n**What the colocated camp got right.** Chunked prefill became standard inside every engine, vLLM made it the default in its V1 engine, and for single-node or modest deployments it delivers most of the benefit without moving KV. Evaluation work from the Sarathi group (Metron, 2024) argued that averaged TPOT hides stalls and proposed token-level deadline metrics; production SLOs moved toward percentiles of inter-token latency rather than per-request means.\n\n**What the paper got wrong or too narrow.** It underestimated the operational costs: static placement, fault propagation, two copies of weights, and coarse scaling units. Its transfer analysis, done on NVLink with 2K-token OPT prompts, did not capture the regime that matters now, where GQA or MLA shrinks per-token KV but prompts of 32K tokens and more push each transfer back to gigabytes and make RDMA networks, not NVLink, the critical path. Its framing of disaggregation as an alternative to chunked prefill gave way to using both.",
+ "future": "**Keep** the separation of phases where the fleet is large enough, the goodput objective with explicit TTFT and inter-token targets, and simulation-driven configuration search.\n\n**Change** the centre of the design to a KV store. Prefill instances write KV layer by layer into a tiered, RDMA-accessible cache (GPU, host memory, SSD); decode instances and later turns read from it; prefix caching uses the same store; and the router places requests by cache locality as well as load. Make pool sizes and even instance roles adapt continuously to measured queues and SLO attainment rather than replanning hourly. Route by request shape: short prompts to colocated instances with chunked prefill, long uncached prompts to dedicated prefill pools. Use percentile inter-token latency rather than averaged TPOT, and add priority classes, length-aware scheduling and admission control in the prefill tier. Treat KV as recomputable soft state with bounded recovery cost, and consider different hardware per phase where the fleet allows, as Splitwise argued.\n\n**Open problems.** How to choose the split for MoE models where decode already spans dozens of GPUs with expert parallelism; how to keep disaggregation efficient for reasoning workloads that are almost all decode; how to share pools across many models without losing the benefits of separation; and how to bound tail latency when transfers, cache misses and pool imbalance interact under bursty traffic.",
+ "refs": [
+  "orca-2022",
+  "vllm-pagedattention-2023",
+  "sarathi-serve-2024",
+  "splitwise-2024",
+  "mooncake-2025",
+  "aegaeon-2025",
+  "deepseek-v3-insights-2025",
+  "sia-2023",
+  "legoos-a-disseminated-distributed-os-for-hardwar-2018",
+  "tf-data-service-2023",
+  "the-tail-at-scale-2013",
+  "flashattention-2022",
+  "llumnix-2024"
+ ],
  "terms": [
   {
+   "term": "Prefill",
+   "meaning": "The first forward pass over all prompt tokens, which fills the KV cache and produces the first output token; compute-bound for prompts beyond a few hundred tokens."
+  },
+  {
+   "term": "Decode",
+   "meaning": "The token-by-token generation phase; each step reads all weights and the request's KV cache for one new token, so it is bandwidth-bound unless batched heavily."
+  },
+  {
    "term": "TTFT",
-   "meaning": "Time to first token, the duration of the prefill phase including queueing."
+   "meaning": "Time to first token: queueing plus prefill execution for a request, the latency users see before output begins."
   },
   {
    "term": "TPOT",
-   "meaning": "Time per output token, the average time to produce each token after the first."
+   "meaning": "Time per output token, averaged over a request's tokens after the first. Because it is a mean, a request can pass a TPOT SLO despite an occasional long stall."
   },
   {
    "term": "Goodput",
-   "meaning": "The highest request rate that still meets TTFT and TPOT targets for a set share of requests, per GPU provisioned."
+   "meaning": "In this paper, the highest request rate at which a target fraction (90%) of requests meets both TTFT and TPOT SLOs; per-GPU goodput divides it by GPUs used."
   },
   {
    "term": "SLO attainment",
-   "meaning": "The fraction of requests that meet their latency objectives."
+   "meaning": "The fraction of requests meeting both latency targets at a given load."
   },
   {
-   "term": "Prefill/decoding instance",
-   "meaning": "A unit of GPUs holding one full copy of the model weights and running only one phase."
+   "term": "SLO scale",
+   "meaning": "A multiplier applied to both latency targets at once to find the tightest targets a system can meet at fixed load."
+  },
+  {
+   "term": "Prefill-decoding interference",
+   "meaning": "The slowdown each phase causes the other when batched or scheduled on the same GPU, mainly decode steps waiting for long prefills."
+  },
+  {
+   "term": "Instance",
+   "meaning": "A unit of GPUs holding one full copy of the weights, specialised as a prefill instance or a decoding instance."
+  },
+  {
+   "term": "Intra-op and inter-op parallelism",
+   "meaning": "Tensor parallelism splits each operator across GPUs to cut execution time; pipeline parallelism splits layers into stages to raise throughput with little latency benefit."
+  },
+  {
+   "term": "L_m",
+   "meaning": "The prompt length at which one prefill saturates the GPU, about 512 tokens for a 13B model on an A100; prefill batches are formed to total about this many tokens."
   },
   {
    "term": "Node affinity",
-   "meaning": "How fast the network is between nodes; high affinity allows free placement, low affinity forces KV transfers over NVLink."
+   "meaning": "Whether the cluster network is fast enough to place prefill and decode instances anywhere (high) or forces KV transfers to stay within a node (low)."
+  },
+  {
+   "term": "Instance segment",
+   "meaning": "One pipeline stage of an instance; the low-affinity placement puts prefill and decode segments holding the same layers in one node."
+  },
+  {
+   "term": "Chunked prefill",
+   "meaning": "Splitting a prompt into fixed-size chunks processed across iterations alongside decodes, the colocated alternative from SARATHI, DeepSpeed-FastGen and Sarathi-Serve."
   }
  ],
  "questions": [
-  "Why does colocating prefill and decoding force operators to over-provision, even when total throughput looks high?",
-  "Using the M/D/1 analysis, why is intra-operator parallelism better for prefill at low load and inter-operator better at high load?",
-  "How does the low node-affinity placement keep KV cache transfers off the slow network, and what does it cost in flexibility?",
-  "Why is chunked prefill only a partial answer to interference, and when might it still beat disaggregation?",
-  "What weaknesses remain in DistServe's design, such as fault tolerance and preemption, and how could they matter in production?"
+  {
+   "q": "Why do prefill and decode interfere when they share a GPU, and why doesn't scheduling them in separate iterations fix it?",
+   "a": "A prefill iteration lasts as long as the prompt takes to process, often several times a decode step, so every decoding request in that iteration waits; decodes in turn add work to the prefill. Running them in separate iterations just turns the delay into queueing: decodes wait while a prefill runs, or prefills wait behind decode iterations. Prioritising either phase hurts the other's SLO. Only bounding work per iteration (chunked prefill) or separate hardware breaks the trade-off."
+  },
+  {
+   "q": "Disaggregation or chunked prefill: how would you decide for a new deployment?",
+   "a": "Start from fleet size, SLOs and request shape. On one or a few nodes, chunked prefill gets most of the benefit with no KV transfer, no duplicate weights and no pool-ratio tuning. Disaggregation pays when the fleet is large enough to run several instances per phase, when TTFT and inter-token targets are both tight, and when prompts are long so prefills would otherwise stall decodes badly. Many large deployments use both: chunked prefill inside instances and separate pools across them."
+  },
+  {
+   "q": "What does per-GPU goodput hide?",
+   "a": "It assumes capacity scales in fractions of a GPU, so it hides the minimum deployment (one prefill and one decode instance, each with full weights) and the rounding of the prefill-to-decode ratio. It ignores the extra memory spent on duplicate weights and idle HBM in prefill pools. Its TPOT component is a per-request mean, so stalls can pass. And it is measured at a fixed workload mix, so it says nothing about how fast the system degrades when that mix shifts."
+  },
+  {
+   "q": "How does DistServe disaggregate on a cluster with only 25 Gbps between nodes?",
+   "a": "KV for layer k is produced and consumed only by layer k, so both instance types are split into pipeline stages holding the same layers, and the prefill and decode segments of each stage share a node, transferring over NVLink. The search enumerates intra-node configurations for each stage and replicates the best. The cost is coupling: both phases must use matching stage boundaries, and each node's GPUs are divided between the two segments, sometimes leaving one idle."
+  },
+  {
+   "q": "The paper reports KV transfer as under 0.1% of latency. Is transfer cost a non-issue?",
+   "a": "No. That figure is over NVLink because placement forces it, and it is a share of total request latency, which many decode steps dominate. The right comparison is the delay added before the second token against the inter-token SLO. With GQA models per-token KV is smaller, but 32K-token prompts still produce gigabytes per request, so cross-node RDMA bandwidth and layer-by-layer streaming during prefill matter, as Splitwise and Mooncake showed."
+  },
+  {
+   "q": "Why does DistServe pull KV into decode instances rather than push it, and what is the downside?",
+   "a": "Pulling lets decode instances accept KV only when they have memory, so a burst of prompts cannot overload them; finished prefills wait in prefill GPU memory. The downside is a hidden queue: prefill memory fills with parked KV, eventually blocking new prompts, and the wait lands before the second token. Under sustained overload you need explicit admission control rather than relying on backpressure."
+  },
+  {
+   "q": "What does the M/D/1 analysis get right and what does it miss?",
+   "a": "It correctly shows the qualitative trade-off: tensor parallelism shortens service time and wins when execution dominates latency (low load, tight TTFT), while pipeline parallelism raises capacity and wins when queueing dominates. It misses heavy-tailed prompt lengths, which make queueing delay grow with service-time variance, burstier-than-Poisson arrivals, and the fact that SLOs are on tail percentiles while the model predicts means. That is why the placement uses simulation rather than the formulas."
+  },
+  {
+   "q": "How did grouped-query attention and long contexts change the case for disaggregation?",
+   "a": "GQA cut per-token KV roughly eightfold, making transfers cheaper but also letting colocated systems batch more decodes, so both sides gained. Long contexts pushed the other way: prefills of tens of thousands of tokens take seconds and stall colocated decodes badly, strengthening disaggregation, while each request's KV again reached gigabytes. Prefix caching then made much of the long prompt reusable, which moved the design centre to a shared KV store, as in Mooncake."
+  },
+  {
+   "q": "What failure and operations issues would you raise before deploying DistServe as described?",
+   "a": "A failed or slow decode instance affects requests from several prefill instances, so blast radius grows; KV should be treated as soft state with recomputation or a replicated store. Static placement will drift from the traffic mix, so pool sizes need continuous adjustment. FCFS prefill dispatch causes head-of-line blocking for long prompts, so add length-aware scheduling and priorities. And monitoring must track both pools and the transfer path, since a bottleneck in any of them shows up as SLO misses elsewhere."
+  }
  ],
  "related": [
   {
    "id": "splitwise-2024",
-   "why": "Independently proposes splitting prefill and decoding across machines, focused on cost and power with different hardware per phase."
+   "why": "Concurrent phase-splitting design that started from power and hardware cost and streamed KV layer by layer over InfiniBand."
   },
   {
    "id": "sarathi-serve-2024",
-   "why": "The chunked-prefill approach that DistServe argues only trades TTFT for TPOT."
-  },
-  {
-   "id": "vllm-pagedattention-2023",
-   "why": "The colocated baseline, and the source of the paged KV cache DistServe's engine reuses."
+   "why": "The colocated rival at the same OSDI: chunked prefill under a token budget removes most stalls without moving KV."
   },
   {
    "id": "mooncake-2025",
-   "why": "A disaggregated, KV-cache-centred serving architecture that extends the idea with cluster-wide cache storage."
+   "why": "Production disaggregation built around a cluster-wide KV cache in CPU memory and SSD, the direction DistServe's design evolved into."
+  },
+  {
+   "id": "vllm-pagedattention-2023",
+   "why": "The colocated baseline, and the paged KV layout DistServe's own engine uses for each instance."
   },
   {
    "id": "orca-2022",
-   "why": "Introduced iteration-level scheduling, the continuous batching that DistServe shows causes interference."
+   "why": "Iteration-level batching, which created the mixed prefill and decode batches whose interference DistServe removes."
   },
   {
-   "id": "llumnix-2024",
-   "why": "Reschedules requests across instances at runtime, a complementary way to handle load imbalance."
+   "id": "aegaeon-2025",
+   "why": "Reuses disaggregated scheduling to pool GPUs across many models, addressing the granularity cost DistServe leaves open."
+  },
+  {
+   "id": "deepseek-v3-insights-2025",
+   "why": "A large production deployment with separate prefill and decode units and wide expert parallelism in decode."
+  },
+  {
+   "id": "sia-2023",
+   "why": "Goodput-optimised cluster scheduling for training, one of the sources of DistServe's objective."
   }
  ]
 }

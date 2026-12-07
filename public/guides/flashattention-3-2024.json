@@ -1,218 +1,428 @@
 {
  "id": "flashattention-3-2024",
- "tldr": "FlashAttention-3 rewrites the FlashAttention kernel for NVIDIA Hopper GPUs so that data movement, matrix multiplies and softmax overlap instead of running in sequence, and adds an accurate FP8 path. It reaches up to 740 TFLOPs/s in FP16 (75% of peak) and close to 1.2 PFLOPs/s in FP8.",
- "why": "FlashAttention and FlashAttention-2 fixed the memory-traffic problem on older GPUs, but on the H100 FlashAttention-2 used only about 35% of the chip while good matrix-multiply kernels reached 80 to 90%. The hardware had gained asynchronous units and fast low-precision formats that a synchronous kernel cannot exploit. This paper shows how to redesign the same exact algorithm around those features.",
+ "version": 2,
+ "tldr": "FlashAttention-3 rebuilds the fused attention kernel for NVIDIA Hopper so that copies (TMA), tensor-core matmuls (asynchronous WGMMA) and the softmax exponentials run at the same time instead of in turn, and adds an FP8 forward path made accurate with per-block scales and a Hadamard rotation of Q and K. The one idea that carries it is that softmax is now slow enough relative to the tensor cores that it must be hidden under someone else's matmul, either another warpgroup's or the next iteration's. The preprint reports 1.5 to 2.0 times FlashAttention-2, up to 740 TFLOPs/s in FP16 and close to 1.2 PFLOPs/s in FP8. Verdict: excellent, influential kernel engineering, evaluated only as a microbenchmark, with an FP8 accuracy story resting on synthetic data and no training run.",
+ "why": "Attention kernels on every Hopper and Blackwell GPU now follow the structure this paper made public: producer and consumer warps, asynchronous pipelines across iterations, register reallocation, and softmax scheduled around the tensor cores. It is the clearest worked example of why kernel performance now tracks hardware generations, and a good interview paper because its gains decompose into nameable mechanisms with numbers you can reason about (the exponential throughput argument, register budgets, FP8 layout rules).",
+ "context": "FlashAttention (Dao et al., 2022) made exact attention IO-aware. It tiles Q, K and V into on-chip shared memory, computes softmax online with a running maximum and sum per row, and never writes the N by N score matrix to HBM. That removed attention's quadratic memory footprint and turned it from a memory-bound operation into a compute-bound one, which is what made 8K to 32K training contexts affordable. FlashAttention-2 (Dao, 2023) reorganised the work: parallelism over the query sequence, the K and V loop moved to the inner position, fewer non-matmul operations and a better split between warps. On an A100 it reached 50 to 73 percent of peak, close to a good GEMM.\n\nThe H100 (Hopper, 2022) broke that parity. Hopper drives its tensor cores with a new warpgroup-wide instruction, **WGMMA**, which runs asynchronously and can read operands straight from shared memory, and it moves tiles from HBM with a dedicated copy engine, the **Tensor Memory Accelerator**, that a single thread can launch. FlashAttention-2 still used Ampere's synchronous register-operand matmul instructions, so on Hopper it ran at about 35 percent of the 989 TFLOPS dense FP16 peak while cuBLAS GEMMs reached 80 to 90 percent. FP8 tensor cores doubled peak again, to about 1,979 TFLOPS, and FlashAttention had no FP8 path.\n\nMissing instructions were the smaller problem. Dense FP16 tensor-core throughput grew about 3.2 times from A100 to H100, while the special-function unit that evaluates exponentials grew only with SM count and clock, about 1.6 times. Softmax, a rounding error on older GPUs, became a large share of the critical path. A kernel that does matmul, then softmax, then matmul in lockstep leaves the tensor cores idle during every exponential, and the steps depend on each other, so naive overlap is impossible.\n\nOthers moved first. NVIDIA's cuDNN 9 (early 2024) shipped a closed-source fused attention tuned for Hopper, Hazy Research's ThunderKittens (May 2024) showed fast Hopper attention in a small tile library, Triton gained Hopper instructions, and two of the authors at Colfax had already published an FP8 FlashAttention-2 near 1 PFLOP/s. CUTLASS 3 had shown warp-specialised 'pingpong' GEMMs. The bet of this paper, from Colfax, Meta, NVIDIA and Tri Dao, was that the CUTLASS GEMM playbook could be carried into a fused kernel that has a data-dependent nonlinearity between its two matmuls, and that FP8 attention could be made accurate by borrowing incoherence processing from the QuIP line of 2-bit LLM quantisation. The result is as much an open, documented account of how to program Hopper as it is a new algorithm: the online-softmax mathematics is unchanged from FlashAttention-2.",
  "contributions": [
-  "Producer-consumer asynchrony: warp-specialised kernels where some warps only issue loads (TMA) and others only compute, with a circular shared memory buffer.",
-  "Pingpong scheduling and 2-stage pipelining that hide the slow softmax exponentials under the asynchronous matrix multiplies.",
-  "An FP8 forward pass that handles Hopper's layout constraints with an in-kernel transpose and register permutation.",
-  "Block quantization and incoherent processing, which cut FP8 numerical error by 2.6 times against per-tensor scaling.",
-  "Measured 1.5 to 2.0 times speedup over FlashAttention-2 on H100 in the forward pass and 1.5 to 1.75 times in the backward pass."
+  "A warp-specialised Hopper kernel for forward and backward attention: producer warps issue TMA loads into a circular shared-memory buffer, consumer warpgroups issue asynchronous WGMMA, and setmaxnreg shifts registers from producers to consumers.",
+  "Pingpong scheduling between two consumer warpgroups, using named barriers so one group's softmax runs while the other's matmuls occupy the tensor cores.",
+  "A 2-stage software pipeline inside one warpgroup that issues the next block's QKᵀ before finishing the current block's softmax, trading registers for overlap.",
+  "An FP8 forward kernel that meets WGMMA's k-major operand rule with an in-kernel transpose of V and reshapes the FP32 accumulator into the FP8 operand layout with byte permutes, avoiding any global transpose.",
+  "Block quantisation plus Hadamard-based incoherent processing for FP8 attention, cutting RMSE 2.6 times against per-tensor FP8 on synthetic data with outliers.",
+  "H100 measurements of 1.5 to 2.0 times FlashAttention-2 forward and 1.5 to 1.75 times backward, with an open-source release that became the default Hopper attention in major stacks."
  ],
  "sections": [
   {
-   "title": "1 Introduction",
+   "title": "Abstract and 1 Introduction",
    "page": 1,
-   "summary": "Attention remains the bottleneck for long context. FlashAttention-2 is far from the hardware peak on H100 because it is synchronous and ignores low precision. The paper lists three ideas to fix this.",
+   "summary": "The introduction frames the gap: FlashAttention-2 uses 35 percent of an H100 while GEMMs use 80 to 90 percent. Part of the gap is plain porting (Hopper instructions instead of Ampere ones), which cuDNN 9 and ThunderKittens had already closed; the authors argue the deeper cause is that FlashAttention-2's algorithm assumes a synchronous machine and full precision. Hopper's specialised units (tensor cores, TMA) run asynchronously and FP8 doubles throughput, so the paper proposes three techniques: producer-consumer warp specialisation, hiding softmax under asynchronous matmuls, and an FP8 path with accuracy fixes. The claimed results are headline speeds and an accuracy ratio, with a footnote that qualifies the FP8 comparison with cuDNN.",
    "notes": [
     {
      "page": 1,
-     "quote": "such as 35% vs. 80-90% on",
+     "quote": "with FlashAttention-2 achieving only 35% utilization on the H100 GPU",
      "kind": "context",
-     "note": "The motivation in one number: an attention kernel at 35% of peak while a plain matrix multiply on the same chip hits 80 to 90%. The gap is the headroom FlashAttention-3 goes after."
+     "note": "The 35 percent is partly a porting artefact and partly structural, and the paper does not separate the two. FlashAttention-2 issued Ampere's synchronous mma.sync with register operands and cp.async copies, so on Hopper it could not use WGMMA's larger, shared-memory-fed tiles at all; any honest Hopper port recovers a large share of the gap. The later sections only make sense as an answer to the remainder: once the instructions are right, what keeps the tensor cores waiting is the dependency chain through softmax. Reading the 1.5 to 2.0 times speedup as all algorithmic would overstate the contribution."
     },
     {
-     "page": 2,
-     "quote": "Asynchrony is a result of hardware specialization to",
+     "page": 1,
+     "quote": "ThunkerKitten [52] and cuDNN 9 [39] has shown that",
      "kind": "context",
-     "note": "Hopper has separate units for matrix multiply (Tensor Cores) and memory loading (the Tensor Memory Accelerator), distinct from the cores that do softmax. If code issues them one after another, most units sit idle."
-    },
+     "note": "This sentence concedes priority. cuDNN 9's fused attention, from NVIDIA with full knowledge of the hardware, was already fast on Hopper, and ThunderKittens (Spector et al., 2024) reached similar speeds in a few hundred lines. So FlashAttention-3's value is not being first to fast Hopper attention. It is being open, documented, integrated into the FlashAttention API that most training code already called, and adding an accurate FP8 path. That matters for how to read the cuDNN comparison later: the competitor is the vendor's own tuned kernel, and parity with it is already a good result."
+    }
+   ]
+  },
+  {
+   "title": "1 Introduction (continued): asynchrony, low precision and the three ideas",
+   "page": 2,
+   "summary": "The page argues that asynchrony and low precision are both consequences of hardware specialisation, and that exploiting them requires redesigning the algorithm, not just retargeting it. The challenge for asynchrony is that softmax depends on the first matmul and feeds the second, so overlap must come from other work; for FP8 it is quantisation error, made worse by outlier features in LLM activations. The contributions list maps these onto warp specialisation, softmax hiding and FP8 with block quantisation and incoherent processing.",
+   "notes": [
     {
      "page": 2,
      "quote": "asynchrony requires overlapping computation between matmul and softmax even though one",
      "kind": "key",
-     "note": "The central difficulty. Softmax needs the first matmul's output and the second matmul needs softmax's output, so overlap has to come from pipelining across iterations and warpgroups."
+     "note": "This is the whole design problem in one clause. Within one tile, S = QKᵀ must finish before the exponentials, and the exponentials must finish before PV can start, so there is no overlap to be had inside a single iteration. The paper finds overlap in two places outside that chain: across warpgroups (another group's matmul runs while this one does softmax, section 3.1) and across iterations (the next tile's QKᵀ is issued before the current softmax, section 3.2). Both cost registers, which is the resource that ultimately bounds the design."
+    },
+    {
+     "page": 2,
+     "quote": "Low precision such as FP8 in Hopper and FP4",
+     "kind": "hindsight",
+     "note": "The trend argument held, and its consequence was harsher than the paper suggests. Blackwell (2025) added FP4 and doubled dense tensor throughput again, while exponential throughput per SM did not keep pace, so softmax became an even larger share of attention time. FlashAttention-4 (Dao and colleagues, 2025, written in NVIDIA's Python CuTe DSL for Blackwell) responded by computing some exponentials with a polynomial on the ordinary FMA units and by skipping output rescaling unless the running maximum moves by enough to matter. NVIDIA's Blackwell Ultra in turn raised special-function throughput specifically for attention."
+    },
+    {
+     "page": 2,
+     "quote": "those cases without causal masking and behind with causal masking",
+     "kind": "critique",
+     "note": "The abstract says FP8 FlashAttention-3 reaches close to 1.2 PFLOPs/s; this footnote says it loses to cuDNN with causal masking, which is the configuration used by every decoder-only LLM in training and prefill. The non-causal cases where it is at par matter mostly for encoders and diffusion models. Footnote 10 on page 12 gives the reason: the FP8 kernel lacked the persistent, load-balanced scheduling that the FP16 kernel had. So the FP8 headline is real but describes the less relevant configuration, and the FP8 path was shipped less mature than the FP16 one."
     }
    ]
   },
   {
-   "title": "2 Background",
-   "page": 2,
-   "summary": "Recaps attention and its gradients, then the Hopper execution model: memory levels, thread hierarchy, asynchronous TMA and WGMMA, warp specialisation and FP8.",
+   "title": "2 Background: attention and Hopper's execution model",
+   "page": 3,
+   "summary": "Section 2.1 restates attention and its backward pass, which matters because the backward needs five matmuls and recomputes S and P from the saved log-sum-exp. Section 2.2 lays out what FlashAttention-3 depends on: the memory hierarchy (80 GiB HBM at 3.35 TB/s down to 256 KiB of registers per SM), the thread hierarchy including the new warpgroup of four warps, the asynchronous TMA and WGMMA units, warp specialisation with dynamic register reallocation, and FP8 tensor cores with the restriction that FP8 operands must be k-major. Section 2.3 recalls that FlashAttention avoids writing S and P by computing softmax blockwise with rescaling.",
    "notes": [
     {
      "page": 3,
-     "quote": "Asynchrony and warp-specialization: GPUs are throughput processors",
-     "kind": "definition",
-     "note": "Hopper's Tensor Core instruction (WGMMA) and the TMA copy engine both run asynchronously and WGMMA can read operands straight from shared memory. That is what lets a kernel queue work and continue."
+     "quote": "also asynchronous and can source its inputs directly from shared memory",
+     "kind": "key",
+     "note": "This line is why FlashAttention-2's structure stopped fitting. On Ampere, a warp loads operands into registers and issues mma.sync, which returns only when the product is in registers, so the issuing warp is the scheduler. On Hopper a warpgroup of 128 threads issues one WGMMA over a 64-row tile, gets control back immediately, and must later wait on a fence before touching the accumulator registers. Overlap is therefore explicit and the programmer's job: if the code waits straight after every WGMMA, as a naive port does, the tensor cores idle during everything else."
     },
     {
      "page": 4,
-     "quote": "Hardware support for asynchrony allows for warp-specialized kernels",
-     "kind": "definition",
-     "note": "Warps in a block are split into producers that only move data and consumers that only compute. Hopper can also shift registers from producers to consumers so the matrix-multiply warps get more of them."
-    },
-    {
-     "page": 4,
-     "quote": "for FP8 WGMMA, only the k-major format is supported",
-     "kind": "limitation",
-     "note": "FP8 operands must be contiguous in the inner dimension. In attention, V arrives contiguous the other way, which later forces a transpose inside the kernel."
+     "quote": "a larger share of RMEM than those just issuing TMA",
+     "kind": "method",
+     "note": "Registers, not shared memory or bandwidth, are the binding resource in this kernel. A consumer warpgroup holds its slice of the S tile in FP32, the P tile, the O accumulator and the softmax statistics, all in registers, while a producer needs almost none because one thread launches each TMA copy. Without setmaxnreg the hardware splits the 64K registers per SM evenly across warps, so producers would waste a share that consumers need for bigger tiles or deeper pipelines. Every later design choice (pingpong, 2-stage, 3-stage, tile sizes for head dimension 256) is a negotiation over this budget."
     }
    ]
   },
   {
-   "title": "3 FlashAttention-3 algorithm",
+   "title": "3.1 Producer-consumer asynchrony and pingpong scheduling",
    "page": 4,
-   "summary": "Three techniques in order: warp specialisation with pingpong scheduling between two consumer warpgroups, 2-stage pipelining inside one warpgroup, and an FP8 path that deals with layouts and accuracy.",
+   "summary": "Each thread block owns one query tile and loops over K and V tiles. A producer warpgroup sheds registers and keeps an s-stage circular buffer of K and V tiles filled with TMA, signalling consumers through barriers; consumer warpgroups take extra registers and run the FlashAttention-2 inner loop with WGMMA. Pingpong scheduling then uses barriers to order two consumer warpgroups so that one's GEMMs run while the other computes softmax. The motivation is quantitative: the exponential unit has 256 times less throughput than the FP16 tensor cores, so at head dimension 128 exponentials take about half as long as the matmuls. The measured gain from pingpong alone is about 570 to 620-640 TFLOPs/s.",
    "notes": [
     {
      "page": 5,
-     "quote": "non-matmul operations have much lower throughput than matmul operations",
+     "quote": "the H100 SXM5 GPU has 989 TFLOPS of FP16 matmul but only",
      "kind": "key",
-     "note": "On H100 the exponential unit is about 256 times slower than matmul throughput, so softmax can take around half the time of the matmuls despite far fewer operations. Hiding it is worth a lot, and worse in FP8 where matmul doubles but exponentials do not."
-    },
-    {
-     "page": 5,
-     "quote": "softmax of warpgroup 1 will be scheduled while warpgroup 2 is performing its GEMMs",
-     "kind": "method",
-     "note": "Pingpong scheduling uses barriers to force one warpgroup's matrix multiplies to go first, so its partner's softmax runs concurrently on the exponential unit. The roles then swap. Forward throughput at head dimension 128 rises from 570 to about 620 to 640 TFLOPs/s."
+     "note": "Run the arithmetic for other head dimensions, because it explains the whole results section. Each score needs 4d matmul FLOPs (2d for QKᵀ, 2d for PV) and one exponential. At d = 128 that is 512 to 1 against a 256 to 1 throughput ratio, so exponentials cost half the matmul time; at d = 64 it is 256 to 1, so they cost as much as the matmuls; at d = 256 only a quarter. Unhidden, this caps utilisation near 67, 50 and 80 percent respectively, before counting max, rescale and conversion instructions on the FP32 pipes. That is why head dimension 64 tops out lowest in Figure 5 and why FP8, with doubled matmul speed, reaches a lower fraction of its peak."
     },
     {
      "page": 6,
-     "quote": "However, we can break these dependencies by pipelining across iterations",
+     "quote": "from 570 TFLOPS to 620-640 TFLOPS for FP16 forward with head dimension 128",
+     "kind": "result",
+     "note": "A 9 to 12 percent gain, and the text admits the schedule is not as clean as Figure 1 draws it. Pingpong works only because there are two independent query tiles per block whose phases can be offset; the barriers that enforce the ordering cost cycles of their own, and both warpgroups' working sets must fit in registers at once, which limits tile size. The idea is lifted from CUTLASS's pingpong GEMM, as the acknowledgements say. Note also that this one shape and sequence length is all the evidence given; the paper does not show how the gain varies with head dimension or causal masking."
+    }
+   ]
+  },
+  {
+   "title": "3.2 Intra-warpgroup overlapping of GEMMs and softmax",
+   "page": 6,
+   "summary": "Inside one warpgroup the loop is serialised by two waits: softmax waits for QKᵀ and PV waits for softmax. Algorithm 2 breaks this by software pipelining across iterations: iteration j issues QKᵀ for tile j without waiting, issues PV for tile j-1, and then computes the softmax of tile j while PV is still running. The price is a second S tile live in registers, which competes with tile size. The section is candid about the practical obstacles: the compiler may reorder instructions and spoil the schedule, register pressure forces trade-offs found by profiling, and a 3-stage variant (Appendix B.3) did worse.",
+   "notes": [
+    {
+     "page": 6,
+     "quote": "pipelining across iterations through additional buffers in registers",
      "kind": "method",
-     "note": "Within a single warpgroup, the next block's QK product is issued before the current block's softmax and PV product finish. This costs an extra block of scores held in registers."
+     "note": "This is classic software pipelining, the loop transformation compilers have done since the 1980s, applied by hand to a loop with asynchronous stages. The subtle part is the online-softmax state. Computing the new row maximum from tile j changes the scale of the O accumulator, but O is the destination of the PV WGMMA for tile j-1, which is still in flight. Algorithm 2 therefore waits for that WGMMA (line 14) before rescaling O. Touching accumulator registers while an asynchronous WGMMA writes them is a silent data race, which is one reason these kernels are hard to modify safely."
     },
     {
      "page": 7,
-     "quote": "This increased register demand may conflict with using larger block sizes",
+     "quote": "the compiler (NVCC) often rearranges instructions for optimization",
+     "kind": "critique",
+     "note": "The design's performance rests on instruction order that the programmer does not control. The authors verify the 2-stage schedule by reading SASS (Appendix B.2), and in Appendix B.3 they report that NVCC refused to overlap softmax with the second WGMMA in the 3-stage version, for reasons they could not determine. A kernel whose speed depends on what one compiler version chooses to do is fragile across CUDA releases and hard to port. This is a large part of why later work moved scheduling into the programming model: ThunderKittens, CUTLASS's CuTe DSL used for FlashAttention-4, and warp-specialised Triton."
+    },
+    {
+     "page": 7,
+     "quote": "an extra S next must be kept in registers",
      "kind": "limitation",
-     "note": "Register pressure is the price of deeper pipelines. A 3-stage variant overlaps more but squeezes tile size further, so the best depth is found by profiling."
-    },
+     "note": "Put numbers on it. A 128 by 128 FP32 score tile is 64 KiB, a quarter of the 256 KiB register file of an SM, and that is on top of O, P and the current S. Every extra pipeline stage therefore costs tile size, and smaller tiles mean more passes over K and V and more synchronisation per FLOP. The paper leaves the trade to profiling, which is honest but means the configuration differs by head dimension and must be retuned on each architecture. Blackwell removed much of this pressure by keeping MMA accumulators in a separate tensor memory rather than in registers."
+    }
+   ]
+  },
+  {
+   "title": "3.3 Low-precision with FP8",
+   "page": 7,
+   "summary": "FP8 brings two separate problems. Efficiency: FP8 WGMMA requires k-major operands, which V is not, and the FP32 accumulator of the first GEMM has a different register layout from the FP8 operand the second GEMM needs. The authors transpose V tiles inside the kernel with LDSM/STSM in the producer warpgroup, hidden under the WGMMAs, and permute accumulator bytes in registers, compensating with a matching row permutation of V. Accuracy: e4m3 has three mantissa bits and LLM activations have outliers, so they quantise per block rather than per tensor and multiply Q and K by a random orthogonal (Hadamard with random signs) matrix, which leaves QKᵀ unchanged but spreads outliers across dimensions.",
+   "notes": [
     {
      "page": 8,
-     "quote": "we then need to either (1) transpose V in GMEM as a pre-processing step",
+     "quote": "Instead, for FP8 FlashAttention-3 we opt for option (2).",
      "kind": "method",
-     "note": "A global transpose is too costly in memory-bound inference, so the kernel transposes tiles of V in shared memory with special load/store instructions, hidden behind the matmuls. A register permutation fixes the accumulator-to-operand layout mismatch."
+     "note": "The reasoning is sound: a standalone transpose kernel costs a full read and write of V, which in memory-bound inference is comparable to the attention itself, and fusing it into the preceding rotary or projection kernel would tie FlashAttention to the caller's model code. An in-kernel transpose costs producer registers and shared-memory bandwidth instead, and is hidden behind the matmuls after the first iteration. The acknowledgements credit the idea to the cuDNN team. The accumulator-to-operand permutation, paired with a matching row permutation of V so the product stays correct, is the kind of layout trick that only works because both matmuls live in one kernel."
     },
     {
      "page": 8,
-     "quote": "This results in higher numerical error than FP16/BF16.",
-     "kind": "context",
-     "note": "FP8 e4m3 has only 3 mantissa bits, and LLMs have outlier features that wreck a single scale per tensor. Accuracy techniques are needed before FP8 attention is usable."
+     "quote": "One typically use per-tensor scaling [37] by keeping one scalar per tensor",
+     "kind": "hindsight",
+     "note": "Per-tensor scaling, as in NVIDIA's Transformer Engine with delayed amax history, was the norm for FP8 in 2024 and the field moved away from it within a year. DeepSeek-V3 (December 2024) trained in FP8 with 1 by 128 activation tiles and 128 by 128 weight blocks, each with its own scale, and the OCP microscaling formats (MXFP8, MXFP4, with one shared exponent per 32 elements) became native on Blackwell tensor cores. Block quantisation, a software choice here, is now a hardware feature. FlashAttention-3's per-tile scales were an early instance of where low precision went."
+    },
+    {
+     "page": 8,
+     "quote": "right before attention (e.g., rotary embedding) with no additional slow down",
+     "kind": "critique",
+     "note": "This claim is asserted, not measured. The FP8 benchmarks start from Q, K and V that are already FP8, already block-scaled and already rotated, so the 1.2 PFLOPs/s excludes the cost of producing them. Fusing quantisation and a Hadamard transform into a rotary kernel is plausible, since rotary is memory-bound, but it requires changing the model's code, and a library user who calls the kernel with BF16 tensors pays a separate quantise pass. A fair end-to-end comparison with BF16 attention would include that pass and the extra scale tensors."
     },
     {
      "page": 9,
-     "quote": "to even out outliers, we multiply Q and K with a random orthogonal matrix",
-     "kind": "method",
-     "note": "Because the matrix is orthogonal, QK^T is unchanged, but each entry becomes a random mix, spreading outliers across the vector. A Hadamard-based matrix makes this O(d log d) and it can be fused with rotary embedding."
+     "quote": "we multiply Q and K with a random orthogonal matrix M",
+     "kind": "key",
+     "note": "The trick works because attention only needs inner products of Q and K rows, and orthogonal rotations preserve inner products. A channel with an outlier ten or a hundred times larger than the rest sets the quantisation scale for its block and crushes every other value to a few levels; after a random Hadamard rotation each coordinate is a signed mix of all channels, so the energy is spread and the scale reflects typical magnitude. Two gaps: V is not rotated (it could be, by un-rotating O afterwards), and P is quantised to FP8 for the PV matmul with no analysis, although small probabilities fall below e4m3's resolution in long, diffuse contexts."
     }
    ]
   },
   {
    "title": "4 Empirical Validation",
    "page": 9,
-   "summary": "Speed benchmarks on H100 against standard attention, FlashAttention-2, Triton and cuDNN, an ablation of the two scheduling ideas, and a numerical error test with synthetic outliers.",
+   "summary": "The evaluation measures kernel throughput on one H100 SXM5 for sequence lengths from 512 to 16K with 16K total tokens per batch, hidden size 2,048 and head dimensions 64, 128 and 256, against PyTorch's unfused attention, FlashAttention-2, a Triton FlashAttention-2 with Hopper instructions, and cuDNN. FP16 forward is 1.5 to 2.0 times FlashAttention-2 and backward 1.5 to 1.75 times; FP16 beats cuDNN from roughly 1K tokens. An ablation at a single shape removes each of the two overlap techniques. Accuracy is tested against an FP64 reference on synthetic inputs with injected outliers.",
    "notes": [
     {
      "page": 9,
-     "quote": "FlashAttention-3 reaches up to",
+     "quote": "We set the hidden dimension to 2048",
+     "kind": "critique",
+     "note": "These are microbenchmark shapes, not model shapes. Hidden size 2,048 with 16K tokens per batch, plain multi-head attention and equal-length sequences is a small, regular workload; real training packs variable-length documents (the varlen path), uses grouped-query attention, and runs hidden sizes of 4,096 to 16,384. Inference adds decode, where the query length is one and none of the overlap tricks have work to overlap. The GPU clock is also pinned at 1,830 MHz (Appendix C.1), the boost clock used for the 989 TFLOPS peak, which production clusters under a power cap do not always sustain."
+    },
+    {
+     "page": 9,
+     "quote": "we multiply the forward pass FLOPs by 2.5",
+     "kind": "critique",
+     "note": "The backward FLOP count includes recomputation. The model's gradient needs four matmuls (dV, dP, dQ, dK); FlashAttention also recomputes S = QKᵀ because it never stored it, making five. Counting all five reports hardware FLOPs per second, which is the right measure of how busy the tensor cores are, but it is 25 percent higher than the model-FLOP rate a training job sees. Comparisons with cuDNN are fair because both recompute, but backward TFLOPs/s should not be plugged straight into an MFU calculation."
+    },
+    {
+     "page": 9,
+     "quote": "For medium and long sequences (1k and above), FlashAttention-3 even surpasses",
      "kind": "result",
-     "note": "740 TFLOPs/s, 75% of the H100's theoretical FP16 peak, and up to 2.0 times faster than FlashAttention-2. For sequences of 1K and above it also beats NVIDIA's closed-source cuDNN attention."
+     "note": "Check this against Figure 5. With head dimension 128 and no causal mask, cuDNN is ahead at 512 tokens (497 against 467 TFLOPs/s) and still slightly ahead at 1K (574 against 565); FlashAttention-3 leads from 2K up, and with causal masking it leads from 1K. At 512 tokens it is behind cuDNN in most panels. Short sequences are where pipeline warm-up and epilogue costs are not amortised, and they matter for packed training data and for inference. The comparison is also a snapshot against cuDNN 9.1.1, which NVIDIA kept improving."
+    },
+    {
+     "page": 9,
+     "quote": "to significant speedup, from 570 to 661 TFLOPs.",
+     "kind": "result",
+     "note": "Table 2 is the only ablation and it has gaps. It removes one technique at a time (582 without the softmax pipeline, 570 without warp specialisation) but never both, so we cannot tell whether the effects add or overlap, and it is a single shape (head dimension 128, 8,448 tokens, non-causal). The 661 here is also inconsistent with the 620 to 640 quoted for pingpong in section 3.1 at a similar shape, so the configurations probably differ in ways not stated. The ablation supports 'both help, by roughly 15 percent together' and not much more."
     },
     {
      "page": 11,
-     "quote": "Table 2: Pipelining ablation measurements",
-     "kind": "result",
-     "note": "Full kernel 661 TFLOPs/s. Removing GEMM-softmax pipelining gives 582, removing warp specialisation gives 570. Both ideas contribute and neither is enough alone."
+     "quote": "add an independent term that’s normally distributed with standard deviation 10",
+     "kind": "critique",
+     "note": "The outliers in this test are scattered independently over entries, one in a thousand. Real LLM outliers are not like that: LLM.int8 (Dettmers et al., 2022) and Massive Activations (Sun et al., 2024), both cited, show them concentrated in a few fixed feature channels and a few tokens. Channel-structured outliers are exactly what a Hadamard rotation is designed to spread, so real data could favour the method more than this test, or behave differently in ways a synthetic distribution cannot show. Either way, an RMSE on random tensors says little about perplexity or training loss, which the paper does not measure."
     },
     {
      "page": 11,
-     "quote": "In FP16, both FlashAttention-2 and FlashAttention-3 achieves 1.7",
-     "kind": "result",
-     "note": "Keeping softmax intermediates in FP32 makes FlashAttention kernels more accurate than standard attention in FP16, answering earlier worries about FlashAttention's stability."
+     "quote": "with matmul accumulator in FP32 and intermediate softmax",
+     "kind": "critique",
+     "note": "On Hopper the FP8 tensor-core accumulator is not a full FP32 accumulator. DeepSeek-V3's report (December 2024) found that H800 FP8 GEMMs keep only about 14 bits of accumulation precision and worked around it by promoting partial sums to FP32 CUDA-core registers every 128 elements; SageAttention2 (2024) found the same issue in the FP8 PV product of attention. Neither the baseline nor FlashAttention-3 FP8 corrects for this, so long reductions over K tiles carry error that this test's moderate sizes may not expose. The paper's accuracy analysis treats the accumulator as exact."
     },
     {
      "page": 11,
      "quote": "Thanks to block quantization and incoherent processing",
      "kind": "result",
-     "note": "FP8 RMSE drops from 2.4e-2 (per-tensor baseline) to 9.1e-3. Table 3's ablation shows incoherent processing matters most on this outlier-heavy data, with block quantization alone adding little."
+     "note": "Table 3 on the next page tells a different story from this sentence. Removing block quantisation barely changes the error (9.3e-3 against 9.1e-3), while removing incoherent processing takes it straight back to the per-tensor baseline (2.4e-2). On this data the Hadamard rotation does essentially all the work, and block scaling adds little, which is expected when outliers are spread uniformly and every block contains some. With channel-concentrated outliers the balance might change, but the paper's evidence credits one technique, not two."
     }
    ]
   },
   {
-   "title": "5 Discussion, limitations and conclusion",
+   "title": "5 Discussion, Limitations, Conclusion",
    "page": 12,
-   "summary": "Lists open items: inference-specific tuning, a persistent kernel for FP8, and the effect of low-precision attention on large-scale training.",
+   "summary": "The conclusion restates the speedups and the FP8 error reduction and lists three limitations: no optimisation for LLM inference, no persistent-kernel design in the FP8 path, and no study of low-precision attention in large-scale training. It expects the techniques to transfer to other accelerators with asynchronous execution and low precision.",
    "notes": [
     {
      "page": 12,
      "quote": "understanding the effects of low-precision attention in large-scale training",
-     "kind": "limitation",
-     "note": "Kernel-level error is measured on synthetic data. Whether FP8 attention hurts final model quality in long training runs is not shown."
+     "kind": "hindsight",
+     "note": "This gap stayed open longer than the paper implied. The FP8 kernel is forward-only, so it could not be used for FP8 training at all, and the largest public FP8 pre-training run since, DeepSeek-V3, kept its attention operators in BF16 while using FP8 for the linear layers. FP8 attention found its use in inference, paired with FP8 KV caches in engines like vLLM, where a small accuracy loss is easier to measure and accept. The lesson is that a kernel-level RMSE reduction is not the evidence a team needs to change the precision of a pre-training run."
     },
     {
      "page": 12,
-     "quote": "FP8 FlashAttention-3 does not perform as well for small sequence length and causal masking",
+     "quote": "FP16 FlashAttention-3 has a persistent kernel and load balancing strategy, while FP8",
      "kind": "limitation",
-     "note": "The FP8 kernel lacks the persistent kernel and load balancing used in FP16, so it trails cuDNN in short sequences with causal masks."
+     "note": "A persistent kernel launches one block per SM and loops over tiles, which hides launch and epilogue costs and, with causal masking, lets blocks pick up tiles of unequal size so the triangular workload stays balanced across 132 SMs. Without it, causal FP8 runs suffer exactly where the footnote on page 2 says FlashAttention-3 trails cuDNN. The FP16 and FP8 numbers in the paper therefore compare kernels at different stages of maturity, and the FP8 gap to cuDNN is a statement about engineering time, not about the FP8 design."
+    }
+   ]
+  },
+  {
+   "title": "Appendices B and C: backward pass, SASS analysis, 3-stage pipeline, benchmark setup",
+   "page": 18,
+   "summary": "Appendix B.1 gives the warp-specialised backward pass, which adds a dedicated dQ-writer warp because every K/V block contributes to every dQ tile and those partial results must be summed in global memory. B.2 reads the compiled SASS to confirm the 2-stage overlap happens. B.3 describes a 3-stage pipeline that performed worse, blaming compiler reordering and register pressure. Appendix C lists software versions, the pinned clock, 100-run averaging, and FP8 sequence lengths chosen to be multiples of 132.",
+   "notes": [
+    {
+     "page": 18,
+     "quote": "Using a semaphore, atomically add",
+     "kind": "method",
+     "note": "The backward pass parallelises over K and V blocks, so each block computes a partial dQ for every query tile and those partials collide in global memory. A dedicated writer warp takes the atomic adds off the critical path of the matmul warps, which is the right call, but atomics in arbitrary order make the low bits of dQ vary between runs. Teams that need bitwise reproducibility for debugging loss spikes must force an ordering, which costs speed; the semaphore is the hook for that. FlashAttention-2 had the same property, and it is a recurring source of confusion when two identical training runs diverge."
+    },
+    {
+     "page": 21,
+     "quote": "we make it also divisible by 132",
+     "kind": "critique",
+     "note": "Choosing FP8 sequence lengths of 4,224, 8,448 and 16,896 so tiles divide evenly over the H100's 132 SMs removes wave quantisation, the partial last wave in which some SMs sit idle. That is reasonable for isolating kernel efficiency, but real batches do not have friendly lengths, and the FP16 runs used round powers of two, so the two sets of figures are not measured under the same rule. A persistent kernel with dynamic tile scheduling is the production answer to wave quantisation, and the FP8 kernel did not have one at the time."
     }
    ]
   }
  ],
+ "evaluation": "Everything is measured on one H100 SXM5 at a pinned 1,830 MHz clock, averaging 100 runs, with no variance reported. The workloads are attention calls in isolation: 16K tokens per batch, hidden size 2,048, head dimensions 64, 128 and 256, with and without causal masking. Baselines are PyTorch's unfused attention, FlashAttention-2, a Triton FlashAttention-2 with Hopper instructions, and cuDNN 9.1.1, which is the one that matters.\n\nHow to read the figures: the y-axis is TFLOPs/s computed from a formula (halved for causal, times 2.5 for backward including recomputation), so it measures hardware utilisation, not time saved in a model. Against FlashAttention-2 the gain is large and consistent. Against cuDNN the FP16 forward is ahead from about 2K tokens, roughly level at 1K and behind at 512; the FP8 forward is ahead only at head dimension 64 and behind with causal masking. FP16 reaches 75 percent of peak while FP8 reaches about 60 percent of its 1,979 TFLOPS peak, which is what the exponential arithmetic predicts once matmuls get twice as fast.\n\nWhat is missing:\n\n- **End-to-end numbers.** No training step time, no MFU of a real model, no inference latency. Attention is a fraction of a training step at 2K to 8K context, so a 1.7 times faster kernel may be a 10 to 20 percent faster step.\n- **Realistic shapes.** No variable-length packed batches, no grouped-query attention in the benchmarks, no decode, no head dimension 96 or other odd sizes.\n- **A full ablation.** Table 2 removes one technique at a time at one shape and never both.\n- **Real-model accuracy.** FP8 accuracy is an RMSE on synthetic tensors with independent outliers; no perplexity, no downstream task, no training run, and the FP8 path is forward-only. Table 3 shows incoherent processing doing nearly all the work.\n- **Energy.** Throughput per watt, which FP8 exists to improve, is not reported.\n\nThreats to validity are mild for the speed claims: the code is open and others reproduced the numbers, and the NeurIPS version reported higher figures (about 840 TFLOPs/s, 85 percent, and 1.3 PFLOPs/s FP8) after further tuning. The accuracy claim is the weak one: it shows the FP8 kernel is less wrong than a naive FP8 kernel, not that it is safe to use in a given model.",
+ "strengths": [
+  {
+   "point": "Mechanisms that explain the numbers",
+   "detail": "The exponential-throughput argument (989 against 3.9 TFLOPS, 512 FLOPs per exponential at head dimension 128) predicts which configurations will be slow and why FP8 utilisation is lower than FP16. Few kernel papers give a model this simple and this predictive."
+  },
+  {
+   "point": "Open code that became the standard",
+   "detail": "Unlike cuDNN, the kernel is open and documented, and it was adopted as the Hopper attention backend in major training and serving stacks. The paper is also the best public explanation of warp specialisation, TMA, WGMMA and setmaxnreg working together in a fused kernel."
+  },
+  {
+   "point": "Honest about practical obstacles",
+   "detail": "It reports the compiler reordering problem, the register pressure trade-off, a 3-stage pipeline that did worse, and footnotes where cuDNN wins. Negative results like Appendix B.3 save other kernel writers real time."
+  },
+  {
+   "point": "Exactness preserved in FP16",
+   "detail": "The FP16 kernel matches FlashAttention-2's error and is 1.7 times more accurate than standard attention because softmax statistics stay in FP32. Users get speed without a numerical trade-off unless they opt into FP8."
+  },
+  {
+   "point": "FP8 layout problems solved inside the kernel",
+   "detail": "The in-kernel V transpose and accumulator byte permutation avoid an extra pass over memory and keep FP8 attention a drop-in call. This is the part of the FP8 work that held up best and was copied by later Hopper kernels."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Microbenchmarks only",
+   "detail": "No training run, no model-level MFU and no serving latency. The reader cannot tell how much faster a real job gets, and attention's share of a step varies widely with context length and architecture."
+  },
+  {
+   "point": "FP8 accuracy evidence is synthetic",
+   "detail": "The outlier model scatters outliers independently, unlike the channel-structured outliers of real LLMs, and the metric is RMSE rather than loss or task quality. The authors list training effects as future work, and the field still kept attention in BF16 for FP8 pre-training (DeepSeek-V3, 2024)."
+  },
+  {
+   "point": "FP8 path forward-only and less mature",
+   "detail": "No FP8 backward, so no FP8 training of attention, and no persistent scheduling, so it trails cuDNN with causal masking. The FP8 headline describes the non-causal case that matters least for decoder LLMs."
+  },
+  {
+   "point": "Thin ablation",
+   "detail": "One shape, one technique removed at a time, no both-removed baseline, and numbers that do not line up with the pingpong figure in section 3.1. The contribution of each idea across head dimensions and masking is unknown."
+  },
+  {
+   "point": "Hard-wired to one architecture and one compiler's behaviour",
+   "detail": "The design depends on WGMMA, TMA, setmaxnreg and NVCC's instruction scheduling. Blackwell's tensor memory and single-thread MMA issue required a new kernel (FlashAttention-4), and AMD and other accelerators get the ideas but not the code."
+  },
+  {
+   "point": "Inference left out",
+   "detail": "Decode attention, with a query length of one and long paged KV caches, is memory-bound and has no softmax to hide; split-KV and paged layouts were added to the code later. The paper's techniques address prefill and training, not the dominant serving cost."
+  }
+ ],
+ "hindsight": "The FP16 and BF16 kernels aged very well. FlashAttention-3 became the default Hopper attention in the flash-attn package used by most PyTorch training code, and serving engines adopted it: vLLM's fork of the kernels and SGLang both used it as their main Hopper backend by 2025, and FlashInfer (2025) built its Hopper path on FlashAttention-3 style templates. The code grew paged KV support, split-KV decode, grouped-query packing and a deterministic backward after publication, closing some of the inference gap the paper listed. The NeurIPS version already reported about 840 TFLOPs/s (85 percent of peak) and 1.3 PFLOPs/s in FP8.\n\nThe structure generalised further than the kernel. Producer and consumer warps, asynchronous pipelines across loop iterations and register reallocation became the standard shape of Hopper kernels: DeepSeek's FlashMLA (2025) for multi-head latent attention decode and its DeepGEMM FP8 library both follow it. The fact that this needed hand-written CUTLASS and SASS inspection pushed tooling forward: ThunderKittens, PyTorch's FlexAttention (2024, Triton-generated, flexible masks at somewhat lower speed), Triton's warp-specialisation support, and NVIDIA's Python CuTe DSL all aim to make the pattern writable by more people.\n\nThe paper's quiet thesis, that attention kernels must be rewritten for each hardware generation, was confirmed. Blackwell moved MMA accumulators into dedicated tensor memory, issues MMAs from a single thread, pairs SMs for larger tiles and doubles tensor throughput again; FlashAttention-4 (2025) was a new kernel in a new language. Its two key tricks, polynomial exponentials on FMA units and conditional rescaling, are direct answers to the exponential bottleneck this paper identified, which only got worse. NVIDIA's Blackwell Ultra raised special-function throughput to address the same bottleneck in hardware.\n\nThe FP8 work aged less evenly. Hadamard rotation for low-precision LLMs became mainstream through QuaRot and SpinQuant (2024) and attention-specific methods like SageAttention (2024 to 2025), which quantise attention to INT8 or FP8 with smoothing and fixed-up accumulation. But FP8 attention in pre-training did not take off: DeepSeek-V3's FP8 training kept attention in BF16, and its authors' hardware reflections (2025) argue for finer-grained scaling and higher-precision accumulation in hardware, which is what microscaling formats on Blackwell provide. Per-block scales went from a software trick here to a hardware feature within a year.\n\nWhat the paper did not anticipate is how much of attention's cost would move to decode and to memory: grouped-query and latent attention shrank KV, long-context serving made attention bandwidth-bound, and the kernel ideas that mattered most there came from FlashInfer, FlashDecoding and FlashMLA rather than from compute overlap.",
+ "future": "Keep the core: tile attention, never materialise S, keep softmax statistics in FP32, and treat asynchronous copies, matmuls and special functions as three pipelines to be kept busy at once. Keep the register-budget thinking, because every accelerator has some small on-chip resource that bounds pipeline depth.\n\nChange the way the kernel is written. Express producer and consumer roles, pipeline stages and buffer counts in a tile-level language (CuTe DSL, ThunderKittens, warp-specialised Triton or a successor) so the schedule is explicit rather than negotiated with NVCC, and so a new architecture means retuning parameters rather than rewriting SASS-checked code. Generate variants (masks, soft-capping, sliding windows, latent attention) from one template, as FlexAttention and FlashInfer do.\n\nFor the exponential bottleneck, use what FlashAttention-4 showed: split exponentials between the special-function unit and polynomial approximations on FMA units, and skip rescaling when the running maximum barely changes. For low precision, use hardware microscaling (MXFP8, NVFP4) instead of hand-managed block scales, rotate V as well as Q and K, accumulate PV in true FP32, and validate with full training or long-context evaluation rather than RMSE on random tensors.\n\nOpen problems: whether attention can be trained in FP8 or FP4 without loss at frontier scale; decode kernels for very long, paged, shared-prefix KV caches where bandwidth rather than compute binds; and portability, since every vendor now needs its own FlashAttention and the techniques are not yet captured in a compiler.",
+ "refs": [
+  "flashattention-2022",
+  "attention-is-all-you-need-2017",
+  "flashinfer-2025",
+  "vllm-pagedattention-2023",
+  "deepseek-v3-insights-2025",
+  "reducing-activation-recomputation-2023",
+  "in-datacenter-performance-analysis-of-a-tpu-2017"
+ ],
  "terms": [
   {
-   "term": "Warp specialisation",
-   "meaning": "Assigning different warps in a thread block to different jobs, such as only loading data or only computing."
-  },
-  {
-   "term": "TMA",
-   "meaning": "Tensor Memory Accelerator, a Hopper hardware unit that copies tiles between global and shared memory asynchronously."
-  },
-  {
    "term": "WGMMA",
-   "meaning": "Hopper's warpgroup-wide asynchronous matrix multiply instruction that can read operands from shared memory."
+   "meaning": "Hopper's warpgroup matrix-multiply-accumulate instruction: 128 threads issue one asynchronous MMA over a 64-row tile, reading operands from shared memory or registers, and wait on it later with a fence."
+  },
+  {
+   "term": "TMA (Tensor Memory Accelerator)",
+   "meaning": "A Hopper copy engine that moves a multi-dimensional tile between HBM and shared memory asynchronously from a single issuing thread, freeing other threads from address arithmetic."
+  },
+  {
+   "term": "Warpgroup",
+   "meaning": "Four contiguous warps (128 threads), the unit that issues a WGMMA on Hopper and the unit of producer or consumer role in this kernel."
+  },
+  {
+   "term": "Warp specialisation",
+   "meaning": "Splitting the warps of a thread block into roles, here producers that only issue loads and consumers that only compute, connected by barriers on a circular shared-memory buffer."
+  },
+  {
+   "term": "setmaxnreg",
+   "meaning": "A Hopper instruction that lets warpgroups give up or claim registers at run time, so producers can shrink to a few dozen registers per thread and consumers grow."
   },
   {
    "term": "Pingpong scheduling",
-   "meaning": "Alternating two warpgroups so one runs softmax while the other runs matrix multiplies."
+   "meaning": "Ordering two consumer warpgroups with barriers so that one runs its matmuls while the other runs softmax, then swapping, borrowed from CUTLASS's pingpong GEMM."
   },
   {
-   "term": "Block quantization",
-   "meaning": "Using one scale factor per block of a tensor instead of one for the whole tensor, to limit quantization error."
+   "term": "Intra-warpgroup pipelining",
+   "meaning": "Software pipelining across loop iterations inside one warpgroup: issuing the next tile's QKᵀ before the current softmax so the tensor cores have queued work, at the cost of an extra score tile in registers."
+  },
+  {
+   "term": "Multi-function unit (MUFU)",
+   "meaning": "The special-function hardware that evaluates exponentials and similar functions, 16 operations per SM per clock on H100, about 256 times slower than FP16 tensor-core throughput."
+  },
+  {
+   "term": "k-major and mn-major",
+   "meaning": "Whether a matmul operand is contiguous along the reduction dimension (k) or the outer dimension; FP8 WGMMA accepts only k-major operands, which forces V to be transposed."
+  },
+  {
+   "term": "Block quantisation",
+   "meaning": "Keeping one scale factor per tile of Q, K or V rather than one per tensor, so a large value only affects the precision of its own tile."
   },
   {
    "term": "Incoherent processing",
-   "meaning": "Multiplying by a random orthogonal matrix before quantizing so that outliers are spread out."
+   "meaning": "Multiplying Q and K by the same random orthogonal matrix (random signs times a Hadamard matrix) before quantising; inner products are unchanged but outliers are spread across coordinates."
+  },
+  {
+   "term": "Persistent kernel",
+   "meaning": "A kernel that launches roughly one thread block per SM and loops over work tiles, hiding launch and epilogue cost and allowing dynamic load balancing, which matters for causal masks."
+  },
+  {
+   "term": "Wave quantisation",
+   "meaning": "The idle SMs in the final partial wave when the number of tiles is not a multiple of the SM count."
+  },
+  {
+   "term": "Log-sum-exp (L)",
+   "meaning": "The per-row softmax normaliser saved by the forward pass so the backward pass can recompute P exactly without storing the attention matrix."
   }
  ],
  "questions": [
-  "Why does softmax become a bottleneck on H100 even though it needs far fewer operations than the matrix multiplies?",
-  "How does pingpong scheduling differ from the 2-stage pipelining within a warpgroup, and what resource limits the second?",
-  "Why must V be transposed for FP8, and why does the paper choose an in-kernel transpose instead of a global one?",
-  "Why does multiplying Q and K by a random orthogonal matrix leave attention unchanged yet reduce FP8 error?",
-  "What evidence in the evaluation shows that both asynchrony techniques are needed, and what is still unproven for training?"
+  {
+   "q": "Why does softmax become the bottleneck on an H100 when it was negligible on a V100?",
+   "a": "Tensor-core throughput grew much faster than special-function throughput: on H100, 989 TFLOPS of FP16 matmul against about 3.9 TFLOPS of exponentials. Each attention score needs 4d matmul FLOPs and one exponential, so at head dimension 128 exponentials take half as long as the matmuls and at 64 they take as long. In a serial kernel that caps utilisation near 67 or 50 percent. FP8 makes it worse because matmuls double while exponentials do not, which is why FlashAttention-4 later moved some exponentials onto FMA units with polynomials."
+  },
+  {
+   "q": "Softmax depends on QKᵀ and PV depends on softmax. Where does FlashAttention-3 find work to overlap?",
+   "a": "Not within one tile; the chain is strict. It overlaps across warpgroups, with pingpong scheduling so one group's softmax runs during another's matmuls, and across iterations, issuing the next tile's QKᵀ asynchronously before computing the current softmax. Both need independent state live at once, so both cost registers. That is why register reallocation with setmaxnreg and careful tile sizing are part of the design, not tuning details."
+  },
+  {
+   "q": "What does warp specialisation buy that an ordinary multi-stage cp.async pipeline does not?",
+   "a": "With TMA a single thread can launch a whole tile copy, so dedicating a warpgroup to loads costs almost nothing in issue slots, and setmaxnreg lets that group give its registers to the consumers. Consumers then never execute address arithmetic or copy instructions, so their instruction stream is matmuls and softmax only, which makes the schedule easier for the compiler to keep tight. The ablation credits warp specialisation with about 16 percent at one shape. The cost is barrier synchronisation and more complex code."
+  },
+  {
+   "q": "Why does multiplying Q and K by a Hadamard matrix reduce FP8 error, and what are its limits?",
+   "a": "Attention needs only QKᵀ, and an orthogonal matrix preserves inner products, so the rotation is free mathematically. It spreads a few large outlier channels across all coordinates, so the per-block scale reflects typical values and small entries keep more resolution. It costs O(d log d) per row and can be fused upstream. Limits: V and P are still quantised without it, the Hopper FP8 accumulator has limited precision, and the paper's evidence is RMSE on synthetic data where block scaling turned out to add almost nothing."
+  },
+  {
+   "q": "The paper reports 740 TFLOPs/s. What would you ask before telling a team their training will be 1.7 times faster?",
+   "a": "That figure is a forward-pass kernel rate for a long, regular shape at a pinned clock, so I would ask what fraction of the step is attention at our context length, whether we use variable-length packing and grouped-query attention, and whether the backward rate (which counts recomputation) matches. At 4K context in a dense model attention may be 20 to 30 percent of step time, so a 1.7 times faster kernel gives perhaps 10 percent. Long-context training sees much more. I would measure step time and MFU on our own model."
+  },
+  {
+   "q": "Would you train a frontier model with FP8 attention based on this paper?",
+   "a": "No. The FP8 kernel is forward-only, the accuracy evidence is RMSE on synthetic tensors, and the authors themselves list training effects as future work. Attention's softmax and long reductions are sensitive in ways that linear layers are not, and DeepSeek-V3 kept attention in BF16 even while training its linear layers in FP8. I would use FP8 attention for inference where quality can be checked against a BF16 reference, and treat FP8 training of attention as an experiment needing full-run evidence."
+  },
+  {
+   "q": "Why transpose V inside the kernel instead of once in global memory?",
+   "a": "FP8 WGMMA requires k-major operands and V arrives contiguous in the head dimension. A standalone transpose costs a full extra read and write of V, which in memory-bound inference is comparable to the attention itself; fusing it into the previous kernel couples the library to model code. The in-kernel transpose uses LDSM and STSM in the producer warpgroup and runs under the matmuls of the previous tile, so after the first iteration it is nearly free. The cost is producer registers and shared-memory bandwidth."
+  },
+  {
+   "q": "How would you make attention fast on decode, which this paper does not address?",
+   "a": "Decode has a query length of one per sequence, so attention is a memory-bound read of the KV cache with little compute to overlap. The levers are different: split the KV sequence across thread blocks and combine partial softmax results (FlashDecoding), pack grouped-query heads so each KV read serves several queries, read paged KV blocks efficiently (vLLM, FlashInfer), and shrink KV with GQA, latent attention or FP8 KV caches. FlashAttention-3's pipelining helps only insofar as loads must be kept in flight."
+  },
+  {
+   "q": "Is the comparison with cuDNN fair, and what does it show?",
+   "a": "Mostly fair: same GPU, same FLOP formula, and cuDNN is the strongest closed baseline. But it is one cuDNN version (9.1.1), the FP16 kernel had a persistent scheduler the FP8 one lacked, and FP8 lengths were chosen to divide evenly over 132 SMs. The result is that an open kernel can match or beat the vendor for sequences of 2K and longer in FP16, while cuDNN stays ahead for short sequences and causal FP8. It shows parity, not dominance."
+  }
  ],
  "related": [
   {
    "id": "flashattention-2022",
-   "why": "The original IO-aware tiling algorithm that this paper re-engineers for newer hardware."
-  },
-  {
-   "id": "flashinfer-2025",
-   "why": "An attention engine for LLM inference that builds on FlashAttention kernels and their successors."
-  },
-  {
-   "id": "vllm-pagedattention-2023",
-   "why": "Serving systems call these kernels over paged key/value caches, which makes decode attention memory-bound."
-  },
-  {
-   "id": "nanoflow-2025",
-   "why": "Also overlaps compute, memory and network use inside a GPU to raise utilisation, at serving level."
+   "why": "The original IO-aware tiled attention whose online-softmax algorithm FlashAttention-3 keeps unchanged while rebuilding the kernel around Hopper's asynchronous units."
   },
   {
    "id": "attention-is-all-you-need-2017",
-   "why": "Defines the attention computation being accelerated."
+   "why": "Defines the scaled dot-product attention that the kernel computes exactly."
+  },
+  {
+   "id": "flashinfer-2025",
+   "why": "Inference attention engine that built its Hopper path on FlashAttention-3 style templates and adds paged, variable-length and decode kernels the paper leaves out."
+  },
+  {
+   "id": "vllm-pagedattention-2023",
+   "why": "Serving system whose paged KV cache defines the decode workload FlashAttention-3 was later extended to support, and which adopted its kernels on Hopper."
+  },
+  {
+   "id": "deepseek-v3-insights-2025",
+   "why": "Reports the limited precision of Hopper's FP8 accumulators and argues for fine-grained hardware scaling, directly bearing on FlashAttention-3's FP8 accuracy claims."
+  },
+  {
+   "id": "reducing-activation-recomputation-2023",
+   "why": "Megatron's selective recomputation relies on fused attention not storing the score matrix, the property FlashAttention-3 preserves at higher speed."
+  },
+  {
+   "id": "in-datacenter-performance-analysis-of-a-tpu-2017",
+   "why": "The opposite design bet: a fixed-function matrix unit instead of a programmable GPU, showing why non-matmul work and memory movement become the limiting factors once matmul is cheap."
   }
  ]
 }

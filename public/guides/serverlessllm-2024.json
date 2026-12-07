@@ -1,231 +1,436 @@
 {
  "id": "serverlessllm-2024",
- "tldr": "ServerlessLLM cuts the cold-start time of serverless LLM inference by storing checkpoints on the idle DRAM and SSDs of the GPU servers, loading them with a format and loader built to saturate each tier's bandwidth, and scheduling models on whichever server will start them fastest. When locality conflicts with a running job, it live-migrates the job by sending tokens, not KV cache.",
- "why": "Serverless inference only pays for use, but LLM checkpoints run from gigabytes to hundreds of gigabytes, so fetching and loading them takes tens of seconds, far longer than generating a token. Providers worked around this by keeping GPUs warm (costly) or caching checkpoints in host memory (too small) or on extra storage servers (expensive). ServerlessLLM showed that the unused storage hierarchy inside inference servers is enough if the loader and scheduler are designed for it.",
+ "version": 2,
+ "tldr": "ServerlessLLM cuts LLM cold starts by keeping checkpoints on the GPU servers' own DRAM and NVMe and loading them at the full bandwidth of those devices, using a read-optimised checkpoint layout and a pipelined loader built on direct I/O, many I/O threads and pinned memory. A cluster scheduler then starts each model on the server where it loads fastest, and when that server is busy it live-migrates the running request elsewhere by sending its tokens and recomputing the KV cache. Verdict: the loader is sound engineering that hits the hardware limit, but the 10-200x end-to-end gains come largely from slow-network baselines and a one-request-per-instance setup that no production LLM service runs.",
+ "why": "Every platform that hosts many models (fine-tuning services, model hubs, internal platforms with a long tail of models) has to decide how fast a model can go from storage to a serving GPU, and how long it holds GPUs once there. This paper is the standard reference for the first question: where checkpoint load time really goes and how close to hardware bandwidth a loader can get. It also raises the second question without answering it, which makes it a good starting point for system design interviews about serving hundreds of rarely used models.",
+ "context": "Serverless computing promised that users pay only while their code runs and providers pack many tenants onto shared machines. For CPU functions the hard part was cold start: booting a sandbox and pulling an image. AWS solved much of that with Firecracker microVMs (NSDI 2020) and lazy, deduplicated container loading (ATC 2023), and the Azure Functions characterisation in **Serverless in the Wild** (ATC 2020) showed how keep-alive policies trade idle memory against cold-start frequency. For LLMs, the expensive state is not the sandbox but the weights. A 70B model in fp16 is about 130 GB; at 5 GB/s from object storage that is 26 seconds before the first token, and the paper measures 84 seconds to load Llama-2-70B onto eight GPUs with PyTorch even from local NVMe.\n\nBy 2023 many providers offered serverless model endpoints (Hugging Face, SageMaker, Together, Fireworks, Replicate and others), and users increasingly wanted their own fine-tuned models served on demand. Providers had three options, each poor. Keeping models warm wastes GPUs on idle replicas, the dominant cost. Caching checkpoints in host memory worked for ResNet-sized models but holds only a few LLMs. Dedicated cache servers on fast networks add cost and still take tens of seconds per load. Earlier ML serving work did not fit: Clockwork (OSDI 2020) relied on predictable inference times, which autoregressive generation lacks; Shepherd (NSDI 2023) preempted running work; PipeSwitch (OSDI 2020) pipelined model transfer for fast context switches but for models far smaller than LLMs.\n\nMeanwhile checkpoint formats were built for training. PyTorch's pickle-based files deserialise tensor by tensor through CPU buffers. Safetensors (2022) improved on that with a flat layout read through mmap, but mmap relies on page faults and the page cache, which perform poorly and unpredictably on cold reads from fast NVMe arrays.\n\nThe Edinburgh group's bet is that GPU servers already have most of what is needed: terabytes of DRAM and tens of terabytes of NVMe that serverless platforms barely use, with aggregate bandwidth into the GPUs of hundreds of GB/s. If checkpoints live there and the loader can actually reach device bandwidth, cold starts drop from tens of seconds to a few. Locality then becomes the scheduler's problem: the server holding a model in DRAM may be busy with another model. Rather than wait or preempt, the system moves the running request to another server, cheaply, by shipping tokens rather than the KV cache.",
  "contributions": [
-  "A loading-optimised checkpoint format with sequential chunk reading and a tensor index for direct addressing",
-  "A multi-tier loading subsystem using direct I/O, pinned memory, parallel threads and a pipeline across tiers, loading 3.6 to 8.2 times faster than Safetensors and PyTorch",
-  "Token-based multi-round live migration of LLM inference that transfers tokens and recomputes the KV cache at the destination",
-  "A startup-time-optimised scheduler with loading-time and migration-time estimators",
-  "10 to 200 times lower latency than Ray Serve and KServe on workloads shaped like the Azure serverless trace"
+  "A loading-optimised checkpoint format: per-GPU partitions of raw tensor bytes read sequentially in large chunks, plus a tensor index of name to GPU, offset and size, so tensors are placed by pointer arithmetic with no deserialisation.",
+  "A multi-tier loading pipeline from remote storage through SSD and pinned DRAM to GPUs, using direct I/O, per-tier I/O threads, a fixed-size chunk pool and parallel PCIe links, which saturates every storage device tested.",
+  "Token-based live migration of LLM inference: send the prompt and generated tokens, recompute the KV cache at the destination in rounds until it catches up, then switch the route, so a busy server can be freed for a model it holds locally.",
+  "A startup-time-optimised scheduler that estimates load time per tier and migration time per request and places each model where it can start soonest.",
+  "Measurements of 3.6 to 8.2x faster loading than Safetensors and PyTorch, and 10 to 200x lower startup latency than Ray Serve and KServe on an Azure Functions-derived trace."
  ],
  "sections": [
   {
-   "title": "1-2 Introduction, background and motivation",
+   "title": "1 Introduction",
    "page": 2,
-   "summary": "Serverless inference reduces GPU cost but suffers cold starts. LLM checkpoints are huge, downloads are slow, and even local loading takes tens of seconds because of deserialisation and allocation work.",
+   "summary": "The introduction sets up serverless LLM inference as a way to share GPUs across many developers' models and explains why cold starts are worse than for ordinary functions: checkpoints of gigabytes to terabytes, slow downloads, and a loading process that deserialises and allocates many tensors. It observes that GPU servers have large, underused DRAM and SSD capacity and proposes to use it for local checkpoint storage. Three questions follow: how to load at full bandwidth through a complex storage hierarchy, how to schedule onto servers with local checkpoints without long queues or costly preemption, and how to pick servers cluster-wide to minimise startup time.",
    "notes": [
     {
-     "page": 4,
-     "quote": "acquiring an LLM checkpoint with a size of 130GB",
+     "page": 2,
+     "quote": "prolonged for LLM checkpoints, whose sizes can range from",
      "kind": "context",
-     "note": "A 130 GB Llama-2-70B checkpoint takes at least 26 seconds over a 5 GB/s link. Compare that with the under 100 ms it takes to generate a token, and the first-token latency is dominated by loading."
-    },
-    {
-     "page": 4,
-     "quote": "loading the OPT-30B model into 4 GPUs requires 34 seconds using PyTorch",
-     "kind": "result",
-     "note": "Even from local NVMe, loading with standard tools takes tens of seconds. Part of the cost is not I/O but model initialisation, allocation, tensor creation and copies."
-    },
-    {
-     "page": 5,
-     "quote": "Caching checkpoints in host memory.",
-     "kind": "context",
-     "note": "The three existing remedies, over-subscribing GPUs, caching in host memory and adding storage servers, each fail for LLMs on cost or capacity. This sets up the case for using the whole in-server hierarchy."
+     "note": "This is what separates LLM cold starts from the function cold starts that Firecracker and Lambda's container loading attacked. Those systems shaved milliseconds to seconds off booting a sandbox and pulling an image, much of which could be loaded lazily. An LLM cannot produce a token until every weight is in GPU memory, so lazy loading does not help and the cost is set by bytes over bandwidth. That shifts the problem from operating systems tricks to storage engineering and placement.",
+     "refs": [
+      "firecracker-2020",
+      "on-demand-container-loading-in-aws-lambda-2023"
+     ]
     }
    ]
   },
   {
-   "title": "3 Exploiting in-server multi-tier storage",
+   "title": "2 Background and Motivation",
+   "page": 3,
+   "summary": "The section explains why providers want serverless LLM endpoints (pay per use, multiplexing many models) and describes a typical serverless cluster: a controller with a request router and a model-loading scheduler, and GPU servers that download checkpoints through SSD and DRAM into GPUs. It quantifies the cold-start problem with the Azure Functions trace and with measured load times, and lists three existing mitigations (over-provisioned warm GPUs, host-memory caches, extra storage servers) with the reasons each fails for LLMs on cost or capacity.",
+   "notes": [
+    {
+     "page": 3,
+     "quote": "a fraction of the available host memory and minimally",
+     "kind": "hindsight",
+     "note": "The premise that host memory on inference servers sits idle aged quickly. From 2024 the same DRAM became the second tier of the KV cache: Mooncake pools CPU memory across servers as a distributed KV store, and vLLM and SGLang offload KV and prefix caches to host memory, as LMCache does. A server whose DRAM holds hundreds of gigabytes of KV has less room for cached checkpoints, so a modern design must arbitrate between weight caching and KV caching on the same tier.",
+     "refs": [
+      "mooncake-2025"
+     ]
+    },
+    {
+     "page": 4,
+     "quote": "shows that over 40% of functions exhibit a cold",
+     "kind": "critique",
+     "note": "These numbers describe Azure Functions in 2019, mostly short CPU functions, as characterised in Serverless in the Wild. They are evidence that serverless workloads have frequent cold starts under a 5-minute keep-alive, not that LLM endpoints do. LLM traffic differs in ways that matter: requests last seconds to minutes, popular models are effectively always warm, and the long tail of fine-tuned models is where cold starts concentrate. The paper had no LLM trace to use, which is a fair constraint, but the motivation leans on it heavily.",
+     "refs": [
+      "serverless-in-the-wild-2020"
+     ]
+    },
+    {
+     "page": 4,
+     "quote": "from S3 or blob storage takes a minimum of 26 seconds using",
+     "kind": "key",
+     "note": "Load time is bytes divided by the bandwidth of the slowest tier involved, so the tier that holds the checkpoint decides almost everything. For 130 GB: about 26 s at 5 GB/s from object storage, about 11 s from a RAID-0 NVMe pair at 12 GB/s, and under a second from pinned DRAM across eight PCIe 4.0 links at roughly 25 GB/s each. A better loader can only bring each tier to its limit; seconds-level cold starts for large models require DRAM hits, which is why placement and locality, not the format, carry most of the weight in this design."
+    },
+    {
+     "page": 4,
+     "quote": "loading the OPT-30B model into 4 GPUs requires 34 seconds using",
+     "kind": "critique",
+     "note": "PyTorch is a weak baseline for loading. Its default path unpickles each tensor into CPU memory and then copies it to the GPU, and common model code of the time often allocated and randomly initialised the full model before overwriting it with checkpoint weights. Both are known inefficiencies with known fixes, such as meta-device initialisation and direct-to-GPU loads. Safetensors, roughly twice as fast in the paper's own measurements, is the meaningful baseline, and the gap to it (3.6 to 4.7x) is the real measure of the loader."
+    },
+    {
+     "page": 5,
+     "quote": "utilizing network-optimized AWS ElasticCache servers [1]",
+     "kind": "critique",
+     "note": "The cost argument compares one ElastiCache node with one eight-GPU g5 server and concludes that a cache tier doubles cost. That holds if each GPU server needs its own cache node; a cache tier shared across a cluster amortises across many GPU servers. The paper's own argument for reusing idle DRAM applies equally at cluster level: peer servers' memory over RDMA, as Mooncake's store or BlitzScale's peer loading do, is also an existing, underused resource, reached over a network that modern GPU clusters already have."
+    }
+   ]
+  },
+  {
+   "title": "3 Exploiting In-Server Multi-Tier Storage",
    "page": 5,
-   "summary": "A GPU server has terabytes of DRAM and tens of terabytes of SSD, mostly idle, with high aggregate bandwidth to the GPUs. Using them needs three things: a fast loader, locality-aware scheduling and a way to move jobs when locality conflicts.",
+   "summary": "The design intuition is that inference servers have large and fast local storage: up to 4 TB of DRAM and tens of terabytes of SSD, with hundreds of GB/s from DRAM to GPUs across per-GPU PCIe links and tens of GB/s from NVMe RAID. Using it is cheap, scales with the number of servers and will improve with hardware such as Grace Hopper. Three concerns follow: loaders that cannot exploit a multi-tier hierarchy, the need for locality-driven scheduling that neither relies on predicting inference time nor preempts work, and choosing servers to minimise startup time.",
    "notes": [
     {
      "page": 5,
-     "quote": "an 8-GPU server utilizing PCIe 5.0 technology can achieve an aggregated band-",
-     "kind": "key",
-     "note": "About 512 GB/s from host memory to GPUs and 60 GB/s from RAID-0 NVMe to memory. The capacity and bandwidth exist, and scale as servers are added, so the design is cheap and grows with the cluster."
+     "quote": "8-GPU server utilizing PCIe 5.0 technology can achieve an aggregated",
+     "kind": "critique",
+     "note": "The 512 GB/s figure is a theoretical sum of eight PCIe 5.0 x16 links. In real servers GPUs often share PCIe switches with each other and with NICs, host memory bandwidth and NUMA placement cap what the CPU side can feed, and pinned memory must already hold the data. The paper's own testbeds are PCIe 4.0 with A5000s and A40s and a single NVMe drive per cluster node, and they never load a 70B model from DRAM across eight GPUs. The DRAM tier's speed for large multi-GPU models is asserted rather than measured."
     },
     {
      "page": 5,
-     "quote": "Current ML model serving systems such as ClockWork [33] and Shep-",
-     "kind": "context",
-     "note": "Earlier locality-aware systems either rely on accurate inference-time prediction, which LLMs lack because output length varies, or pre-empt running jobs and lose work."
+     "quote": "each Grace-Hopper GPU features 1 TB",
+     "kind": "hindsight",
+     "note": "The direction is right but the number is generous: a GH200 superchip pairs up to 480 GB of LPDDR5X with the GPU, not 1 TB, though the 900 GB/s NVLink-C2C figure is correct. Coherent CPU-GPU links do change the picture. With C2C, host memory to HBM copies run at several times PCIe speed, so a model cached in CPU memory can be swapped onto the GPU in a fraction of a second, which makes host-memory model caching and fast switching between models much more attractive on GH200 and GB200 systems than on the PCIe machines the paper measures."
     }
    ]
   },
   {
-   "title": "4 Fast multi-tier checkpoint loading",
+   "title": "4 Fast Multi-Tier Checkpoint Loading",
    "page": 6,
-   "summary": "Checkpoints are converted once into a loading-optimised format, then loaded by a model manager that reads chunks in parallel through a pipeline, while the inference process only sets tensor pointers.",
+   "summary": "Checkpoints are written once and read many times in serverless inference, so they are converted to a loading-optimised format: per-GPU partition files of raw tensor bytes with no interleaved metadata, read sequentially in large chunks, and a tensor index mapping each name to a GPU, offset and size. A separate model manager allocates GPU memory and streams bytes, while the inference process builds the model object and points each tensor at the base address plus offset through CUDA IPC handles. The loading subsystem uses a fixed-size pinned chunk pool, direct I/O rather than mmap, multiple I/O threads per tier, parallel PCIe links and a queue-based pipeline across tiers.",
    "notes": [
     {
      "page": 6,
-     "quote": "checkpoints are uploaded once and loaded multiple times",
+     "quote": "inference environments, checkpoints are uploaded once and",
      "kind": "key",
-     "note": "Training formats are optimised for frequent writes. Inference loads many times, so a one-off conversion to a read-optimised layout pays back."
+     "note": "Write-once, read-many is a classic reason to change a storage format, and it justifies paying a conversion cost at upload. The deeper point is that a training checkpoint is organised for the writer's convenience (one tensor at a time, with metadata) while a serving checkpoint should be organised for the reader's hardware: large sequential reads, aligned buffers and one contiguous region per GPU. Columnar analytics formats made the same move a decade earlier, and the same trade applies: faster reads, at the cost of a layout tied to one access pattern."
     },
     {
      "page": 6,
-     "quote": "Sequential chunk-based reading",
-     "kind": "method",
-     "note": "Tensors for each GPU are grouped into partitions with no metadata between them, and a tensor index maps name to GPU id, offset and size. That allows large sequential reads and direct address computation instead of parsing tensor by tensor."
+     "quote": "the target GPU for each tensor during checkpoint loading",
+     "kind": "critique",
+     "note": "Baking the parallelism plan into the file means a checkpoint converted for four-way tensor parallelism must be converted again to run on two or eight GPUs, or on a different GPU type that needs a different split. In a serverless pool, where the scheduler wants to place a model wherever capacity exists, that either multiplies stored copies or forces re-sharding at load time, which gives back part of the gain. Later loaders mostly kept standard safetensors files and sharded on the fly, accepting a little speed for flexibility."
+    },
+    {
+     "page": 6,
+     "quote": "allows checkpoint loading to be pre-scheduled and",
+     "kind": "critique",
+     "note": "Overlapping weight loading with process start-up is a real win, but startup latency in a production engine includes more than weights. vLLM-class engines create CUDA contexts, profile memory to size the KV cache, capture CUDA graphs and sometimes compile kernels, which together can take tens of seconds. The paper's startup latency covers model loading on a simpler inference path. Once weights load in seconds, engine initialisation becomes the bottleneck, which is why later work snapshots an initialised engine's GPU state rather than only loading weights faster."
     },
     {
      "page": 7,
-     "quote": "This method outperforms memory-",
+     "quote": "which rely on system cache and lack",
      "kind": "method",
-     "note": "Direct I/O avoids the page cache and gives consistent performance, where mmap-based loaders like Safetensors incur page faults (112K for Llama-2-7B on cold start). Pinned memory lets the GPU copy directly with little CPU involvement."
-    },
-    {
-     "page": 12,
-     "quote": "Direct IO improves 2.1x throughput",
-     "kind": "result",
-     "note": "The breakdown is bulk reading 1.2 times, direct I/O 2.1, multi-threading 2.3, pinned memory 1.4 and pipelining 1.5. No single trick explains the speed. It is the combination."
+     "note": "mmap turns a sequential read into a stream of 4 KB page faults handled one at a time by the kernel, with readahead heuristics in between; the paper counts 112,000 faults to load Llama-2-7B through Safetensors. Direct I/O with large aligned reads and many outstanding requests lets an NVMe array run at its rated bandwidth and makes timing predictable, which the scheduler's estimates depend on. The cost is giving up the page cache: a checkpoint read twice is not cached by the kernel, so the system must keep its own pinned DRAM pool to get reuse."
     }
    ]
   },
   {
-   "title": "5 Live migration of LLM inference",
+   "title": "5 Efficient Live Migration of LLM Inference",
    "page": 7,
-   "summary": "To use a server that holds a needed checkpoint without killing the job running there, the job is moved elsewhere while it keeps generating, using token-based multi-round migration.",
+   "summary": "A two-server example shows why locality needs migration. Ignoring locality loads the new model from slow storage; waiting for the busy server queues the new model; preempting the running request wastes its progress and stalls its user. Migrating the running request to a server where its model can be loaded quickly frees the local server for the new model, at little cost to either. Migration sends tokens rather than KV cache because tokens are kilobytes and KV is gigabytes, and recomputing KV from tokens is about ten times faster than generating them. A multi-round protocol lets the destination recompute while the source keeps generating, until the gap is small; then the source stops and the router redirects the stream. The section closes with handling of early completion and failures.",
    "notes": [
     {
-     "page": 7,
-     "quote": "Availability-driven policy chooses Server 1 currently with an available GPU",
-     "kind": "context",
-     "note": "The four policies compared are availability-driven (ignores locality), locality-driven (waits), preemption-driven (kills and restarts the running job) and live migration. Only migration helps both the new model and the running one."
-    },
-    {
      "page": 8,
-     "quote": "we propose to migrate tokens (typically 10-100s KB) instead of the large KV-Cache",
+     "quote": "Live-migration-supported locality-driven policy prioritizes",
      "kind": "key",
-     "note": "Tokens are kilobytes while the KV cache is gigabytes. The destination recomputes the cache from tokens, which is much faster than generating the same tokens one by one, so the state is rebuilt quickly with little network use."
+     "note": "The principle is to move the small thing, not the big one. A running request's state is a few kilobytes of tokens, while the model that needs the server is tens of gigabytes. Migration is worthwhile only when the running request is long compared with the migration cost, and when another server can load the migrating request's model cheaply, ideally from DRAM. That condition is common in this paper's workload because concurrency is one request per instance; with batched serving, freeing a server means migrating dozens of requests at once."
     },
     {
      "page": 8,
-     "quote": "In each migration round",
+     "quote": "is currently not supported in GPU-enabled containers and",
+     "kind": "hindsight",
+     "note": "This stopped being true soon after. NVIDIA released cuda-checkpoint in 2024, which together with CRIU can checkpoint and restore a process's GPU state, and platforms such as Modal shipped GPU memory snapshots in 2025 to restore an initialised inference engine in seconds. Snapshots are still too large for live migration of a running request, but they change the cold-start side: restoring an engine with weights, CUDA graphs and allocator state already in place skips the initialisation costs that loading weights alone cannot remove."
+    },
+    {
+     "page": 8,
+     "quote": "we propose to migrate tokens (typically 10-100s",
+     "kind": "critique",
+     "note": "Whether tokens or KV is cheaper depends on the network, the context length and the destination's spare compute. OPT-6.7B uses full multi-head attention at about 512 KB of KV per token, so a 2,000-token request carries 1 GB: about 0.8 s over the paper's 10 Gbps links, but 20 ms over a 400 Gbps RDMA link. Recomputing 2,000 tokens takes a few hundred milliseconds of GPU time and grows quadratically in attention cost with context. Llumnix, at the same OSDI, migrates KV in pipelined stages for exactly this reason. A cost model should choose per request.",
+     "refs": [
+      "llumnix-2024"
+     ]
+    },
+    {
+     "page": 8,
+     "quote": "1000 tokens equals to the time to generate about 100 new",
      "kind": "method",
-     "note": "The destination recomputes from the tokens sent so far while the source keeps generating. Each round the gap shrinks, since recomputation is about ten times faster than generation. When the gap is small the source stops, sends the rest, and the router switches over."
+     "note": "This ratio is why the rounds converge. If recomputing is ten times faster than generating, each round leaves a gap about a tenth the size of the previous one, so two or three rounds bring it to a handful of tokens and the final pause is short. The ratio assumes an idle destination and a source decoding at small batch size. If the destination is busy with its own batch, or the source is generating fast inside a large batch, the ratio narrows and the number of rounds, and the source's duplicated work, grows."
     },
     {
-     "page": 8,
-     "quote": "dirty-page-based migration might be consid-",
-     "kind": "limitation",
-     "note": "Process snapshotting and VM-style dirty-page migration are too slow or not supported on GPU containers, so migration is done at the application level using the model's own structure."
+     "page": 9,
+     "quote": "In cases where src server fails, if the failure takes place",
+     "kind": "critique",
+     "note": "The failure handling is thin, and the text describes the source server failing twice, apparently meaning the destination in one case. More important cases are not discussed: the request router failing mid-switchover, the client stream seeing duplicated or missing tokens when the route changes, and a source that crashes after the destination has resumed but before the router learns of it. Exactly-once token delivery across a migration is a real protocol problem, and production systems that migrate requests treat the router's view as authoritative and deduplicate by token index."
     }
    ]
   },
   {
-   "title": "6 Startup-time-optimised scheduling",
+   "title": "6 Startup-Time-Optimized Model Scheduling",
    "page": 9,
-   "summary": "The scheduler estimates, per server, the time to load the model from its best local tier, or to migrate a job away first, and picks the minimum. Server state lives in a reliable key-value store for recovery.",
+   "summary": "The controller keeps a loading queue per server and records server, GPU, DRAM and SSD state in a reliable key-value store. It estimates load time as queueing delay plus size over bandwidth, using the slowest tier on the path and refining bandwidth from observed loads, and it estimates migration time as a linear function of input and generated tokens, with generated tokens inferred from elapsed time and average token latency. For each new model it picks the server and GPUs with the lowest estimated startup time, considering migration, and holds the task if no GPU can be freed. The single scheduler handles thousands of loading tasks per second; distributed scaling, fairness and concurrent loading are left for future work.",
    "notes": [
     {
      "page": 9,
-     "quote": "loading time as q + n / b",
-     "kind": "method",
-     "note": "Loading time is queueing time plus size over bandwidth. Estimation is kept accurate by loading one model at a time per server on shared I/O paths and by using the slowest tier's bandwidth, since the pipeline is limited by the slowest stage."
-    },
-    {
-     "page": 9,
-     "quote": "we can compute the model resuming time as",
-     "kind": "method",
-     "note": "Migration time is the time to recompute on the destination, linear in tokens so far. The scheduler estimates output tokens from elapsed time rather than polling servers, avoiding a bottleneck."
+     "quote": "culate loading time as q + n / b",
+     "kind": "critique",
+     "note": "The estimator is accurate partly because the system serialises loads: one I/O queue per server for the remote-to-SSD and SSD-to-DRAM paths, so concurrent loads never share bandwidth. That trades loading throughput for predictability. During a burst, when many models must start at once and bandwidth sharing would help, the server's queue grows linearly. The paper reports estimates within 5 ms (GPU) and 40 ms (SSD), but accuracy obtained by removing contention says little about how the estimator would behave in a system that allowed it."
     },
     {
      "page": 10,
-     "quote": "utilizing a reliable key-value store to track server statuses",
-     "kind": "limitation",
-     "note": "A single scheduler is made recoverable with etcd-style storage, and it handles thousands of loading tasks per second, but a distributed scheduler is left as future work."
+     "quote": "ServerlessLLM employs a dynamic programming approach",
+     "kind": "critique",
+     "note": "The scheduling policy is greedy per arrival: each new model goes wherever its own startup time is lowest, possibly by migrating someone else. The dynamic programme is not described, and there is no global objective such as total latency, GPU-seconds, cost or fairness across tenants. Checkpoint placement, which decides which tiers hold which models and therefore what locality is available to exploit, is declared out of scope, and the evaluation places replicas round-robin. In a real platform placement and replication by popularity are probably worth more than the per-request choice."
     }
    ]
   },
   {
    "title": "7 Evaluation",
    "page": 10,
-   "summary": "Microbenchmarks on a single A5000 server, then cluster experiments on four A40 servers with OPT models and Azure-trace-shaped workloads using GSM8K and ShareGPT, against Ray Serve, Ray Serve with cache, KServe and a Shepherd-like scheduler.",
+   "summary": "Two testbeds are used: one server with eight A5000s, 1 TB DRAM and a 12 GB/s NVMe RAID, connected to a MinIO store over 1 Gbps; and a four-server cluster with four A40s, 512 GB DRAM and one NVMe drive each, on 10 Gbps Ethernet. The loader is 3.6 to 8.2x faster than Safetensors and PyTorch, saturates every storage tier and loads a 1 GB LoRA adapter in 83.5 ms. The scheduler beats random placement and a preemption-based Shepherd variant on P99 latency, up to 2x under load. End to end, on an Azure-Functions-derived bursty trace with replicated OPT models, startup latency drops from 12.1 s (Ray Serve) to 0.8 s for OPT-6.7B and from 213 s to 7.5 s for OPT-30B, and KServe takes 128 s mostly downloading over 1 Gbps.",
    "notes": [
     {
+     "page": 10,
+     "quote": "we replicate OPT-6.7B/OPT-13B/OPT-30B models",
+     "kind": "critique",
+     "note": "The cluster experiments use copies of three 2022-era OPT models, truncated to 2,048 tokens, on 16 A40s connected by 10 Gbps Ethernet. That setting flatters the design twice. Short contexts on a full-attention model keep token-based recomputation cheap, and the slow network makes both remote downloads and KV transfer expensive, which favours local caching and token migration. Models of 70B and above, long contexts, GQA and 100 to 400 Gbps networks, the setting of 2024 GPU clusters, are exactly where the trade-offs would shift."
+    },
+    {
      "page": 11,
-     "quote": "ServerlessLLM is 6X and 3.6X faster than PyTorch and Safetensors, respectively",
+     "quote": "due to a lot of page faults",
      "kind": "result",
-     "note": "For OPT-2.7B it is 6 and 3.6 times faster, and for Llama-2-70B 8.2 and 4.7 times. Loading speed depends only on checkpoint size and it saturates storage bandwidth (close to 100 percent of FIO's maximum)."
+     "note": "Figure 6a is the paper's strongest result. Llama-2-70B loads in 10.3 s against 48 s for Safetensors and 84 s for PyTorch, which is about 12.6 GB/s from an array rated at 12 GB/s: the loader runs at the device limit, and Figure 6b confirms full utilisation on every tier. The corollary is that further gains cannot come from the loader; a 70B model from local NVMe will take about ten seconds no matter what. Getting under a second requires the model to be in DRAM, on a faster link, or already on a peer GPU."
     },
     {
      "page": 12,
-     "quote": "ServerlessLLM relies on live migration in case of locality contention",
+     "quote": "Direct IO improves 2.1x throughput",
+     "kind": "hindsight",
+     "note": "Read the breakdown in Figure 7 against the paper's emphasis on a new format. Bulk reading, the part that depends on the format, contributes 1.2x; direct I/O (2.1x), multiple threads (2.3x), pinned memory (1.4x) and pipelining (1.5x) are all properties of the I/O path. That is what later loaders adopted while keeping standard safetensors files: CoreWeave's Tensorizer, Run:ai's Model Streamer and IBM's fastsafetensors, which uses GPUDirect Storage, all stream existing checkpoints with deep concurrency into pinned or GPU memory and are usable from vLLM."
+    },
+    {
+     "page": 12,
+     "quote": "the number of migrations is higher",
      "kind": "result",
-     "note": "Against a Shepherd-style scheduler that preempts, ServerlessLLM has up to 2 times lower P99 on long ShareGPT inferences, even though it migrates more often than the baseline preempts, because migration interrupts the running job much less."
+     "note": "Against a Shepherd-style scheduler that preempts, migration wins at moderate load: 2x lower P99 on ShareGPT at 0.8 requests per second, with 114 migrations against 40 preemptions out of 513 requests, so migration is used more often because it is cheap. At 1.4 requests per second on ShareGPT every scheduler hits timeouts, and the paper notes that the theoretical maximum is 1.79. The scheduler comparison uses the same estimator for both systems, so it isolates migration against preemption fairly, but on a cluster small enough that GPUs, not loading, soon become the constraint."
     },
     {
      "page": 13,
-     "quote": "ServerlessLLM starts models in an average of 0.8 seconds",
-     "kind": "result",
-     "note": "For OPT-6.7B on GSM8K, startup averages 0.8 s against 12.1 s for Ray Serve and 8.2 s with a local cache, over 10 times better. For the largest model with ShareGPT the gap is smaller but still large."
+     "quote": "concurrency to one and set the keep-alive period equal",
+     "kind": "critique",
+     "note": "This line changes how every end-to-end number should be read. With a maximum concurrency of one, each model instance serves a single request at a time, so there is no continuous batching, and the system behaves like function-per-request serverless rather than LLM serving. Load time then sits on the critical path of nearly every request, queues build behind slow loads, and migration involves single requests. Setting keep-alive equal to load time is a principled rent-or-buy rule, but it means a fast loader also evicts sooner, which inflates the number of cold starts the comparison measures."
     },
     {
      "page": 13,
-     "quote": "locality-aware scheduling is more important for larger models",
-     "kind": "limitation",
-     "note": "With OPT-30B at 66 GB, only two models fit in memory, which limits locality benefits. Gains therefore fall as models outgrow memory tiers, though they stay positive."
+     "quote": "LLM starts models in an average of 0.8 seconds",
+     "kind": "result",
+     "note": "Separate the multipliers into their causes. For OPT-6.7B, 0.8 s against 8.2 s for Ray Serve with an SSD cache reflects mostly DRAM hits and the faster loader. Ray Serve over a 100 Gbps network would take 3.8 s, so the network accounts for much of the rest. For OPT-30B, 7.5 s against 199 to 213 s is not a loading difference at all; it is queueing collapse, where slow loads with one request per instance cause backlog until requests time out. The headline 28x and 200x figures measure where each system tips into overload."
+    },
+    {
+     "page": 14,
+     "quote": "GPU per server, ServerlessLLM already achieves a 4-second",
+     "kind": "critique",
+     "note": "Figure 12 is offered as evidence of resource efficiency, but it measures latency at different GPU counts, not cost. The claim that one GPU per server with ServerlessLLM beats four with Ray Serve and a cache is about latency under the same offered load. Missing are GPU-hours per request, GPU utilisation, the number of loads and migrations per hour, and the PCIe and SSD traffic they generate. For a serverless provider the question is how many GPUs a given set of models and SLOs needs, which the paper never answers directly."
+    },
+    {
+     "page": 15,
+     "quote": "KServe taking 114 seconds to download an OPT-6.7B model",
+     "kind": "critique",
+     "note": "A 13.4 GB checkpoint over a 1 Gbps link takes about 107 seconds, so this number is the network, not KServe. Once the same local-storage changes were applied, KServe fell to 28 seconds. The 10 to 200x range in the abstract mixes such network-bound baselines with the fairer Ray Serve with Cache comparison, where gains are about 10x for small models. The careful reading is that local caching removes the download, the loader brings local reads to device speed, and the scheduler avoids queueing behind busy servers; each contributes, but in very different amounts."
+    }
+   ]
+  },
+  {
+   "title": "8 Related Work",
+   "page": 15,
+   "summary": "Related work covers serverless ML serving (batching, scheduling, resource efficiency, KServe and cloud products), cold-start techniques for containers and VMs (image pulling, lightweight isolation, snapshot and restore, pre-provisioning, fork), locality in serverless systems, and LLM serving engines (Orca, AlpaServe, vLLM, Splitwise, offloading systems). ServerlessLLM positions itself as the first to address checkpoint loading, migration and locality-aware scheduling specifically for LLMs, and lists fairness and smart checkpoint placement as future work.",
+   "notes": [
+    {
+     "page": 15,
+     "quote": "facilitating faster model swaps between GPUs",
+     "kind": "hindsight",
+     "note": "The line of work on swapping models in and out of GPUs is where the field went next, and it reframed the problem. Once loading takes seconds, the waste is that each model holds its GPUs until its requests finish, so most models in a long tail stay resident while idle. Aegaeon (SOSP 2025) switches models at token granularity, preempting between decode steps with sub-second switches, and reports cutting the GPUs for a long tail of models at Alibaba by about 82 percent. BlitzScale (OSDI 2025) loads weights from peer GPUs over the compute network instead of host caches.",
+     "refs": [
+      "aegaeon-2025"
+     ]
     }
    ]
   }
  ],
+ "evaluation": "The evaluation has two parts of very different quality. The **loader micro-benchmarks** (section 7.2) are careful: caches are dropped, 20 copies of each checkpoint are read in random order, all ten models from 2.7B to 70B are tested, and bandwidth utilisation is normalised against FIO and MinIO baselines. The loader reaches device bandwidth on every tier, from MinIO over 1 Gbps to a 12 GB/s NVMe RAID, and Llama-2-70B loads in 10.3 s against 48 s for Safetensors. The ablation in Figure 7 attributes the gain mostly to the I/O path (direct I/O, threads, pinned memory, pipelining) rather than the file layout. These numbers can be trusted, with the caveat that the DRAM tier is never measured for a large model across many GPUs.\n\nThe **cluster experiments** are less informative. The cluster is four servers with four A40s each on 10 Gbps Ethernet; models are replicas of OPT-6.7B, 13B and 30B with 2,048-token contexts; arrivals come from the Azure Functions trace reshaped with a Gamma process (CV 8); and each instance serves one request at a time. With no batching, every request is effectively a function invocation, so load time and queueing dominate, which is the regime where ServerlessLLM's techniques matter most. The 0.8 s against 12.1 s result for OPT-6.7B is a fair measure of local DRAM caching plus a fast loader; the 28x and 200x results for larger models measure queueing collapse in the baselines, not load speed. KServe's 128 s is a 1 Gbps download.\n\nWhat is missing: any batched serving engine with continuous batching (vLLM existed and is cited); per-token latency and throughput after start-up; GPU-hours or cost, despite the resource-efficiency framing; models above 30B in the cluster; long contexts, where token-based migration's recompute becomes expensive; fast networks, where KV migration and remote loading change the trade-offs; and placement policy, which is held fixed. The scheduler comparison is fair in one respect, since Shepherd* uses the same estimator, but the cluster saturates at around 1.4 requests per second, so the interesting overload behaviour is mostly timeouts for every system.\n\nThe claims that follow: a well-built loader reaches storage bandwidth, local tiers avoid downloads, and migration beats preemption for long requests. The claims about 10 to 200x latency improvements and resource savings in serverless LLM inference depend on baselines and a concurrency setting that do not represent production LLM serving.",
+ "strengths": [
+  {
+   "point": "Loader reaches the hardware limit",
+   "detail": "Figure 6b shows full bandwidth utilisation on every tier where PyTorch and Safetensors reach 13 to 22 percent on NVMe RAID. Seventy billion parameters in 10.3 s from a 12 GB/s array is about as fast as that device can go, so the I/O path problem is solved for local storage."
+  },
+  {
+   "point": "Clear decomposition of load time",
+   "detail": "The breakdown in Figure 7 attributes each gain to a specific technique (bulk reads, direct I/O, threads, pinned memory, pipelining), which makes the design reproducible. It also shows that the I/O path matters more than the file format, a lesson later loaders followed."
+  },
+  {
+   "point": "Migration instead of preemption",
+   "detail": "Recognising that a running LLM request's state is tiny compared with its model, and moving it rather than killing or waiting on it, is a good systems insight. The multi-round recompute protocol is simple and converges quickly because prefill is much faster than decode per token."
+  },
+  {
+   "point": "Startup time as a scheduling objective",
+   "detail": "Treating which tier holds each model as a first-class input to placement, with explicit cost models for loading and migration, frames the problem correctly for multi-model platforms. Estimates within tens of milliseconds make the choices reliable in the tested setting."
+  },
+  {
+   "point": "Open source and practical",
+   "detail": "The system was released and maintained as an open project, and its loader can be used independently of the scheduler. That made the results checkable and the ideas easy to adopt."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "No batching in the end-to-end setup",
+   "detail": "Maximum concurrency of one per instance removes continuous batching, the basis of LLM serving efficiency. Load time and queueing then dominate every request, which inflates the benefit of fast loading and makes migration a single-request operation; results do not transfer directly to batched engines."
+  },
+  {
+   "point": "Slow networks inflate the gains",
+   "detail": "Baselines download over 1 or 10 Gbps, so KServe's 128 s and Ray Serve's multi-second startups are mostly network time. Ray Serve over 100 Gbps already drops to 3.8 s. Modern GPU clusters with 200 to 400 Gbps RDMA change both the loading and the migration trade-offs."
+  },
+  {
+   "point": "Request-level scaling left untouched",
+   "detail": "A model still holds its GPUs until its requests finish, so a long tail of models keeps many GPUs occupied at low utilisation. Aegaeon later showed that token-level switching between models is needed to fix density; fast loading is necessary but not sufficient."
+  },
+  {
+   "point": "Token migration assumes short contexts",
+   "detail": "Recomputing KV is cheap at 2,048 tokens but grows with context length and occupies the destination GPU. Llumnix's KV migration over fast links is cheaper for long contexts; the paper offers no cost-based choice between the two."
+  },
+  {
+   "point": "Format ties checkpoints to a parallel layout",
+   "detail": "Per-GPU partitions bake in the tensor-parallel plan, so changing GPU count or type needs another conversion or on-the-fly resharding. The ablation suggests the format contributes only about 1.2x of the gain, so the flexibility cost may not be worth it."
+  },
+  {
+   "point": "Placement, fairness and cost out of scope",
+   "detail": "Which models live in which tiers is fixed round-robin, the scheduler is greedy per arrival, and no cost or GPU-hour metric is reported. These are the decisions that determine a serverless platform's economics."
+  },
+  {
+   "point": "Motivation from a non-LLM trace",
+   "detail": "Cold-start rates come from 2019 Azure Functions, and the evaluation maps function popularity onto replicated OPT models. LLM endpoint traffic, with always-warm popular models and a long tail of fine-tunes, is a different distribution."
+  }
+ ],
+ "hindsight": "The loading half of the paper became common practice, though not in the form proposed. Fast loaders that stream checkpoints with deep I/O concurrency into pinned or GPU memory appeared across the ecosystem: CoreWeave's Tensorizer, Run:ai's Model Streamer and IBM's fastsafetensors (with GPUDirect Storage) can all be used from vLLM, and the ServerlessLLM project's own store kept developing. Most kept standard safetensors files rather than a new per-GPU layout, which matches the paper's own ablation: the I/O path, not the format, delivered most of the speed.\n\nThe bigger lesson came from the scheduling side. Once loads take seconds, the waste is that each model occupies GPUs for as long as it has any requests, so request-level auto-scaling leaves most long-tail models resident at low utilisation. **Aegaeon** (SOSP 2025) attacked this directly with token-level preemptive scheduling across models and sub-second model switches, reporting about an 82 percent cut in GPUs for Alibaba's long tail. **BlitzScale** (OSDI 2025) argued that host-memory caches are the wrong tier for scaling out: it multicasts weights from GPUs that already hold the model over the RDMA or NVLink compute network, which is faster than SSD and needs no host cache. Both papers treat ServerlessLLM as the baseline to beat.\n\nOn migration, **Llumnix** (OSDI 2024) took the other branch: it migrates the KV cache in pipelined stages between instances of the same model, with near-constant downtime, for load balancing and priority scheduling. Token recomputation suits slow networks and short contexts; KV transfer suits RDMA and long contexts, and the industry's networks moved toward the latter. GPU process snapshotting, which the paper says is unsupported, arrived with NVIDIA's cuda-checkpoint in 2024, and platforms began restoring initialised inference engines from GPU memory snapshots, attacking the engine start-up costs (CUDA graphs, memory profiling, compilation) that loading weights faster does not touch.\n\nThe market also shifted underneath the problem. Most serverless LLM APIs serve a modest set of popular shared models that are always warm, and most customisation is served as LoRA adapters over shared bases (S-LoRA, Punica), which turns a multi-gigabyte cold start into loading a few hundred megabytes. Full custom models on demand remain a niche with dedicated deployments or tolerated cold starts. And host DRAM, which the paper treated as idle, became a KV-cache tier in systems such as Mooncake and LMCache, so weight caching now competes with KV caching for the same memory.\n\nWhat held up: the measurement that loaders were far below storage bandwidth, the idea of startup time as a placement objective, and migration as an alternative to preemption.",
+ "future": "Keep the I/O path (direct reads, deep concurrency, pinned buffers, pipelined tiers) and the idea that placement should know where every model's bytes are and how fast each copy can reach a GPU. Change the tiers: add peer GPU memory over NVLink or RDMA as the fastest source, as BlitzScale does, and GPUDirect Storage from NVMe straight into HBM, and treat host DRAM as shared between weight caching and KV caching with an explicit policy for both.\n\nScale at token granularity rather than per request. With fast loads and preemption between decode steps, a GPU can serve several long-tail models in turn, as Aegaeon shows, which matters more for cost than shaving another second off a cold start. Snapshot initialised engines, not just weights, so start-up skips CUDA graph capture and memory profiling.\n\nMake migration a cost-based choice: move KV over fast networks for long contexts, send tokens and recompute for short ones or slow links, and migrate batches rather than single requests, since real instances batch. Place and replicate checkpoints by forecast popularity across tiers, and serve fine-tunes as adapters over shared bases wherever quality allows, keeping full-model cold starts for the models that truly need them.\n\nOpen problems: admission and SLOs for cold models (how long a user should wait, and when to reject), fairness between tenants competing for loading bandwidth and GPU time, and a cost metric, GPU-seconds per request at a given latency target, that serverless LLM papers should report as standard.",
+ "refs": [
+  "firecracker-2020",
+  "on-demand-container-loading-in-aws-lambda-2023",
+  "serverless-in-the-wild-2020",
+  "mooncake-2025",
+  "llumnix-2024",
+  "aegaeon-2025",
+  "s-lora-2024",
+  "vllm-pagedattention-2023",
+  "orca-2022"
+ ],
  "terms": [
   {
    "term": "Cold start",
-   "meaning": "The delay before a model can serve its first request because its checkpoint must be fetched and loaded into GPU memory."
+   "meaning": "The delay before a model can serve its first request on a GPU that does not hold it: downloading, loading weights and initialising the engine."
   },
   {
    "term": "Loading-optimised checkpoint",
-   "meaning": "A converted checkpoint with per-GPU partitions of raw tensor bytes and an index of tensor offsets, designed for sequential bulk reads."
+   "meaning": "ServerlessLLM's format: per-GPU partition files of raw tensor bytes read sequentially, plus an index of each tensor's GPU, offset and size."
+  },
+  {
+   "term": "Multi-tier loading pipeline",
+   "meaning": "A chain of stages from remote storage through SSD and pinned DRAM to GPUs, each with its own I/O threads, so all tiers transfer concurrently."
+  },
+  {
+   "term": "Direct I/O",
+   "meaning": "Reading files with O_DIRECT to bypass the kernel page cache, giving large aligned reads at device speed and predictable timing at the cost of kernel caching."
+  },
+  {
+   "term": "Pinned memory",
+   "meaning": "Page-locked host memory the GPU can DMA from directly, avoiding an extra CPU copy on the way to HBM."
+  },
+  {
+   "term": "Model manager",
+   "meaning": "A separate process that allocates GPU memory and streams checkpoint bytes, while the inference process builds the model and points tensors at that memory through CUDA IPC handles."
   },
   {
    "term": "Locality-driven scheduling",
-   "meaning": "Placing a model on a server that already holds its checkpoint in a fast local tier."
+   "meaning": "Placing a model on the server where its checkpoint is in the fastest tier, to minimise startup time."
   },
   {
-   "term": "Live migration (token-based)",
-   "meaning": "Moving a running inference to another server by sending its tokens and recomputing the KV cache there, over several rounds."
+   "term": "Token-based live migration",
+   "meaning": "Moving a running request by sending its tokens and recomputing the KV cache at the destination in rounds, instead of copying the KV cache."
   },
   {
-   "term": "Preemption",
-   "meaning": "Stopping a running inference to free its GPU, which loses progress and forces recomputation or a restart."
+   "term": "Startup latency",
+   "meaning": "The paper's main metric: time from a request's arrival until its model is ready to serve it, plus any pause from migration or preemption."
+  },
+  {
+   "term": "Keep-alive",
+   "meaning": "How long an idle model instance stays loaded before eviction; the paper sets it equal to each system's load time, a rent-or-buy rule."
+  },
+  {
+   "term": "Shepherd*",
+   "meaning": "The paper's re-implementation of Shepherd's preemption-based scheduler using ServerlessLLM's load-time estimator, isolating migration against preemption."
+  },
+  {
+   "term": "Request-level versus token-level scaling",
+   "meaning": "Whether a model holds GPUs for the duration of its requests (request-level) or can be switched off a GPU between decode steps (token-level, as in Aegaeon)."
   }
  ],
  "questions": [
-  "Why does ServerlessLLM migrate tokens instead of the KV cache, and why does the multi-round process converge?",
-  "Why convert checkpoints into a new format when frameworks already have loaders such as Safetensors?",
-  "What does each optimisation in the loader contribute, and why is none sufficient alone?",
-  "Why are locality-driven and preemption-driven policies worse than live migration in the paper's two-server example?",
-  "Why does the scheduler use the slowest tier's bandwidth when estimating loading time?"
+  {
+   "q": "A platform hosts 500 fine-tuned 7B to 70B models, most rarely used. How would you design cold-start handling?",
+   "a": "First reduce how many full models need cold starts: serve fine-tunes that share a base as LoRA adapters where quality allows, which turns gigabytes into megabytes. For the rest, cache checkpoints in tiers by popularity: hot models resident on GPUs, warm ones in host DRAM across the cluster, the long tail on local NVMe and object storage, and load with a direct-I/O, high-concurrency loader. Route requests to servers holding the model in the fastest tier, load from peer GPUs over RDMA when possible, and switch models at token granularity on shared GPUs so idle long-tail models do not hold GPUs. Report GPU-seconds per request at a TTFT target."
+  },
+  {
+   "q": "Where does checkpoint load time actually go, and what is the floor?",
+   "a": "With PyTorch, time goes to unpickling, per-tensor allocation and copies through unpinned CPU buffers; with mmap-based Safetensors, to page faults and readahead on cold reads. A good loader removes those and is then bound by the slowest tier: about 12 GB/s for a two-drive NVMe RAID, a few GB/s for object storage, tens of GB/s per PCIe link from DRAM. The floor is checkpoint size divided by that bandwidth, about 10 s for 70B from local NVMe, so sub-second starts need DRAM, peer GPUs or fast coherent links."
+  },
+  {
+   "q": "Why migrate tokens rather than the KV cache, and when is that the wrong choice?",
+   "a": "Tokens are kilobytes and KV can be gigabytes, and recomputing KV from tokens on an idle destination is about ten times faster than generating them, so on a 10 Gbps network with 2K-token contexts token migration is cheaper and converges in a few rounds. It is wrong on RDMA networks, where a gigabyte of KV moves in tens of milliseconds, and for long contexts, where recomputation costs seconds of GPU time and grows with context length. Llumnix migrates KV for that reason. A system should choose per request from network bandwidth, context length and destination load."
+  },
+  {
+   "q": "The paper reports 10 to 200x lower latency than Ray Serve and KServe. How would you challenge that?",
+   "a": "Ask what each baseline was bound by. KServe's 128 s is a 13 GB download over 1 Gbps; Ray Serve over 100 Gbps already drops to 3.8 s. Each instance serves one request at a time, so slow loads cause queueing collapse, and the 28x for OPT-30B measures backlog and timeouts, not load speed. The fairest comparison, Ray Serve with a local SSD cache on small models, shows about 10x, mostly from DRAM hits and the faster loader."
+  },
+  {
+   "q": "Is a new checkpoint format necessary for fast loading?",
+   "a": "The paper's own ablation suggests not: bulk sequential reading, the format-dependent part, gives 1.2x, while direct I/O, threads, pinned memory and pipelining give most of the rest. Later loaders such as Run:ai's Model Streamer and fastsafetensors read standard safetensors files with deep concurrency and direct I/O and get close to device bandwidth. A per-GPU layout also ties the checkpoint to one tensor-parallel plan, which hurts a scheduler that wants to place models flexibly."
+  },
+  {
+   "q": "Why does fast loading not solve the cost problem for a long tail of models?",
+   "a": "Because a model still holds its GPUs for as long as it has in-flight requests. With bursty traffic across hundreds of models, many are active at low utilisation at any moment, so the number of GPUs tracks the number of active models, not total load. Fixing that needs finer-grained sharing: switching models between decode steps, as Aegaeon does, or packing many models' requests onto shared GPUs. Fast loading is what makes such switching affordable."
+  },
+  {
+   "q": "How should the keep-alive period for an idle model be chosen?",
+   "a": "It is a rent-or-buy problem: keeping the model loaded costs idle GPU time, evicting it risks paying a cold start on the next request. Setting keep-alive equal to the reload cost, as the paper does, is the classic 2-competitive ski-rental rule. Better policies use per-model arrival histograms, as Serverless in the Wild did for Azure Functions, and pre-warm on predicted demand. A faster loader shifts the optimum toward shorter keep-alives, which means more evictions and more load traffic to plan for."
+  },
+  {
+   "q": "What does live migration change compared with preemption, and what does it cost?",
+   "a": "Preemption kills or pauses the running request and restarts it later, losing its progress or stalling its user; migration moves it to another server and continues with a short pause. The cost is a second copy of the migrating request's model loaded elsewhere, recompute on the destination, duplicated generation during rounds and a protocol that must hand over the token stream without loss or duplication. It pays when requests are long and another server can load the model quickly; the paper's ShareGPT results, with 2x lower P99 than preemption, show that regime."
+  }
  ],
  "related": [
   {
+   "id": "aegaeon-2025",
+   "why": "Treats ServerlessLLM as a baseline and shows that token-level model switching, not just fast loading, is needed to cut GPUs for long-tail models."
+  },
+  {
+   "id": "llumnix-2024",
+   "why": "Concurrent OSDI 2024 work that live-migrates requests by moving KV cache rather than tokens, for load balancing among replicas."
+  },
+  {
    "id": "serverless-in-the-wild-2020",
-   "why": "Source of the Azure serverless workload shape and the cold-start problem the evaluation traces are drawn from."
+   "why": "Source of the Azure Functions trace and cold-start statistics the paper uses, and of histogram-based keep-alive policies."
   },
   {
    "id": "s-lora-2024",
-   "why": "Another answer to serving many model variants, sharing one base model instead of loading many checkpoints quickly."
+   "why": "Serves many fine-tuned variants as adapters over one resident base, avoiding full-model cold starts for the most common kind of custom model."
   },
   {
-   "id": "aegaeon-2025",
-   "why": "Later work on pooling GPUs across many models with fine-grained auto-scaling, tackling a similar multi-model cost problem."
+   "id": "mooncake-2025",
+   "why": "Uses the same host DRAM, across a cluster, as a KV-cache tier, which competes with checkpoint caching."
   },
   {
-   "id": "vllm-pagedattention-2023",
-   "why": "The inference engine whose KV cache behaviour the migration design relies on."
+   "id": "on-demand-container-loading-in-aws-lambda-2023",
+   "why": "Cold-start reduction for container images through lazy, deduplicated loading, the CPU-serverless counterpart to checkpoint loading."
   },
   {
    "id": "firecracker-2020",
-   "why": "A classic serverless cold-start reduction at the microVM level, where this paper works on GPU checkpoints."
-  },
-  {
-   "id": "fork-in-the-road-2025",
-   "why": "Production reflections on cold-start latency in serverless systems more broadly."
+   "why": "MicroVM isolation that made sandbox cold starts cheap for CPU functions, leaving data loading as the remaining cost."
   }
  ]
 }

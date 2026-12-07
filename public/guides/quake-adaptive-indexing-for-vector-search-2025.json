@@ -1,280 +1,470 @@
 {
  "id": "quake-adaptive-indexing-for-vector-search-2025",
- "tldr": "Quake is a partitioned (IVF-style) vector index that keeps itself balanced while data and queries drift. A cost model built from partition sizes and access frequencies decides which partitions to split or merge, and a geometric recall estimator decides how many partitions each query must scan.",
- "why": "Vector databases serve search over embeddings whose data and query popularity change constantly. Graph indexes such as HNSW and DiskANN give fast queries but are expensive to update, while partitioned indexes update cheaply but go stale as partitions become lopsided and the fixed number of partitions to probe stops matching the recall target. Quake tries to get graph-like query latency with partition-like update cost, without hand tuning.",
+ "version": 2,
+ "tldr": "Quake is an in-memory partitioned (IVF-style) vector index that reshapes itself as data and queries drift. A cost model of partition size times access frequency decides which partitions to split or merge, each action is checked against real sizes and rolled back if it does not pay, and a geometric recall estimator replaces the fixed nprobe so each query scans only as many partitions as its recall target needs. Verdict: the right diagnosis of why partitioned indexes decay, with a cost model worth copying, but the headline speedups lean on 16 threads per query against single-threaded baselines with compression turned off for everyone.",
+ "why": "Every production vector store that accepts writes faces the decay Quake measures: partitions fitted once by k-means grow unevenly and a fixed search parameter silently loses recall. The paper gives a precise vocabulary for that problem (read skew, write skew, cost per partition, recall-targeted scanning) and an honest set of numbers about where graphs still win. It is useful for anyone designing the retrieval layer of a RAG or recommendation system, and a good interview paper because its evaluation invites argument.",
+ "context": "By 2024 vector search had moved from offline jobs (deduplicating image collections with Faiss) to online serving behind retrieval-augmented generation and recommendation, where the corpus changes every day and query popularity is heavily skewed. Two index families dominated. **Graph indexes** (HNSW, 2016; DiskANN's Vamana, 2019; Intel's SVS) answer queries with a short greedy walk and are the fastest in memory, but every insert rewires edges with random memory access, and deletes leave holes that need periodic consolidation, as FreshDiskANN (2021) showed. **Partitioned indexes** (the IVF layer of the 2011 PQ paper, Faiss, ScaNN, SPANN) cluster vectors with k-means and scan the `nprobe` nearest partitions; inserts are appends and deletes are removals, so updates are cheap, but on the authors' measurement a plain Faiss-IVF query on MSTuring-10M took 44 ms against 6.8 ms for Faiss-HNSW.\n\nThe partitioned family has a quieter problem. k-means is fitted once. When writes concentrate in a few regions, those partitions swell and every query that touches them scans more; when reads concentrate on popular items, the swollen partitions are also the hot ones. pgvector's IVFFlat documentation tells users to build the index after loading data and to rebuild it later, which is the same problem stated as an operational rule. Two maintenance schemes existed. SPFresh's LIRE (SOSP 2023) splits partitions that exceed a size threshold and reassigns vectors near the boundary; DeDrift (Meta, 2023) periodically reclusters large partitions together with small ones. Both look only at sizes, and neither touches the search parameter. That matters: if maintenance doubles the number of partitions, a fixed `nprobe` now covers half the data it used to and recall falls. Early-termination methods that pick `nprobe` per query existed (SPANN's distance-ratio rule, LAET's learned predictor from SIGMOD 2020, Auncel's geometric estimate from NSDI 2023), but all three are calibrated offline against ground truth, and that calibration goes stale as soon as the index changes.\n\nThe authors, a Wisconsin systems group with Apple and Waterloo collaborators, came to this from their own earlier work on incremental IVF maintenance (Ada-IVF, 2024) and on-device updatable vector search (MicroNN, 2025). Their bet is to treat a partitioned vector index as a database physical-design problem. Maintenance should minimise a cost model that includes the workload, as index advisors and adaptive indexing do for relational systems; the search parameter should be derived per query from geometry rather than tuned; and because a partition scan is a memory-bandwidth problem, the remaining latency gap with graphs should be closed with NUMA-aware intra-query parallelism, the approach morsel-driven query execution brought to analytical databases in 2014. All of it runs in memory, on uncompressed vectors.",
  "contributions": [
-  "A latency cost model, the sum over partitions of access frequency times scan latency, that drives split, merge, add-level and remove-level maintenance with an estimate, verify, commit or reject loop.",
-  "Adaptive Partition Scanning (APS), which estimates recall per query from hypersphere and partition-boundary geometry and stops scanning once the estimate reaches the target, with no offline tuning.",
-  "NUMA-aware intra-query parallelism: partitions pinned to nodes and cores, with queries split across the nodes that hold the data they need.",
-  "A Wikipedia-12M workload built from real page-view and page-creation history, plus a configurable workload generator for skewed read and write patterns."
+  "A per-partition cost model, access frequency over a sliding window times profiled scan latency, that ranks partitions by how much query latency they cause rather than by size alone.",
+  "A maintenance loop that estimates the cost change of each split or merge, applies it, verifies it with the real resulting sizes and rolls back actions that do not clear a threshold, so the modelled cost decreases monotonically.",
+  "Adaptive Partition Scanning (APS): a per-query recall estimate from hyperspherical-cap volumes around the current k-th neighbour, which decides when to stop scanning without offline tuning.",
+  "NUMA-aware intra-query parallelism that pins partitions to nodes and cores and stops workers as soon as the coordinator's recall estimate meets the target.",
+  "A Wikipedia-derived workload with real read and write skew over 103 months, plus a configurable workload generator, released for evaluating dynamic vector search."
  ],
  "sections": [
   {
-   "title": "1 Introduction and 2 Motivation",
+   "title": "1 Introduction",
    "page": 1,
-   "summary": "The paper argues that real vector workloads are skewed and changing, and that neither graph indexes nor current partitioned indexes cope. Graph indexes pay heavily for updates, partitioned indexes drift out of balance and lose recall when nprobe is fixed. The Wikipedia-12M trace is used to show read and write skew on a few hot partitions.",
+   "summary": "The paper frames the problem as a trade between two families: graph indexes search fast and update slowly, partitioned indexes update cheaply and search slowly, and real workloads are skewed on both the read and write side. It then claims a partitioned index can have both, provided the partitioning follows the workload and the number of partitions scanned follows the index. The opening numbers (44 ms against 6.8 ms on MSTuring-10M) set the gap Quake has to close, and the contribution list previews the three mechanisms and the headline speedups.",
    "notes": [
     {
      "page": 1,
-     "quote": "existing approximate nearest neighbor (ANN) methods perform poorly",
-     "kind": "context",
-     "note": "The target is not static benchmarks but evolving data with skewed access. Most ANN papers evaluate on a frozen dataset, which hides the maintenance cost this paper is about.",
+     "quote": "we found Faiss-IVF takes 44ms per search",
+     "kind": "critique",
+     "note": "This 6.5x gap is the problem statement, so read its conditions. It is an uncompressed IVF scanned by one thread. Production partitioned indexes almost never scan raw floats: ScaNN and Faiss use 4-bit fast-scan codes, and RaBitQ (2024) uses one bit per dimension, which cuts the bytes per scanned vector by 8 to 32 times and re-ranks a short list. Quake keeps compression off throughout and later closes the gap mainly with 16 threads per query. The structural point, that partition scans parallelise and greedy graph walks do not, survives; the size of the gap does not.",
      "refs": [
-      "efficient-and-robust-ann-search-using-hierarchic-2018",
-      "diskann-fast-accurate-billion-point-nearest-neig-2019"
+      "accelerating-large-scale-inference-with-anisotro-2020",
+      "rabitq-quantizing-high-dimensional-vectors-with-2024"
      ]
     },
     {
      "page": 1,
-     "quote": "we found Faiss-IVF takes 44ms per search",
-     "kind": "result",
-     "note": "On MSTuring 10M a plain IVF index takes 44 ms against 6.8 ms for HNSW. This gap is the reason people choose graphs despite their update cost, and the gap Quake has to close.",
+     "quote": "Quake achieves query latency reductions of",
+     "kind": "critique",
+     "note": "The 1.5 to 38x range mixes configurations. The large factors are against systems that have no maintenance (Faiss-IVF, DeDrift's reclustering without nprobe changes) on workloads where they degrade badly, and some of those baseline times are extrapolated from a 10% sample because the run exceeded 24 hours. The small factor, 1.5x against DiskANN, is Quake-MT with 16 threads per query against single-threaded DiskANN. Single-threaded Quake is 2.6x slower than DiskANN on MSTuring-10M-IH, and on static data SVS beats Quake-MT outright. The paper states both; the abstract does not."
+    }
+   ]
+  },
+  {
+   "title": "2 Motivation and Challenges",
+   "page": 2,
+   "summary": "This section defines the workload as an interleaved stream of top-k queries and batched updates measured by recall@k, then argues that real workloads are skewed: popular Wikipedia pages draw most queries and new pages land in particular regions of embedding space. Figure 1 shows the skew in Faiss-IVF partitions and how latency rises and recall falls over time with a fixed nprobe. It surveys why graph indexes struggle with updates, why partitioned indexes decay under write skew, and why existing early-termination methods do not help once the index changes. Three challenges follow: adapting to queries, adjusting nprobe online, and closing the latency gap with graphs.",
+   "notes": [
+    {
+     "page": 2,
+     "quote": "call as nprobe needs to change as the index structure changes",
+     "kind": "key",
+     "note": "This is the paper's sharpest observation and the reason APS exists. nprobe is not a recall knob in isolation; it is a fraction of the index, and its meaning changes whenever partitions are split or merged. SPFresh's LIRE keeps partitions small by splitting them, so after many splits the same nprobe covers less of the data and recall drifts down. Any system that maintains a partitioned index in place has to re-derive the search parameter, whether by re-tuning against ground truth, which is expensive and goes stale, or by estimating recall at query time, which is what Quake does.",
      "refs": [
-      "billion-scale-similarity-search-with-gpus-2024"
+      "spfresh-incremental-in-place-update-for-billion-2023"
      ]
     },
     {
      "page": 3,
-     "quote": "Query processing is memory-bound",
+     "quote": "achieving high recall requires scanning many megabytes of",
      "kind": "key",
-     "note": "A 90% recall target on MSTuring 100M means scanning about 1 GB of vectors per query. If the work is bound by memory bandwidth, then using every NUMA node's bandwidth matters more than clever arithmetic."
-    },
-    {
-     "page": 3,
-     "quote": "which does not adapt to changing data distributions or query",
-     "kind": "limitation",
-     "note": "A fixed nprobe is tuned once. After splits, merges and growth, the same nprobe gives either too little recall or wasted scanning, which Figure 1b shows for Faiss-IVF and ScaNN."
+     "note": "Keep the arithmetic in mind for the rest of the paper. Reaching 90% recall on MSTuring-100M means scanning about 1 GB per query. The evaluation server's total memory bandwidth is about 300 GB/s, so even a perfect scan costs over 3 ms and the whole machine can sustain at most about 300 such queries per second. That is why NUMA-aware parallelism is the lever Quake pulls for latency, and why compression, which shrinks the 1 GB, would be the bigger lever for throughput. Graph indexes touch far fewer bytes per query, which is the real source of their advantage."
     }
    ]
   },
   {
    "title": "3 Solution Overview",
    "page": 4,
-   "summary": "Quake stores vectors in a multi-level partitioned index, with k-means centroids at each level. Searches go top down, maintenance reshapes partitions from tracked statistics, and APS sets how many partitions to scan.",
+   "summary": "Quake is a hierarchy of IVF-style levels: base partitions hold vectors, higher levels partition the centroids, and queries descend from the top. Inserts descend to the nearest base partition and append; deletes find the vector through a map and compact immediately. Four maintenance actions (split, merge, add level, remove level) are chosen by a cost model; APS decides how many partitions to scan at each level; and partitions are spread across NUMA nodes with affinity scheduling. Figure 2 shows the loop: queries update access statistics, the cost model reads them, and maintenance edits the index.",
    "notes": [
     {
      "page": 4,
      "quote": "Utilizing a multi-level design enables us",
-     "kind": "method",
-     "note": "With millions of vectors you want many small partitions, but then scanning all centroids becomes the cost. Putting an index over the centroids makes fine-grained partitioning affordable.",
-     "refs": [
-      "spfresh-incremental-in-place-update-for-billion-2023"
-     ]
-    },
-    {
-     "page": 4,
-     "quote": "Deletes use a map to find the partition containing the vector",
-     "kind": "method",
-     "note": "Updates are plain appends and removals with immediate compaction, which is why partitioned indexes update so much faster than graphs. The price is that partitions slowly become unbalanced, hence the maintenance machinery."
-    },
-    {
-     "page": 4,
-     "quote": "frequently accessed and/or large",
-     "kind": "key",
-     "note": "The policy in one line: split what is big or hot, merge what is small and cold. Cold partitions are not worth the cost of keeping a centroid."
+     "kind": "critique",
+     "note": "The hierarchy is presented as part of the design, but the end-to-end experiments in Section 7.3 run with a single level of partitions; only the SIFT-10M microbenchmark in Table 6 exercises two levels. The add-level and remove-level actions are deferred to the technical report. So the claim that Quake scales to fine-grained partitioning at large sizes rests on one table, and the interaction between upper-level maintenance and APS at upper levels is untested on a dynamic workload. SPANN's alternative, a graph over centroids, is a natural comparison the paper does not make."
     }
    ]
   },
   {
    "title": "4 Adaptive Incremental Maintenance",
    "page": 5,
-   "summary": "A cost model scores every partition by access frequency times scan latency. Candidate splits and merges are scored by the change in total cost, applied tentatively, re-measured on real sizes, and rolled back if they do not help enough.",
+   "summary": "Each partition has a size and an access frequency, the fraction of queries in a sliding window that scanned it. Its cost is frequency times the profiled latency of scanning that many vectors, and total cost is the sum over all partitions and levels. A split pays for one more centroid and replaces one scan with two smaller ones; a merge saves a centroid but swells its neighbours. Deltas are first estimated under two assumptions (an even split, and each child keeping a fixed fraction alpha of the parent's traffic), the action is applied, the delta is recomputed with the real sizes, and the action is committed only if the gain exceeds a threshold tau. Refinement after a split reruns k-means over nearby partitions to undo overlap. The worked example shows a 450/50 split being rejected.",
    "notes": [
     {
      "page": 5,
-     "quote": "The fundamental trade-off that needs to be balanced is the number",
+     "quote": "denotes the fraction of queries, measured in a sliding",
      "kind": "key",
-     "note": "More partitions mean smaller scans but more centroid comparisons. Fewer partitions are cheaper to route to but each scan is longer. The cost model puts both sides in one number so the system can pick the balance for the current workload."
+     "note": "The access term is what separates Quake from LIRE and DeDrift. With cost equal to frequency times scan latency, a large partition nobody queries costs nothing and is left alone, while a modest partition every popular query touches is split. The model is an expected-latency estimate that assumes the recent window predicts the near future, and it prices only reads: insert cost, the effect of a split on how many partitions APS will need to scan, and the cost of the maintenance itself are all outside it. The window length is set equal to the maintenance interval, so the model adapts at exactly the pace maintenance runs."
     },
     {
-     "page": 5,
-     "quote": "through offline profiling",
-     "kind": "method",
-     "note": "The latency function is profiled offline on the actual machine, so the model reflects the real non-linear cost of scanning s vectors (top-k sorting makes it super-linear). This is the one calibrated input."
+     "page": 6,
+     "quote": "Proportional-Access Scaling : each child inherits a fixed",
+     "kind": "critique",
+     "note": "Alpha decides how attractive splits look, and the paper uses two different values. The worked example uses alpha = 0.5, meaning every query that hit the parent hits exactly one child, so splitting a hot partition roughly halves its cost. The experiments fix alpha = 0.9 (Section 8.1), meaning most queries are assumed to need both children. With a linear scan cost a split then saves only about 10% of the parent's cost before paying for the new centroid, which makes Quake deliberately reluctant to split. That may be the right default, but it is a tuned behaviour, not something the cost model derives."
     },
     {
-     "page": 5,
-     "quote": "ensuring monotonic improvement in query performance",
-     "kind": "key",
-     "note": "Actions need a predicted gain beyond a threshold tau, which prevents flapping. Together with the verify step this gives the paper's claim that maintenance converges under a fixed workload."
+     "page": 6,
+     "quote": "cost delta using these known values but retain the original",
+     "kind": "critique",
+     "note": "Verification checks sizes, not traffic. After a tentative split Quake measures how the vectors actually divided, but it keeps assuming each child inherits alpha of the parent's frequency, so a split that sends all hot vectors into one child passes verification on balanced sizes. The real access pattern is observed only in the next window, and a bad split is then repaired only by a later merge. The monotonic-decrease guarantee is therefore a property of the model under its own assumptions, and the convergence proof in the technical report assumes a fixed workload, which a drifting workload by definition is not."
     },
     {
      "page": 7,
-     "quote": "The verify step therefore blocks an imbalanced split",
+     "quote": "The verify step therefore blocks an imbalanced split that",
      "kind": "method",
-     "note": "The worked example is the best explanation of why verification exists. The estimate assumes a balanced split, but k-means gave a 450/50 split, so real cost went up by 5 microseconds and the split was rejected. Table 7 later shows that removing rejection collapses recall to 66%."
+     "note": "The example is worth working through because 2-means on a skewed partition really does produce lopsided children, and an uneven split can cost more than no split: two scans of 450 and 50 vectors cost more than half of one scan of 500 once the top-k overhead in lambda is included. Note the margins: the committed split saves 5 microseconds per query against a threshold of 4, on a base cost of 120. Decisions that close depend on the offline lambda profile being accurate on the serving machine. A rejected split also leaves the hot partition hot; Quake does not try a three-way split or a different seed."
     }
    ]
   },
   {
-   "title": "5 Adaptive Partition Scanning",
+   "title": "5 Adaptive Partition Scanning (APS)",
    "page": 7,
-   "summary": "APS decides per query how many partitions to scan. It treats the k-th neighbour found so far as a radius, estimates how much of that hypersphere falls in each candidate partition, and treats that as the probability the partition holds a true neighbour. It scans in descending probability order until the summed probability meets the recall target.",
+   "summary": "APS estimates, for each candidate partition, the probability that it holds one of the query's true k nearest neighbours. It takes the current k-th distance as the radius of a ball around the query, approximates each partition as the half-space beyond the perpendicular bisector between the nearest centroid and that partition's centroid, and uses the volume of the resulting hyperspherical cap as that partition's share. The nearest partition gets the probability that no neighbour lies outside it. Partitions are scanned in decreasing probability until the summed probability passes the recall target, recomputing when the radius shrinks by more than 1%. Upper levels use a fixed 99% target so that routing errors do not compound.",
    "notes": [
     {
      "page": 7,
      "quote": "Under a uniform-density assumption, the fraction of",
-     "kind": "method",
-     "note": "The estimate rests on an assumption that vectors are uniformly dense inside the ball. Real data is not, but the estimate only needs to rank partitions and roughly calibrate recall, and it is cheaper and needs less tuning than learned predictors."
+     "kind": "critique",
+     "note": "Two approximations carry the estimator. Uniform density inside the query ball is rarely true for embeddings, which form clusters, hubs and empty regions; where the density beyond a boundary is higher than near the query, APS underestimates that partition. Treating each partition as a single half-space ignores all its other faces, so the cap volume overstates partitions that are narrow wedges. Early in the scan the k-th distance comes from one partition and is too large, which makes the estimate conservative. These errors partly cancel in the SIFT experiments, but nothing bounds them, so APS is a calibrated heuristic rather than a guarantee."
     },
     {
      "page": 7,
-     "quote": "Instead, we approximate",
+     "quote": "each partition as a single half-space, defined by the perpendicular",
      "kind": "method",
-     "note": "A true Voronoi cell is an intersection of many half-spaces, which is intractable in high dimensions. Replacing it with one half-space per neighbouring centroid gives a hyperspherical cap with a closed-form volume."
+     "note": "Why the bisector is the right object: in a Voronoi partition a point belongs to centroid i rather than the nearest centroid c0 exactly when it lies beyond the bisecting hyperplane between them. So the part of the neighbour ball that crosses that hyperplane is where neighbours belonging to partition i can be. The cap's height is the ball radius minus the query's distance to the hyperplane, and in high dimensions cap volume falls off very steeply with that distance, which is why a handful of partitions carry nearly all the probability. Precomputing the incomplete beta function at 1,024 points turns each estimate into a table lookup."
     },
     {
      "page": 7,
-     "quote": "it pre-computes values of the regularized incomplete beta function",
+     "quote": "To avoid propagating errors from searching higher levels, we fix",
      "kind": "method",
-     "note": "Two cheap tricks keep the estimator from costing more than it saves: a lookup table of 1024 beta-function values, and recomputing probabilities only when the radius shrinks by more than 1%. Table 2 shows 29% lower latency on SIFT1M at the same recall."
+     "note": "Recall multiplies across levels: if the upper level finds the right base partitions with probability 0.9 and the base level then reaches 0.9, end-to-end recall is nearer 0.81. Fixing upper levels at 99% keeps the user's target meaningful at the base. Table 6 shows what it costs and saves on SIFT-10M: at a 90% base target, a 99% upper target gives 91.0% recall in 5.08 ms, against 7.86 ms for scanning all 40,000 centroids flat, while an 80% upper target drops recall to 84.1%. The upper level is still about half the query time, which is the overhead a graph over centroids would attack."
     }
    ]
   },
   {
-   "title": "6 Quake Implementation (NUMA-aware execution)",
+   "title": "6 Quake Implementation",
    "page": 8,
-   "summary": "Partitions are spread round-robin over NUMA nodes and bound to cores, and a query's scans run on the nodes that own the partitions. A main thread merges partial results, checks the APS recall estimate and stops the workers early.",
+   "summary": "Partitions are assigned round-robin to NUMA nodes and bound to cores, so the same core always scans the same partition and cores read only local memory. A query is broadcast to the nodes that hold its candidate partitions, worker threads scan from per-node queues with work stealing inside a node, and a coordinator periodically merges partial top-k lists, re-estimates recall with APS and stops the workers once the target is met. The system is 7,500 lines of C++ over Faiss, PyTorch and SimSIMD primitives, with a Python API.",
    "notes": [
     {
      "page": 8,
-     "quote": "Quake distributes index partitions across NUMA nodes",
-     "kind": "method",
-     "note": "Because the work is bandwidth bound, a core reading from a remote node wastes the scarce resource. Pinning partitions to cores also keeps them warm in that core's cache."
-    },
-    {
-     "page": 8,
-     "quote": "Estimate current recall r using Eqn. 7",
-     "kind": "method",
-     "note": "APS and parallelism are combined: workers scan in parallel while the coordinator keeps re-estimating recall from merged partial results, so a query stops as soon as it is probably good enough."
+     "quote": "Quake assigns index partitions to specific NUMA nodes using",
+     "kind": "critique",
+     "note": "Placement is round-robin, which ignores the access frequencies the cost model already tracks. Under read skew a few hot partitions dominate, and if two of them land on the same node that node's bandwidth caps the query while others idle; work stealing is confined to a node because stealing across nodes defeats locality. Placing partitions by frequency, or replicating the hottest ones on every node, is the obvious extension. The scheme follows morsel-driven parallelism in spirit (local data, local work queues), but morsels are small and dynamically assigned, while Quake's unit is a whole partition statically bound to a core.",
+     "refs": [
+      "morsel-driven-parallelism-2014"
+     ]
     }
    ]
   },
   {
-   "title": "7 Experiments",
+   "title": "7.1-7.3 Workloads, setup and end-to-end evaluation",
    "page": 9,
-   "summary": "Quake is compared with seven baselines on Wikipedia-12M, OpenImages-13M and MSTuring workloads, then ablated and stress tested. It wins on dynamic workloads, loses to a well-tuned graph index on the static read-only one, and each component is shown to matter.",
+   "summary": "Four workloads: Wikipedia-12M (graph embeddings of pages about people, growing from 1.6 to 12 million over 103 monthly inserts, queries sampled by page views), OpenImages-13M (CLIP embeddings in a sliding window of 2 million), and MSTuring-10M read-only and insert-heavy. The main server is a four-socket, 80-core Xeon with 300 GB/s of memory bandwidth. Queries arrive one at a time, updates in batches with 16 threads, and every system is tuned to 90% recall@100. Table 3 reports search, update, maintenance and total hours: Quake-MT is fastest on the three dynamic workloads, SVS wins the static one, and systems without maintenance or with static nprobe either slow down sharply or miss recall.",
    "notes": [
     {
-     "page": 10,
-     "quote": "Thus, Quake-MT is 8",
-     "kind": "result",
-     "note": "On Wikipedia-12M, Quake-MT spends 1.53 hours on search against 12 hours for DiskANN, the best baseline, and 165 hours for Faiss-IVF with no maintenance. The IVF number shows how badly unmaintained partitions degrade."
-    },
-    {
-     "page": 10,
-     "quote": "demonstrating that in static settings, well-optimized",
-     "kind": "limitation",
-     "note": "On the read-only MSTuring workload SVS takes 0.33 hours against Quake-MT at 0.63 and Quake-ST at 2.43. Single-threaded Quake is also 2.6 times slower than DiskANN on the insert-heavy workload. The claim is about dynamic workloads, not about beating graphs everywhere.",
+     "page": 9,
+     "quote": "100,000 search queries sampling page embeddings",
+     "kind": "critique",
+     "note": "The real-workload queries are database vectors themselves, drawn in proportion to page views. That makes read skew faithful to popularity, but it is an in-distribution, near-self-match workload: every query sits exactly on the data manifold, inside some partition's dense core. Real RAG queries are text questions embedded against passages, which the Big ANN 2023 out-of-distribution track showed is much harder for indexes built only from data. The embeddings are also DistMult graph embeddings trained with the authors' own Marius system, not the text embeddings most deployments use.",
      "refs": [
-      "diskann-fast-accurate-billion-point-nearest-neig-2019"
+      "results-of-the-big-ann-neurips-23-competition-2025"
      ]
     },
     {
-     "page": 11,
-     "quote": "This further demonstrates the necessity for maintenance",
+     "page": 10,
+     "quote": "We disable vector quantization/compression",
+     "kind": "critique",
+     "note": "This is the single choice that most shapes the results. Without compression every partition scan is bound by memory bandwidth, which is the regime where NUMA parallelism pays most and where IVF looks worst against graphs. It also removes ScaNN's main strength, its anisotropic 4-bit fast-scan codes. The stated reason, that not all baselines support compression, is true but a weak one: each system could have been run in its best configuration. With compressed partitions the cost function lambda changes shape (cheap scans plus re-ranking), and how the cost model and APS behave then is unknown.",
+     "refs": [
+      "accelerating-large-scale-inference-with-anisotro-2020"
+     ]
+    },
+    {
+     "page": 10,
+     "quote": "well-optimized SVS library exhibits a superior search time of",
      "kind": "result",
-     "note": "In the ablation, removing maintenance takes single-thread latency from 3.28 ms to 45.2 ms. Removing APS barely changes latency but triples recall variance (std 0.005 to 0.025). So maintenance buys speed and APS buys stability."
+     "note": "The static MSTuring-10M run is the control experiment, and Quake loses it: SVS searches in 0.33 hours against 0.63 for Quake-MT with 16 threads and 2.43 for Quake-ST. The paper notes that this dataset forces partitioned indexes to scan about 10% of partitions for 90% recall. Read with the insert-heavy run, where single-threaded Quake is 2.6x slower than DiskANN, the honest conclusion is that per thread a good graph is still faster at search, and Quake wins when updates are frequent or when one query may use many cores."
+    },
+    {
+     "page": 11,
+     "quote": "we estimate the runtime based on a 10% subsample",
+     "kind": "result",
+     "note": "How to read Table 3. Times are cumulative hours over the whole workload, not per query. A plus sign means the run exceeded 24 hours and was extrapolated from 10% of the searches, which applies to Faiss-IVF, DeDrift, LIRE and ScaNN on Wikipedia-12M, so the biggest multipliers are estimates. An asterisk means the method missed the 90% recall target with static parameters; LIRE's 44 hours is fast partly because it scans too little. ScaNN, DiskANN and SVS maintain eagerly inside updates, so compare the total column, not update against update."
+    }
+   ]
+  },
+  {
+   "title": "7.3 (continued) Maintenance comparison and ablation",
+   "page": 11,
+   "summary": "Figure 4 follows Quake, LIRE and DeDrift through the Wikipedia workload with one thread: Quake holds recall near 90% at flat latency, LIRE loses recall with a static nprobe while growing to 10x the partitions, and DeDrift keeps recall but its latency climbs. Table 4 removes components: without APS latency barely changes but recall varies five times more; without NUMA parallelism latency rises 6x; without maintenance single-threaded latency goes from 3.28 ms to 45.2 ms.",
+   "notes": [
+    {
+     "page": 11,
+     "quote": "cause it uses size thresholding to determine when to split,",
+     "kind": "key",
+     "note": "This is the evidence for the cost model's main idea: LIRE ends with 10x the starting partitions and Quake with 2.5x, because LIRE splits every large partition and Quake only those that cost queries time. The comparison is confounded, though. LIRE here is the authors' reimplementation inside Quake with a static nprobe, so its recall loss is a consequence of not having APS, not of size-based splitting. The cleaner test is Table 7, where size thresholds with APS (NoCost) are only 8% slower in search than the full cost model."
+    },
+    {
+     "page": 11,
+     "quote": "disabling APS has little impact on the query latency",
+     "kind": "result",
+     "note": "Table 4 says APS is a stability mechanism, not a speed one: without it Quake-ST is slightly faster (3.18 against 3.28 ms) and the standard deviation of recall rises from 0.005 to 0.025. The configuration without APS still needs an nprobe tuned to hit 90% on average, which requires ground truth. The dominant effect in the table is maintenance: removing it takes single-threaded latency from 3.28 to 45.2 ms, about Faiss-IVF's level. On this workload, keeping partitions balanced is worth roughly 14x; everything else is refinement."
+    }
+   ]
+  },
+  {
+   "title": "7.4-7.6 Multi-query, scalability and early termination",
+   "page": 11,
+   "summary": "With batches of up to 10,000 queries and 16 threads, Quake groups queries by partition and scans each partition once per batch, reaching 6.7x the throughput of Faiss-IVF and ScaNN and 1.8x DiskANN. On MSTuring-100M, NUMA-aware scanning reaches 6 ms per query at 64 workers against 28 ms for the best non-NUMA setting, at about 200 GB/s. Table 5 compares APS with SPANN's rule, LAET, Auncel, a fixed nprobe and a per-query oracle on SIFT-1M: APS needs no tuning, lands within about 30% of the oracle's latency, and is the fastest non-oracle method at a 99% target.",
+   "notes": [
+    {
+     "page": 12,
+     "quote": "grouping queries by the partitions they access and scanning",
+     "kind": "critique",
+     "note": "The 6.7x batched advantage over Faiss-IVF and ScaNN comes from shared scans, a technique from the authors' MicroNN and knowledge-graph work, not from adaptivity: scanning each partition once for all queries that need it turns many memory-bound passes into one compute-bound pass. Faiss and ScaNN could batch the same way; Faiss parallelises a batch over queries instead. The result shows shared scans are worth doing in a partitioned index, which is useful, but it does not isolate anything Quake's maintenance or APS contributed."
     },
     {
      "page": 12,
-     "quote": "eliminating offline tuning",
-     "kind": "result",
-     "note": "On SIFT1M, APS reaches 91.2% recall at 0.48 ms with no tuning, close to the oracle's 0.41 ms. Fixed nprobe, SPANN and LAET need 80 to 424 seconds of offline tuning, and Auncel overshoots recall and costs up to 169% more latency."
+     "quote": "throughput, we see that NUMA achieves a peak throughput",
+     "kind": "key",
+     "note": "Separate latency from throughput here. Six milliseconds at 64 workers means one query occupies most of an 80-core, four-socket server and draws 200 of its 300 GB/s. Under concurrent load, intra-query parallelism cannot raise throughput, because total bandwidth is fixed and each query still reads about 1 GB: the ceiling is near 300 queries per second however the work is divided. Intra-query parallelism is the right tool when the system is lightly loaded and tail latency matters; it does not change the cost per query, which is what compression and graph indexes reduce."
     },
     {
-     "page": 13,
-     "quote": "The rejection mechanism is critical",
+     "page": 12,
+     "quote": "highlighting the tradeoff between query latency, tuning time,",
      "kind": "result",
-     "note": "In Table 7 the full policy gets 90.5% recall. Without rejection it falls to 66.2%, and dropping the cost model in favour of size thresholds costs about 8% search time. Rejection is what stops bad splits from silently damaging recall."
+     "note": "Read Table 5 by row. At 80% and 90% targets APS is slightly slower than SPANN, LAET and the tuned fixed nprobe (0.48 ms against 0.42 to 0.44 at 90%); its advantage is zero tuning time against 81 to 330 seconds, and the baselines' tuning excludes computing ground truth. At 99% APS is the fastest non-oracle method (0.96 ms) but lands at 98.9% recall, slightly under target, while scanning 50 partitions to the oracle's 42. Auncel overshoots badly at 90% (98.1% recall). APS is well calibrated on SIFT-1M; nothing shows how well it calibrates on harder data."
+    }
+   ]
+  },
+  {
+   "title": "7.7-7.8 Multi-level recall and maintenance ablation",
+   "page": 13,
+   "summary": "Table 6 varies the recall targets of the two levels on SIFT-10M and justifies fixing the upper level at 99%. Table 7 replays a dynamic SIFT-1M trace (30% inserts, 20% deletes, 50% queries) with parts of maintenance removed. The full policy has the lowest search time at 90.5% recall. Without refinement, maintenance is four times cheaper but search slows and recall slips to 88.1%; without the cost model (size thresholds only) search is 8% slower; without rejection recall collapses to 66%; LIRE is 17% slower in search.",
+   "notes": [
+    {
+     "page": 13,
+     "quote": "collapses to 66% even though search and maintenance appear",
+     "kind": "critique",
+     "note": "This row reveals a coupling the paper does not discuss. APS is supposed to hold recall at the target whatever the partitioning, by scanning more when needed. Yet without rejection recall falls to 66%, and without refinement it slips to 88%, both with APS on. The estimator trusts the geometry: it assumes every vector sits in the partition of its nearest centroid and that partitions look like Voronoi cells. Lopsided or overlapping partitions break that assumption, and APS then stops early and confidently. Its recall target is only as good as the partition quality maintenance delivers, so the two mechanisms are not independent safeguards."
     }
    ]
   },
   {
    "title": "8 Discussion",
    "page": 13,
-   "summary": "The paper lists its few knobs and says how the design could extend to GPUs, disks, distributed deployments, compression and filters, mostly by changing the profiled latency function. It admits the current implementation is serial for concurrency.",
+   "summary": "The authors list Quake's parameters and defaults: the initial candidate fraction f_M (1-10%, the most sensitive), the 1% recompute threshold, tau = 250 ns, alpha = 0.9, refinement over the 50 nearest partitions for one iteration, and a statistics window equal to the maintenance interval. They then sketch extensions without implementing them: per-device scan profiles for GPUs and disks, independent per-machine maintenance in a distributed setting, compressed partitions via a re-profiled lambda, filters via per-partition selectivity, and concurrency via copy-on-write index views.",
    "notes": [
     {
      "page": 14,
-     "quote": "It has the largest impact on performance",
-     "kind": "limitation",
-     "note": "The candidate fraction is the parameter that most affects performance and still needs choosing, between 1% and 10%. The authors want to remove it, so 'no tuning' is not quite true."
+     "quote": "If set too low, APS may not",
+     "kind": "critique",
+     "note": "Table 1 marks Quake as the only index that needs no manual tuning, but this paragraph admits f_M has the largest effect on performance and is set per experiment between 1% and 10%, while tau trades maintenance cost against imbalance. f_M bounds the candidate set APS can ever consider, so setting it too low caps recall regardless of the estimate. The defaults may transfer well, but no experiment varies them across workloads, so the claim of no tuning is better read as fewer knobs, and knobs that do not need ground truth."
     },
     {
      "page": 14,
      "quote": "Filtered queries can be supported by scaling per-",
-     "kind": "context",
-     "note": "Filtering, compression and distribution are described as future work through changes to the cost model, not implemented. Systems such as ACORN handle filters directly.",
+     "kind": "hindsight",
+     "note": "Scaling each partition's probability by the fraction of its vectors passing the filter assumes the filter is independent of where vectors sit within the partition. Filtered-search work shows that assumption is exactly what fails in practice: ACORN (SIGMOD 2024) and the Big ANN 2023 filtered track both turn on predicates correlated or anti-correlated with the query, where the passing vectors are concentrated in places the geometry does not predict. A filter-aware APS would need per-partition, per-predicate statistics, which is a cardinality-estimation problem databases know well and which grows with the number of distinct predicates.",
      "refs": [
       "acorn-performant-and-predicate-agnostic-search-o-2024",
-      "product-quantization-for-nearest-neighbor-search-2011"
+      "results-of-the-big-ann-neurips-23-competition-2025"
+     ]
+    },
+    {
+     "page": 14,
+     "quote": "Vector compression techniques, such",
+     "kind": "hindsight",
+     "note": "The paper treats compression as a matter of re-profiling lambda. Within months of publication the partitioned indexes most people deploy moved further in that direction: Faiss shipped an IVF index with RaBitQ codes in 2025 and Milvus 2.6 added IVF_RABITQ the same year, scanning one bit per dimension and re-ranking with full vectors. With codes that small, scan cost falls by an order of magnitude, re-ranking reads become a real cost term, and the optimal partition size shifts. The cost model's structure survives this; its single lambda(s) curve does not, since cost then depends on how many candidates the bound sends to re-ranking.",
+     "refs": [
+      "rabitq-quantizing-high-dimensional-vectors-with-2024"
+     ]
+    },
+    {
+     "page": 14,
+     "quote": "The current implementation executes searches,",
+     "kind": "limitation",
+     "note": "Serial execution is the largest gap between Quake and a deployable system. SPFresh already ran in-place updates concurrently with searches on a block store; production vector databases such as Milvus and Lucene-based engines avoid the problem with immutable segments and background compaction. Copy-on-write views would work for splits and merges of individual partitions, but readers holding an old view keep the old centroid set alive, and APS's probabilities are computed against that set, so versioning has to cover centroids, partition contents and the access statistics together.",
+     "refs": [
+      "spfresh-incremental-in-place-update-for-billion-2023"
      ]
     }
    ]
   }
  ],
+ "evaluation": "The evaluation answers one question well: on dynamic, skewed workloads, does a workload-aware partitioned index stay fast and accurate where others decay? Table 3 and Figure 4 say yes, and the ablation in Table 4 identifies maintenance as the main reason (3.28 ms against 45.2 ms per query single-threaded on Wikipedia-12M). The update numbers are convincing in direction: DiskANN and SVS spend hours on delete consolidation on OpenImages-13M (1.53 and 2.32 hours) where Quake spends 0.02.\n\nThe search comparison needs more care. Quake-MT uses 16 threads per query while every baseline searches with one, and the intra-query parallelism is a real structural advantage of partitions over graph walks, but it buys latency, not throughput. Per thread, DiskANN beats Quake on MSTuring-10M-IH by 2.6x and SVS beats Quake-MT on the static workload. Compression is disabled for all systems, which suppresses ScaNN and IVF's normal configuration and maximises the value of memory-bandwidth parallelism. LIRE and DeDrift are reimplemented inside Quake rather than run as published, so Figure 4 compares policies in one engine and confounds maintenance with APS. Several baseline times are extrapolated from a 10% subsample.\n\nWhat is missing: tail latency (every number is a mean), throughput under concurrent load (Figure 5 batches queries but on a static index), any measurement with searches and updates running concurrently, disk-resident data, out-of-distribution queries, and the multi-level index on a dynamic workload. Two of the four workloads are synthetic, the Wikipedia queries are database vectors sampled by popularity, and some microbenchmarks ran on a laptop M2 Max, which has a very different memory system from the four-socket server.\n\nThe most informative numbers are in the small tables. Table 5 shows APS is well calibrated on SIFT-1M and never needs ground truth, but is not faster than tuned methods at moderate targets. Table 7 shows APS's recall depends on maintenance producing well-shaped partitions: without rejection, recall falls to 66% with APS active. The claims that follow from the evidence are that workload-aware maintenance prevents decay and that per-query recall estimation removes retuning; the claim that Quake outperforms graph indexes in search holds only with the thread asymmetry stated.",
+ "strengths": [
+  {
+   "point": "A diagnosis that generalises",
+   "detail": "The paper isolates two failure modes of partitioned indexes under drift, skew-driven imbalance and a stale nprobe, and shows each separately: Faiss-IVF without maintenance slows by an order of magnitude, LIRE with maintenance but a static nprobe loses recall. Anyone running IVF in production can check for both."
+  },
+  {
+   "point": "A cost model you can reason about",
+   "detail": "Cost equals access frequency times profiled scan latency is simple enough to explain to an operator and specific enough to drive decisions. It explains why LIRE ends with 10x the partitions and Quake with 2.5x, and the estimate-verify-reject loop with its worked 450/50 example makes the decision procedure auditable."
+  },
+  {
+   "point": "Recall targets instead of knobs",
+   "detail": "APS turns the user-facing interface from nprobe into a recall target and needs no ground truth. Table 5 shows it tracks the oracle's partition counts on SIFT-1M within about 20% and avoids Auncel's large overshoot, which is the property a changing index needs."
+  },
+  {
+   "point": "Honest about where it loses",
+   "detail": "The paper reports that SVS wins the static workload and that single-threaded Quake is 2.6x slower than DiskANN on the insert-heavy one, and it publishes an artifact with the workload generator. Those admissions make the dynamic-workload wins more credible."
+  },
+  {
+   "point": "Ablations that teach",
+   "detail": "Tables 4 and 7 separate maintenance, APS, refinement, the cost model and rejection, and show their costs as well as their benefits, for instance refinement as 75% of maintenance time. Few vector-search papers make it this easy to see which part does the work."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Thread asymmetry in the headline",
+   "detail": "The 1.5 to 38x search claims use 16 threads per query for Quake and one for most baselines. Intra-query parallelism cuts latency on an idle machine but cannot raise throughput under load, since each query still reads about 1 GB at 90% recall on MSTuring-100M. A per-thread or equal-core comparison is what a capacity planner needs."
+  },
+  {
+   "point": "Compression switched off",
+   "detail": "Disabling quantisation for every system makes scans memory-bound and penalises IVF and ScaNN in their normal configuration. With RaBitQ or 4-bit fast-scan codes the bytes per scan drop 8 to 32 times, the value of NUMA scaling falls, and re-ranking becomes a cost the model does not include."
+  },
+  {
+   "point": "APS depends on partition geometry",
+   "detail": "The estimator assumes uniform density and Voronoi-shaped partitions. Table 7 shows recall falling to 66% without rejection and 88% without refinement, with APS active, so a recall target is honoured only when maintenance keeps partitions well formed. There is no runtime signal that the estimate has become wrong."
+  },
+  {
+   "point": "Serial and single-node",
+   "detail": "Searches, updates and maintenance run one after another; concurrency and distribution are sketched in Section 8.2 but not built. SPFresh already demonstrated concurrent in-place updates, so a systems venue reader should treat Quake as an indexing policy, not a serving system."
+  },
+  {
+   "point": "Unrepresentative queries",
+   "detail": "The Wikipedia queries are page embeddings drawn from the index itself, the embeddings are graph embeddings trained by the authors' own system, and two workloads are synthetic. Out-of-distribution text queries, the norm in RAG, are not tested, and they stress exactly the geometric assumptions APS makes."
+  },
+  {
+   "point": "Hierarchy and tuning claims run ahead of evidence",
+   "detail": "The multi-level index appears only in one static microbenchmark, and the paper's claim that Quake needs no tuning sits next to an admission that f_M has the largest effect on performance and is set per experiment. The alpha used in the experiments (0.9) differs from the worked example (0.5) without a sensitivity study."
+  }
+ ],
+ "hindsight": "Quake appeared at OSDI 2025, so the record is short, and most of what can be said is about where its ideas sit among things that happened around it.\n\n**The problem statement aged well.** The decay of partitioned indexes under drift was already an operational folk rule (pgvector's advice to rebuild IVFFlat after loading data), and the Big ANN 2023 streaming track built its runbook from clustered inserts and deletes for the same reason: write skew is the normal case. SPFresh (2023) had shown that local rebalancing keeps partitions healthy; Quake's addition, that the search parameter must move with the partitioning, is the part most systems still lack. Mainstream vector databases still expose nprobe or ef and leave recall to the user.\n\n**Production took a different route to the same end.** Rather than maintain an index in place, Milvus and Lucene-based engines write immutable segments, index each one, and merge or rebuild in the background, which turns Quake's question into how often and where to rebuild. Object-storage systems such as turbopuffer have described SPFresh-style centroid indexes where scanning a partition means a network fetch, the setting in which Quake's per-device lambda would matter most. In-place adaptive maintenance remains mostly a research design.\n\n**Compression moved faster than the paper assumed.** RaBitQ (SIGMOD 2024) and its multi-bit extension (SIGMOD 2025) made one-to-a-few-bit codes with error bounds practical, and in 2025 Faiss and Milvus shipped IVF indexes built on them. Under those codes a partition scan is no longer a 1 GB memory sweep, so the NUMA argument, which supplied most of Quake's latency wins over graphs, weakens, while the cost model and APS stay relevant if they are extended with a re-ranking term.\n\n**Recall-targeted search is spreading.** Per-query termination against a declared recall target has since been proposed for graph indexes too (DARTH, 2025, applies learned early termination to HNSW), which suggests the interface Quake argues for, a recall target rather than a search knob, is where the field is heading. Whether geometric estimators like APS or learned ones win will depend on how well each handles out-of-distribution queries, which Quake does not test.\n\n**What looks too narrow.** The design assumes one large NUMA server with everything in memory, serial operations, and in-distribution queries. Its filter extension assumes predicate independence, which filtered-search work (ACORN, 2024; the Big ANN filtered track) shows is the hard case. The headline speedup over graph indexes rests on thread counts and disabled compression; the durable results are the cost model, the estimate-verify-reject discipline, and the coupling between partition maintenance and search parameters.",
+ "future": "Keep the cost model and the estimate-verify-reject loop; they are the most reusable ideas. Keep recall targets as the user interface.\n\nChange the scan. Store RaBitQ or 4-bit codes in partitions and full vectors elsewhere, and extend the cost model to two terms: the cost of scanning codes and the expected cost of re-ranking, which depends on how many candidates the error bound passes. On SSD or object storage, re-ranking is an I/O, and lambda should be a per-tier function, as the paper's own discussion suggests.\n\nMake maintenance concurrent and budgeted. Version partitions and centroids together (copy-on-write or segment-style immutability), run splits and merges in the background under a CPU budget, and trigger them when the modelled cost rises past a threshold rather than after every batch. Use the access statistics for placement too: replicate the hottest partitions across NUMA nodes or machines instead of assigning round-robin.\n\nHarden APS. Add a cheap runtime check that the estimate is calibrated, for instance by occasionally scanning past the stopping point on a sample of queries and comparing, and fall back to conservative scanning when partitions are known to be badly shaped after a burst of writes. Replace the upper levels with a small graph over centroids, as SPANN does, which removes the top-level scan cost in Table 6.\n\nOpen problems remain: estimating recall for out-of-distribution queries whose neighbour balls do not look like the data's, filtered search with correlated predicates, and maintenance policies with guarantees under a workload that never stops drifting.",
+ "refs": [
+  "spfresh-incremental-in-place-update-for-billion-2023",
+  "diskann-fast-accurate-billion-point-nearest-neig-2019",
+  "efficient-and-robust-ann-search-using-hierarchic-2018",
+  "product-quantization-for-nearest-neighbor-search-2011",
+  "billion-scale-similarity-search-with-gpus-2024",
+  "accelerating-large-scale-inference-with-anisotro-2020",
+  "rabitq-quantizing-high-dimensional-vectors-with-2024",
+  "morsel-driven-parallelism-2014",
+  "acorn-performant-and-predicate-agnostic-search-o-2024",
+  "results-of-the-big-ann-neurips-23-competition-2025"
+ ],
  "terms": [
   {
+   "term": "Partitioned (IVF) index",
+   "meaning": "An index that clusters vectors with k-means into disjoint partitions, each represented by a centroid; a query scans the partitions whose centroids are nearest."
+  },
+  {
    "term": "nprobe",
-   "meaning": "The number of partitions an IVF-style index scans for a query. More partitions raise recall and latency."
+   "meaning": "The number of partitions a query scans. Its effect on recall depends on how many partitions exist and how large they are, so it changes meaning whenever the index is split or merged."
   },
   {
-   "term": "Recall@k",
-   "meaning": "The fraction of the true k nearest neighbours that the approximate search returns."
+   "term": "Read skew and write skew",
+   "meaning": "Queries concentrating on a few partitions (popular items) and inserts or deletes concentrating in a few regions of embedding space (new content), respectively. Together they create large, hot partitions."
   },
   {
-   "term": "Partitioned index",
-   "meaning": "An index that clusters vectors with k-means and answers a query by scanning only the closest clusters."
+   "term": "Access frequency",
+   "meaning": "The fraction of queries in a sliding window that scanned a given partition. Multiplied by scan latency, it gives that partition's contribution to expected query cost."
   },
   {
-   "term": "APS",
-   "meaning": "Adaptive Partition Scanning, Quake's per-query method that estimates recall geometrically and stops when the target is met."
+   "term": "Scan latency function lambda(s)",
+   "meaning": "The profiled time to scan a partition of s vectors on the target machine, non-linear because of top-k maintenance. It turns sizes into costs in the cost model."
   },
   {
-   "term": "NUMA",
-   "meaning": "Non-uniform memory access: on multi-socket servers memory attached to another socket is slower to reach than local memory."
+   "term": "Estimate, verify, commit or reject",
+   "meaning": "Quake's maintenance discipline: predict an action's cost change under simple assumptions, apply it, recompute the change with real sizes, and roll it back if the gain is below the threshold tau."
   },
   {
-   "term": "Skew",
-   "meaning": "Uneven access, where a few popular regions of the vector space receive most reads or most writes."
+   "term": "Proportional-access scaling (alpha)",
+   "meaning": "The assumption that each child of a split receives a fixed fraction alpha of the parent's query traffic. Alpha = 0.5 means queries use one child; 0.9, the default, means most need both."
+  },
+  {
+   "term": "Partition refinement",
+   "meaning": "Rerunning a few k-means iterations over the partitions near a split, so vectors move to their most representative partition. A generalisation of SPFresh's LIRE reassignment."
+  },
+  {
+   "term": "Adaptive Partition Scanning (APS)",
+   "meaning": "Quake's per-query stopping rule: estimate each partition's probability of holding a true neighbour and scan in decreasing probability until the cumulative estimate passes the recall target."
+  },
+  {
+   "term": "Hyperspherical cap",
+   "meaning": "The part of the ball around the query, with radius equal to the current k-th neighbour distance, lying beyond the bisecting hyperplane between the nearest centroid and another centroid. Its relative volume is APS's probability for that partition."
+  },
+  {
+   "term": "Initial candidate fraction f_M",
+   "meaning": "The fraction of partitions APS considers at all for a query, set between 1% and 10%. Too small caps achievable recall; too large makes the candidate ranking expensive."
+  },
+  {
+   "term": "Intra-query parallelism",
+   "meaning": "Splitting one query's partition scans across many threads. It reduces that query's latency but not the total work, so it does not raise throughput on a loaded machine."
+  },
+  {
+   "term": "NUMA-aware placement",
+   "meaning": "Assigning partitions to the memory of specific sockets and scanning them only from cores on that socket, so scans read local memory and the machine's full bandwidth is used."
   }
  ],
  "questions": [
-  "Why does a fixed nprobe lose recall after a partitioned index is split and merged, and how does APS remove that dependency?",
-  "The cost model sums access frequency times scan latency. Why is access frequency needed, rather than splitting purely by partition size?",
-  "What does the verify and reject step catch that the estimate step cannot, and what happens to recall when it is removed?",
-  "Why do graph indexes still beat Quake on static workloads, and what in the paper's workload choices favours Quake?",
-  "Why does NUMA-aware placement matter more for vector scans than for compute-bound work?"
+  {
+   "q": "Why do partitioned vector indexes degrade under real workloads, and why is splitting large partitions not enough?",
+   "a": "k-means partitions are fitted once; skewed inserts make some partitions much larger and skewed reads make those same partitions the most scanned, so per-query work grows. Splitting fixes the sizes but changes the number of partitions, so a fixed nprobe now covers a smaller fraction of the data and recall drops, which Figure 4 shows for LIRE. You need both maintenance and a search parameter that follows the index, either by re-tuning against ground truth or by estimating recall per query as APS does."
+  },
+  {
+   "q": "What does Quake's access-frequency term buy over SPFresh's size threshold?",
+   "a": "It splits partitions that are expensive because they are queried, and leaves large cold ones alone, since a partition's cost is frequency times scan latency. On Wikipedia-12M Quake ends with 2.5x the starting partitions where LIRE ends with 10x, and the centroid overhead stays lower. The price is dependence on a sliding window: when popularity shifts faster than the window, Quake optimises for yesterday's queries, and Table 7 shows size thresholds plus APS are only 8% slower in search on a synthetic trace."
+  },
+  {
+   "q": "Why estimate, then verify, then possibly roll back a split? What does verification miss?",
+   "a": "The estimate assumes an even split, but 2-means on a skewed partition can produce 450/50, and two uneven scans can cost more than the original one; checking the real sizes catches that, as in the worked example. Verification keeps the traffic assumption, though: it assumes each child inherits alpha of the parent's frequency, so a split that sends all the popular vectors into one child passes. The real traffic is seen only in the next window, so the monotonic-cost guarantee holds in the model, not necessarily in measured latency."
+  },
+  {
+   "q": "How does APS estimate recall without knowing the answer, and when would it fail?",
+   "a": "It uses the current k-th best distance as the radius of the neighbour ball, models each other partition as the half-space beyond the bisector with the nearest centroid, and treats the fraction of the ball's volume in that cap as the chance the partition holds a neighbour; it stops when the summed probability passes the target. It assumes uniform density and Voronoi-shaped partitions. It fails when partitions overlap or are lopsided (recall fell to 66% without rejection in Table 7), when data density varies sharply, and plausibly for out-of-distribution queries whose neighbours lie far from any centroid."
+  },
+  {
+   "q": "Is Quake faster than HNSW or DiskANN?",
+   "a": "On dynamic workloads, and with 16 threads per query, yes: Quake-MT searched Wikipedia-12M in 1.53 hours against DiskANN's 12.11 and updates were orders of magnitude cheaper. Per thread the answer flips on some workloads: single-threaded Quake is 2.6x slower than DiskANN on the insert-heavy MSTuring run, and SVS beats even Quake-MT on static data. The fair statement is that Quake wins on update-heavy workloads and when a query may use many cores; a graph still reads fewer bytes per query."
+  },
+  {
+   "q": "Quake reaches 6 ms per query on MSTuring-100M with 64 workers. Should you deploy that configuration for a high-QPS service?",
+   "a": "Probably not as is. Each query still reads about 1 GB at 90% recall, so with 300 GB/s of total bandwidth the server tops out near 300 queries per second however the work is split; intra-query parallelism only lowers latency when the machine has idle cores. For high throughput you want fewer bytes per query: compressed codes with re-ranking, shared scans across batched queries, or a graph index. Intra-query parallelism is worth keeping as a tail-latency tool at low load."
+  },
+  {
+   "q": "What would change if you turned on compression, for example RaBitQ codes in each partition?",
+   "a": "Scan cost per vector would fall by roughly an order of magnitude, so the memory-bandwidth argument for NUMA scaling weakens and the relative cost of APS's estimator and centroid scanning rises. A new cost appears: re-ranking candidates with full-precision vectors, whose number depends on the error bound and the data. The cost model would need a re-ranking term per partition, and the optimal partition size would likely grow, since scanning codes is cheap and centroid overhead is fixed."
+  },
+  {
+   "q": "How would you make Quake's maintenance safe to run concurrently with queries?",
+   "a": "Version the index: build split or merged partitions and their centroids off to the side, then publish a new centroid set atomically, letting in-flight queries finish on the old version, as the paper's copy-on-write sketch suggests. The subtlety is that APS's probabilities and the access statistics are tied to a centroid set, so statistics must be carried across versions and old versions retired by reference counting or epochs. Segment-based engines get the same effect with immutable segments and background merges, at the cost of searching several segments per query."
+  },
+  {
+   "q": "Quake proposes supporting filters by scaling each partition's probability by its selectivity. Is that enough?",
+   "a": "Only when the filter is independent of vector position within partitions. If a predicate is correlated with the query (matching items near it) the scaling overestimates the work needed; if anti-correlated, passing vectors sit far from the query and scaling by selectivity underestimates how many partitions must be scanned. ACORN and the Big ANN 2023 filtered track show that correlation is the hard case, so a real design needs per-partition predicate statistics or a separate access path for selective filters, chosen by a cost-based planner."
+  }
  ],
  "related": [
   {
    "id": "spfresh-incremental-in-place-update-for-billion-2023",
-   "why": "SPFresh's LIRE protocol is the closest prior partition maintenance method, and Quake compares against it and generalises its refinement."
+   "why": "The closest predecessor: LIRE's size-based split and reassignment is the baseline Quake generalises with a workload-aware cost model and recall-targeted scanning."
   },
   {
    "id": "diskann-fast-accurate-billion-point-nearest-neig-2019",
-   "why": "The strongest graph baseline, with fast queries and costly updates."
+   "why": "Vamana-based DiskANN is the strongest graph competitor, faster per thread in search but far slower at updates and deletes."
   },
   {
    "id": "efficient-and-robust-ann-search-using-hierarchic-2018",
-   "why": "HNSW is the graph index whose query latency Quake tries to match."
-  },
-  {
-   "id": "billion-scale-similarity-search-with-gpus-2024",
-   "why": "Faiss provides the IVF index and primitives that Quake builds on."
+   "why": "HNSW represents the graph family whose search latency Quake tries to match and whose lack of deletes excludes it from one workload."
   },
   {
    "id": "accelerating-large-scale-inference-with-anisotro-2020",
-   "why": "ScaNN is a partitioned baseline with its own incremental maintenance."
+   "why": "ScaNN is a partitioned baseline whose main strength, compressed fast-scan codes, is switched off in Quake's evaluation."
   },
   {
-   "id": "product-quantization-for-nearest-neighbor-search-2011",
-   "why": "Compression that Quake could fold into its scan-latency model."
+   "id": "rabitq-quantizing-high-dimensional-vectors-with-2024",
+   "why": "Error-bounded one-bit codes for partitioned indexes, the compression Quake leaves out and the most likely change to its cost model."
+  },
+  {
+   "id": "morsel-driven-parallelism-2014",
+   "why": "The NUMA-aware query execution framework from relational databases that Quake cites as the model for its locality-aware parallel scans."
+  },
+  {
+   "id": "results-of-the-big-ann-neurips-23-competition-2025",
+   "why": "Its streaming track uses clustered insert and delete runbooks that embody the same write skew, and its out-of-distribution track tests the queries Quake does not."
   },
   {
    "id": "acorn-performant-and-predicate-agnostic-search-o-2024",
-   "why": "Handles filtered vector search, which Quake only sketches as an extension."
+   "why": "Handles filtered search with arbitrary, correlated predicates, the case Quake's proposed selectivity scaling would get wrong."
   }
  ]
 }

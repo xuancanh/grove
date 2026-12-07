@@ -1,318 +1,432 @@
 {
  "id": "resource-management-in-aurora-serverless-2024",
- "tldr": "Aurora Serverless v2 scales a database's CPU and memory up and down in half-ACU steps, in place, while packing hosts tightly. It does this with a reactive two-level controller: instance managers scale within a host, and a fleet manager live-migrates instances away from hot hosts, while a token bucket stops any one instance growing faster than migration can make room.",
- "why": "A database is hard to autoscale: its memory is a large warm cache, restarts lose state, and customers expect steady latency. Aurora Serverless v1 resized by moving sessions to a new backend of double or half the size, which was disruptive and coarse. The paper explains how v2 got fine-grained elasticity with no visible pause while still running hosts at high utilisation, which is what makes serverless databases affordable for the provider.",
+ "version": 2,
+ "tldr": "This AWS paper explains how Aurora Serverless v2 lets a running MySQL or PostgreSQL instance grow and shrink in place, in half-ACU steps between customer-set bounds, while the hosts underneath run oversubscribed. Each instance keeps a small band of reserved capacity above its usage so growth is instant and observable, growth beyond the band is metered by a token bucket sized so that live migration can always clear room in time, and the fleet is packed best-fit so a few near-empty hosts are always available as migration targets. Production data from two PostgreSQL fleets shows 99.98% of scale-ups served without migration. Verdict: a well-reasoned design that rate-limits elasticity to make it predictable, backed by evidence that withholds almost every number you would need to judge its efficiency.",
+ "why": "It is the most detailed public account of how a provider makes a stateful, memory-heavy service elastic without restarting it: vertical scaling inside a VM, guest kernel changes to give memory back, oversubscription with a guard band, and live migration as the remedy when a host runs out. The token-bucket-versus-migration argument and the deliberate imbalance of the fleet are reusable ideas for any oversubscribed platform, and the paper is a frequent prompt for system design questions about autoscaling databases.",
+ "context": "Cloud databases had separated storage from compute for most of a decade before this paper. **Aurora** (SIGMOD 2017) moved redo processing and replication into a six-way replicated storage service, so a database instance became mostly a buffer pool, a query engine and session state; **Socrates** (SIGMOD 2019) and PolarDB did the same for SQL Server and MySQL. That made compute cheaper to replace, but the instance still had a fixed size chosen from a list of VM types, and customers either paid for their peak or resized by hand with a failover.\n\nThe obvious serverless answer, scale out, is hard for a single-writer relational database: the writer's buffer pool, locks and open transactions live in one process. **Aurora Serverless v1** (2018) tried to scale by moving sessions to a differently sized backend behind a proxy. It needed quiet moments with no in-flight transactions, could not move all session state (temporary tables are the paper's example), required porting to every engine version, and could only double or halve capacity, so it lagged and overshot real load. Competitors took other routes: Azure SQL Database serverless (2019) resized and auto-paused instances, PolarDB Serverless (SIGMOD 2021) disaggregated the buffer pool into an RDMA memory pool, and CockroachDB Serverless (2021) and later Neon ran multi-tenant SQL pods over shared storage.\n\nThe classical tools for running hosts hot were all available: **overbooking** from shared hosting (Urgaonkar, a co-author, published on it at OSDI 2002), VMware ESX's ballooning and idle-memory reclamation (OSDI 2002), Borg's reclamation of unused reservations, VM live migration (Clark et al., NSDI 2005) and hot-spot mitigation by migration (Sandpiper, NSDI 2007). What was missing was a combination that gives each customer a predictable promise (you can grow to your maximum, quickly, without a restart) while the provider packs hosts tightly.\n\nThe bet in **v2** (2022) is to scale the VM, not the session. Every serverless instance is the same VM type sized for the 128-ACU maximum, with memory and vCPUs hot-plugged in and out, guest kernel changes that hand unused memory back to a Nitro hypervisor, and live migration when a host runs short. The paper is about the policy layer on top of those mechanisms: when to reserve more, how fast to let an instance grow, which instance to move and where, and how to keep the fleet able to absorb growth. It is a production experience paper, written by fifteen AWS engineers including Marc Brooker, Douglas Terry and Tim Kraska, published in VLDB 2024.",
  "contributions": [
-  "A design for in-place vertical scaling, using hot-plug CPU and memory, a custom Nitro instance type and guest kernel changes for returning memory.",
-  "A fleet-wide control loop built on live migration, with heuristics for which instance to move and where, and a deliberately unbalanced load distribution.",
-  "Token-bucket regulation of scale-up, tuned together with host utilisation targets and measured migration times.",
-  "Production evidence from two fleets: over 99.9% of scale-ups are satisfied in place, and the lessons from v1 to v2."
+  "An account of why session-transfer scaling (v1) failed and why in-place vertical scaling of a VM (v2) replaced it, from production experience.",
+  "A two-level, loosely coupled control design: per-instance managers that set a reserved capacity slightly above recent usage, and a per-zone fleet manager that detects hot hosts and live-migrates instances, interacting through one per-instance cap.",
+  "Token-bucket regulation of each instance's growth, with rate and burst increasing in instance size and tuned against measured migration times, so remediation can keep pace with growth.",
+  "A placement and re-packing heuristic that combines best fit with resource balancing and deliberately keeps the fleet unbalanced, leaving near-empty hosts as migration destinations.",
+  "Guest kernel and hypervisor mechanisms for frugal memory: memory offlining, cold-page reclamation, free-page reporting at 2 MB and compaction, plus engine-reported buffer-pool working sets.",
+  "Fleet statistics from two PostgreSQL fleets (24.6 million scale-up events, 99.98% served in place) and a simulation comparing the destination heuristic with pure best fit."
  ],
  "sections": [
   {
-   "title": "1 Introduction and motivation",
+   "title": "1 Introduction and Motivation",
    "page": 1,
-   "summary": "Introduces ACUs (2 GB of memory plus matching CPU, network and IO), the customer-set minimum and maximum, and a demo workload where v2 uses 54.9% of the ACU-hours of provisioned. Lists the five themes of the paper.",
+   "summary": "Aurora Serverless lets customers specify capacity as a range of Aurora Capacity Units (2 GB of memory with matching CPU, network and I/O) and bills per second for what is reserved. The selling points are no instance sizing, granular growth, no disruption while scaling and freedom from VM-type churn. Figure 1 shows a sysbench workload swinging between near zero and 200,000 queries per second, with v2 tracking it and using 54.9% of the ACU-hours of a provisioned 128-ACU instance, at similar latency except when scaled far down. The contributions list frames the core tension: hosts must run at high utilisation, yet each instance must be able to grow quickly, and the paper's answer is a band of headroom per instance, live migration, unbalanced packing and rate-limited growth.",
    "notes": [
     {
      "page": 1,
-     "quote": "DB workloads fast, from hundreds to hundreds-of-thousands of",
-     "kind": "context",
-     "note": "Aurora scales vertically, resizing one instance, rather than horizontally. That keeps a single-writer MySQL or PostgreSQL semantics intact but means the host must have headroom for sudden growth.",
+     "quote": "offered by some other systems. Aurora Serverless aims to to scale",
+     "kind": "key",
+     "note": "The choice of vertical over horizontal scaling defines everything that follows. Vertical scaling keeps full MySQL and PostgreSQL semantics, one writer and no distributed transactions, but caps a writer at one VM's share of one host: 128 ACUs is half of a 256-ACU host. Beyond that ceiling AWS had to build different products, Aurora Limitless Database (2024) for sharded PostgreSQL and Aurora DSQL (announced December 2024) for a distributed, horizontally scaled SQL service. The resource-management problem in this paper exists precisely because vertical scaling makes each instance a large, indivisible item to pack.",
      "refs": [
-      "aurora-2018"
+      "cockroachdb-2020",
+      "spanner-2012"
      ]
     },
     {
      "page": 2,
-     "quote": "54.9% of the total ACU-hours allocated in the provisioned scenario",
-     "kind": "result",
-     "note": "On a sysbench workload swinging from near zero to over 200,000 queries a second, v2 tracks demand and matches provisioned latency except at the smallest allocations, where co-located neighbours matter more."
-    },
-    {
-     "page": 2,
-     "quote": "Serverless employs both over subscription and over provisioning of the",
-     "kind": "key",
-     "note": "Two different things: oversubscribing means promising more (vCPUs, max-ACU memory) than the host has, for statistical multiplexing. Over-provisioning means keeping each allocation slightly above current use, the 'scaling band' that lets growth be seen early."
+     "quote": "54.9% of the total ACU-hours allocated in the provisioned scenario.",
+     "kind": "critique",
+     "note": "The baseline is a provisioned instance sized for the peak all day, which is the case serverless always wins. Two things are missing. ACU-hours are not dollars: at 2024 list prices an ACU-hour cost roughly two to four times as much as the same memory on a provisioned memory-optimised instance, so using 55% of the ACU-hours can cost more than staying provisioned. And the paper notes the latency gap is largest when the instance is scaled below half its maximum, because contention with co-located instances matters more there. That is the price of oversubscription, landing on customers at their quietest."
     },
     {
      "page": 3,
-     "quote": "of load across hosts - a departure from conventional load",
-     "kind": "key",
-     "note": "Most schedulers balance load. Aurora Serverless keeps some hosts lightly loaded on purpose, so a migration always has somewhere to go and fewer migrations are needed."
-    },
-    {
-     "page": 3,
-     "quote": "between allowing fast scale-up and operating hosts at high",
-     "kind": "key",
-     "note": "This is the central tension. A host run hot saves money but cannot absorb growth. The token bucket, the packing rule and the utilisation threshold have to be set together."
+     "quote": "Despite careful tuning, occasionally live migration based remediation is outpaced by",
+     "kind": "critique",
+     "note": "This footnote is the honest version of the guarantee. The design promises growth to the customer's maximum only with high probability: when migration cannot clear space fast enough, every instance on the host is frozen at its current reservation until it does. The paper later counts such freezes (198 in one fleet over 17 days) but never reports how long they last or what they cost in latency or throughput. For a customer, a freeze during a traffic spike is exactly when elasticity mattered, so the duration distribution is the number to ask for."
     }
    ]
   },
   {
-   "title": "2 Background: capacity bounds and the road from v1 to v2",
+   "title": "2 Background: design principle, capacity bounds, ASv1 to ASv2",
    "page": 3,
-   "summary": "States the design principle of starting with minimal assumptions, explains the min and max ACU bounds, and recounts why v1's session-transfer scaling failed and what v2 does instead.",
+   "summary": "The team lists the policy questions (what counts as heat, when a host is hot, where to place and migrate, how to trade utilisation for growth rate) and the mechanism questions (virtualisation, scaling the engine in place). Its stated principle is to start with minimal workload assumptions and add specificity only once fleet data supports it, which explains reactive control and conservative initial thresholds. Capacity bounds run from 0.5 to 128 ACUs, with a 0.5 floor rather than zero so an idle database still accepts connections immediately; customers are advised to set the minimum high enough to keep their working set cached. The v1 to v2 story explains why session transfer failed and why scaling one VM in place, with hot-plugged memory and CPU plus live migration, replaced it.",
    "notes": [
     {
      "page": 3,
-     "quote": "field data. We wanted to avoid the risk of optimizing for a small",
+     "quote": "minimal assumptions about our workloads and incorporate speci-",
      "kind": "context",
-     "note": "With no fleet data at launch, the team chose reactive control, conservative utilisation and simple bounds, then tightened as evidence accumulated. This is a useful interview point: start simple and earn each bit of complexity."
+     "note": "This principle justifies the most debatable choice in the paper, reactive rather than predictive control. Google's Autopilot (EuroSys 2020) and Azure's Resource Central (SOSP 2017) had already shown that per-workload history predicts the next window well, and Serverless in the Wild (ATC 2020) used per-application histograms to pre-warm functions. Starting reactive is defensible for a new product with unknown customers; by 2024, with years of fleet data, the paper itself lists daily periodicity as untapped. Read it as a statement about organisational risk as much as about algorithms.",
+     "refs": [
+      "serverless-in-the-wild-2020"
+     ]
     },
     {
      "page": 4,
      "quote": "number (as low as 0.5 ACU) lets lightly loaded DB clusters consume",
-     "kind": "method",
-     "note": "A minimum of 0.5 ACU keeps the database running and the buffer pool warm instead of pausing it. Pausing would save more but would make resume slow unless idle periods could be predicted."
+     "kind": "hindsight",
+     "note": "The 0.5-ACU floor was the paper's answer to resume latency: never fully stop, so connections never wait. It meant an idle database still cost about 0.5 ACU around the clock, roughly 40 to 45 dollars a month at list price, which mattered to customers with many small or development databases. In November 2024 AWS added a minimum of zero with automatic pause and a resume of around fifteen seconds, the trade this paragraph describes as hard because it needs idleness prediction. Neon and Azure SQL serverless had offered scale to zero earlier, with similar resume costs."
     },
     {
      "page": 4,
-     "quote": "approach required finding quiet points when session transfers would",
-     "kind": "limitation",
-     "note": "v1 resized by relaunching on a new backend and moving sessions. It needed quiet moments, could not move all session state such as temporary tables, and forced a port of the transfer code into every engine version."
-    },
-    {
-     "page": 4,
-     "quote": "scaling was only possible in large increments (up or down",
-     "kind": "limitation",
-     "note": "Doubling or halving made allocations see-saw around demand and made scaling policies fire late. This coarse step is what v2's half-ACU in-place resize removes."
-    },
-    {
-     "page": 4,
-     "quote": "Based on our experience with ASv1, Aurora Serverless V2 was",
+     "quote": "types of session state (e.g., temporary tables) were transferrable to",
      "kind": "key",
-     "note": "v2 uses memory and CPU hot-plug plus live migration, drops the proxy layer, and reuses the provisioned Aurora code, giving near-complete feature parity."
+     "note": "The v1 failure is a general lesson about where to cut a stateful system. Moving sessions between processes requires the engine to serialise every kind of state it has, now and in every future version, and to find a moment when nothing is in flight; database engines were never designed for that, and AWS did not control the upstream feature set. Moving the whole VM, or growing it in place, treats the engine as a black box and needs no quiet point. Combined with the factor-of-two steps that made v1 overshoot and lag, it explains why v2 rebuilt on hypervisor and kernel mechanisms instead of engine ones."
     }
    ]
   },
   {
-   "title": "3 Overview of v2 resource management",
-   "page": 5,
-   "summary": "A fleet manager and one instance manager per instance. The instance manager keeps a reserved ACU just above usage and enforces it. The fleet manager can freeze growth on a hot host and move instances away.",
+   "title": "3 Overview",
+   "page": 4,
+   "summary": "Resource management works at two levels. Within a host, one instance manager per instance computes a reserved ACU slightly above current usage; the instance can grow instantly into the gap, and growth beyond it requires a rate-limited boundary adjustment. Across the fleet (one per availability zone), a fleet manager provisions hosts on a timescale of weeks, watches host heat, live-migrates instances off hot hosts and, if needed, temporarily caps an instance's maximum at its current reservation. The two levels communicate only through that cap. Mechanisms include Aurora's shared six-way replicated storage, 256-ACU hosts, a Nitro-based instance type with SR-IOV I/O, kernel support for resizing memory, engine-reported working sets and live migration.",
    "notes": [
-    {
-     "page": 5,
-     "quote": "instantaneously in the small band (if any) between its current usage",
-     "kind": "definition",
-     "note": "An instance can grow at once up to its reserved ACU. Growing past that needs a boundary adjustment, which is rate-regulated. Usage, reserved ACU, fleet-manager limit and customer max are four distinct numbers in Figure 3."
-    },
     {
      "page": 5,
      "quote": "ACU slightly above the usage allows us to quickly detect a growing",
-     "kind": "method",
-     "note": "A gap above usage works as an early-warning signal: touching the top of the band triggers more allocation before the instance is actually starved."
-    },
-    {
-     "page": 5,
-     "quote": "A service called the fleet manager modulates the",
-     "kind": "method",
-     "note": "Fleet size changes over weeks or months, while migration decisions happen every second. Two questions drive the design: is there spare room for growth during a migration, and can growth outpace migration?"
+     "kind": "key",
+     "note": "The scaling band solves a measurement problem, not only a latency one. A database at its memory limit does not show unmet demand: it evicts buffer pages and runs slower, so usage looks flat at the cap and a controller watching usage sees nothing to react to. Keeping the reservation a little above usage means real growth shows up as rising usage before it hits the ceiling. The band is the same idea as headroom in TCP congestion control or a warm pool in autoscaling: you must spend a little capacity to observe demand you would otherwise censor."
     },
     {
      "page": 6,
-     "quote": "The storage for each Aurora DB cluster consists of six copies",
+     "quote": "layer, Aurora Serverless procures hosts comprising 256 ACUs.",
      "kind": "context",
-     "note": "Compute is separate from the Aurora storage layer, so scaling touches only compute. That is why a migration moves memory and CPU state but no data volume.",
-     "refs": [
-      "aurora-2018"
-     ]
+     "note": "Put this next to the 128-ACU instance maximum: one instance can grow to half a host, which is 256 GB of memory and 32 vCPUs at the stated ratio. That makes packing lumpy. A host cannot hold two maximal instances plus anything else, and a migration destination for a large instance must be nearly empty. It explains why the fleet manager keeps some hosts lightly loaded on purpose, and why the token bucket must slow large instances' growth in absolute terms even though its rate rises with size."
     }
    ]
   },
   {
-   "title": "4 Fleet-wide resource management",
+   "title": "4 Fleet-wide Resource Management",
    "page": 6,
-   "summary": "Defines a hot host by thresholds on CPU, memory, network and IO. Every second the fleet manager decides which hosts need out-migrations, which instance to move and where, with fast multi-stage heuristics.",
+   "summary": "A host is hot when a high percentile of the summed reserved ACUs of its instances over the last few minutes exceeds a migration threshold; a higher threshold triggers freezing. Every second the fleet manager picks hot hosts with network room to migrate, chooses which instance to move by filters, weighted binary preferences and two numeric rankers (larger reservations, more spare network and storage throughput), and chooses a destination the same way with a best-fit term multiplied by a resource-balance term. New instances are placed at the customer's minimum ACU, because in-place growth is fast and scale-down is slow. Fleet size follows demand forecasts and is held below what one heat-management server can compute.",
    "notes": [
     {
      "page": 6,
-     "quote": "that, as our mechanisms improve in their efficiency, we have been",
-     "kind": "context",
-     "note": "Simple threshold definitions of heat let the team raise utilisation targets as live migration got faster. The thresholds, not the algorithm, are the tuning knob."
+     "quote": "Specifically, high percentiles of the aggregate reserved ACU empirical distribution",
+     "kind": "method",
+     "note": "Heat is defined on reservations, not on usage. Since each reservation is already the last minute's maximum plus a band, summing them and then taking a high percentile over minutes makes the signal conservative twice over: a host is hot when its promises, not its load, approach capacity. This avoids reacting to second-scale spikes and keeps the signal monotone with what the host has committed. The cost is that hosts look fuller than they are, which is part of why the paper's utilisation claims are hard to read without the thresholds it withholds."
     },
     {
      "page": 6,
-     "quote": "a heuristic that was effective yet extremely fast and scalable (this",
-     "kind": "key",
-     "note": "Choosing what to migrate is online bin-packing and NP-hard, but the decision must take hundreds of milliseconds across hundreds of hosts. The answer is filter, then rank with binary preferences, then rank with numeric scores."
+     "quote": "the current memory image size and the dirtying rate during the",
+     "kind": "critique",
+     "note": "Pre-copy live migration copies memory while the guest runs and re-sends pages it dirties, so a write-heavy database with a large buffer pool can take long or fail to converge. The ranker then prefers the instance with the largest reservation, which removes the most heat but is also the slowest to move, so the two criteria pull against each other and the weights that settle it are not given. The paper also never reports migration duration, blackout time, or the latency hit to the migrated database, which is the customer most affected by the whole scheme."
     },
     {
      "page": 7,
      "quote": "the load is unevely distributed among the hosts such that some hosts",
-     "kind": "method",
-     "note": "Destination scoring mixes a best-fit term with a term that balances CPU, memory and network use. It leaves some hosts with headroom for big migrations, so the destination is not the emptiest host."
+     "kind": "key",
+     "note": "Deliberate imbalance is the paper's most quotable idea, and it is classical bin-packing reasoning. Spreading load evenly leaves every host with moderate free space, none of it large enough for a big instance, which is fragmentation by another name. Best fit concentrates load and keeps some hosts nearly empty, so one migration can move a large instance and clear real headroom. Borg and Twine score for spreading to limit correlated failure and interference; here the dominant risk is being unable to absorb growth, so the objective flips. The second scoring term then keeps CPU and memory use proportionate on each host.",
+     "refs": [
+      "borg-2015",
+      "twine-2020"
+     ]
     },
     {
      "page": 7,
-     "quote": "uses customer min ACU as the new instance",
-     "kind": "method",
-     "note": "A new instance is placed using the customer's minimum as its demand. Scale-up is fast and scale-down slow, so underestimating is cheap to fix and overestimating wastes capacity for a long time."
+     "quote": "less uses customer min ACU as the new instance’s resource demand.",
+     "kind": "key",
+     "note": "Placement uses the minimum because the costs of error are asymmetric. If the minimum underestimates, the instance grows in place within seconds; if the maximum overestimates, the host carries unused reservation for the long, deliberately slow scale-down period. The next paragraph adds the economic reason: the maximum costs the customer nothing, so customers set it high for peace of mind and it carries little information. A free maximum also means memory oversubscription measured against declared maxima is very large by design, so the meaningful constraint is the sum of reservations."
     },
     {
      "page": 7,
      "quote": "We maintain the fleet size below a number which allows for a locally computed",
      "kind": "limitation",
-     "note": "Per-second data from every instance makes the control computation grow with the fleet, so one heat-management server is sized to a bounded fleet. Scale is by cutting more fleets, not one bigger one."
+     "note": "The fleet manager is a single, centralised heat computation, and fleets are sized so it fits on one server. Scaling the service therefore means more fleets per zone, and each fleet is an independent packing domain: spare hosts in one fleet cannot absorb heat in another. That is the same trade Borg makes with cells, and it limits how much statistical multiplexing the oversubscription can exploit. The paper does not say how many fleets exist or how instances are assigned to them."
     }
    ]
   },
   {
-   "title": "5 Resource management within a host",
+   "title": "5 Resource Management Within a Host",
    "page": 7,
-   "summary": "The instance manager gathers per-second metrics, runs on a Nitro-based VM type, uses kernel changes to return memory, enforces limits with cgroups and hot-plug, and decides targets with deciders and a token bucket.",
+   "summary": "Instance managers read engine-reported buffer-pool usage and per-second OS metrics. The team rejected Firecracker because userspace I/O virtualisation added too much latency to Aurora's remote storage path and built a Nitro instance type with SR-IOV instead. Hosts overbook CPU and memory, and every instance is the same 128-ACU-capable VM, so the guest kernel was changed to avoid hoarding memory: offlining, cold-page reclamation, free-page reporting of 2 MB blocks and compaction. Limits are enforced with cgroups and with hot-plugging vCPUs and memory. Policy has two parts: boundary management (reserved ACU from the last minute's maximum, raised by any resource exceeding its per-ACU share, with growth through a size-dependent token bucket and slow scale-down) and in-place scaling (per-resource deciders converted to buffer-pool terms and combined by maximum).",
    "notes": [
-    {
-     "page": 8,
-     "quote": "of memory will eventually cause a crash. Therefore, we need to",
-     "kind": "method",
-     "note": "CPU shortage degrades gradually but memory shortage kills the process, so memory increases are approved quickly. The per-second sampling follows from this asymmetry."
-    },
     {
      "page": 8,
      "quote": "Unfortunately, it was found that the latency and CPU overhead of",
      "kind": "context",
-     "note": "Firecracker met the security and resize needs, but user-space IO virtualisation added too much latency to storage-bound reads. The team built a Nitro-based type with hardware IO virtualisation instead.",
+     "note": "A notable admission given that Marc Brooker co-authored the Firecracker paper. Firecracker emulates virtio devices in a userspace VMM, which is fine for short functions but adds latency and host CPU on every I/O. Aurora sends redo and page reads to a remote storage service, so workloads whose working set does not fit the buffer pool pay that overhead on most queries. Nitro offloads I/O to dedicated cards exposed through SR-IOV, avoiding the emulation. The lesson is that microVM density and boot speed do not help a long-running, I/O-latency-bound tenant.",
      "refs": [
-      "firecracker-2020"
+      "firecracker-2020",
+      "aurora-2018"
      ]
     },
     {
      "page": 8,
-     "quote": "By default, the Linux kernel views",
-     "kind": "method",
-     "note": "Linux treats unused memory as wasted and fills it with cache, which would make every instance grow toward its max ACU. Offlining, cold-page reclaim, free-page reporting and 2 MB compaction let the host take memory back."
+     "quote": "less guest kernel. By default, the Linux kernel views",
+     "kind": "key",
+     "note": "Oversized VMs plus a greedy guest kernel is the core memory problem, and it is twenty years old. Linux fills free memory with page cache, so a VM sized for 256 GB would eventually touch all of it and the host could never take it back. VMware ESX (OSDI 2002) answered with a balloon driver and an idle-memory tax; this paper's answer is free-page reporting (in mainline Linux since 5.7 in 2020), memory offlining and cold-page reclamation. The difference is granularity and cooperation: the guest reports free 2 MB blocks itself instead of the host guessing which pages are idle.",
+     "refs": [
+      "memory-resource-management-in-vmware-esx-server-2002"
+     ]
+    },
+    {
+     "page": 9,
+     "quote": "Cold page identification: A kernel process called DARC [1] con-",
+     "kind": "context",
+     "note": "The reference behind DARC is DAMON-based reclamation, the access-monitoring framework an AWS engineer upstreamed into Linux (DAMON in 5.15, its reclaim module in 5.16, 2021). So this layer is open and documented, unlike the policies above it. Swapping cold anonymous pages is a risky choice for a database, since a page fault on swapped memory costs far more than a buffer-pool miss to Aurora storage; the tiered-memory work of the same period, such as TPP (ASPLOS 2023), demotes cold pages to slower memory rather than to disk for that reason.",
+     "refs": [
+      "tpp-transparent-page-placement-for-cxl-enabled-t-2023"
+     ]
     },
     {
      "page": 9,
      "quote": "Nitro operates only at 2MB granularity to keep page",
-     "kind": "definition",
-     "note": "The hypervisor reclaims in 2 MB blocks to limit fault overhead, so the guest compacts scattered 4 KB free pages into 2 MB blocks to make reclaim possible."
+     "kind": "limitation",
+     "note": "Reclaiming memory at 2 MB keeps the host's page tables and fault rate manageable, but it means a single in-use 4 KB page pins a whole 2 MB block, so the guest must compact to free anything. Compaction costs CPU and fails around unmovable kernel allocations, and memory offlining has the same problem at larger block sizes unless memory sits in a movable zone. The paper reports no numbers on how much memory these mechanisms actually return or how long reclaim takes, which bounds how quickly scale-down can return capacity to the fleet."
     },
     {
      "page": 9,
-     "quote": "Regulated growth: The reserved ACU should be allowed to grow",
+     "quote": "manager implements a token bucket based regulator for the in-",
      "kind": "key",
-     "note": "Growth is rate-limited so that one fast-growing instance cannot overwhelm a host before migration frees room. This is the control that links the two levels."
+     "note": "This is the central control argument. Migration takes some time T and frees roughly the reservation of the instance moved, so if growth during T is bounded by the bucket (burst B plus rate R times T), a well-chosen single migration can absorb it with high probability. Rate and burst grow with current size because larger workloads ramp faster, which makes growth roughly multiplicative. The cost is deliberate: an instance may be refused growth that its host could have supplied, trading peak elasticity for a promise that holds. Without the parameters, readers cannot tell how long a climb from 0.5 to 128 ACUs takes."
     },
     {
-     "page": 9,
-     "quote": "observed distributions of migration duration and workload resource",
+     "page": 10,
+     "quote": "usage over the last 30 seconds; and (ii) P70 CPU usage over the",
      "kind": "method",
-     "note": "Token bucket rate and size are functions of the current max ACU, since bigger workloads need faster growth. They are tuned so that one well-chosen migration can absorb the growth the bucket allows."
+     "note": "The CPU decider builds in hysteresis: scale up when the median of the last 30 seconds exceeds the current size, scale down only when both that and the 70th percentile over 60 seconds are lower. With the rule that the final target is the maximum over all deciders, any resource can trigger growth but all must agree to shrink. Google's Autopilot uses similar windowed percentiles for container limits. The asymmetry protects the buffer pool from churn, but it also means customers pay for a slow decline after every spike, and the provider, who sets the policy, is also the party billing for it."
     },
     {
      "page": 10,
      "quote": "single projection by taking their maximum. This ensures that a",
-     "kind": "method",
-     "note": "Deciders for buffer pool, CPU, network and storage each propose a target. Taking the maximum means any resource can trigger a scale-up, but scale-down needs all of them to agree."
+     "kind": "critique",
+     "note": "Every decider is converted into buffer-pool terms because the ACU is a fixed bundle, 2 GB of memory per quarter vCPU. A CPU-bound or IOPS-bound workload therefore grows its memory, and pays for it, to get the CPU or bandwidth it needs. For databases this is a reasonable default, since more buffer pool often reduces I/O, but it makes the ACU a poor fit for compute-heavy analytics or small hot working sets. Providers with separate CPU and memory dimensions, such as Neon's compute units or Kubernetes in-place resizing, avoid this coupling at the cost of a harder packing problem."
     }
    ]
   },
   {
-   "title": "6 Empirical observations",
+   "title": "6 Empirical Observations and Evaluation",
    "page": 10,
-   "summary": "Two production PostgreSQL fleets show that nearly every scale-up is handled locally. A simulation shows the unbalanced placement beats plain best-fit.",
+   "summary": "The evaluation uses two PostgreSQL fleets in January 2024: 33,792 instances over 17 days in us-east-1 and 12,467 over 31 days in us-west-2. Of 16.4 million and 8.2 million scale-up events, 2,923 and 1,214 needed live migration, about 1.6 migrations each on average, and hosts crossed the freeze threshold 198 and 48 times. A simulation replays the fleets' reserved-ACU traces with a pure best-fit destination rule and finds 82% and 57% more migrations, busy hosts 10 to 12% more utilised, and 55 to 57% more time frozen. A normalised timeline shows one migration making room for a neighbour's growth. Fleet sizes, utilisation, thresholds, token-bucket settings and migration times are withheld as proprietary.",
    "notes": [
     {
      "page": 10,
      "quote": "while the vast majority (99.98%) were satisfied completely via our",
-     "kind": "result",
-     "note": "In Fleet 1, 16.4 million scale-ups led to only 2,923 needing a migration. Over half of those needed one migration, which shows that the packing rule rarely forces a move."
+     "kind": "critique",
+     "note": "The denominator flatters the result. Sixteen million events from 33,792 instances in 17 days is about 29 scale-ups per instance per day, most of them half-ACU steps within a host's slack; the interesting events are the large, fast climbs, which are exactly the ones that need migration. A per-event ratio says nothing about how long a scaling instance waited, how long freezes lasted, or what latency customers saw. Without host utilisation, the same 99.98% is consistent with tightly packed hosts and with generous headroom, so it cannot show the efficiency the paper claims."
     },
     {
      "page": 11,
-     "quote": "For Fleet 1, we find that the total number of live migrations with",
+     "quote": "the total number of live migrations with baseline is 82% higher",
      "kind": "result",
-     "note": "A plain best-fit placement caused 82% more migrations and about 10% higher busy-host utilisation, and left instance allocations frozen for 55% longer. Keeping lightly loaded hosts pays for itself."
+     "note": "Read this comparison carefully. The baseline packs better: busy hosts run 10 to 12% hotter, so the heuristic is buying fewer migrations and less freezing by giving up some utilisation, a reasonable trade but not a free win. The simulation replays reservation traces produced under the real policy, so it ignores feedback: freezes and migrations change how reservations evolve. And the only alternative tried is one variant of the destination rule; there is no comparison with a balancing policy, different thresholds, a predictive approach, or v1."
     },
     {
      "page": 11,
-     "quote": "Our technique maintains a few more empty or",
-     "kind": "limitation",
-     "note": "The comparison is a simulation against a single alternative, and absolute fleet sizes and thresholds are withheld as proprietary, so the exact trade-off cannot be reproduced."
+     "quote": "concluded mainly because the scaling instance did not scale up any",
+     "kind": "critique",
+     "note": "The case study admits that the host stayed below threshold because the workload stopped growing, not because the migration created enough room. It shows the mechanism firing in the easy case, a single migration of a different instance during a short burst, with all times and capacities normalised to hide migration duration. A case where growth continued past one migration, or where a freeze occurred, would have been more informative about the design's limits."
     }
    ]
   },
   {
-   "title": "7-8 Related work and lessons learnt",
-   "page": 12,
-   "summary": "Places the system against overbooking, predictive control and live-migration work, then lists lessons: start simple, aim for predictable elasticity, stay reactive and keep the two control levels loosely coupled.",
+   "title": "7 Related Work, 8 Lessons Learnt",
+   "page": 11,
+   "summary": "Related work places the design among overbooking, complementary co-location and predictive or reactive autoscaling, and distinguishes it by relying on recent observations plus an agile migration facility rather than long-term profiling. The authors say predictive management of fleet size and migrations is under investigation, since reactive control is weakest at releasing resources. They claim live migration is rare as a control knob in commercial systems and that keeping a cluster unbalanced is unusual. The lessons: start simple, design for predictable elasticity even at the cost of peak growth, keep fleet and host control loosely coupled, and co-design hypervisor and kernel with the database.",
    "notes": [
     {
      "page": 12,
-     "quote": "their system load balanced [23], Aurora Serverless falls into the less",
-     "kind": "context",
-     "note": "Deliberate imbalance is rare in cluster scheduling but suits a system with expensive moves and bursty growth."
+     "quote": "preliminary investigation suggests that a particular weakness of",
+     "kind": "hindsight",
+     "note": "Reactive control's weak side is release: with slow, cautious scale-down, an instance after a daily peak sits at high reservation for minutes, and hosts emptied overnight cannot be returned because fleet sizing works over weeks. Predicting time-of-day patterns, which earlier work from Azure and Google already did for VMs and containers, would let the system pre-migrate before peaks and consolidate in troughs. AWS's own later step was the other end of the range, letting idle databases pause at zero capacity from November 2024, rather than a predictive controller."
     },
     {
      "page": 12,
-     "quote": "We found it effective to have the fleet-wide vs. host-level aspects",
-     "kind": "key",
-     "note": "The only coupling is the fleet manager lowering one instance's limit on a hot host. That keeps each controller simple and lets them scale separately."
-    },
-    {
-     "page": 12,
-     "quote": "The key merit of reactive control over",
-     "kind": "limitation",
-     "note": "Reactive control is simple but poor at releasing idle capacity. The authors suggest prediction, such as time-of-day patterns, as the next step for scale-down and fleet sizing."
+     "quote": "in establishing live migration as an effective control knob for a",
+     "kind": "critique",
+     "note": "The novelty claim is overstated. VMware's Distributed Resource Scheduler has used vMotion live migration to rebalance load across hosts in commercial deployments since about 2006, and Sandpiper (NSDI 2007) studied hot-spot mitigation by migration in detail. What is new here is using migration as the backstop for a per-instance elasticity promise on a latency-sensitive database at cloud scale, and tying growth rate to migration speed. That is a real contribution, but it is a refinement of an established tool, not its establishment."
     }
    ]
   }
  ],
+ "evaluation": "The evidence comes from three places. Figure 1 is a demonstration: a read-only sysbench workload chosen to swing between near zero and over 200,000 queries per second, compared with a provisioned instance fixed at the 128-ACU peak. Section 6.2 reports fleet counters from two PostgreSQL fleets in January 2024. Section 6.3 is a trace-driven simulation of one alternative destination heuristic. Section 6.4 is one normalised migration timeline.\n\nThe numbers that matter are 99.98% of scale-ups served in place, about 1.6 migrations per migration-requiring scale-up, 198 and 48 freeze episodes, and the simulation's 82% and 57% more migrations for pure best fit. How to read them:\n\n- **The unit is the scale-up event**, about 29 per instance per day, mostly small steps. It hides the size and speed distribution of growth, and the hard cases are the large, fast ones.\n- **Customer impact is not measured.** No latency or throughput during migration, no freeze durations, no time to climb from minimum to maximum, no tail behaviour for the migrated instance.\n- **Efficiency is not measured either.** Host utilisation, oversubscription ratios, thresholds, token-bucket parameters and migration times are all withheld. The paper's central claim, balancing high utilisation against elasticity, cannot be checked from its own data.\n- **Baselines are thin.** One destination variant, in an open-loop replay that ignores how freezes change reservations; no comparison with balancing, prediction, different thresholds or v1. The baseline actually achieves higher utilisation, so the result is a trade, not a dominance.\n- **Figure 1's comparison is generous.** A peak-provisioned baseline and ACU-hours rather than dollars; serverless ACU-hours carry a list-price premium.\n- **Scope.** Only PostgreSQL, two regions, one month, a period the paper describes as a growth phase for the service.\n\nThe claims that do follow: in-place scaling handles almost all growth without moving anything, single migrations usually suffice when it does not, and unbalanced best-fit packing cuts migrations relative to pure best fit. Whether the hosts are run hot, which is the point of the design, is asserted rather than shown. This is common for production papers from large providers, and readers should weigh the design reasoning, which is detailed and sound, above the numbers.",
+ "strengths": [
+  {
+   "point": "Clear control argument linking growth rate to remediation speed",
+   "detail": "The token bucket is tuned from measured migration times so that growth during one migration fits in the space that migration frees. This turns an informal goal, predictable elasticity on oversubscribed hosts, into a quantitative condition that can be tuned and monitored, and it applies to any system that remedies overload by moving work."
+  },
+  {
+   "point": "Deliberate imbalance as a packing objective",
+   "detail": "Recognising that even spreading fragments free space, and that a few near-empty hosts make large migrations possible, is a useful counterpoint to the spreading objectives of Borg-style schedulers. The simulation supports it with 57 to 82% fewer migrations than pure best fit."
+  },
+  {
+   "point": "Honest account of a failed first design",
+   "detail": "The v1 section explains concretely why session transfer could not work (quiet points, non-transferable state, per-version porting, factor-of-two steps), which is rare in industry papers and more instructive than the success story."
+  },
+  {
+   "point": "Full-stack mechanisms described",
+   "detail": "The paper covers the guest kernel (free-page reporting, offlining, DAMON-based reclaim, 2 MB compaction), the hypervisor choice and why Firecracker was rejected, and engine-reported working sets. That makes visible how much of serverless databases depends on layers below the database."
+  },
+  {
+   "point": "Scaling band solves an observability problem",
+   "detail": "Keeping the reservation slightly above usage makes demand visible before it is capped, a subtle point for memory, where a capped database shows slower queries rather than higher usage."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Evidence withholds the efficiency numbers",
+   "detail": "Utilisation, thresholds, token-bucket parameters, fleet sizes and migration durations are proprietary, so the trade-off the paper is about cannot be evaluated. A normalised utilisation distribution, or percentiles of freeze and migration duration, would have been publishable without revealing absolute capacity."
+  },
+  {
+   "point": "Customer-visible impact unmeasured",
+   "detail": "There is no latency during migration, no freeze duration, no time to scale from minimum to maximum, and no cost to the migrated instance. Counting events is not the same as measuring elasticity experienced by a workload."
+  },
+  {
+   "point": "Purely reactive, slow to release",
+   "detail": "The authors admit reactive control is weak at releasing resources, and fleet sizing runs on weeks. Predictive systems such as Autopilot and Resource Central had shown periodicity is exploitable years before; AWS's later addition of pause-at-zero addresses idleness but not diurnal consolidation."
+  },
+  {
+   "point": "Vertical ceiling",
+   "detail": "A writer can grow only to 128 ACUs, half a host, so workloads that outgrow one machine need different products. AWS later raised the cap and launched Aurora Limitless and Aurora DSQL for horizontal scale, which confirms that in-place scaling is one part of a serverless database story."
+  },
+  {
+   "point": "Fixed ACU shape couples CPU and memory",
+   "detail": "Because every decider is expressed in buffer-pool terms and an ACU bundles 2 GB with a quarter vCPU, CPU- or I/O-bound workloads pay for memory they do not need, and packing cannot exploit complementary instances as well as it could with separate dimensions."
+  },
+  {
+   "point": "Narrow comparison and open-loop simulation",
+   "detail": "Only one destination-rule variant is compared, by replaying reservation traces produced under the real policy, which ignores feedback from freezes and migrations. No balancing, predictive or threshold-sweep alternatives are shown, and the baseline's higher utilisation is presented as a cost rather than as the other side of a trade."
+  },
+  {
+   "point": "Overstated novelty of migration as a control knob",
+   "detail": "VMware DRS and Sandpiper used live migration for load management long before; the paper's contribution is the coupling to a per-instance growth promise, which it could have stated more precisely."
+  }
+ ],
+ "hindsight": "The paper describes a system already in production for two years, so hindsight here is mostly about what AWS and its competitors did next, and what the design implies for others.\n\n**AWS filled the gaps the paper names.** In late 2024 Aurora Serverless v2 gained a minimum of zero ACUs with automatic pause and a resume of roughly fifteen seconds, the scale-to-zero trade the capacity-bounds section treats as hard, and AWS raised the maximum from 128 to 256 ACUs. Aurora Serverless v1, the session-transfer design, was scheduled for retirement. For workloads that outgrow one writer, AWS shipped Aurora Limitless Database (sharded PostgreSQL, 2024) and announced Aurora DSQL in December 2024, a distributed SQL service with independent scaling of query processors, transaction adjudication and storage. That is an acknowledgement that vertical in-place scaling, however well managed, is one tier of the product rather than the whole answer.\n\n**Competitors chose different cuts.** Neon (launched 2022, acquired by Databricks in 2025) runs PostgreSQL compute in VMs with memory hot-plug over separated page servers and treats scale to zero as the default; its autoscaler is reactive too. PolarDB Serverless (SIGMOD 2021) disaggregated the buffer pool into a shared remote memory pool so compute can scale without moving cache, and PolarDB-MP (SIGMOD 2024) extended that to multiple primaries. Azure SQL serverless had offered auto-pause since 2019. CockroachDB's serverless tier ran tenants as SQL pods over shared storage, scaling out rather than up. The paper's approach is the most conservative of these in engine changes and the most demanding in virtualisation.\n\n**The general ideas travelled.** Rate-limiting growth to the speed of remediation and keeping spare hosts for migration are now common framing in discussions of oversubscribed platforms, and Kubernetes' in-place pod resize (alpha in 1.27 in 2023, beta in 1.33 in 2025) brings the same vertical, in-place model to containers, along with the same packing questions. Guest-cooperative memory return through free-page reporting and DAMON-based reclaim has become standard practice for elastic VMs.\n\n**What remains contested** is evidence. Because the paper withholds utilisation and migration costs, outside researchers cannot tell how close to the efficient frontier the design runs, and later academic work on serverless databases has had to model these trade-offs from scratch. The design reasoning has aged well; the evaluation method, counting events rather than measuring experienced elasticity, is the part to avoid copying.",
+ "future": "Keep in-place vertical scaling as the first response, the scaling band, the coupling of growth rate to migration speed and the deliberately unbalanced packing. Change these:\n\n- **Add prediction where it pays.** Per-instance time-of-day models to raise reservations and pre-migrate before predictable peaks, and to consolidate hosts during troughs, with reactive control as the fallback. This targets the release weakness the authors name.\n- **Unbundle the ACU.** Bill and pack CPU and memory separately, or offer a few shapes, so CPU-bound workloads do not inflate their buffer pools and the fleet can co-locate complementary instances.\n- **Tier the memory.** Cold buffer-pool pages could be demoted to CXL-attached or pooled memory rather than dropped or swapped, which makes scale-down cheaper for the customer (a warm cache returns faster) and gives the host finer reclaim than 2 MB compaction.\n- **Faster or cheaper remediation.** Post-copy or hybrid migration for write-heavy instances, and moving read replicas before writers, would shrink the time the token bucket has to cover and allow faster growth.\n- **Publish customer-centred metrics.** Percentiles of time to scale, freeze duration and migration blackout, normalised if necessary, so customers can compare serverless and provisioned honestly.\n\nOpen problems: pricing that does not make the provider the beneficiary of slow scale-down, scale to zero with a warm-cache resume measured in milliseconds rather than seconds, and a principled way to set oversubscription against a stated elasticity guarantee rather than by empirical tuning.",
+ "refs": [
+  "aurora-2018",
+  "socrates-2019",
+  "polardb-mp-2024",
+  "firecracker-2020",
+  "memory-resource-management-in-vmware-esx-server-2002",
+  "borg-2015",
+  "twine-2020",
+  "serverless-in-the-wild-2020",
+  "tpp-transparent-page-placement-for-cxl-enabled-t-2023",
+  "cockroachdb-2020",
+  "spanner-2012",
+  "cloud-programming-simplified-a-berkeley-view-on-2019"
+ ],
  "terms": [
   {
-   "term": "ACU (Aurora Capacity Unit)",
-   "meaning": "The billing and sizing unit: 2 GB of memory with matching CPU, network and storage throughput."
+   "term": "Aurora Capacity Unit (ACU)",
+   "meaning": "The billing and scaling unit: 2 GB of memory with a proportional share of CPU (0.25 vCPU at the time), network and block I/O. Instances range from 0.5 to 128 ACUs and are billed per second."
   },
   {
    "term": "Reserved ACU",
-   "meaning": "The current allocation boundary of an instance, kept slightly above its measured usage."
+   "meaning": "The capacity an instance currently holds on its host, set slightly above recent usage. It is what the customer pays for and what the fleet manager sums to measure host heat."
   },
   {
-   "term": "Hot host",
-   "meaning": "A host whose aggregate reserved ACUs exceed a threshold on CPU, memory, network or IO, triggering migration."
+   "term": "Scaling band",
+   "meaning": "The gap between an instance's usage and its reserved ACU, into which it can grow instantly and which makes growth visible before it is capped."
+  },
+  {
+   "term": "Boundary management",
+   "meaning": "The instance manager's adjustment of the reserved ACU: up through a token bucket, down slowly after sustained low use."
   },
   {
    "term": "In-place scaling",
-   "meaning": "Changing an instance's resources on its current host with no move and usually no pause."
+   "meaning": "Changing the resources a running database VM and engine use (memory, vCPUs, buffer pool) without restarting or moving it."
   },
   {
-   "term": "Instance manager / fleet manager",
-   "meaning": "The per-instance controller that scales within a host, and the fleet-level service that migrates instances and sizes the fleet."
+   "term": "Heat",
+   "meaning": "A host's load measured as a high percentile of the summed reserved ACUs of its instances over recent minutes, compared against thresholds."
   },
   {
-   "term": "Token bucket",
-   "meaning": "A rate limiter, here capping how fast an instance's reserved ACU may grow."
+   "term": "Hot host",
+   "meaning": "A host whose heat exceeds the migration threshold; above a second, higher threshold its instances are frozen at their current reservations."
+  },
+  {
+   "term": "Freeze (fleet-manager cap)",
+   "meaning": "Temporarily lowering an instance's permitted maximum to its current reservation while migrations relieve its host, the only channel from fleet to host control."
+  },
+  {
+   "term": "Token bucket regulation",
+   "meaning": "Limiting growth of the reserved ACU to a rate and burst that rise with current size, chosen so one migration can absorb the growth allowed during it."
+  },
+  {
+   "term": "Unbalancing",
+   "meaning": "Packing instances best-fit so some hosts stay nearly empty as destinations for large migrations, rather than spreading load evenly."
+  },
+  {
+   "term": "Oversubscription",
+   "meaning": "Allowing the sum of vCPUs, or of customer maximum ACUs, on a host to exceed its physical capacity, relying on instances not all peaking together."
+  },
+  {
+   "term": "Free page reporting",
+   "meaning": "A guest mechanism that tells the hypervisor which 2 MB blocks are free so it can reclaim them, instead of the host guessing or ballooning."
+  },
+  {
+   "term": "Session transfer",
+   "meaning": "Aurora Serverless v1's scaling method: moving client sessions to a differently sized backend at a quiet point, abandoned in v2."
   }
  ],
  "questions": [
-  "Why does Aurora Serverless keep some hosts deliberately lightly loaded rather than balancing load?",
-  "Why limit scale-up with a token bucket even when the host has spare headroom right now?",
-  "What did v1's session-transfer scaling cost customers, and how does in-place scaling avoid it?",
-  "Why do the deciders use the maximum for scale-up but need agreement for scale-down?",
-  "What does the paper say reactive control is bad at, and how might prediction help?"
+  {
+   "q": "Why does Aurora Serverless limit how fast an instance can grow even when its host has free capacity?",
+   "a": "Because the guarantee that matters is predictability across the fleet, not peak speed for one instance. If a fast-growing instance can fill its host before the fleet manager finishes a migration, every instance on that host is stuck, including ones that did nothing wrong. Bounding growth so that burst plus rate times migration time fits within the room one migration frees makes the promise hold with high probability. The cost is that some instances grow slower than the hardware allows, which the paper accepts explicitly."
+  },
+  {
+   "q": "Why keep the fleet unbalanced instead of spreading load evenly?",
+   "a": "Even spreading leaves every host with moderate free space and none with enough for a large instance, which is fragmentation. Since an instance can grow to half a host, a migration destination must be nearly empty. Best-fit packing concentrates load and preserves such hosts, so one migration can relieve a hot host. The simulation shows 57 to 82% fewer migrations than pure best fit, at the cost of 10 to 12% lower utilisation on busy hosts, so it is a trade rather than a free improvement."
+  },
+  {
+   "q": "Why did Aurora Serverless v1's session-transfer approach fail?",
+   "a": "It required finding quiet points with no in-flight transactions, which many workloads never had. Some session state, such as temporary tables, could not move, and the engine changes had to be ported to each new MySQL and PostgreSQL version. Capacity could only double or halve, so scaling overshot or lagged load. v2 moved the problem below the engine, growing the VM in place and migrating whole VMs, which needs no cooperation from in-flight work."
+  },
+  {
+   "q": "How would you evaluate whether Aurora Serverless actually runs its hosts efficiently?",
+   "a": "You would need the distribution of host utilisation over time, the oversubscription ratio of reservations to physical capacity, and how both relate to customer-visible outcomes: time to scale from minimum to maximum, freeze durations, and migration blackout and latency impact. The paper reports event counts instead, and 99.98% in place is consistent with either tight or loose packing. A credible evaluation would sweep thresholds or token-bucket parameters in simulation and show the frontier between utilisation and elasticity, with closed-loop replay."
+  },
+  {
+   "q": "Why place new instances at their minimum ACU rather than their maximum?",
+   "a": "In-place growth is fast and scale-down is deliberately slow, so underestimating costs a few seconds of growth while overestimating ties up capacity for a long time. The maximum is also free for customers to set, so most set it high and it carries little information. Placing at the minimum plus the scaling band, and relying on migration when estimates prove low, gives far denser packing."
+  },
+  {
+   "q": "What is the role of the scaling band, and why is it needed for memory especially?",
+   "a": "It lets an instance grow instantly and, more subtly, makes demand observable. A database capped at its memory limit just evicts buffer pages and gets slower, so usage stays flat and a usage-based controller sees no reason to grow. Keeping reservation slightly above usage means growth shows up as rising usage first. CPU saturation is visible as high utilisation, but memory pressure is censored without the band."
+  },
+  {
+   "q": "Reactive or predictive autoscaling for a serverless database: which would you choose?",
+   "a": "Reactive as the base, because it needs no model and copes with new workloads, and predictive on top for periodic workloads. The paper's own data point is that reactive control is weakest at releasing resources, so prediction pays most for pre-migrating before daily peaks and consolidating hosts during troughs. Autopilot and Resource Central showed that history predicts container and VM demand well. The risk of prediction is acting on a wrong forecast, which the reactive loop and token bucket can still contain."
+  },
+  {
+   "q": "Why did the team reject Firecracker, and what does that tell you about choosing a virtualisation layer?",
+   "a": "Firecracker emulates I/O devices in a userspace VMM, which adds latency and host CPU per I/O. Aurora's compute instances read pages and send redo to a remote storage service, so workloads that miss the buffer pool pay that overhead constantly. Nitro offloads I/O to hardware via SR-IOV. The lesson is that microVMs optimise for density and start time, which suit short functions, while long-running, I/O-latency-bound tenants need fast I/O paths more than fast boots."
+  },
+  {
+   "q": "Compare Aurora Serverless with a disaggregated-memory design like PolarDB Serverless.",
+   "a": "Aurora keeps the buffer pool inside each VM and moves or grows the VM, so a migration moves the cache and scale-down discards it. PolarDB Serverless puts the buffer pool in a remote memory pool over RDMA, so compute nodes can be resized or replaced while the cache stays warm, at the cost of a remote memory access on misses in the local cache and a dependency on RDMA hardware. Aurora's approach needs no engine changes to cache management and runs on standard Nitro hosts; PolarDB's makes elasticity cheaper per event but couples the system to a specialised network."
+  }
  ],
  "related": [
   {
    "id": "aurora-2018",
-   "why": "The provisioned Aurora design, storage layer and engine that Serverless reuses."
+   "why": "The storage-compute separation that makes in-place compute scaling possible; Aurora Serverless inherits its six-way replicated storage unchanged."
   },
   {
    "id": "firecracker-2020",
-   "why": "The microVM monitor the team evaluated and rejected for storage-latency reasons."
+   "why": "The microVM the team evaluated first and rejected because userspace I/O virtualisation hurt Aurora's remote storage path."
+  },
+  {
+   "id": "memory-resource-management-in-vmware-esx-server-2002",
+   "why": "The classic treatment of reclaiming guest memory under overcommit, which the guest kernel changes here revisit with cooperative free-page reporting."
   },
   {
    "id": "borg-2015",
-   "why": "Cluster-level scheduling and overcommit ideas that Aurora Serverless adapts for databases."
+   "why": "Overcommit and reclamation at cluster scale, but with a spreading objective that this paper deliberately inverts."
   },
   {
-   "id": "dynamodb-2022",
-   "why": "Another managed database at AWS, which handles elasticity by scaling out and admission control instead of vertical scaling."
+   "id": "polardb-mp-2024",
+   "why": "A competing cloud-native database line that disaggregates memory instead of scaling a VM in place."
   },
   {
-   "id": "serverless-in-the-wild-2020",
-   "why": "Characterises serverless demand patterns, a different view of the same bursty-load problem."
+   "id": "socrates-2019",
+   "why": "SQL Server's version of separated compute and storage, the architectural precondition for elastic compute in all these systems."
+  },
+  {
+   "id": "tpp-transparent-page-placement-for-cxl-enabled-t-2023",
+   "why": "Kernel-level cold-page demotion to slower memory, an alternative to the swap-based cold-page reclaim used in the guest here."
+  },
+  {
+   "id": "cloud-programming-simplified-a-berkeley-view-on-2019",
+   "why": "Predicted serverless would spread through managed backend services; Aurora Serverless is a direct instance of that prediction for databases."
   }
  ]
 }

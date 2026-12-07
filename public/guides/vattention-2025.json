@@ -1,218 +1,411 @@
 {
  "id": "vattention-2025",
- "tldr": "vAttention keeps each request's KV cache contiguous in virtual memory but backs it with physical GPU pages only as the request grows, using CUDA's virtual memory APIs. That removes the fragmentation problem without PagedAttention's non-contiguous layout, so unmodified attention kernels work and run faster.",
- "why": "PagedAttention solved KV cache fragmentation by splitting the cache into small blocks, but it made every attention kernel, and the serving framework, aware of block tables. That cost kernel speed, engineering effort and CPU time, and new kernels such as FlashAttention-3 shipped without paging support. The paper argues the real mistake is doing demand paging in user space when the GPU driver can do it, and shows how to make that practical.",
+ "version": 2,
+ "tldr": "vAttention keeps each request's KV cache in one contiguous range of virtual addresses and maps physical GPU pages into it only as the context grows, using CUDA's virtual memory management APIs instead of PagedAttention's software block tables. Because the GPU's MMU does the translation, attention kernels written for contiguous tensors work without paging support, and the paper hides the cost of driver calls by mapping one iteration ahead and recycling finished requests' slots. Verdict: a sound diagnosis of where PagedAttention puts address translation, with real gains on long, prefill-heavy prompts, but its per-request slot layout makes prefix sharing awkward, small pages need a patched driver, and the ecosystem answered by making paged kernels fast instead.",
+ "why": "Every LLM serving engine must decide which layer owns address translation for the KV cache, and this paper is the clearest statement of the alternative to block tables. It is the standard reference when an interviewer asks whether PagedAttention is the right abstraction, and its techniques (CUDA VMM, deferred reclamation, overlapped mapping) reappeared in GPU memory sharing and RL weight offloading even though engines kept paging.",
+ "context": "By early 2024 **PagedAttention** (vLLM, SOSP 2023) had become the default way to allocate KV cache in LLM serving. It splits each request's cache into fixed-size blocks, allocates them on demand from a pool, and records their addresses in a per-request **block table** that every attention kernel must follow. That fixed the fragmentation problem of earlier systems such as Orca and FasterTransformer, which reserved a buffer for the model's maximum context per request and wasted most of it. TensorRT-LLM, Hugging Face TGI and LightLLM adopted the idea, and kernel libraries added paged variants: FlashAttention-2 gained a paged KV path in 2024 and FlashInfer was built around page tables from the start.\n\nThe cost of that choice showed up as kernel work. Attention kernels were changing fast (Flash-Decoding in late 2023, FlashInfer, FlashAttention-3 for Hopper in mid 2024, cuDNN's fused attention), and every new kernel had to be taught to walk block tables before an engine could use it. The authors, a Microsoft Research India group (Prabhu, Nayak, Mohan, Ramjee, Panwar) that had also built Sarathi-Serve and the Vidur simulator, catalogued the symptoms in Table 1: paged prefill kernels up to 37% (FlashAttention-2) and 42% (FlashInfer) slower than their non-paged twins, vLLM's own paged decode kernel up to 2.8x slower than FlashAttention-2's, block-table preparation eating CPU time in Python front ends, and FlashAttention-3 shipping without paging at all.\n\nTheir diagnosis borrows directly from operating systems. PagedAttention was inspired by demand paging but implements it in user space, so the application does what an OS and an MMU normally do. The reason it had to is that `cudaMalloc` couples virtual and physical allocation: reserving address space commits memory. Since CUDA 10.2 (2019), though, the driver has exposed lower-level calls (`cuMemAddressReserve`, `cuMemCreate`, `cuMemMap`) that separate the two, the same mechanism PyTorch later used for expandable allocator segments and GMLake (ASPLOS 2024) used to defragment training memory.\n\nThe bet is that virtual address space is effectively free (a 64-bit process has about 128 TB of user space), so the engine can reserve a contiguous slot per possible request at maximum context and pay for physical memory only as tokens arrive. Two obstacles had to be solved: driver calls cost tens of microseconds each and a 60-layer model needs 120 of them to grow one request, and the public API maps only 2 MB pages, which is far too coarse for KV caches whose per-layer, per-token size is a few kilobytes. The paper hides the first with scheduling tricks and attacks the second by patching NVIDIA's open-source unified-memory driver.",
  "contributions": [
-  "A design that reserves contiguous virtual memory for the maximum batch and maps physical pages on demand, decoupling virtual and physical allocation",
-  "A small API (init, alloc_reqid, free_reqid, step) that plugs into a serving framework and supports unmodified attention kernels",
-  "Latency hiding: overlapped background mapping for decode, deferred reclamation and eager allocation for prefill",
-  "A driver extension supporting 64KB, 128KB and 256KB pages instead of the 2MB minimum, to cut internal fragmentation",
-  "Up to 1.23 times higher serving throughput than PagedAttention kernels, and out-of-the-box support for FlashAttention-3"
+  "Identifies the costs of user-space paging for KV caches: kernel rewrites, a duplicated translation layer in the serving framework, extra instructions and register pressure in paged kernels, and CPU time preparing block tables.",
+  "Designs vAttention, which reserves one contiguous virtual buffer per layer for K and V sized for the maximum batch at maximum context and maps physical page-groups into each request's slot on demand through CUDA VMM APIs.",
+  "Hides mapping latency with three LLM-specific techniques: mapping decode pages one iteration ahead on a background thread, handing a finished request's already-mapped slot to the next arrival, and eagerly mapping pages for the next slot to be issued.",
+  "Adds 64 KB, 128 KB and 256 KB page-group allocation to NVIDIA's open-source unified-memory driver, and offers tensor slicing across layers as a driver-free alternative for 2 MB pages.",
+  "Shows on Yi-6B, Llama-3-8B and Yi-34B on A100s that non-paged FlashAttention-2 and FlashInfer kernels backed by vAttention match paged decode throughput and beat paged prefill by up to 1.36x, and that FlashAttention-3 runs on H100 with no integration work."
  ],
  "sections": [
   {
-   "title": "1-2 Introduction and background",
+   "title": "Abstract, Table 1 and 1 Introduction",
    "page": 1,
-   "summary": "The KV cache dominates GPU memory and its final size is unknown ahead of time. Static reservation wastes memory, and PagedAttention fixes that by allocating blocks on demand, but at a hidden price.",
+   "summary": "The introduction frames the problem as a consequence of dynamic allocation: once memory is allocated piecemeal, objects stop being contiguous, and PagedAttention pushed that non-contiguity up into the virtual layout that kernels see. Table 1 lists symptoms from five libraries to argue the cost is general. The root cause is identified as cudaMalloc's reservation-based model, which allocates physical memory whenever virtual memory is reserved. The proposed fix is to decouple the two with CUDA's VMM APIs, and the introduction previews the two practical obstacles (call latency and 2 MB granularity) and how they are handled.",
    "notes": [
+    {
+     "page": 1,
+     "quote": "Despite being in an actively maintained code repository",
+     "kind": "critique",
+     "note": "Table 1 mixes three kinds of evidence and only one of them is about paging itself. vLLM's kernel being 2.8x slower than FlashAttention-2 is a statement about kernel quality: Table 7 later shows FlashAttention-2's own paged kernel is as fast as the non-paged one in decode. TensorRT-LLM's Python front-end overhead is an implementation artefact that its own maintainers fixed by moving to C++. The paged prefill slowdowns are the genuine intrinsic cost. Read the table as evidence that block tables impose an engineering tax across the ecosystem, not that paging is inherently slow."
+    },
     {
      "page": 2,
      "quote": "dynamically allocated objects are not guaranteed to be contiguous",
      "kind": "key",
-     "note": "PagedAttention changes the virtual layout of the KV cache from one tensor to scattered blocks. Everything above it, kernels and the framework, then has to cope with that layout."
+     "note": "This is the paper's thesis, and it is narrower than it sounds. Non-contiguity is not a problem in itself; the issue is who translates addresses. With block tables the kernel does translation in software on every tile load, which costs index arithmetic, extra registers and a different code path per kernel. With vAttention the GPU's MMU translates in hardware, which is not free either (TLB misses), but is invisible to kernel authors. The paper is therefore arguing about where complexity lives, not about whether fragmentation can be avoided: both designs bound waste to roughly one page per request."
     },
     {
      "page": 2,
-     "quote": "the runtime allocates both virtual and physical memory on the GPU",
+     "quote": "physical memory is allocated even if the corresponding virtual memory is not accessed",
      "kind": "context",
-     "note": "cudaMalloc commits physical memory even for pages never touched, unlike OS demand paging. That is why systems moved paging into user space. CUDA's lower-level VMM APIs let virtual and physical allocation be separated."
-    },
-    {
-     "page": 2,
-     "quote": "the average decode length for the chat-based sharegpt dataset is 415 tokens",
-     "kind": "context",
-     "note": "Reserving for a 200K context to serve a request that produces 415 tokens shows why static allocation limits batch size and throughput."
+     "note": "This is why serving engines could not simply reserve a huge KV tensor and let the OS handle it, as a CPU program would with mmap and lazy page faults. cudaMalloc commits memory up front, and GPUs (outside unified memory) do not fault pages in on first touch. The decoupled VMM calls arrived in CUDA 10.2 in 2019 and were mostly used by framework allocators: PyTorch's expandable-segments mode grows allocations by mapping new physical chunks behind a fixed virtual range, and GMLake stitches fragmented physical chunks into one virtual tensor for training. vAttention's contribution is applying the mechanism to the KV cache, where growth is slow and predictable."
     }
    ]
   },
   {
-   "title": "3 Issues with PagedAttention",
+   "title": "2 Background and 3 Issues with the PagedAttention Approach",
    "page": 3,
-   "summary": "Three costs: kernels must be rewritten to follow block tables, the serving framework duplicates what the OS does for address translation, and both CPU and GPU execution slow down.",
+   "summary": "Section 2 recaps prefill and decode, the KV cache layout of pre-paging systems (a [B, L, H, D] tensor per layer), and how PagedAttention allocates fixed blocks on demand. Section 3 makes three charges. Paged kernels must be rewritten, so production systems lag behind kernel research. The serving framework duplicates the OS's translation job by maintaining block tables. And there is runtime overhead on both sides: more instructions and register spills in GPU kernels, sensitivity to block size, and CPU time spent building padded block-table tensors every iteration.",
    "notes": [
     {
      "page": 3,
      "quote": "PagedAttention implements demand paging in user space whereas conventional demand paging is transparent",
-     "kind": "key",
-     "note": "The central argument. In an OS, applications see contiguous addresses and the kernel handles paging. PagedAttention pushes that job into applications."
+     "kind": "critique",
+     "note": "vAttention is not transparent either, so this contrast flatters it. The framework must obtain a slot id per request, call step() with every request's length before each iteration, react to step() failures by preempting, and run kernels that accept a mapping from query rows to cache slots. What vAttention removes is translation inside kernels; it keeps a user-space allocator that predicts and maps memory. The honest framing is that it moves the page table from kernel arguments into the MMU while the policy still lives in the serving framework, which is the same split an OS has with a user-level memory manager."
     },
     {
      "page": 4,
      "quote": "Our analysis reveals that the number of instructions executed in PagedAttention kernels is 7",
      "kind": "result",
-     "note": "Paged prefill kernels in FlashAttention-2 and FlashInfer are up to 37 and 42 percent slower than non-paged versions. Extra instructions and register pressure from caching page indices explain part of it."
+     "note": "The 7 to 13% extra instructions and register spills explain why paged prefill suffers while paged decode does not: prefill attention is compute-bound, so any extra work shows up in runtime, while decode attention is waiting on memory and hides it. One nuance the paper skips: a fresh prompt processed in one pass never needs a paged prefill kernel, because engines at the time ran the dense kernel on the just-computed keys and values and scattered them into blocks afterwards. The paged prefill path matters when prefill must read cached KV, that is, chunked prefill or prefix-cache hits, which is the normal case for long contexts."
     },
     {
      "page": 4,
      "quote": "Block-Table preparation in vLLM was contributing 30% latency in decode iterations.",
-     "kind": "result",
-     "note": "On the CPU side, block tables are padded 2D tensors, so one long request among many short ones inflates the cost. A later fix reduced it but it could still reach 10 percent."
+     "kind": "critique",
+     "note": "This is an implementation problem, not a property of paging. vLLM rebuilt a padded 2D block-table tensor in Python every step, so cost grew with the longest request times the batch size. vLLM's V1 engine (2025) keeps a persistent batch and updates block tables incrementally, and runs scheduling in a separate process overlapped with GPU work, which removed most of this overhead. vAttention also runs per-iteration CPU logic (step() computes which slots need pages), so the fair comparison is between two well-engineered control paths, which the paper does not have."
     }
    ]
   },
   {
-   "title": "4 Insights into LLM serving",
+   "title": "4 Insights into LLM Serving Systems",
    "page": 5,
-   "summary": "Two workload properties make driver-level demand paging viable: memory growth is predictable per iteration, and the allocation rate is small.",
+   "summary": "Two measurements underpin the design. First, during decode each request grows by exactly one token per iteration, so the memory needed for the next iteration is known before it starts. Second, the rate of new KV memory is modest: per-token KV across all layers is tens to hundreds of kilobytes for GQA models, iterations take tens of milliseconds, and decode throughput saturates with batch size, so allocation demand peaks at about 750 MB/s across the models studied.",
    "notes": [
     {
      "page": 5,
      "quote": "KV cache memory requirement is predictable on a per-iteration basis",
      "kind": "key",
-     "note": "A decoding request grows by exactly one token per iteration, so the system knows ahead whether the next iteration needs a new page. The total length stays unknown, but the next step does not, and that is enough to prefetch."
+     "note": "Everything in section 6 rests on this observation, so it is worth knowing where it fails. Speculative decoding appends a variable number of accepted tokens per step, and tree speculation (SpecInfer) writes KV for candidate branches that may be discarded. Beam search forks and kills sequences. Chunked prefill is fine because the chunk size is known when the batch is formed. In each failing case the engine can still over-provision by the maximum possible growth, so prediction degrades into reserving a little headroom rather than breaking, but the clean one-page-ahead story no longer holds."
     },
     {
      "page": 5,
-     "quote": "KV cache does not require high memory allocation bandwidth.",
+     "quote": "that the highest memory allocation rate is at most 750MB per",
      "kind": "result",
-     "note": "A token needs tens to hundreds of KB across all layers, and iterations last tens to hundreds of ms. The peak allocation rate is at most 750 MB per second, so even slow driver calls can keep up if hidden."
+     "note": "The 750 MB/s figure is for decode only, with 1K-token initial contexts, on GQA models whose per-token KV is 64 to 240 KB. An older multi-head model such as OPT-13B needs about 800 KB per token, so the same token rate would demand several times more. Prefill is the burstier case: admitting one 32K-token prompt on Llama-3-8B needs about 4 GB at once. Table 9 shows the patched driver can map 7.6 GB/s per GPU with 64 KB pages, so a single long prompt costs roughly half a second of mapping unless deferred reclamation or eager allocation has memory ready."
     }
    ]
   },
   {
-   "title": "5 Design and implementation",
+   "title": "5 vAttention: Design and Implementation",
    "page": 5,
-   "summary": "A big contiguous virtual buffer is reserved per layer for K and V, sized for the maximum batch and context length. Physical pages are mapped into it as each request's context grows, and requests are located by a request id.",
+   "summary": "vAttention reserves, at startup, 2N virtual buffers per worker (K and V for each of N layers), each large enough for the configured maximum batch B at the model's maximum context. A request gets an integer slot id and its KV lives at a fixed offset (slot id times the maximum per-request size) inside each buffer. Before every iteration the framework calls step() with each slot's current length, and vAttention maps physical page-groups so every active slot is backed up to that length, returning failure if memory runs out. Continuous batching leaves holes when requests in the middle of the batch finish, which is handled by FlashAttention's cache_batch_idx argument mapping query rows to cache slots.",
    "notes": [
     {
      "page": 5,
-     "quote": "Note that this approach could fragment and waste virtual mem-",
-     "kind": "method",
-     "note": "Wasting virtual address space is fine because it is abundant. The example in the paper reserves 12 TB across 120 buffers for Yi-34B, against hundreds of TB addressable."
+     "quote": "system support for demand paging",
+     "kind": "critique",
+     "note": "Despite the wording, this is not demand paging in the OS sense. A GPU kernel that touches an unmapped address in a VMM reservation does not fault and wait for a page; the context dies with an illegal memory access. vAttention must therefore predict and map every page before the kernel that uses it is launched, which is why step() runs before each iteration and why the background mapping thread must finish in time. Software still decides when memory is needed; only the translation moved to hardware. A misprediction is a crash, not a slowdown."
+    },
+    {
+     "page": 5,
+     "quote": "However, this is not an issue since virtual memory is",
+     "kind": "critique",
+     "note": "Abundant, but not unlimited, and the reservation fixes two limits at startup. The worked example reserves 12 TB per worker for Yi-34B at 200K context and B = 500, about a tenth of the user address space; a model with a 1M-token window, or several models sharing a process, quickly reaches the ceiling. More important, B is now a hard cap on concurrent requests chosen at initialisation, and each slot is sized for the maximum context, so a model that supports longer contexts later needs a restart. Paged designs have neither limit: block count adapts to whatever mix of lengths arrives."
     },
     {
      "page": 7,
-     "quote": "The K cache (or V cache) offset of a request’s sub-tensor in the virtual tensor of the entire batch is reqId",
-     "kind": "method",
-     "note": "Each request gets a fixed slot, so its cache is a normal contiguous tensor and ordinary kernels work unchanged. step() makes sure the pages up to the current context length are mapped before every iteration."
+     "quote": "offset of a request’s sub-tensor in the virtual tensor of the",
+     "kind": "critique",
+     "note": "Fixing each request at one slot is the decision that makes prefix sharing expensive. To reuse a cached prefix, vAttention must map the same physical pages into a new slot, once per page-group per layer buffer. A rough estimate from Table 3 for Llama-3-8B on one GPU: a 32K-token shared prefix spans about 1,000 64 KB page-groups in each of 64 buffers, so 64,000 map calls at about 8 microseconds each, roughly half a second of driver work per cache hit. A paged engine copies about 2,000 block ids. Prefix caching became standard in 2024, which is the main reason this layout did not win."
     },
     {
-     "page": 8,
-     "quote": "its argument cache_batch_idx allows Q and KV cache to have different batch sizes",
-     "kind": "method",
-     "note": "When a request in the middle of a batch finishes it leaves a hole. FlashAttention's cache_batch_idx argument lets queries and KV cache be arranged differently, so holes are harmless."
-    },
-    {
-     "page": 8,
-     "quote": "We leave more sophisticated policies such as swapping out KV cache to CPU memory as future work.",
+     "page": 7,
+     "quote": "If vAttention cannot satisfy the memory demand, it returns",
      "kind": "limitation",
-     "note": "If memory runs out, step returns failure and the framework pre-empts requests as vLLM does. Swapping and other policies are not explored."
+     "note": "On memory exhaustion the only response is to fail step() and let the framework preempt and later recompute a request. Swapping KV to host memory is left as future work, and by 2025 KV offload to CPU, SSD and remote stores (vLLM's offloading connectors, LMCache, Mooncake) was a core feature of production engines. Offload is possible in this design (copy a slot's pages out, unmap them, map them back later), but every move costs driver calls per layer, while a paged engine moves blocks with a gather kernel and a table update. Preemption policy is where the two designs differ most in practice."
+    },
+    {
+     "page": 8,
+     "quote": "cache_batch_idx allows Q and KV cache to have different",
+     "kind": "critique",
+     "note": "This sentence quietly qualifies the claim of unmodified kernels. A kernel must accept an indirection from each query row to the cache slot that holds its KV; that is a page table with one entry per request. FlashAttention's KV-cache API happened to have it, but a kernel written for plain dense batches does not, and without it every finished request would force compaction of the batch. The requirement is much lighter than following a block table, which is the point of the paper, but portability is to kernels with batch-index indirection and strided layouts, not to arbitrary attention code."
     }
    ]
   },
   {
    "title": "6 Optimizations",
    "page": 8,
-   "summary": "CUDA VMM calls are slow and only support 2MB pages. The paper hides latency with background threads and reuse, and patches the open-source part of the driver for smaller pages.",
+   "summary": "Two problems remain after the basic design. Mapping is slow: growing one Yi-34B request costs 120 map-and-set-access calls at about 40 microseconds each, roughly 5 ms added to an iteration. vAttention hides this by mapping decode pages one iteration ahead on a background thread, by not unmapping a finished request's pages and handing its slot to the next arrival, and by keeping one spare slot pre-mapped for new prefills. Pages are too large: public CUDA APIs allocate only 2 MB, so the authors add 64 to 256 KB page-groups to NVIDIA's open-source unified-memory driver.",
    "notes": [
     {
      "page": 8,
-     "quote": "adds about 5 millisecond latency to the corresponding iteration",
-     "kind": "result",
-     "note": "Extending one Yi-34B request needs 120 map calls of about 40 microseconds each, so naive on-demand mapping would be visible in iteration time."
+     "quote": "5 millisecond latency to the corresponding iteration",
+     "kind": "method",
+     "note": "The arithmetic explains why the paper needs section 6 at all. Each layer has separate K and V buffers, so growth is paid per layer: 60 layers times 2 buffers times about 40 microseconds of cuMemMap plus cuMemSetAccess. If several requests cross a page boundary in the same iteration the cost multiplies, which is where Figure 12's 5 to 15 ms spikes come from. Against decode iterations of 20 to 50 ms that is a large tail-latency hit. The tensor-slicing variant in section 8.2 also cuts call counts by a factor of N, since one page then covers all layers."
     },
     {
      "page": 8,
-     "quote": "uses a background thread to allocate new page-groups when the preceding iteration is executing",
-     "kind": "method",
-     "note": "Because the next iteration's need is known, mapping runs in parallel with the current one. For prefill, a finished request's pages are kept and handed to the next request, plus a few pages are mapped ahead of time."
+     "quote": "uses a background thread to allocate new page-groups when the",
+     "kind": "hindsight",
+     "note": "Overlapping CPU-side preparation for step i+1 with GPU execution of step i is now how serious engines work in general. SGLang's overlap scheduler and vLLM V1's asynchronous scheduling both run the next batch's bookkeeping while the current batch runs, and both also capture decode steps as CUDA graphs. vAttention fits that structure well, since mapping becomes one more piece of next-step preparation, and fixed virtual addresses are friendly to graph capture. The design point that aged less well is relying on a separate mapping thread whose completion must be synchronised with kernel launch, which adds a failure mode those engines avoid."
     },
     {
      "page": 9,
-     "quote": "Fortunately, some part of NVIDIA drivers (particularly",
-     "kind": "limitation",
-     "note": "Smaller pages need changes to the open-source unified memory driver, because CUDA's closed driver only supports 2MB. That is a deployment burden, but the paper finds 64KB pages cause no attention slowdown from TLB effects."
+     "quote": "we implement a new set of APIs in the open-source",
+     "kind": "critique",
+     "note": "This is the main deployment barrier. Fine-grained pages require loading a modified NVIDIA kernel module, which cloud GPU providers, managed Kubernetes services and most enterprises will not do, and which must be rebased on every driver release. Without it, vAttention uses 2 MB pages, and section 7.6.3 concedes that costs 18 to 28% of maximum batch size on a dynamic trace. As far as public CUDA releases show, NVIDIA has not exposed small-page VMM allocation, so the result depends on a patch nobody ships. Tensor slicing is the only driver-free route to fine granularity."
     }
    ]
   },
   {
-   "title": "7 Evaluation",
+   "title": "7.1 and 7.2 Prefill and decode evaluation",
    "page": 9,
-   "summary": "Tested on Yi-6B, Llama-3-8B and Yi-34B with A100 GPUs, against PagedAttention versions of vLLM, FlashAttention-2 and FlashInfer.",
+   "summary": "All systems run inside vLLM 0.2.7 with FlashAttention-2 2.5.9 and FlashInfer as back ends, comparing each library's paged kernel against its non-paged kernel on vAttention-managed memory. Prefill gains appear only at long contexts, where attention dominates: up to 1.26x for FlashAttention-2 at 192K tokens and 1.36x for FlashInfer at 16K. For decode, vAttention matches FlashAttention-2's paged kernel and beats vLLM's own paged kernel by up to 1.99x, which the paper attributes to vLLM's kernel lagging behind. FlashInfer's non-paged decode kernel is too slow to use.",
    "notes": [
     {
-     "page": 2,
-     "quote": "vAttention outperforms vLLM by up to 1 . 99 × in decode throughput",
+     "page": 10,
+     "quote": "Small contexts: For small contexts, prefill cost is dominated",
      "kind": "result",
-     "note": "With FlashAttention-2's non-paged kernel the decode gain over vLLM is up to 1.99 times, and vLLM's paged kernel is up to 2.8 times slower than FlashAttention-2 in some cases."
+     "note": "This paragraph tells you where the benefit exists. Below about 16K tokens, prefill time is mostly the linear layers, so faster attention changes little and FlashAttention-2's paged and non-paged prefill are nearly identical. Most chat and API prompts in 2024 were a few thousand tokens or less, so for typical traffic vAttention's prefill gain with FlashAttention-2 is close to zero. The gains become material for document summarisation, long-context RAG and agent histories, which grew sharply afterwards, but in those workloads prefix caching also absorbs much of the prefill, which is where vAttention is weakest."
+    },
+    {
+     "page": 10,
+     "quote": "also has other sources of overheads, e.g., in the 14 seconds",
+     "kind": "critique",
+     "note": "Half of the FlashInfer improvement at 192K tokens on Yi-34B is not attention at all: seven of the fourteen seconds saved come from FlashInfer's paged path copying KV one block at a time and creating compressed block-table objects every iteration. Those are fixable library overheads, and the FlashInfer paper (MLSys 2025) later describes a planning stage that builds such metadata once and reuses it across layers and graph replays. When reading the headline 1.23x end-to-end gain over FlashInfer, discount the part that reflects an early library version."
+    },
+    {
+     "page": 10,
+     "quote": "Unfortunately FlashInfer’s non-paged decode kernel has signif-",
+     "kind": "critique",
+     "note": "This aside undercuts the portability argument. vAttention is only as good as the best non-paged kernel, and once a library optimises its paged path first, the dense path rots: FlashInfer's non-paged decode was up to 14.6x slower. Since every major engine had adopted paging by 2024, kernel authors had every incentive to tune the paged path, so the portability benefit runs in the opposite direction to the one the paper claims. FlashAttention-3 followed the same pattern, adding paged KV within months and getting most of its production use through that path."
     },
     {
      "page": 11,
-     "quote": "FA2_vAttention reduces the median request",
-     "kind": "result",
-     "note": "End-to-end, median request latency drops by up to 42 percent for Yi-6B, and throughput improves by up to 1.18 times over FlashAttention-2 paged and 1.23 times over FlashInfer paged."
+     "quote": "For example, FA2_Paged and FA2_vAttention outperform",
+     "kind": "critique",
+     "note": "The 1.99x decode headline in the abstract and contributions is FlashAttention-2 against vLLM's original PagedAttention kernel. FlashAttention-2's paged kernel gets the same speedup, and the lines in Figure 8 overlap. So the result shows that one old kernel was slow, not that paging costs anything in decode. The paper uses it to argue that paging makes kernels hard to keep current, which is fair as an anecdote, but a reader who quotes 1.99x as the benefit of vAttention over PagedAttention has misread the experiment."
     },
     {
-     "page": 2,
-     "quote": "vAttention supports FA3 out-of-the-box",
-     "kind": "context",
-     "note": "FlashAttention-3 had no paging support when released. With a contiguous layout it works immediately and gives 1.26 to 1.5 times the throughput of paged FlashAttention-2. This is the portability argument made concrete.",
-     "refs": [
-      "flashattention-3-2024"
-     ]
+     "page": 11,
+     "quote": "this is due to memory bound nature of decode attention",
+     "kind": "key",
+     "note": "This sentence concedes that paging is close to free in the phase that dominates chat serving. Decode attention reads every cached key and value once per step and does little arithmetic per byte, so the extra index computations hide behind memory stalls. The concession has a time limit worth noting: grouped-query attention raises decode attention's arithmetic intensity by the group size (4 to 8 for these models), and multi-head latent attention raises it further, so decode kernels on recent models are less memory-bound than here and paging overhead could reappear. Kernel authors handled that inside paged kernels rather than by abandoning them."
+    }
+   ]
+  },
+  {
+   "title": "7.3 to 7.6 End-to-end throughput, FlashAttention-3 and ablations",
+   "page": 11,
+   "summary": "End to end, the paper uses arXiv-Summarization prompts of 64K to 192K tokens offline and 22K to 45K tokens online, with prefill-to-decode token ratios of 356 and 129. Offline throughput improves up to 1.18x over paged FlashAttention-2 and 1.23x over paged FlashInfer, and online median latency falls by up to 42% near capacity. FlashAttention-3 on H100 runs with no integration work for a further 1.35x. Ablations show that overlapped mapping removes 5 to 15 ms latency spikes, deferred reclamation removes prefill mapping costs, 64 KB pages show no TLB penalty up to 32K contexts, and small pages allow 1.18 to 1.28x larger batches than 2 MB pages.",
+   "notes": [
+    {
+     "page": 11,
+     "quote": "The mean prefill to decode token ratio is 356",
+     "kind": "critique",
+     "note": "The end-to-end workload was chosen where the effect is largest, and the paper says so: gains scale with context length and with the ratio of prompt to output tokens. A ratio of 356 means almost all work is prefill. Chat traffic such as ShareGPT has prompts and outputs of similar size, and reasoning models in 2025 often emit more tokens than they read, so decode dominates and vAttention is at parity. No experiment uses a chat or mixed trace for throughput, so the paper never measures the regime most deployments were in."
+    },
+    {
+     "page": 12,
+     "quote": "We demonstrate the portability benefit of vAttention with",
+     "kind": "hindsight",
+     "note": "The FlashAttention-3 result is the strongest evidence for the paper's argument and also the most time-limited. In mid 2024, FlashAttention-3 had no paged path, so vAttention was the only way to combine it with dynamic allocation. Within months FlashAttention-3 gained paged KV support, and vLLM's V1 engine (early 2025) ran it through block tables by default on Hopper. The portability gap was real but lasted roughly half a year, because kernel authors treat paging as a requirement once every engine needs it. That is the general pattern: shared kernel libraries amortise the porting cost the paper worries about."
+    },
+    {
+     "page": 12,
+     "quote": "We find that this is not the case for LLM inference.",
+     "kind": "critique",
+     "note": "The TLB claim rests on Figure 14, which covers Llama-3-8B up to 32K tokens of context with batches of up to 16 requests, plus an unshown experiment on larger models. GPU TLB reach matters when many requests' pages are scattered across tens of gigabytes; attention streams each request's KV sequentially, which keeps the miss rate low, but a long decode batch touches every request's pages every step. With 64 KB pages, 60 GB of KV is about a million translations. The result is plausible for the tested sizes, but it is not evidence for 128K contexts with large batches, where the risk lies."
+    },
+    {
+     "page": 13,
+     "quote": "2MB pages are good enough for many online serving",
+     "kind": "critique",
+     "note": "This concession matters for anyone who cannot patch the driver. Figure 15 shows 2 MB pages give 18 to 28% smaller maximum batches than 64 KB pages on a dynamic trace, because each request wastes up to one 2 MB page per layer buffer: for Llama-3-8B on one GPU that is 1,024 tokens of slack in each of 64 buffers. On throughput-oriented serving the stock-driver version of vAttention therefore loses a quarter of its batch capacity relative to small pages, which roughly cancels the kernel gains measured elsewhere. The argument that 2 MB suffices when latency caps batch size is reasonable but untested."
+    }
+   ]
+  },
+  {
+   "title": "8 Discussion and 9 Related Work",
+   "page": 13,
+   "summary": "The discussion explains why unified memory (cudaMallocManaged) was rejected: no partial freeing, no aliasing for shared prefixes and 2 MB pages by default; the driver patch is built on unified memory internals instead. It offers tensor slicing as a driver-free way to cut 2 MB fragmentation by storing all layers of a request in one page, at the cost of strided per-layer views. It counts lines of code to argue programming effort is lower, and positions the work against GMLake, which used the same CUDA mechanism for training memory.",
+   "notes": [
+    {
+     "page": 14,
+     "quote": "In a recent work, GMLake [45] showed that using CUDA",
+     "kind": "hindsight",
+     "note": "The mechanism outlived the specific design. CUDA VMM became a standard tool in LLM systems for a different job: releasing and restoring GPU memory without destroying tensors. vLLM's sleep mode and SGLang's memory saver unmap weights and KV cache so that reinforcement-learning training can borrow the GPU between rollouts, then remap them at the same addresses so CUDA graphs stay valid. Berkeley's kvcached (2025) uses virtual reservations so several models can share one GPU's KV memory elastically. What lasted is the idea of decoupling virtual and physical memory; what did not is per-request contiguous slots."
     }
    ]
   }
  ],
- "terms": [
+ "evaluation": "The setup is narrow: Yi-6B on one A100, Llama-3-8B and Yi-34B on two A100s with tensor parallelism, all inside vLLM 0.2.7, plus Yi-6B, Llama-3-8B and Yi-34B on H100s for the FlashAttention-3 run. The comparison that matters is each library's paged kernel against its own non-paged kernel on vAttention-managed memory, which isolates the cost of paging inside a kernel better than any comparison across systems would.\n\nWhat the numbers say, read carefully:\n\n- **Decode is a tie.** FlashAttention-2 paged and vAttention-backed curves overlap in Figure 8. The 1.99x figure is against vLLM's original kernel and measures kernel quality, not paging.\n- **Prefill gains need long contexts.** Below about 16K tokens FlashAttention-2 shows no gain; at 192K it shows 1.24 to 1.26x. FlashInfer gains appear earlier but half of them at long context come from library overheads outside attention (Table 6 discussion).\n- **End-to-end gains come from a prefill-heavy workload.** Prefill-to-decode ratios of 356 and 129 on arXiv summarisation give 1.13 to 1.23x throughput. No chat, coding or mixed trace is measured for throughput.\n- **Online latency gains are queueing effects** measured near saturation, which amplify a modest service-time improvement.\n- **Ablations are convincing for the mechanisms**: Figure 12's removed latency spikes and Figure 13's prefill overheads show the latency hiding works, and Table 9 shows allocation bandwidth is ample.\n\nWhat is missing: prefix caching, which by 2024 was standard and is where a per-request slot layout costs most; swapping or offload; speculative decoding and beam search, which break one-token-per-step prediction; behaviour under memory pressure, where deferred reclamation holds pages idle; tail latency (TBT percentiles) rather than medians; TLB behaviour beyond 32K tokens with large batches; and any comparison against an up-to-date engine. The stock-driver configuration (2 MB pages) gets only a batch-size measurement, which shows it gives up 18 to 28% of capacity. The claims about kernel portability follow from the evidence for mid 2024; the claims about performance follow only for long, prefill-dominated requests.",
+ "strengths": [
   {
-   "term": "PagedAttention",
-   "meaning": "vLLM's scheme of splitting the KV cache into fixed blocks mapped through a block table, which avoids fragmentation but makes the cache non-contiguous."
+   "point": "Correct placement of the problem",
+   "detail": "The paper identifies that block tables move address translation into every kernel and the serving framework, and names the costs precisely: instruction counts, register spills, CPU table construction and porting effort. This framing changed how the field discusses KV memory and is the right first question for any memory design."
   },
   {
+   "point": "Clean isolating experiment",
+   "detail": "Comparing each library's paged and non-paged kernel inside one framework separates the cost of paging from differences between libraries. The resulting finding that paging is free in decode and costly in long prefill is more useful than the headline speedups."
+  },
+  {
+   "point": "Practical latency hiding",
+   "detail": "Mapping one iteration ahead, deferred reclamation and eager allocation turn a 40-microsecond-per-call driver interface into something that never appears on the critical path, as Figures 12 and 13 show. The techniques generalise to any accelerator memory manager with slow but predictable allocation."
+  },
+  {
+   "point": "Portability demonstrated, not just claimed",
+   "detail": "Running FlashAttention-3 on H100 with dynamic allocation before it had a paged path is concrete evidence that decoupling kernels from memory management has value when kernels change quickly. The artifact is public and reproduces the main figures."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Prefix sharing is not designed for",
+   "detail": "Each request owns a fixed slot, so reusing a cached prefix means mapping shared pages into every new slot, per layer and per page-group. The paper mentions aliasing but never builds or measures it, while prefix caching (SGLang's RadixAttention, vLLM's hashed blocks) became standard in 2024 and is cheap with block tables."
+  },
+  {
+   "point": "Small pages depend on a patched driver",
+   "detail": "The 64 KB result requires a modified NVIDIA kernel module, which few operators can deploy. With stock CUDA the design uses 2 MB pages and loses 18 to 28% of maximum batch size, which offsets much of the measured kernel gain on throughput-oriented workloads."
+  },
+  {
+   "point": "Evaluation favours the mechanism",
+   "detail": "End-to-end results use only long, prefill-heavy arXiv summarisation traces, where faster prefill attention matters most. Decode-dominated chat or reasoning traffic, where the paper's own data shows parity, is never measured for throughput."
+  },
+  {
+   "point": "Baselines are early-2024 software",
+   "detail": "vLLM 0.2.7 and early FlashInfer carry CPU overheads that later versions removed, and some of the reported gains come from those overheads rather than from paging. The 1.99x decode headline compares against a kernel the ecosystem had already replaced."
+  },
+  {
+   "point": "Fixed caps at startup",
+   "detail": "Maximum batch size and maximum context per slot are fixed when buffers are reserved. Paged designs adapt block counts to whatever length mix arrives, and long-context models with 1M-token windows push per-worker reservations toward address-space limits."
+  },
+  {
+   "point": "Misprediction is fatal",
+   "detail": "GPU VMM mappings do not fault in on access, so any kernel touching an unmapped page crashes. The design relies on exact per-iteration prediction, which speculative decoding, beam search and tree attention complicate, and the paper does not discuss these cases."
+  }
+ ],
+ "hindsight": "**Adoption.** Paging kept the field. vLLM did not adopt vAttention as its memory manager; community pull requests to add a VMM-based KV cache (acknowledged in the paper) stayed experimental, and the V1 engine released in 2025 kept block tables, now with a persistent batch and incremental updates that removed the CPU overheads the paper measured. SGLang went further in the other direction, using token-granularity pages so its radix-tree prefix cache can share any prefix. TensorRT-LLM and LMDeploy stayed paged. No major production engine ships per-request contiguous slots.\n\n**Why the alternative lost.** Two developments blunted the argument. First, kernel libraries made paging cheap and universal. FlashInfer (MLSys 2025) treats any page layout as a block-sparse matrix and loads small pages at near-dense bandwidth, and FlashAttention-3 gained paged KV within months, so the portability gap the paper documented closed quickly; shared libraries spread the porting cost across every engine. Second, prefix caching, KV offload and disaggregation all move KV around at block granularity: sharing across requests, copying to host memory or SSD (LMCache, Mooncake), and shipping blocks between prefill and decode machines (DistServe, Splitwise, NVIDIA Dynamo). Block tables make those operations cheap metadata updates; per-request virtual slots make them driver calls per layer.\n\n**What survived.** The diagnosis did. Engineers now discuss explicitly which layer owns translation and what each choice costs in kernels, sharing and allocation latency, and the paper is the standard citation for the case against user-space paging. The CUDA VMM mechanism became common for other purposes: vLLM's sleep mode and SGLang's memory saver release and restore weights and KV memory around RL training steps at stable addresses, and kvcached (2025) lets several models share a GPU's KV pool elastically through virtual reservations. Hybrid models with sliding-window, linear-attention or state-space layers alongside full attention pushed engines toward allocators that manage several page sizes at once (vLLM's hybrid KV cache manager, 2025), which is a problem paging handles more naturally than fixed slots.\n\n**What the paper got wrong or too narrow.** It treated contiguous virtual layout as the property kernels need, when what they need is cheap translation; GPU kernels proved able to do translation in software at little cost once authors cared. It assumed portability would favour dense kernels, when ecosystem incentives made paged paths the best-tuned ones. And its evaluation missed the workload shift toward heavy prefix reuse that made sharing, not packing, the main job of the KV allocator.",
+ "future": "**Keep** the separation of virtual and physical allocation, the habit of preparing memory one iteration ahead, and slab-style reuse of freed regions. These remain good ideas for any accelerator memory manager.\n\n**Change** the unit of ownership. Instead of one slot per request, reserve virtual ranges per sequence of blocks and map shared physical pages into several ranges, so prefix sharing is a mapping rather than a copy, and use the GPU MMU only where it saves kernel complexity. A hybrid that keeps block tables for sharing and offload but uses large contiguous virtual runs per request where possible would let kernels take a fast path for the common unshared case. Push for small-page VMM support in official CUDA releases rather than a patched driver; without it, tensor slicing across layers is the only deployable route.\n\n**Evaluate** on the workloads that now dominate: multi-turn chat and agents with heavy prefix reuse, reasoning models with long outputs, speculative decoding, and memory pressure with offload to host and SSD. Report capacity under TBT and TTFT targets rather than medians near saturation.\n\n**Open problems.** Whether hardware translation can beat software block tables for very long contexts once TLB reach becomes the limit; how to manage several page sizes for hybrid attention and state-space layers in one pool; and how to give kernel authors a stable memory interface so the porting cost the paper identified does not return with each new GPU generation.",
+ "refs": [
+  "vllm-pagedattention-2023",
+  "orca-2022",
+  "flashattention-2022",
+  "flashattention-3-2024",
+  "flashinfer-2025",
+  "sarathi-serve-2024",
+  "sglang-2024",
+  "specinfer-2024",
+  "mooncake-2025",
+  "distserve-2024",
+  "splitwise-2024",
+  "vmcache-and-exmap-2023"
+ ],
+ "terms": [
+  {
    "term": "Virtual tensor",
-   "meaning": "A tensor whose virtual address range is reserved but whose physical pages are mapped later, as the request grows."
+   "meaning": "A PyTorch tensor whose virtual address range is reserved up front through the extended caching allocator but which has no physical memory until vAttention maps pages into it."
   },
   {
    "term": "Page-group",
-   "meaning": "One or more physical pages allocated by a single CUDA VMM call, the unit in which vAttention maps memory."
+   "meaning": "The unit vAttention maps in one call: one or more physical GPU pages, 64 KB to 256 KB with the patched driver or 2 MB with stock CUDA. It holds 32 to 4,096 tokens of one layer's K or V depending on model and tensor parallelism."
+  },
+  {
+   "term": "reqId slot",
+   "meaning": "An integer from 0 to B minus 1 that fixes where a request's KV lives inside every layer's virtual buffer (offset reqId times the maximum per-request size). Slots are reused across requests."
+  },
+  {
+   "term": "CUDA VMM APIs",
+   "meaning": "Driver calls (cuMemAddressReserve, cuMemCreate, cuMemMap, cuMemSetAccess and their inverses) that reserve virtual address space, create physical allocations and map one onto the other independently, unlike cudaMalloc."
+  },
+  {
+   "term": "Block table",
+   "meaning": "PagedAttention's per-request array of block indices that a kernel must read to find each token's keys and values; the user-space page table vAttention replaces with hardware translation."
+  },
+  {
+   "term": "step()",
+   "meaning": "vAttention's per-iteration call in which the framework passes each slot's context length and vAttention ensures enough pages are mapped, or reports failure so the framework can preempt."
   },
   {
    "term": "Deferred reclamation",
-   "meaning": "Keeping a finished request's physical pages mapped so the next request can reuse them without new allocation."
+   "meaning": "Leaving a finished request's pages mapped and giving its slot to the next request, so new prefills usually need no driver calls; memory is reclaimed only when free memory falls below a threshold."
   },
   {
-   "term": "reqId",
-   "meaning": "An integer from 0 to B-1 giving a request a fixed slot in each virtual tensor."
+   "term": "Eager allocation",
+   "meaning": "Keeping a small number of page-groups mapped into the next slot to be issued, so a newly admitted prompt finds memory ready."
+  },
+  {
+   "term": "Tensor slicing",
+   "meaning": "The driver-free alternative layout that stores all layers of a request in one buffer so a 2 MB page covers few tokens of many layers, at the cost of strided per-layer views that kernels must support."
+  },
+  {
+   "term": "cache_batch_idx",
+   "meaning": "FlashAttention's argument mapping each query row to an arbitrary cache slot, which lets vAttention leave holes in the batch when requests finish; effectively a one-entry page table per request."
+  },
+  {
+   "term": "P:D ratio",
+   "meaning": "Prompt (prefill) tokens divided by generated (decode) tokens in a workload. vAttention's gains grow with it, since it speeds up prefill attention but not decode."
+  },
+  {
+   "term": "Internal fragmentation",
+   "meaning": "Memory allocated to a request but not yet used, here bounded by one page-group per layer buffer per request; 2 MB pages make it large, 64 KB pages make it comparable to paged blocks."
+  },
+  {
+   "term": "TLB reach",
+   "meaning": "The amount of memory the GPU's translation caches cover; smaller pages reduce it, and the paper's concern is whether attention over many requests' scattered pages causes translation misses."
   }
  ],
  "questions": [
-  "Why is it acceptable for vAttention to waste virtual address space when PagedAttention was built to avoid waste?",
-  "Which two properties of LLM decoding let vAttention hide the latency of CUDA VMM calls?",
-  "Why does a contiguous KV layout make a new attention kernel such as FlashAttention-3 usable immediately?",
-  "What does vAttention give up compared with PagedAttention, for example regarding prefix sharing or page size?",
-  "Why does the paper argue that PagedAttention duplicates work the operating system already does?"
+  {
+   "q": "What exactly does PagedAttention move into user space, and why does the paper consider that the wrong layer?",
+   "a": "Address translation. Every attention kernel must read a block table to find each token's KV, and the serving framework must build and pass those tables every iteration. That costs instructions, registers and CPU time, and it means every new kernel must be ported before an engine can use it. vAttention lets the GPU MMU translate so kernels see contiguous tensors. The counterargument is that shared kernel libraries absorbed the porting cost and made software translation nearly free, so the layer choice matters less than the paper implies."
+  },
+  {
+   "q": "The paper's own decode results show paged and non-paged kernels tie. Where does paging actually cost something?",
+   "a": "In compute-bound attention, which means prefill at long context, and specifically prefill that must read cached KV (chunked prefill or prefix hits); a fresh one-shot prompt can use a dense kernel and scatter the result into blocks. Decode attention is memory-bound, so extra index arithmetic hides behind memory stalls. That is why gains appear only above about 16K tokens and only on prefill-heavy workloads. GQA and MLA raise decode attention's arithmetic intensity, so this could shift for newer models, but kernel authors handled it within paged kernels."
+  },
+  {
+   "q": "Is it true that vAttention runs unmodified attention kernels?",
+   "a": "Mostly, with a caveat. Kernels must accept a mapping from query rows to cache slots (FlashAttention's cache_batch_idx) because finished requests leave holes in the batch, and the tensor-slicing variant needs strided layouts. That is a one-entry-per-request page table, much simpler than a block table, so kernels written for dense batched KV with that one indirection work. FlashInfer's non-paged decode kernel was 14.6x slower than its paged one, which shows that being able to run a kernel is not the same as it being well tuned."
+  },
+  {
+   "q": "How would you add prefix caching to vAttention, and what would it cost?",
+   "a": "Map the shared prefix's physical pages into each new request's slot at offset zero, copy the partial last page, and reference-count physical handles. The cost is driver calls per page-group per layer buffer on every cache hit: for Llama-3-8B on one GPU with 64 KB pages, a 32K-token prefix is about 64,000 map calls, roughly half a second at Table 3's latencies, against copying about 2,000 block ids in a paged engine. Larger pages cut calls but coarsen sharing granularity. This cost is the main reason paged layouts suit prefix-heavy traffic better."
+  },
+  {
+   "q": "How does vAttention hide the latency of CUDA mapping calls, and which assumption could break it?",
+   "a": "It maps decode pages for iteration i+1 on a background thread while iteration i runs, reuses finished requests' already-mapped slots for new arrivals, and keeps one spare slot pre-mapped. All three rely on memory demand being predictable one step ahead and on lengths of successive requests being similar. Speculative decoding with variable acceptance, beam search and very bursty long prompts weaken those assumptions, and because GPU VMM accesses to unmapped pages crash rather than fault, mispredictions are failures, not slowdowns."
+  },
+  {
+   "q": "Why not use cudaMallocManaged and let the driver page on demand?",
+   "a": "Unified memory does fault pages in, but the paper finds it cannot free part of an allocation, cannot alias pages for shared prefixes, and defaults to 2 MB pages. Page faults on GPUs are also slow and serialising, so a kernel that faulted per page would stall badly. The authors ended up building their small-page support on unified-memory driver internals anyway, calling it unified memory optimised for LLM serving, which shows the mechanism is close but the policy and interface were wrong for this use."
+  },
+  {
+   "q": "If you could not patch the NVIDIA driver, would vAttention still be worth deploying?",
+   "a": "Probably not for throughput-oriented serving. With stock 2 MB pages each request can waste up to one page per layer buffer, about 1,024 tokens per buffer for Llama-3-8B on one GPU, and Figure 15 shows 18 to 28% smaller maximum batches. Tensor slicing cuts the waste by spreading one page across layers but needs strided kernels and is not evaluated end to end. For latency-bound long-context serving with small batches, 2 MB pages may be acceptable and the prefill gains could justify it."
+  },
+  {
+   "q": "Does the 1.99x decode speedup over vLLM support the paper's thesis?",
+   "a": "Only indirectly. FlashAttention-2's paged kernel gets the same speedup, so the experiment shows vLLM's original kernel was slow, not that paging is. The paper uses it to argue that maintaining custom paged kernels causes production systems to fall behind research, which is a fair point about software process. As evidence that vAttention outperforms PagedAttention, it is misleading, and the abstract's framing invites that misreading."
+  },
+  {
+   "q": "Compare vAttention's approach to vmcache and exmap in database buffer management.",
+   "a": "Both use virtual memory so that code can use plain pointers or contiguous ranges while the system controls which physical pages back them, instead of pointer swizzling or explicit page tables in software. vmcache found that OS page-table manipulation and TLB shootdowns become the bottleneck at high rates, so exmap added a specialised kernel interface with batched operations. vAttention hit the same wall in a different form, 40-microsecond driver calls, and similarly needed driver changes plus batching and overlap to make virtual memory fast enough. In both cases the lesson is that general-purpose VM interfaces are too slow for a data-intensive system's allocation rate without specialisation."
+  }
  ],
  "related": [
   {
    "id": "vllm-pagedattention-2023",
-   "why": "The paper vAttention is a direct alternative to, replacing user-space paging with driver-level demand paging."
+   "why": "The design vAttention argues against: paged KV with block tables in user space and kernels that follow them."
   },
   {
    "id": "flashinfer-2025",
-   "why": "An attention library with paged kernels that the paper measures as slower than its non-paged versions."
+   "why": "The opposing answer: make one kernel library handle every page layout as block-sparse attention so block tables cost little."
   },
   {
    "id": "flashattention-3-2024",
-   "why": "A Hopper kernel that shipped without paging support, supported by vAttention at once."
+   "why": "The Hopper kernel vAttention ran without paging support, its main portability demonstration."
   },
   {
-   "id": "flashattention-2022",
-   "why": "The IO-aware attention kernel family whose non-paged versions vAttention reuses."
+   "id": "sglang-2024",
+   "why": "Token-granular paging with radix-tree prefix sharing, the workload that per-request virtual slots handle worst."
   },
   {
-   "id": "orca-2022",
-   "why": "Reserved maximum-length KV space per request, the static allocation both vLLM and vAttention improve on."
+   "id": "sarathi-serve-2024",
+   "why": "Same research group; chunked prefill is the setting in which prefill must read cached KV and paged prefill kernels cost the most."
+  },
+  {
+   "id": "mooncake-2025",
+   "why": "KV-centric tiered caching and transfer at block granularity, the direction production systems took instead of contiguous slots."
+  },
+  {
+   "id": "vmcache-and-exmap-2023",
+   "why": "A database analogue: virtual-memory-assisted buffer management that also found OS mapping interfaces too slow without specialisation."
   }
  ]
 }

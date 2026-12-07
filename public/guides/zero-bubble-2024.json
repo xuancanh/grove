@@ -1,214 +1,410 @@
 {
  "id": "zero-bubble-2024",
- "tldr": "Zero Bubble pipeline parallelism splits each backward pass into two independent pieces: B, which computes the gradient with respect to the layer input, and W, which computes the gradient with respect to the weights. Only B is on the critical path between stages, so W can be used to fill the idle gaps, and with a searched schedule and a post-hoc optimiser check the pipeline bubble drops to under 1% while training stays exactly synchronous.",
- "why": "Synchronous pipeline parallelism (GPipe, 1F1B, interleaved 1F1B) always leaves idle bubbles at the start and end of a batch, typically 10 to 25% of time, and asynchronous schemes remove them only by changing the optimisation. This paper found a finer-grained way of looking at the backward pass that opens up new schedules, giving up to 23% higher throughput than 1F1B at the same memory and up to 31% with more.",
+ "version": 2,
+ "tldr": "Zero Bubble splits each layer's backward pass into B, the gradient with respect to the input that the previous pipeline stage is waiting for, and W, the gradient with respect to the weights that nobody needs until the optimiser step, and then schedules W into the idle slots of a synchronous pipeline. Handcrafted schedules (ZB-H1, ZB-H2), a profile-driven heuristic (ZB-1p, ZB-2p), a V-shaped placement (ZB-V) and an optimiser post-validation with rollback together bring bubble rates under 1% on up to 32 A100s while keeping losses bit-identical to 1F1B. Verdict: the B/W split is a lasting idea now built into production schedules, but the near-zero bubble mostly costs twice the activation memory and was demonstrated only on small, pure-pipeline setups. The PDF is the arXiv v1 text titled Zero Bubble Pipeline Parallelism; the ICLR 2024 version added (Almost) to the title.",
+ "why": "Pipeline parallelism is how large models span nodes, and its bubble (idle time while the pipeline fills and drains) has been a 10 to 25% tax on every synchronous schedule since GPipe. This paper showed that the tax is largely an artefact of treating backward as one indivisible step, and the B/W split it introduced is now a standard building block, used by DeepSeek-V3's DualPipe and shipped in PyTorch's pipeline library. For interviews, it is the canonical answer to whether a pipeline can have no bubble, and a good example of trading memory for idle time.",
+ "context": "By 2023 the standard recipe for training models above a few tens of billions of parameters was 3D parallelism: tensor parallelism inside an NVLink node, pipeline parallelism across nodes, and data parallelism (often with ZeRO-style sharding) over the rest. Pipeline parallelism earned its place because it sends only activations at stage boundaries, point to point, which suits the slower inter-node network far better than the per-layer collectives of tensor parallelism or fully sharded data parallelism.\n\nIts cost is the **bubble**. GPipe (2019) splits a batch into m micro-batches and runs all forwards then all backwards, so with p stages each device idles for about (p-1)/(m+p-1) of the step, and holds activations for all m micro-batches. **1F1B**, introduced asynchronously by PipeDream (2018) and made synchronous by PipeDream-Flush and DAPPLE, interleaves one forward with one backward after a warm-up, which caps in-flight activations at p micro-batches but leaves the same bubble. Megatron-LM's **interleaved 1F1B** (2021) gives each device several non-adjacent chunks of layers, dividing the bubble by the number of chunks at the cost of more point-to-point messages and more activation memory. Chimera (SC 2021) ran two pipelines in opposite directions with two model replicas. **Asynchronous** schemes (PipeDream with weight stashing, PipeMare) remove the bubble entirely but update weights with stale gradients, which large-model practitioners would not accept because it changes the optimisation and breaks reproducibility.\n\nSo in 2023 the practical lever was to raise m, which needs a larger global batch or smaller micro-batches. Both are constrained: the global batch is capped by optimisation, and shrinking micro-batches lowers GPU efficiency. At thousands of GPUs, with data parallelism already consuming most of the batch, pipelines often ran with m of only 2 to 4 times p and bubbles of 10 to 25%.\n\nPenghui Qi, Xinyi Wan, Guangxing Huang and Min Lin at Sea AI Lab looked inside the backward pass. Frameworks expose backward as one call per layer that computes both the input gradient and the weight gradient, so the previous stage waits for both. Only the input gradient is on the critical path. Their bet was that scheduling at that finer granularity, with a search over schedules driven by profiled timings and a memory budget, would let synchronous pipelines approach zero idle time without changing training semantics. The observation that weight gradients are off the critical path was not entirely new (data-parallel frameworks overlap gradient communication with the rest of backward, and Out-of-Order Backprop at EuroSys 2022 reordered weight-gradient computation for overlap), but applying it to pipeline schedules was.",
  "contributions": [
-  "The observation that backward splits into B (input gradient) and W (weight gradient), and only B must wait for the next stage.",
-  "Two handcrafted schedules: ZB-H1 (bubble cut to a third of 1F1B at the same memory) and ZB-H2 (zero bubble with about twice the memory).",
-  "An automatic scheduler (a heuristic plus optional integer programming) that uses profiled F, B, W and communication times and a memory limit.",
-  "A post-update validation with rollback that removes optimiser-step synchronisation, so global gradient clipping and NaN checks no longer stall the pipeline.",
-  "ZB-V, a V-shaped two-chunk schedule that reaches near-zero bubble at the same memory as 1F1B."
+  "Splitting the backward pass into an input-gradient pass B on the critical path and a weight-gradient pass W that can be deferred anywhere before the optimiser step, and showing this removes an artificial sequential dependency in pipelines.",
+  "Two handcrafted schedules: ZB-H1, which cuts the 1F1B bubble to about a third under equal pass times at the same peak memory, and ZB-H2, a parallelogram with no bubble at about twice the activation memory.",
+  "An automatic scheduler (a heuristic with grid-searched options, plus an ILP formulation) that takes profiled F, B, W and communication times and a memory limit and produces schedules such as ZB-1p and ZB-2p.",
+  "Post-validation of the optimiser step: stages step using a partially reduced gradient norm and NaN check passed along the pipeline, then validate against the full value in the next warm-up and roll back in place if needed.",
+  "ZB-V, a V-shaped assignment of two chunks per device that reaches near-zero bubble at 1F1B's peak activation memory under equal pass times, with balanced memory across stages."
  ],
  "sections": [
   {
-   "title": "1 Introduction",
+   "title": "Abstract and 1 Introduction",
    "page": 1,
-   "summary": "Reviews the pipeline schedules GPipe, 1F1B and interleaved 1F1B, then introduces the idea of splitting the backward pass into B and W.",
+   "summary": "The introduction places pipeline parallelism as the strategy of choice across servers and frames bubbles as the main remaining inefficiency under synchronous semantics. It surveys GPipe, asynchronous PipeDream and PipeMare, synchronous 1F1B and interleaved 1F1B, then argues that frameworks schedule at the wrong granularity. Figure 1 decomposes a linear layer's backward into B (input gradient) and W (weight gradient) and observes that grouping them makes the previous stage's B wait for this stage's W, which is harmless in data parallelism but lengthens the critical path of a pipeline.",
    "notes": [
     {
-     "page": 2,
-     "quote": "Asynchronous PP is theoretically bubble free",
+     "page": 1,
+     "quote": "1F1B schedule up to 23% in throughput under a similar memory limit",
+     "kind": "result",
+     "note": "Read both headline numbers carefully. The 23% at similar memory is not ZB-1p; it matches appendix Table 11, where ZB-2p at half the micro-batch size is compared with 1F1B at double, both near 57 to 59 GB on the 1.5B model. The 31% is ZB-2p against 1F1B in Table 4 at about twice the memory, on the 28.3B model with 96 micro-batches. ZB-1p, the schedule that actually holds 1F1B's memory, gains 4 to 15% in Table 4, most at small micro-batch counts. All three are real, but the abstract's framing makes the memory-neutral gain look larger than it is."
+    },
+    {
+     "page": 1,
+     "quote": "showing PP is particularly advantageous for utilizing",
      "kind": "context",
-     "note": "PipeDream and PipeMare avoid flushes but change the optimisation semantics (stale weights). The paper deliberately stays synchronous so results are bit-identical to ordinary training.",
+     "note": "This sentence is the paper's justification for caring about pipelines at all, and it is a direct answer to the ZeRO paper's 2019 claim that sharded data parallelism makes model parallelism unnecessary. ZeRO-3 all-gathers every layer's parameters over the whole data-parallel group twice per micro-batch; a pipeline stage sends only one activation tensor forward and one gradient back per micro-batch, point to point. On cross-node links that difference decides throughput, which is why the Megatron-LM 2021 recipe and every large dense training run since use pipeline stages across nodes.",
      "refs": [
-      "gpipe-2019",
+      "zero-2020",
       "megatron-lm-at-scale-2021"
      ]
     },
     {
      "page": 2,
-     "quote": "Traditionally, B and W are grouped and provided as a single backward function.",
-     "kind": "key",
-     "note": "The central observation. Backward does two matrix multiplies per forward matmul: gradient w.r.t. the input (B) and w.r.t. the weights (W). In data parallelism it makes sense to fuse them, but in a pipeline B at layer i-1 should not wait for W at layer i."
+     "quote": "Asynchronous PP is theoretically bubble free",
+     "kind": "context",
+     "note": "This is why the problem was hard. PipeDream and PipeMare already removed bubbles by letting each stage update weights without waiting for the whole batch, using stashed or predicted weights. The large-model community rejected that trade because stale gradients change convergence behaviour, complicate hyperparameter transfer from smaller runs and make bit-level reproducibility impossible. The paper's contribution is to get most of the asynchronous benefit while keeping exactly the update a single device would compute, which its bit-identical loss check later demonstrates."
     },
     {
      "page": 2,
-     "quote": "this design unnecessarily increases the sequentially dependent computations",
-     "kind": "method",
-     "note": "W has no downstream consumer within the step, so it can be postponed to any time after its own B. That flexibility is the extra degree of freedom for scheduling."
+     "quote": "B at the layer i − 1 depends on W at the layer i",
+     "kind": "key",
+     "note": "The dependency is a scheduling artefact, not a data dependency. Layer i-1's input gradient needs only layer i's input gradient; the weight gradient at layer i reads the same inputs but produces nothing anyone downstream consumes until the optimiser step. Frameworks run both inside one backward call, so the previous stage waits for W anyway. Removing that false edge is the whole idea. Data-parallel systems had long exploited the same slack to overlap gradient all-reduce with remaining backward, and Out-of-Order Backprop (EuroSys 2022) reordered weight-gradient kernels for overlap; this paper's novelty is applying it to the pipeline critical path."
     }
    ]
   },
   {
    "title": "2 Handcrafted Pipeline Schedules",
    "page": 3,
-   "summary": "Starting from 1F1B, W passes are placed to fill bubbles. ZB-H1 keeps 1F1B's peak memory, ZB-H2 spends more memory to eliminate the bubble. A short cost analysis supports both.",
+   "summary": "Starting from 1F1B, the authors keep F and B sequentially dependent across stages but let W float anywhere after its B on the same stage. ZB-H1 starts B earlier and fills the drain-phase bubble with deferred W, keeping the same number of in-flight micro-batches as 1F1B and therefore the same peak memory on the first stage. ZB-H2 adds warm-up forwards and reorders W so the schedule becomes a parallelogram with no bubble, at (2p-1) micro-batches of activations. Section 2.3 derives per-layer FLOPs and activation memory for F, B and W in a GPT-3-like transformer and gives bubble and memory formulas for each schedule.",
    "notes": [
     {
      "page": 3,
-     "quote": "However, W can be flexibly scheduled anywhere after the corresponding B of the same stage.",
+     "quote": "W can be flexibly scheduled anywhere after the corresponding B of the same stage",
      "kind": "method",
-     "note": "F and B for one micro-batch stay chained across stages, but W only needs to come after its own stage's B. This turns the idle tail of the pipeline into useful work."
+     "note": "The freedom has a price that the rest of the paper is about. Until W runs, the stage must keep the layer's input activations and the output gradient that W multiplies, so every deferred W is memory held. W also cannot slide past the optimiser step, and with data parallelism the gradient reduction for a parameter cannot start until its last W has finished, so deferring W pushes communication later (appendix A reorders W kernels by parameter to recover overlap). Every schedule in the paper is a choice about how much memory to spend holding W inputs in exchange for filled bubbles."
     },
     {
      "page": 4,
-     "quote": "the bubble size is reduced to a third of 1F1B’s size",
+     "quote": "the bubble size is reduced to a third of 1F1B",
      "kind": "result",
-     "note": "ZB-H1 starts B earlier on every worker and fills the tail with later W passes, giving bubble (p-1)(TF+TB-TW) versus (p-1)(TF+TB+TW) for 1F1B at the same peak memory pMB."
+     "note": "A third holds only under the equal-time assumption. Table 2 gives ZB-H1's bubble as (p-1)(T_F+T_B-T_W) against 1F1B's (p-1)(T_F+T_B+T_W). With the measured times in appendix Table 9, where W takes about half as long as F on the 1.5B model, ZB-H1's bubble is about 60% of 1F1B's, not a third, and Table 5 confirms it (0.159 against 0.243 at 24 micro-batches). That gap between idealised and measured costs is the paper's own motivation for the automatic scheduler."
     },
     {
      "page": 4,
-     "quote": "it’s possible to achieve a zero bubble schedule, which we label as ZB-H2",
-     "kind": "key",
-     "note": "With extra warm-up forwards and reordered tail W passes, the schedule's shape changes from a trapezoid to a parallelogram and the bubble disappears, but peak activation memory rises to (2p-1)MB."
+     "quote": "We can see that T W < T F < T B",
+     "kind": "critique",
+     "note": "The FLOP model predicts B slower than F and W about as slow as F, but the profiled times in Table 9 disagree: B is about equal to or slightly faster than F, and W is 50 to 75% of F. Matmul FLOPs ignore normalisation, activation functions, attention kernels and launch overheads, and the attention backward contributes to B but not W. With FlashAttention, whose backward recomputes the score matrix, B gets heavier still relative to W. The lesson for practitioners is to profile per model and kernel stack; any schedule tuned to FLOP ratios will leave bubbles.",
+     "refs": [
+      "flashattention-2022"
+     ]
     },
     {
      "page": 4,
-     "quote": "We can see that T W < T F < T B and T B + T W = 2 T F .",
-     "kind": "definition",
-     "note": "Counting matmul FLOPs: B costs more than F, W less, and together they equal two forwards. W also needs less activation memory than B, which is why W-heavy tails do not raise peak memory."
+     "quote": "The total memory required by W , as in Table 1, is less than B",
+     "kind": "critique",
+     "note": "Table 1 puts B's activation memory at sb(34h+5as) and W's at 32sbh. The 5as term is the stored attention score and dropout matrix, which FlashAttention-style kernels never materialise. Without it, W holds about 32/34, roughly 94%, of what B held, so finishing B frees very little and deferred W is almost as expensive as deferring the whole backward. ZB-H1's same-peak-memory argument survives because peak is set on the first stage, but the claim that W is a cheap thing to keep waiting is weaker on a modern kernel stack than the table suggests.",
+     "refs": [
+      "reducing-activation-recomputation-2023"
+     ]
     }
    ]
   },
   {
-   "title": "3-4 Automatic scheduling and bypassing optimiser synchronisation",
-   "page": 5,
-   "summary": "Handcrafted schedules assume equal F, B, W times and ignore communication. An automatic search handles real timings and memory limits. A separate trick removes the optimiser-step synchronisation that would otherwise break the zero-bubble shape.",
+   "title": "3 Automatic Pipeline Scheduling",
+   "page": 4,
+   "summary": "Handcrafted schedules assume equal pass times and ignore communication, and they do not adapt to a memory budget. The automatic scheduler takes p, m, a memory limit and profiled T_F, T_B, T_W and T_comm. Its heuristic schedules as many warm-up forwards as memory allows, then alternates F and B, inserting W whenever a gap exceeds T_W, when a small gap would otherwise become the largest bubble, or when memory must be reclaimed, and finally drains remaining W. Two binary options are grid-searched, and an ILP formulation (appendix G) can refine the heuristic's result for small problems.",
    "notes": [
     {
      "page": 5,
-     "quote": "we propose algorithms to automatically search the optimal schedule given the number of pipeline stages",
-     "kind": "method",
-     "note": "Inputs are stages p, micro-batches m, a memory limit, and profiled TF, TB, TW and communication time. The heuristic fills warm-up with as many forwards as memory permits, then settles to a 1F-1B-1W pattern, and can seed an ILP solver."
+     "quote": "We design a heuristic strategy, which always generates an optimal or near optimal",
+     "kind": "critique",
+     "note": "The claim is asserted, not shown. The paper reports no optimality gap between the heuristic and the ILP, and the bubble rates in Table 5 come from replaying the schedule against profiled averages, not from measured runs. The scheduler is also static: it is built once from mean pass times. Real pipelines see variance from stragglers, network jitter, variable sequence lengths and, in mixture-of-experts models, uneven expert loads, all of which shift F and B times per micro-batch. A schedule tuned to average times to within 1% has no slack to absorb that, so measured bubbles on large clusters will exceed the modelled ones."
     },
     {
      "page": 5,
-     "quote": "However, synchronization at the optimizer step destroys the parallelogram",
-     "kind": "limitation",
-     "note": "Gradient-norm clipping and NaN/Inf checks need a global all-reduce across stages before any stage can update, which forces every stage to wait and restores the bubble."
+     "quote": "We insert W to fill the bubble when there is a gap larger than T W",
+     "kind": "method",
+     "note": "This rule is why the approach generalises beyond equal pass times. W is the only flexible unit, so it acts as filler: any idle gap at least one W long gets one, and memory pressure also triggers W because running it frees the held inputs. The steady state becomes one F, one B and one W per slot, which keeps per-stage work balanced. The weakness is granularity: W is per layer group per micro-batch, so gaps smaller than T_W stay idle unless the heuristic decides to stretch them, which is where the remaining fraction of a percent of bubble comes from."
+    }
+   ]
+  },
+  {
+   "title": "4 Bypassing Optimizer Synchronizations",
+   "page": 5,
+   "summary": "Gradient clipping and the mixed-precision NaN and Inf check each need a global reduction across all stages before any stage can step, which forces every stage to wait for the last one and reintroduces a bubble at the iteration boundary. The authors replace the up-front reduction with post-validation: each stage receives a partially reduced state from the previous stage, combines it with its own, steps on that basis, and passes it on; the fully reduced state then flows back during the next warm-up, and a stage whose step was wrong rolls it back and redoes it. Appendix C shows an in-place algebraic rollback for AdamW that avoids storing old weights.",
+   "notes": [
+    {
+     "page": 5,
+     "quote": "stroys the parallelogram (Figure 3) and makes zero bubble impossible",
+     "kind": "key",
+     "note": "This is the less obvious half of the paper. In ZB-H2 the first stage finishes its last W well before the last stage does and could start the next iteration's forwards immediately. A global all-reduce for the gradient norm makes it wait for the slowest stage, which recreates a bubble of roughly the pipeline depth at every iteration boundary. Appendix E measures the cost: synchronised ZB-2p is about 8% slower than post-validated ZB-2p across all four models, which is a third or more of ZB-2p's total gain over 1F1B."
     },
     {
      "page": 6,
-     "quote": "we propose to replace the before-hand synchronizations with a post update validation",
-     "kind": "key",
-     "note": "Most iterations have no NaN and no clipping, so each stage updates optimistically using a partially reduced state passed along the pipeline. The fully reduced value comes back in the next warm-up, and if the update turns out to be illegitimate it is rolled back and redone. Semantics stay synchronous."
+     "quote": "the gradient clipping rate is also quite low empirically to justify",
+     "kind": "critique",
+     "note": "No data backs this. In large language model pretraining, clipping at a norm of 1.0 commonly fires on a large fraction of early steps and during loss spikes, exactly when correctness matters most. Each mismatch between partial and full state forces a rollback and a recomputed step on every affected stage, and the paper does not measure how often that happens or what it costs. The scheme is safe by construction; whether it is fast depends on a workload statistic the evaluation never reports."
+    },
+    {
+     "page": 16,
+     "quote": "we notice that the step function is arithmetically reversible",
+     "kind": "critique",
+     "note": "Reversible in real arithmetic, not in floating point. The rollback divides by beta_1 and beta_2 and by (1 - lr x weight decay) and subtracts terms that were rounded when added, so a rolled-back parameter or moment differs in its low bits from one that was never stepped. The bit-identical loss check in section 5.1 therefore covers runs where no rollback fired. The drift per rollback is tiny, but the method also has to retain the step's gradient until validation arrives. Storing a copy of the touched state, or skipping and redoing the step, is the safer default when exact reproducibility matters."
+    },
+    {
+     "page": 17,
+     "quote": "demonstrates a performance decrease of approximately 8%",
+     "kind": "result",
+     "note": "This ablation is important for reading the main results. ZB-2p beats 1F1B by 20 to 30% in Table 4, and roughly 8 points of that come from removing optimiser synchronisation, not from the B/W split itself. The 1F1B baseline keeps its synchronisation, though it suffers less from it because its drain phase is already a bubble. Anyone adopting only the B/W split, without post-validation, should expect the smaller share of the gain."
     }
    ]
   },
   {
    "title": "5 Experiments",
    "page": 6,
-   "summary": "Throughput and bubble rates on up to 32 A100s with 1.5B to 28.3B GPT-style models against 1F1B and interleaved 1F1B.",
+   "summary": "The implementation is built on Megatron-LM, with GPT-3-like models of 1.5B, 6.2B, 14.6B and 28.3B parameters on 8, 8, 16 and 32 A100 80 GB GPUs over RoCE, pipeline parallelism only. Pass times are profiled first, then fed to the scheduler. ZB-2p, with a 2p activation budget, leads in every setting and stays near its upper bound even with few micro-batches; ZB-1p, at 1F1B's memory, beats 1F1B and roughly matches interleaved 1F1B on one node while beating it across nodes. Modelled bubble rates drop from 12 to 26% for 1F1B to under 1% for ZB-2p, and losses are bit-identical to 1F1B with fixed seeds.",
    "notes": [
     {
      "page": 7,
-     "quote": "we can verify the correctness of ZB-1p and ZB-2p without running models until convergence",
-     "kind": "method",
-     "note": "Using fixed seeds and Megatron-LM's reproducibility, losses were bit-to-bit identical to 1F1B, so the new schedules change timing only, not results."
+     "quote": "utilize up to 32 NVIDIA A100 SXM 80G GPUs distributed across 4 nodes",
+     "kind": "critique",
+     "note": "The experimental shape is far from how pipelines are used. Every run is pure pipeline parallelism, with no tensor or data parallelism, so the 28.3B model is cut into 32 stages of about two layers each at a micro-batch size of 1. In production, each stage is a tensor-parallel group of 4 to 8 GPUs holding many layers, pipelines are 8 to 16 deep, and gradient reduction across data-parallel replicas competes with W for the drain phase. The relative gain could be larger (deeper pipelines have bigger bubbles) or smaller (data-parallel communication and stragglers dominate), and the paper gives no evidence either way."
     },
     {
      "page": 7,
-     "quote": "Our experiments demonstrate that ZB-2p consistently outperforms all other methods",
-     "kind": "result",
-     "note": "ZB-2p gets up to about 31% more throughput than 1F1B and keeps its efficiency even with few micro-batches, whereas 1F1B's throughput depends strongly on the micro-batch count. The cost is roughly double the activation memory."
+     "quote": "verify that they’re bit-to-bit identical",
+     "kind": "method",
+     "note": "A cheap and strong correctness check worth copying: run the old and new schedules from the same seed and compare losses bit for bit. It proves the schedule changes only when work happens, not what is computed, including the summation order of weight gradients across micro-batches. Its limits are that it covers a few iterations rather than a full run, and only iterations where post-validation did not trigger a rollback, because the algebraic rollback is not bit-exact."
     },
     {
      "page": 8,
-     "quote": "In most of the settings, ZB-2p produces a bubble rate of less than 1%",
-     "kind": "result",
-     "note": "Bubble rates fall from 12 to 26% for 1F1B to under 1% for ZB-2p, and ZB-2p beats handcrafted ZB-H2 because the search uses real timings. ZB-1p matches ZB-H1, since the memory limit then dominates."
+     "quote": "the improved efficiency of ZB-2p comes at the cost of a higher memory",
+     "kind": "critique",
+     "note": "Table 4 puts numbers on the cost: 59 GB against 30 GB for 1F1B on the 1.5B model, 70 against 39 at 6.2B, 74 against 43 at 28.3B. Memory is usually the binding constraint in real training, and that extra 30 GB could instead buy a larger micro-batch, less activation recomputation or fewer pipeline stages. Appendix Table 11 tests the first option: at the largest micro-batch counts ZB-1p with a doubled micro-batch beats ZB-2p (1.89 against 1.85 at 14.6B, 1.02 against 1.00 at 28.3B). The near-zero bubble is not always the best use of the memory."
     },
     {
-     "page": 9,
-     "quote": "Empirically, we find 2 pM B a good threshold for achieving close to zero bubble rate",
+     "page": 8,
+     "quote": "Here the upper bound is roughly estimated",
      "kind": "result",
-     "note": "Bubble rate falls roughly linearly with the memory limit and plateaus near 2pMB when TF is close to TB, so extra memory beyond that has diminishing returns."
+     "note": "The dashed upper bound in Figure 5 is 1F1B's measured throughput divided by one minus 1F1B's modelled bubble rate, so it mixes a measurement with a simulation built from profiled averages. ZB-2p sitting near it shows the schedule realises roughly what the model predicts, which is useful, but it is not an independent ceiling. Figure 6's side-by-side of the planned and profiled ZB-2p schedule on 16 GPUs is the better evidence: the real run has slightly more idle time but keeps the same shape."
+    },
+    {
+     "page": 8,
+     "quote": "ZB-1p clearly outperforms 1F1B-I, highlighting its advantage in",
+     "kind": "critique",
+     "note": "The interleaved baseline was configured with one transformer layer per chunk, the maximum possible. That minimises its modelled bubble but maximises point-to-point messages, and on multi-node runs over RoCE the extra communication is what loses. Practitioners typically use two to four virtual stages per device, which keeps most of the bubble reduction with far less traffic. The multi-node comparison therefore pits ZB-1p against the least favourable interleaved setting; 1F1B-I also uses more memory (40 against 32 GB at 1.5B), so the memory-neutral comparison is ZB-1p against plain 1F1B.",
+     "refs": [
+      "megatron-lm-at-scale-2021"
+     ]
     }
    ]
   },
   {
-   "title": "6 Memory Efficient Zero Bubble Schedule",
+   "title": "6 Memory Efficient Zero Bubble Schedule (ZB-V)",
    "page": 9,
-   "summary": "ZB-V assigns two model chunks to each worker in a V shape so that each micro-batch's forward and backward both start and end on the same worker, giving near-zero bubble at 1F1B's memory.",
+   "summary": "To get zero bubble without doubling memory, ZB-V splits the model into 2p chunks and assigns them in a V: device 1 holds the first and last chunks, device 2 the second and second-to-last, and so on. A micro-batch's forward goes down and back up the devices, and its backward starts on the device where its forward started, so the first device can begin backward without waiting for the full round trip and memory is balanced across devices. Under equal pass times this reaches zero bubble at 1F1B's peak activation memory. At equal memory ZB-V beats 1F1B and ZB-1p and roughly ties ZB-2p run with half-size micro-batches.",
    "notes": [
     {
      "page": 10,
-     "quote": "our method evenly divides the entire model into exactly 2 p chunks",
-     "kind": "method",
-     "note": "Worker 1 holds the first and last chunk, worker 2 the second and second-to-last, and so on. In ordinary 1F1B or interleaving the backward starts at the last worker and has to travel back."
+     "quote": "the entire model into exactly 2 p chunks, assigning two chunks to each worker",
+     "kind": "hindsight",
+     "note": "The V placement is the part that travelled furthest with the B/W split. DeepSeek-V3's DualPipe (December 2024) feeds micro-batches from both ends of the pipeline and pairs a forward chunk with a backward chunk so that mixture-of-experts all-to-all traffic hides under computation, splitting backward into input and weight parts explicitly following this paper; its later single-copy variant uses a V-like layout. The same authors generalised V-shaped building blocks in Pipeline Parallelism with Controllable Memory (NeurIPS 2024), and PyTorch's pipelining library ships zero-bubble and ZB-V schedules. Bidirectional ideas date back to Chimera (SC 2021), which needed two weight copies.",
+     "refs": [
+      "deepseek-v3-insights-2025"
+     ]
     },
     {
      "page": 10,
-     "quote": "firstly, the first worker can initiate the backward pass promptly without waiting for backward passes",
-     "kind": "key",
-     "note": "In the V layout backward starts where forward ended, so activations are freed sooner. With equal TF, TB, TW the zero-bubble peak memory is pMB, about half of ZB-H2's (2p-1)MB, and memory is balanced across workers."
-    },
-    {
-     "page": 10,
-     "quote": "The experimental results indicate that ZB-V consistently outperforms 1F1B and ZB-1p",
+     "quote": "explains why ZB-2p* outperforms ZB-V in this scenario",
      "kind": "result",
-     "note": "At equal memory ZB-V matches ZB-2p run with half-size micro-batches. The remaining gap for the 6.2B model comes from smaller micro-batches losing GPU efficiency, so bubble rate trades against micro-batch size."
+     "note": "Table 7 carries the quiet lesson of this section: doubling the micro-batch from 1 to 2 improves throughput by 6 to 10% on the 14.6B and 28.3B models, comparable to many of the bubble reductions the paper reports. Pipeline efficiency and kernel efficiency compete for the same memory. ZB-2p* gives up micro-batch size to hold more in flight; ZB-V keeps the micro-batch and accepts a small residual bubble. Which wins depends on whether the model's matrix multiplies are already saturated at small micro-batches, so the right schedule has to be chosen per configuration, not once."
+    }
+   ]
+  },
+  {
+   "title": "7 Conclusion and Discussion",
+   "page": 12,
+   "summary": "The conclusion restates the B/W split, the automatic scheduler, ZB-V and the claim that the methods reach near-optimal efficiency with as few as 3p micro-batches, which frees batch for data parallelism. It does not discuss limitations such as memory cost, interaction with tensor or data parallelism, or rollback frequency.",
+   "notes": [
+    {
+     "page": 12,
+     "quote": "achieve optimal efficiency with a smaller number of microbatches",
+     "kind": "key",
+     "note": "This may be the most consequential benefit for large clusters, more than the peak throughput numbers. At a fixed global batch, every micro-batch a pipeline needs is one fewer data-parallel replica, so a schedule that is efficient at m = 3p instead of 4p to 8p lets the same batch spread over more GPUs. Meta's Llama 3 report describes exactly this tension: it modified its pipeline schedule to allow a flexible number of micro-batches because batch-size limits at 16,000 GPUs constrained the pipeline. Appendix H also shows 20 to 30% gains even when m is at most p.",
+     "refs": [
+      "llama-3-infrastructure-2024"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "Appendices A to H",
+   "page": 15,
+   "summary": "The appendices carry much of the evidence: reordering W by parameter to overlap data-parallel all-reduce (A), the theory of how much memory is needed to remove the warm-up bubble (B), in-place AdamW rollback (C), profiled pass times (D), the post-validation ablation (E), comparison at equal memory (F), the ILP formulation (G), and small micro-batch counts (H). Tables 9, 10 and 11 are the ones to read alongside the main results.",
+   "notes": [
+    {
+     "page": 15,
+     "quote": "We can reorder all of these computations to cluster those calculating the gradients for the",
+     "kind": "method",
+     "note": "This half-page is where the B/W split meets data parallelism. Deferring W piles weight-gradient work into the drain phase, which is also when the data-parallel gradient reduction must start, so naive scheduling serialises them. Regrouping the tail W kernels by parameter rather than by micro-batch finishes each parameter's gradient early and lets its all-reduce or reduce-scatter start while other W kernels run. With ZeRO or FSDP sharding the same trick applies to the reduce-scatter. The paper describes it but does not measure it, and its experiments have no data parallelism to test it on."
+    },
+    {
+     "page": 18,
+     "quote": "zerobubble methods can still boost performance under these rare settings",
+     "kind": "result",
+     "note": "When micro-batches are fewer than stages, the simple analysis shows why W helps: 1F1B takes (m+p-1)(T_F+T_B+T_W) and a zero-bubble schedule takes (m+p-1)(T_F+T_B)+T_W, because all but the last W leave the critical path. Table 12 measures 20 to 30% gains at nearly the same memory. These rare settings are less rare than the authors suggest: reinforcement learning loops, fine-tuning on small batches and evaluation passes often run pipelines with few micro-batches, which makes this the most broadly useful result in the paper."
     }
    ]
   }
+ ],
+ "evaluation": "The experiments use Megatron-LM with GPT-3-like models of 1.5B, 6.2B, 14.6B and 28.3B parameters on 8, 8, 16 and 32 A100 80 GB GPUs (up to four nodes on RoCE), with sequence length 1,024 and pipeline parallelism only. Baselines are Megatron's 1F1B and interleaved 1F1B with one layer per chunk. Pass times are profiled for a few iterations and fed to the scheduler; throughput is measured after warm-up; correctness is checked by bit-identical losses against 1F1B.\n\nThe numbers that matter: in Table 4, ZB-2p beats 1F1B by 9 to 30% (largest with few micro-batches, smallest at m = 8p), ZB-1p by 4 to 15% at 1F1B's memory. Table 5's modelled bubble rates fall from 12 to 26% for 1F1B to under 1% for ZB-2p. Appendix Table 10 shows post-validation alone is worth about 8%. Table 11 compares at equal memory by doubling the 1F1B micro-batch: ZB-2p still wins by 18 to 22% at the smallest m, but at the largest m ZB-1p with a doubled micro-batch edges it out.\n\nWhat to read critically:\n\n- **Memory.** ZB-2p's gain costs roughly twice the activation memory (59 against 30 GB at 1.5B). The equal-memory appendix is the fairer test and shows smaller, configuration-dependent gains.\n- **Scale and shape.** No tensor or data parallelism, 32 GPUs at most, and two-layer stages at micro-batch size 1 for the largest model. Real deployments have deeper per-stage compute, data-parallel reductions competing with W, and stragglers.\n- **Modelled, not measured, bubbles.** Table 5 and the upper bound in Figure 5 come from replaying schedules against profiled means; only Figure 6 shows a real profile.\n- **Baseline configuration.** Interleaved 1F1B with one layer per chunk maximises its communication, which handicaps it on multi-node runs.\n- **Rollback frequency** is never measured, and the algebraic rollback is not bit-exact, so the bit-identity check covers only iterations without rollback.\n- **Time to accuracy** is not needed, since semantics are identical, which is a genuine strength of the design.\n\nThe claims that follow: the B/W split reliably removes most of the bubble, and a memory-neutral variant (ZB-1p, ZB-V) gives a real 10 to 15% over 1F1B. The headline near-zero bubble follows only when memory is available to spend on it.",
+ "strengths": [
+  {
+   "point": "A simple, general insight",
+   "detail": "Separating the input gradient from the weight gradient removes a false dependency that every pipeline schedule had carried. It needs no change to the model or optimiser and applies to any layer with weights, which is why it was quickly adopted beyond this paper's own schedules."
+  },
+  {
+   "point": "Exact synchronous semantics",
+   "detail": "Unlike PipeDream or PipeMare, the schedules compute exactly the same update as 1F1B, verified bit for bit against fixed-seed runs. No convergence study is needed, which removes the main barrier to adoption in large training runs."
+  },
+  {
+   "point": "Takes the optimiser boundary seriously",
+   "detail": "Most pipeline papers ignore the global synchronisation before the optimiser step. The post-validation scheme identifies it as a real bubble source, worth about 8% in the ablation, and removes it without giving up clipping or NaN checks."
+  },
+  {
+   "point": "Cost-model driven scheduling",
+   "detail": "Rather than assume equal pass times, the scheduler takes profiled F, B, W and communication times and a memory budget, and exposes the memory-bubble trade-off explicitly (Figure 7). That framing, choose the schedule from measured costs and a memory limit, is what later systems adopted."
+  },
+  {
+   "point": "Honest equal-memory comparisons in the appendix",
+   "detail": "Tables 6, 7 and 11 compare schedules at the same memory and even show cases where the simpler alternative wins. That makes the paper more useful to practitioners than its abstract suggests."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Zero bubble costs double memory",
+   "detail": "ZB-2p needs about twice 1F1B's activation memory, and that memory could buy larger micro-batches or less recomputation. The memory-neutral schedules give a smaller 10 to 15% gain; ZB-V was the authors' own fix, and their NeurIPS 2024 follow-up on controllable memory continued it."
+  },
+  {
+   "point": "Small, pure-pipeline experiments",
+   "detail": "Up to 32 GPUs, no tensor or data parallelism, two-layer stages for the largest model. Interactions with data-parallel reduction, tensor-parallel communication in B, and cluster stragglers are untested, so gains at production scale are an extrapolation."
+  },
+  {
+   "point": "Static schedules from mean timings",
+   "detail": "The schedule is computed once from profiled averages and leaves almost no slack. Variable sequence lengths, mixture-of-experts load imbalance and slow nodes change pass times per micro-batch, and a schedule tuned to 1% bubble has nothing to absorb them with."
+  },
+  {
+   "point": "Rollback not measured and not exact",
+   "detail": "The post-validation scheme relies on clipping and overflow being rare, a claim offered without data and often false early in LLM training. The algebraic AdamW rollback is not bit-exact in floating point, and the gradient must be retained until validation."
+  },
+  {
+   "point": "Idealised cost models in the analysis",
+   "detail": "The FLOP-based pass times and activation formulas (including stored attention scores) do not match modern kernels: measured W is half of F, and with FlashAttention W holds nearly as much memory as B. The handcrafted results, such as ZB-H1's one-third bubble, overstate what the same schedules achieve."
+  },
+  {
+   "point": "Implementation burden and missing prior art",
+   "detail": "Splitting B and W means custom backward functions per layer type and breaks fused kernels that compute both gradients together or accumulate weight gradients in place. Related reordering of weight-gradient computation, such as Out-of-Order Backprop (EuroSys 2022), is not cited."
+  }
+ ],
+ "hindsight": "**Adoption.** The B/W split became a standard tool within a year. DeepSeek-V3's technical report (December 2024) describes DualPipe, which splits backward into input and weight parts like Zero Bubble and pairs forward and backward chunks so that mixture-of-experts all-to-all traffic and pipeline communication hide behind computation; it uses bidirectional micro-batch feeding at the cost of two parameter copies, and a later variant uses a single copy with a V-like layout. PyTorch's torch.distributed.pipelining, used by torchtitan, ships interleaved zero-bubble and ZB-V schedules. The paper was an ICLR 2024 spotlight, with (Almost) added to its title.\n\n**Successors.** The same group generalised ZB-V into Pipeline Parallelism with Controllable Memory (NeurIPS 2024), which builds schedules from repeated building blocks and reaches near-zero bubble at a half or a third of 1F1B's activation memory. Sequence-level pipelining for long contexts (Seq1F1B, 2024) and wave-shaped schedules (Hanayo, SC 2023) explore the same space from other angles. Several 2024 and 2025 systems treat B/W splitting as a primitive inside broader compute-communication overlap rather than as a pipeline-only trick.\n\n**What industry learned that the paper did not anticipate.** First, at frontier scale the target shifted from idle compute to hidden communication: for large mixture-of-experts models the all-to-all is as expensive as the bubble, and the B/W split is most valuable as a way to create independent work to overlap with it. Second, memory, not bubble, is usually the binding constraint, so memory-neutral variants (ZB-1p, ZB-V and their successors) matter more than ZB-2p. Third, the number of micro-batches a schedule needs constrains data-parallel width at a fixed global batch; Llama 3's team modified its schedule specifically to decouple micro-batch count from pipeline depth, and schedules efficient at small m help directly.\n\n**Claims that turned out too narrow or optimistic.** That near-zero bubble is the right goal regardless of memory cost; that the heuristic is always near optimal, which was only shown against modelled costs; and that clipping is rare enough that rollback is cheap. The handcrafted analysis also aged badly with FlashAttention and fused kernels, which shifted the F, B and W time and memory ratios the paper's formulas assumed. The central idea, that weight gradients are off the critical path and should be scheduled as filler, has held up fully.",
+ "future": "**Keep** the B/W split as a primitive, the cost-model-driven scheduler, and post-validation of global checks before the optimiser step, which applies to any pipeline with clipping.\n\n**Change** the objective from pipeline bubble to total exposed time, including tensor-parallel, expert-parallel and data-parallel communication. With W as flexible filler, a scheduler can place weight-gradient kernels to cover all-to-all or reduce-scatter traffic as well as bubbles, which is what DualPipe does by hand. Make memory the primary constraint and search jointly over micro-batch size, recomputation policy, number of virtual stages and schedule, since Table 7 shows micro-batch size moves throughput as much as the schedule does.\n\n**Make schedules adaptive.** Static schedules from mean timings break under variable sequence lengths, expert load imbalance and stragglers. A runtime that reorders ready F, B and W work per micro-batch, within a memory budget, would keep most of the benefit with tolerance for variance, at the cost of more complex dependency tracking.\n\n**Fix rollback semantics.** Store the minimal pre-step state (or skip and redo) rather than algebraically inverting the optimiser, so results stay bit-reproducible, and report rollback frequency as a standard training metric.\n\n**Open problems:** pipeline schedules for heterogeneous stages (multimodal encoders, mixed attention types), schedules that tolerate a failed or slow stage without stalling the whole pipeline, and kernel libraries that expose input and weight gradients as separately launchable units without losing fusion.",
+ "refs": [
+  "gpipe-2019",
+  "zero-2020",
+  "megatron-lm-at-scale-2021",
+  "deepseek-v3-insights-2025",
+  "llama-3-infrastructure-2024",
+  "flashattention-2022",
+  "reducing-activation-recomputation-2023",
+  "megascale-2024"
  ],
  "terms": [
   {
    "term": "Pipeline bubble",
-   "meaning": "Time devices sit idle in a pipeline, usually while the pipeline fills and drains at the start and end of a batch."
-  },
-  {
-   "term": "F, B, W",
-   "meaning": "Forward pass, backward for the input gradient, and backward for the weight gradient."
-  },
-  {
-   "term": "1F1B",
-   "meaning": "A schedule alternating one forward and one backward per worker after warm-up."
-  },
-  {
-   "term": "ZB-H1, ZB-H2, ZB-1p, ZB-2p, ZB-V",
-   "meaning": "The handcrafted schedules, the automatic schedules limited to 1x and 2x of 1F1B's activation memory, and the V-shaped two-chunk schedule."
-  },
-  {
-   "term": "Post-update validation",
-   "meaning": "Updating weights first and verifying later against the globally reduced state, with a rollback if needed."
+   "meaning": "Time a pipeline stage sits idle within a training step because it is waiting for data from neighbouring stages, mainly while the pipeline fills and drains."
   },
   {
    "term": "Bubble rate",
-   "meaning": "(cost minus m times (TF+TB+TW)) divided by cost, the fraction of time lost to idling."
+   "meaning": "In this paper, (cost - m(T_F+T_B+T_W)) / cost, where cost is the longest stage's modelled execution time; computed from profiled times rather than measured directly."
+  },
+  {
+   "term": "F, B, W",
+   "meaning": "The forward pass, the backward pass for the input gradient (needed by the previous stage), and the backward pass for the weight gradient (needed only by the optimiser)."
+  },
+  {
+   "term": "1F1B",
+   "meaning": "One-forward-one-backward: after a warm-up of forwards, each stage alternates one forward and one backward, limiting in-flight activations to p micro-batches; the synchronous version came from PipeDream-Flush and DAPPLE."
+  },
+  {
+   "term": "Interleaved 1F1B (1F1B-I)",
+   "meaning": "Megatron-LM's schedule that gives each device several non-adjacent layer chunks, shrinking the bubble by the number of chunks at the cost of more communication and memory."
+  },
+  {
+   "term": "ZB-H1 / ZB-H2",
+   "meaning": "Handcrafted schedules: ZB-H1 keeps 1F1B's peak memory and cuts the bubble by filling the drain with W; ZB-H2 adds warm-up forwards to form a bubble-free parallelogram at about twice the memory."
+  },
+  {
+   "term": "ZB-1p / ZB-2p",
+   "meaning": "Automatically searched schedules with an activation memory limit of p and 2p micro-batches' worth of B activations respectively."
+  },
+  {
+   "term": "ZB-V",
+   "meaning": "A schedule with two chunks per device assigned in a V shape so that each micro-batch's backward starts on the device where its forward began, giving near-zero bubble at 1F1B's memory under equal pass times."
+  },
+  {
+   "term": "Post-validation",
+   "meaning": "Replacing the global all-reduce before the optimiser step with a partial reduction passed along the pipeline, a later check against the full value, and a rollback when the two disagree."
+  },
+  {
+   "term": "In-place rollback",
+   "meaning": "Undoing an AdamW step by algebraically inverting the update rather than restoring saved state; exact in real arithmetic, approximate in floating point."
+  },
+  {
+   "term": "Micro-batch",
+   "meaning": "One of m slices of the per-pipeline batch that flow through stages independently; more micro-batches shrink the bubble but need a larger batch or smaller slices."
+  },
+  {
+   "term": "Synchronous training semantics",
+   "meaning": "Every optimiser step uses gradients computed from the current weights over the whole batch, exactly as a single device would; asynchronous pipelines relax this."
   }
  ],
  "questions": [
-  "Why can W be postponed but B cannot, and how does that give schedules more freedom than 1F1B?",
-  "What does ZB-H1 give up compared with ZB-H2, and what does it keep?",
-  "Why would global gradient clipping or NaN checks bring the bubble back, and how does post-update validation avoid that without changing semantics?",
-  "Why does ZB-V need only about half of ZB-H2's activation memory to reach near-zero bubble?",
-  "When would a smaller micro-batch with a lower bubble rate lose to a larger micro-batch with a higher one?"
+  {
+   "q": "Why can W be moved freely but B cannot?",
+   "a": "B produces the gradient with respect to the layer's input, which the previous stage needs before it can run its own backward, so it sits on the pipeline's critical path. W produces the weight gradient, consumed only by the optimiser step at the end of the batch. Moving W later costs memory, because its inputs (the layer input and output gradient) must be held, and delays data-parallel gradient reduction for that parameter, but it does not delay any other stage."
+  },
+  {
+   "q": "Can a synchronous pipeline really have zero bubble? What does it cost?",
+   "a": "Nearly, under three conditions: enough micro-batches, enough memory to hold extra warm-up forwards and deferred W inputs, and removal of the global synchronisation before the optimiser step. ZB-2p reaches modelled bubble rates under 1%, but at about twice 1F1B's activation memory (59 against 30 GB on the 1.5B model). The memory-neutral variants keep a small bubble and gain 10 to 15% over 1F1B. Whether the memory is better spent on a bigger micro-batch depends on the model; the paper's appendix shows cases each way."
+  },
+  {
+   "q": "Why does gradient clipping create a bubble, and how does post-validation remove it?",
+   "a": "Clipping needs the global gradient norm, and the mixed-precision overflow check needs a global flag, both all-reduced across stages before any stage can step. The first stage, which finishes earliest, must wait for the last, recreating a bubble at every iteration boundary. Post-validation passes a partial norm down the pipeline so each stage can step immediately, sends the full value back during the next warm-up, and rolls back any step that used the wrong scale. The ablation shows about 8% throughput, but the scheme's cost depends on how often clipping fires, which the paper does not measure."
+  },
+  {
+   "q": "How would you evaluate whether Zero Bubble helps a 3D-parallel training job on 4,000 GPUs?",
+   "a": "Profile F, B and W per stage with the real tensor-parallel group, kernel stack and sequence lengths, since FLOP models mislead. Measure, not model, the bubble, plus how much data-parallel reduction is exposed in the drain phase where deferred W now sits. Compare at equal memory: ZB-1p or ZB-V against 1F1B and interleaved 1F1B with two to four virtual stages, and against 1F1B with the micro-batch enlarged by the freed memory. Track rollback frequency and time to a target loss over a long run, and check variance from stragglers, since a static schedule has no slack."
+  },
+  {
+   "q": "What does ZB-V's V-shaped placement buy over interleaved 1F1B?",
+   "a": "Interleaved 1F1B assigns chunks round-robin, so a micro-batch's backward starts on the last device and must travel all the way back. ZB-V gives device 1 the first and last chunks, device 2 the second and second-to-last, and so on, so the backward begins where the forward began and the first device can start freeing memory sooner. Peak activation memory matches 1F1B and is balanced across devices, and under equal pass times the bubble disappears. It also sends fewer messages than one-layer-per-chunk interleaving."
+  },
+  {
+   "q": "Why did the paper's interleaved baseline lose on multiple nodes, and is that a fair comparison?",
+   "a": "It was configured with one layer per chunk, the maximum, which minimises its modelled bubble but maximises point-to-point transfers between stages. Over RoCE across four nodes, that communication dominates. Practitioners typically use two to four virtual stages per device, which keeps most of the bubble reduction with much less traffic, so the comparison shows ZB-1p beating the least favourable interleaved configuration. It also used more memory than ZB-1p, so neither comparison was memory-matched."
+  },
+  {
+   "q": "How did DeepSeek-V3 build on this paper?",
+   "a": "DeepSeek-V3's DualPipe adopts the split of backward into input and weight parts and uses it to create independent work that can overlap communication, not just fill bubbles. It pairs forward and backward chunks and feeds micro-batches from both ends of the pipeline so that mixture-of-experts all-to-all dispatch and combine, plus pipeline sends, hide behind attention and MLP computation. The cost is keeping two copies of some parameters. It shows the B/W split's lasting value is as a scheduling primitive for overlap."
+  },
+  {
+   "q": "What practical engineering problems does splitting B and W create?",
+   "a": "Each layer type needs a backward that can compute and return the input gradient without the weight gradient, and a separate callable for the weight gradient later, so autograd's single backward call must be broken up with custom functions or hooks. Fused kernels that compute both, or accumulate weight gradients in place into an fp32 buffer, need rework. Inputs to W must be kept alive and tracked for memory. With data or sharded parallelism, gradient reduction must be retimed to follow the last W per parameter, and with tensor parallelism the B pass carries the collectives while W does not, which shifts communication timing."
+  }
  ],
  "related": [
   {
    "id": "gpipe-2019",
-   "why": "The original synchronous pipeline schedule whose bubble and recompute cost motivate the work."
+   "why": "Introduced micro-batched synchronous pipelines and the bubble that this paper eliminates."
   },
   {
    "id": "megatron-lm-at-scale-2021",
-   "why": "Provides the 1F1B and interleaved baselines and the codebase this work builds on."
-  },
-  {
-   "id": "reducing-activation-recomputation-2023",
-   "why": "Supplies the activation memory estimates and addresses the memory side of pipeline training."
+   "why": "Provides the 1F1B and interleaved 1F1B baselines and the implementation this paper modifies; its 3D-parallel recipe is where these schedules run in practice."
   },
   {
    "id": "zero-2020",
-   "why": "A complementary way to cut memory; the paper says zero bubble is orthogonal to DP, TP and ZeRO."
+   "why": "The sharded data-parallel alternative to pipelines; this paper argues pipelines remain necessary across servers and is orthogonal to ZeRO."
   },
   {
-   "id": "pytorch-fsdp-2023",
-   "why": "Sharded data parallelism that combines with a pipeline as the outer dimension of large training."
+   "id": "deepseek-v3-insights-2025",
+   "why": "DeepSeek-V3's training stack built DualPipe on the B/W split to overlap mixture-of-experts communication; this paper reflects on the hardware pressures behind that design."
   },
   {
-   "id": "pathways-2022",
-   "why": "Another system that runs pipelined stages and cares about idle accelerator time."
+   "id": "llama-3-infrastructure-2024",
+   "why": "Shows the production constraints (batch-size limits, flexible micro-batch counts, uneven first and last stages) that make schedules efficient at small m valuable."
+  },
+  {
+   "id": "reducing-activation-recomputation-2023",
+   "why": "Source of the activation-memory model the paper uses to size B and W, and the recomputation choices that compete for the same memory."
+  },
+  {
+   "id": "megascale-2024",
+   "why": "A 10,000-GPU training system whose overlap of pipeline, tensor and data-parallel communication shows the larger problem that bubble removal is one part of."
   }
  ]
 }

@@ -1,207 +1,382 @@
 {
  "id": "gpipe-2019",
- "tldr": "GPipe trains models too big for one accelerator by cutting the network into consecutive stages on different devices and feeding them small micro-batches so the stages work at the same time. Gradients from all micro-batches are summed and applied once per mini-batch, so training is mathematically the same however many stages you use.",
- "why": "Model parallelism was needed once models outgrew device memory, but naive layer-wise splitting leaves all but one device idle, and earlier pipeline schemes such as PipeDream used stale weights and extra weight copies. Tensor-splitting (SPMD) schemes needed fast interconnects and were tied to particular layers. GPipe offered a general, synchronous, easy-to-use alternative and set the template for later pipeline parallelism.",
+ "version": 2,
+ "tldr": "GPipe (this arXiv version is titled 'Easy Scaling with Micro-Batch Pipeline Parallelism') splits a network that can be written as a chain of layers into K consecutive stages on K accelerators, cuts each mini-batch into M micro-batches that flow through the stages in a fill-and-drain schedule, and recomputes each stage's activations during the backward pass so memory stays small. Gradients are accumulated and applied once per mini-batch, so optimisation is identical to single-device training, which is the decision that set it apart from PipeDream's asynchronous pipeline. It enabled a 557M-parameter AmoebaNet and a 6B-parameter, 128-layer multilingual Transformer. Verdict: the synchronous micro-batch pipeline became one of the three standard axes of large-model training, but its own schedule was quickly replaced by 1F1B variants, and its efficiency claims are rosier than its own tables.",
+ "why": "Pipeline parallelism is one leg of the 3D (data, tensor, pipeline) parallelism used to train most large models on GPU clusters, and every modern schedule (1F1B, interleaved, zero-bubble, DualPipe) is defined against GPipe's fill-and-drain baseline. The paper gives the bubble formula, the memory argument for recomputation and the case for synchronous semantics, which are the core of any interview discussion of how to split a model that does not fit on one device.",
+ "context": "In 2018 model quality was visibly a function of size. Image classifiers had grown 36 times in parameters since 2014 for steady ImageNet gains, and in language, BERT (October 2018) and GPT-2 (February 2019) were showing what larger Transformers could do. Accelerator memory had not kept up: a TPUv2 core had 8 GB of HBM, a TPUv3 core 16 GB and a V100 16 or 32 GB. Data parallelism, the default way to use many devices, replicates the whole model on every device, so it does nothing for a model whose weights, optimiser state and activations exceed one device.\n\nThe alternatives were all unsatisfying. **Naive model parallelism**, placing consecutive layers on different devices as in DistBelief (2012) or Google's own GNMT (2016), which hand-placed LSTM layers across eight GPUs, leaves all but one device idle at any moment because layer k+1 waits for layer k. **Mesh-TensorFlow** (Shazeer et al., 2018) split individual matrix multiplies across devices in SPMD style; it scales layer width but adds all-reduce-style collectives inside every layer, needs fast interconnect, and requires rewriting models in its own tensor-layout language. **PipeDream** (Harlap, Narayanan et al., 2018) pipelined forward and backward passes of different mini-batches asynchronously, keeping devices busy but updating weights with stale gradients, and stashed multiple weight versions to keep each mini-batch's forward and backward consistent. **Gradient checkpointing** (Chen et al., 2016, after Griewank's revolve) traded recomputation for activation memory on a single device. Automated device placement with reinforcement learning (Mirhoseini et al., 2017) had been tried and was expensive.\n\nGPipe, from the Google Brain team behind the Lingvo framework (Huang, Cheng, Chen and colleagues), bet on a simple combination: treat the model as a sequence of layers, cut it into balanced stages, pipeline small micro-batches through the stages to keep devices busy, accept an idle 'bubble' at the start and end of each mini-batch, and recompute activations instead of storing them. Most important to the authors, gradient updates stay fully synchronous, so a researcher can move a model from 4 to 16 accelerators without retuning optimisation. The library targeted TPU pods, where interconnect was fast, but the authors stressed that point-to-point transfers of boundary activations make the method usable on slow links too. The arXiv paper appeared in November 2018 and the NeurIPS version in 2019, the same season as Megatron-LM's tensor parallelism (2019) and a year before ZeRO.",
  "contributions": [
-  "Micro-batch pipeline parallelism with a single synchronous gradient update per mini-batch, giving results independent of the number of partitions.",
-  "Re-materialisation of activations at stage boundaries, which cuts peak activation memory to O(N + L/K x N/M).",
-  "A library interface that needs only the layer sequence, number of partitions K and number of micro-batches M, with automatic partitioning.",
-  "Demonstrations: a 557M parameter AmoebaNet at 84.4% ImageNet top-1, and a 6B parameter, 128-layer multilingual Transformer that beat bilingual baselines on 100 language pairs.",
-  "An analysis of bubble overhead and scaling on both fast and slow interconnects."
+  "A model-agnostic library interface: the user supplies a sequence of layers, an optional per-layer cost estimate, the number of partitions K and the number of micro-batches M.",
+  "Synchronous micro-batch pipeline parallelism: each mini-batch is split into M micro-batches that flow through K stages, gradients are accumulated, and one update is applied per mini-batch, so results do not depend on K.",
+  "Re-materialisation per stage: only stage-boundary activations are kept during the forward pass and each stage's internals are recomputed in the backward pass, giving peak activation memory of O(N + (L/K)(N/M)).",
+  "An analysis of the pipeline bubble, O((K-1)/(M+K-1)), and the empirical rule that M of at least 4K keeps it small.",
+  "Capacity and throughput measurements on TPUs and on PCIe-connected GPUs, including up to 83.9B Transformer parameters on 128 TPUv3 cores.",
+  "Two large models trained with it: a 557M-parameter AmoebaNet at 84.4% ImageNet top-1, and a 6B-parameter, 128-layer multilingual Transformer that beats bilingual baselines on 100 language pairs."
  ],
  "sections": [
   {
-   "title": "1 Introduction",
+   "title": "Abstract and 1 Introduction",
    "page": 1,
-   "summary": "Bigger networks give better accuracy, but device memory and bandwidth force partitioning, and existing model-parallel methods are specific to a task or architecture. GPipe aims to be a flexible library for any layer sequence.",
+   "summary": "The introduction argues that bigger models are better, that memory and bandwidth force partitioning across accelerators, and that existing model-parallel methods are architecture-specific and hard to use. GPipe's answer is a general library: express the model as layers, cut it into cells, pipeline micro-batches across cells, and accumulate gradients so updates are synchronous and independent of the number of partitions. It can be combined with data parallelism. The two demonstration tasks are ImageNet classification and massively multilingual translation.",
    "notes": [
     {
-     "page": 2,
-     "quote": "As a result, most efficient model-parallel algorithms",
+     "page": 1,
+     "quote": "required developing special algorithms or infrastructure",
      "kind": "context",
-     "note": "The problem GPipe targets: practitioners had to choose between capacity, flexibility and efficiency, and most solutions were hand-built for one architecture."
+     "note": "The 'special infrastructure' had a specific shape in 2018. Google's GNMT placed each LSTM layer on its own GPU and relied on the recurrence to overlap timesteps, a pipelining trick that only works for that model. Mesh-TensorFlow required rewriting the model with named tensor dimensions. DistBelief-style model parallelism across machines was slow. The authors' complaint is about generality: each big model came with bespoke parallelism. GPipe's interface, a list of layers plus two integers, is deliberately the least a researcher could be asked to change."
+    },
+    {
+     "page": 1,
+     "quote": "splitting pipelining algorithm, resulting in almost linear speedup when a model",
+     "kind": "critique",
+     "note": "Two claims here need tempering. 'Novel' undersells history: pipelined backpropagation dates to Petrowski et al. (1993, cited), and PipeDream pipelined micro-batch-sized work a few months earlier; what is new is the synchronous flush combined with re-materialisation. 'Almost linear' holds only for uniform Transformers with many micro-batches. In Table 2, eight partitions give 6.3 times two-partition throughput for the Transformer (about 79 percent efficiency once you account for the baseline) and 3.48 times for AmoebaNet, which is closer to half of linear."
     },
     {
      "page": 2,
-     "quote": "Consequently, gradient updates",
+     "quote": "consistent regardless of the number of partitions",
      "kind": "key",
-     "note": "Synchronous accumulation across micro-batches means partitioning does not change the maths, so you can add devices without retuning hyperparameters. This is the main practical selling point over asynchronous pipelines."
+     "note": "This is the property that made GPipe-style pipelining acceptable to researchers, and it is why the synchronous design beat PipeDream's asynchronous one in practice. Because all M micro-batch gradients are summed before one optimiser step, the update equals the single-device update on the full mini-batch, so learning rates and schedules carry over when K changes. Asynchronous pipelines change the optimisation algorithm itself, and every staleness bug looks like a modelling problem. The price is the bubble: the pipeline must drain at every step. Two caveats: batch normalisation statistics depend on micro-batch size, and floating-point summation order still differs."
     }
    ]
   },
   {
-   "title": "2 The GPipe Library",
-   "page": 2,
-   "summary": "Models are a sequence of layers with optional cost estimates. The library splits them into K cells, one per accelerator, splits each mini-batch into M micro-batches and pipelines them. Re-materialisation and the bubble overhead determine memory and speed.",
+   "title": "2.1 Interface and 2.2 Algorithm",
+   "page": 3,
+   "summary": "A network is a sequence of L layers, each with a forward function, parameters and an optional cost estimate. GPipe groups consecutive layers into K cells, places cell k on accelerator k, and inserts communication at the boundaries. The partitioner balances estimated cost across cells. In training, each mini-batch of N examples is split into M equal micro-batches that are pipelined forward through the cells, then backward, with gradients accumulated and applied at the end of the mini-batch. Batch normalisation computes statistics per micro-batch during training and tracks moving averages over the mini-batch for evaluation.",
    "notes": [
     {
      "page": 3,
-     "quote": "The partitioning algorithm minimizes the variance in the estimated costs of all cells",
-     "kind": "method",
-     "note": "A pipeline is as fast as its slowest stage, so partitions are chosen to balance estimated cost. This is a heuristic, and the paper admits imbalance hurts models such as AmoebaNet."
+     "quote": "minimizes the variance in the estimated costs of all cells",
+     "kind": "critique",
+     "note": "Minimising variance is the wrong objective in principle. A pipeline runs at the speed of its slowest stage, so the target is to minimise the maximum stage time, and the two can disagree when one layer is much heavier than the rest. The cost model is also compute-only and user-supplied: it ignores memory per stage (the first stage holds the most in-flight activations in later schedules, and embedding and softmax layers carry large parameters) and communication. AmoebaNet's sub-linear scaling later in the paper is this heuristic showing its limits. PipeDream used profiling and dynamic programming; Alpa (2022) searched partitions automatically."
     },
     {
      "page": 3,
-     "quote": "During the forward pass, GPipe first divides every mini-batch of size N into M equal micro-batches",
-     "kind": "method",
-     "note": "Forward passes of micro-batches flow through stages like an assembly line, and the backward pass uses the same weights. Gradients from all M micro-batches accumulate and apply at the end of the mini-batch, with no staleness."
-    },
+     "quote": "are computed over each micro-batch and over replicas if necessary",
+     "kind": "limitation",
+     "note": "This is the one place where the 'identical to single-device training' promise breaks. Batch-norm statistics over a micro-batch of N/M examples are noisier than over N, so changing M changes the model's training dynamics even though changing K does not. Cross-replica batch norm can restore larger statistics windows but adds a collective inside every layer, which is what pipelining was supposed to avoid. The problem largely disappeared for the workloads that mattered because Transformers use layer normalisation, which is per example, and vision moved towards ViTs and layer or group normalisation."
+    }
+   ]
+  },
+  {
+   "title": "2.3 Performance Optimization",
+   "page": 4,
+   "summary": "Re-materialisation keeps only boundary activations per micro-batch in the forward pass and recomputes each cell's forward during the backward pass, so peak activation memory falls from O(N x L) to O(N + (L/K)(N/M)). Partitioning creates idle time at the start and end of each mini-batch, the bubble, amortised over M micro-batches; the authors find it negligible when M is at least 4K, helped by scheduling recomputation early. Communication is only boundary activations, so fast interconnects are not needed. Imbalanced layers lead to imbalanced stages, which the heuristic partitioner may not fix.",
+   "notes": [
     {
      "page": 4,
-     "quote": "During the backward pass, the k -th accelerator recomputes the composite forward function",
-     "kind": "method",
-     "note": "Only activations at stage boundaries are kept. Everything inside a stage is recomputed during backward, trading about a third more compute for much lower memory, which is what lets M be large."
-    },
-    {
-     "page": 4,
-     "quote": "we found the bubble overhead to be negligible when M",
+     "quote": "peak activation memory requirement is reduced to",
      "kind": "key",
-     "note": "The idle fraction is (K-1)/(M+K-1). With M at least four times K it is small. This rule of thumb is why pipeline parallelism needs many micro-batches, and what later schedules (1F1B, interleaving, zero bubble) try to improve.",
-     "refs": [
-      "zero-bubble-2024",
-      "megatron-lm-at-scale-2021"
-     ]
+     "note": "Read the two terms separately. The N term is the boundary activation of every micro-batch, which must be kept until that micro-batch's backward pass, and in fill-and-drain that means all M of them, the whole mini-batch. The (L/K)(N/M) term is one micro-batch's internal activations for one stage, held only while recomputing. So memory still grows with the mini-batch, and the advice to raise M to shrink the bubble pushes the first term up. PipeDream's 1F1B schedule fixed exactly this by starting backward passes early, capping in-flight micro-batches at about K. Recomputation costs roughly one extra forward pass, about a third more compute."
     },
     {
      "page": 4,
-     "quote": "GPipe also introduces low communication overhead",
+     "quote": "we found the bubble overhead to be negligible when",
+     "kind": "critique",
+     "note": "Put numbers into the paper's own formula. With M = 4K the idle fraction (K-1)/(M+K-1) is 3/19, about 16 percent, for K = 4 and 7/39, about 18 percent, for K = 8. That is not negligible, and Table 2 agrees: eight Transformer partitions with 32 micro-batches reach 6.3 times the two-partition throughput, roughly 79 percent of linear. The rule also has a hidden cost: M of at least 4K means the global batch must grow with pipeline depth, which interacts with how large a batch the model can train well with. Later schedules exist because 16 to 18 percent idle time at scale is a lot of money."
+    },
+    {
+     "page": 4,
+     "quote": "re-computation during the backward pass can be scheduled earlier",
      "kind": "method",
-     "note": "Only boundary activations cross devices, once per micro-batch, so interconnect speed matters little. That distinguishes pipelines from tensor-splitting schemes with AllReduce at every layer."
+     "note": "A subtle and correct observation. Recomputing a stage's forward activations does not depend on the gradient arriving from the next stage, only on the stored boundary input, so a stage can recompute during the idle time while it waits. That fills part of the backward bubble with useful work. The same idea, splitting the backward pass into pieces with different dependencies and scheduling the independent piece into the bubble, is what Zero Bubble (Qi et al., 2024) did far more aggressively by separating input gradients from weight gradients."
     }
    ]
   },
   {
    "title": "3 Performance Analyses",
    "page": 4,
-   "summary": "Memory capacity, throughput versus micro-batch count and the cost of slow interconnects are measured on AmoebaNet and Transformers.",
+   "summary": "Table 1 measures the largest model that fits: AmoebaNet grows from 82M parameters on one accelerator to 1.8B on eight, and a Transformer with 2,048 model dimension grows from 282M to 83.9B parameters on 128 TPUv3 cores, linearly because its layers are identical. Re-materialisation alone gives 2.7 to 4 times larger models on one device. Table 2 measures throughput for different K and M: more micro-batches help, the Transformer scales almost linearly, and AmoebaNet sub-linearly. Table 3 repeats the throughput test on P100 GPUs connected only through PCIe and finds similar scaling, which the authors take as evidence that communication is not the bottleneck.",
    "notes": [
     {
      "page": 4,
-     "quote": "Without GPipe, a single accelerator can train up to an 82M-parameter AmoebaNet",
-     "kind": "result",
-     "note": "Re-materialisation alone lifts a single device to 318M parameters; eight partitions reach 1.8B, 25 times more. The Transformer reaches 83.9B parameters on 128 partitions, 298 times more than one device."
-    },
-    {
-     "page": 5,
-     "quote": "Furthermore, training throughput scales almost linearly with the number of devices",
-     "kind": "result",
-     "note": "A Transformer gets about 3.5x speedup on four times as many accelerators when M is large. AmoebaNet scales sub-linearly because its layers are unevenly sized. With M equal to 1 throughput is flat, since only one device works at a time."
-    },
-    {
-     "page": 5,
-     "quote": "To measure the effect of communication overhead with GPipe",
-     "kind": "result",
-     "note": "On P100 GPUs without NVLink, throughput still rises 2.7x and 3.3x going from 2 to 8 partitions, because only boundary activations move."
-    }
-   ]
-  },
-  {
-   "title": "4-5 Image classification and multilingual translation",
-   "page": 5,
-   "summary": "Large models trained with GPipe reach new accuracy on ImageNet and transfer well, and a 6B parameter Transformer beats bilingual models across 100 languages.",
-   "notes": [
-    {
-     "page": 5,
-     "quote": "We trained this 557-million-",
-     "kind": "result",
-     "note": "A 557M parameter AmoebaNet on 480x480 images, split over 4 partitions, reaches 84.4% top-1, and fine-tuning gets 99.0% on CIFAR-10. This showed larger models transfer better."
-    },
-    {
-     "page": 7,
-     "quote": "the deeper model outperforms by huge margins on low-resource languages",
-     "kind": "result",
-     "note": "At 1.3B parameters the deep model (24 layers) beats the wide one (12 layers, double width) on low-resource languages, hinting that depth helps transfer."
-    },
-    {
-     "page": 7,
-     "quote": "we encountered severe trainability issues arising from a combination of sharp activa-",
-     "kind": "limitation",
-     "note": "Deep models were unstable: peaky predictions and non-finite gradients. The fixes were scaling feed-forward initialisation by layer count and clipping logits, an early example of stability tricks that large-scale training later needed."
-    }
-   ]
-  },
-  {
-   "title": "6 Design Features and Trade-Offs",
-   "page": 8,
-   "summary": "GPipe is compared with tensor-splitting SPMD (Mesh-TensorFlow) and asynchronous pipelines (PipeDream), and the library's own limits are listed.",
-   "notes": [
-    {
-     "page": 8,
-     "quote": "This design suffers from weight staleness introduced by asynchronous backward updates.",
+     "quote": "model parameter needs 12 bytes since we applied RMSProp during training.",
      "kind": "context",
-     "note": "PipeDream interleaves forward and backward passes for utilisation but needs several weight versions per stage. That uses memory and changes the optimisation. GPipe accepts a bubble to keep exactness."
+     "note": "Twelve bytes is FP32 weights, FP32 gradients and one RMSProp accumulator. Today's standard of mixed precision with Adam needs about 16 bytes per parameter before activations (ZeRO's accounting), so the same hardware would hold noticeably smaller models. Check the Naive-1 Transformer column too: 282.2M parameters at 12 bytes is about 3.15 GiB, which is the figure printed as activation memory, while 11.7G is printed as parameter memory. The two rows appear swapped, which matters if you use the table to judge how much re-materialisation saved."
+    },
+    {
+     "page": 4,
+     "quote": "For AmoebaNet, we ran the experiments on Cloud TPUv2s",
+     "kind": "critique",
+     "note": "The Table 1 header says the AmoebaNet rows were measured on 'NVIDIA GPUs (8GB each)', while this sentence says Cloud TPUv2s with 8 GB per accelerator. Both have 8 GB, so the capacity numbers may be right either way, but it is a sign of how lightly the systems evaluation was edited. These are also capacity measurements at 224 by 224 inputs and a batch of 128: they show what fits, not what trains efficiently. The paper never reports the throughput or utilisation of the largest configurations."
+    },
+    {
+     "page": 5,
+     "quote": "With 128 partitions, GPipe allows scaling Transformer up to",
+     "kind": "critique",
+     "note": "The 83.9B figure is a memory capacity result and should not be read as a trainable configuration. The Transformer runs use a batch of 32 sequences, so with K = 128 there are at most 32 micro-batches, and the bubble formula gives an idle fraction of 127/159, about 80 percent. No 83.9B model was trained in the paper; the largest trained model is the 6B translation model on 16 accelerators. Deep pipelines need correspondingly large batches, which is one reason practitioners keep pipeline depth to 4 to 16 stages and use tensor and data parallelism for the rest."
+    },
+    {
+     "page": 5,
+     "quote": "size was adjusted to fit memory if necessary.",
+     "kind": "critique",
+     "note": "Table 2 is normalised to K = 2 with M = 1, a configuration in which only one device works at a time, so the reported 'speedups' compare pipelines to a deliberately idle baseline, not to the best way of using the same devices. Batch size changes between cells when memory requires it, which changes per-step work and confounds the comparison. Nothing compares GPipe with data parallelism on a model that fits, with Mesh-TensorFlow, or with PipeDream on equal hardware, and recomputation overhead is never isolated."
+    },
+    {
+     "page": 5,
+     "quote": "model achieves sub-linear speedup due to its",
+     "kind": "result",
+     "note": "AmoebaNet with eight partitions and 32 micro-batches reaches 3.48 times the baseline, about 43 percent of linear, against 6.3 for the Transformer. This is the honest test of the 'any network expressible as layers' claim: a network with uneven layers works but scales poorly, because the slowest cell paces the pipeline and the partitioner cannot split a heavy layer. In practice pipeline parallelism succeeded on Transformer stacks, whose identical blocks partition trivially, and the vision models that later scaled to billions of parameters were ViTs, which are also uniform."
+    },
+    {
+     "page": 5,
+     "quote": "no longer a bottleneck for model parallelism",
+     "kind": "key",
+     "note": "The arithmetic supports this. A stage boundary carries one activation tensor per micro-batch, of size sequence times model dimension, while the stage's compute grows with sequence times dimension squared times the number of layers it holds. For the 24-layer Transformer at d = 2,048 and 1,024 tokens, one sequence's boundary tensor is about 8 MB in FP32 while each stage does hundreds of GFLOPs on it, so even PCIe through host memory keeps up. The caveats are that transfers sit on the critical path, adding latency to the bubble for small micro-batches, and that data parallelism across pipelines still needs gradient all-reduce, which this test omits."
+    }
+   ]
+  },
+  {
+   "title": "4 Image Classification",
+   "page": 5,
+   "summary": "GPipe trains a 557M-parameter AmoebaNet-B on 480 by 480 ImageNet images across four partitions, reaching 84.4% top-1 and 97% top-5 single-crop accuracy, then fine-tunes it on seven other datasets with strong results (99.0% on CIFAR-10, 91.3% on CIFAR-100). The point is that capacity bought by pipelining translates into accuracy and transfer, consistent with Kornblith et al.'s finding that better ImageNet models transfer better.",
+   "notes": [
+    {
+     "page": 5,
+     "quote": "top-1 and 97% top-5 validation accuracy with single-crop",
+     "kind": "hindsight",
+     "note": "This result was overtaken within months, and by a smaller model. EfficientNet (Tan and Le, May 2019, also Google Brain) reached 84.3% top-1 with 66M parameters, about 8.4 times fewer than GPipe's AmoebaNet and several times faster at inference, and named GPipe as the comparison. The lesson is that the accuracy here demonstrates that pipelining can train a big model, not that bigger was the efficient route to accuracy for convolutional nets. Size-driven scaling paid off far more clearly in language, which is where pipeline parallelism ended up being used."
+    }
+   ]
+  },
+  {
+   "title": "5 Massive Massively Multilingual Machine Translation",
+   "page": 6,
+   "summary": "The second demonstration trains single Transformers on 25 billion parallel examples across 102 languages to English, scaling from a 400M-parameter Transformer Big up to a 6B-parameter, 128-layer model on 16 accelerators. Bigger models help across all languages, with diminishing returns beyond 1.3B, and the deep 1.3B model beats the wide 1.3B model on low-resource languages. Training deep models required depth-scaled initialisation and logit clipping to avoid divergence. A separate data-parallel experiment shows BLEU improving as the batch grows from 260K to 4M tokens.",
+   "notes": [
+    {
+     "page": 6,
+     "quote": "For the first time in machine translation, we show that a large enough NMT",
+     "kind": "hindsight",
+     "note": "This line of work continued with a twist that says a lot about GPipe's place. GShard (Lepikhin et al., 2020), from an overlapping Google team and on the same massively multilingual task, scaled to a 600B-parameter mixture-of-experts model by sharding tensors SPMD-style rather than pipelining, and GSPMD (2021) generalised that compiler approach. Google's large TPU models, including PaLM (2022) trained on Pathways, used no pipeline parallelism at all: TPU pods' fast torus interconnect made the SPMD collectives GPipe calls expensive affordable. Pipelining stayed central on GPU clusters, where fast links stop at the node."
+    },
+    {
+     "page": 7,
+     "quote": "suggesting that increasing model depth might be better for generalization",
+     "kind": "critique",
+     "note": "One comparison of two models (24 layers with 16 heads against 12 layers with 32 heads and a wider feed-forward), one run each, cannot carry a claim about depth and generalisation, and depth and head count change together. Kaplan et al.'s scaling laws (2020) later found Transformer loss depends only weakly on shape over a wide range at fixed parameter count. There is also a quiet incentive: a pipeline library favours deep, uniform models because they split evenly into stages, so depth is the axis GPipe makes easy to scale."
+    },
+    {
+     "page": 7,
+     "quote": "down the initialization of all transformer feed-forward layers by the number of layers",
+     "kind": "hindsight",
+     "note": "This is an early public report of a problem that became central to large-model training: deep Transformers diverge, with peaky logits and non-finite gradients, after thousands of steps. Both fixes became standard in some form. GPT-2 (2019) scaled residual-branch initialisation by the inverse square root of depth, pre-layer-norm placement spread, PaLM (2022) added a z-loss to keep logits small, and Gemma 2 (2024) soft-capped logits. Loss spikes and their mitigation remain an operational concern in training infrastructure papers, not just a modelling detail."
+    }
+   ]
+  },
+  {
+   "title": "5 (continued): Large Batches",
+   "page": 8,
+   "summary": "Continuing the translation study, the authors raise the batch for a Transformer Big model on German to English from 260K to 4M tokens with unchanged optimisation settings and see both BLEU and loss improve, calling 4M tokens the largest batch then used for NMT. They suggest larger batches could help further.",
+   "notes": [
+    {
+     "page": 8,
+     "quote": "4M tokens per batch is the largest batch size that has ever been used in literature",
+     "kind": "context",
+     "note": "This experiment uses plain data parallelism, not GPipe, but it matters for pipelining. A fill-and-drain pipeline needs many micro-batches per step, so it only pays off for models that train well with large batches. Language modelling turned out to tolerate very large batches, as the critical batch size analysis of McCandlish et al. (2018) predicted: GPT-3 used 3.2M tokens per batch and Llama 3 405B 16M. That fortunate fit between language models and large batches is a large part of why pipeline parallelism became standard for LLMs. Note the experiment holds hyperparameters fixed, so it does not separate batch size from steps or tokens seen."
+    }
+   ]
+  },
+  {
+   "title": "6 Design Features and Trade-Offs, 7 Conclusion",
+   "page": 8,
+   "summary": "The authors compare model-parallel approaches. SPMD splitting (Mesh-TensorFlow) scales individual layers but needs collectives inside each layer, fast interconnect, and suits only some operations. PipeDream's asynchronous pipeline keeps devices busy but needs multiple weight versions to tolerate staleness, which costs memory. GPipe's synchronous micro-batch pipeline with re-materialisation avoids staleness, communicates only at stage boundaries and scales model size linearly with devices, but assumes each layer fits on one accelerator and complicates layers that compute across the batch. The conclusion claims efficiency, flexibility and reliability.",
+   "notes": [
+    {
+     "page": 8,
+     "quote": "this also introduces high communication overhead between the accelerators",
+     "kind": "hindsight",
+     "note": "The diagnosis is right about the cost and wrong about how much it would matter. Megatron-LM (2019) split Transformer layers across GPUs with two all-reduces per layer and ran well inside an NVLink node, and on TPUs the inter-chip torus made SPMD sharding the default (GShard, GSPMD). What emerged was a division of labour, not a winner: tensor parallelism inside the fast-interconnect domain, pipeline parallelism across the slower links between nodes, and data or sharded data parallelism on top. Megatron-LM's 2021 scaling study made that 3D recipe standard."
     },
     {
      "page": 8,
-     "quote": "However, this also introduces high communication overhead between the accelerators",
-     "kind": "limitation",
-     "note": "Tensor-parallel SPMD splits each matrix multiply and needs AllReduce within layers, so it wants fast interconnect. Megatron-LM later made this practical inside a node and combined it with pipelining.",
-     "refs": [
-      "megatron-lm-at-scale-2021"
-     ]
+     "quote": "PipeDream requires maintaining multiple versioned copies of the model",
+     "kind": "hindsight",
+     "note": "The criticism of PipeDream's weight stashing was fair, but PipeDream's schedule turned out to matter more than its asynchrony. Its one-forward-one-backward (1F1B) order starts backward passes as soon as possible, so a stage holds activations for about K micro-batches instead of M. Narayanan et al.'s PipeDream-Flush and 2BW (2021) kept 1F1B and added GPipe's synchronous flush, which gives GPipe's semantics and bubble with much less activation memory. That synthesis, plus interleaved virtual stages, is what Megatron-LM and most later systems use; plain fill-and-drain survives mainly in teaching and small setups."
     },
     {
      "page": 8,
-     "quote": "However, GPipe currently assumes that a single layer fits within the memory requirements",
+     "quote": "assumes that a single layer fits within the memory requirements of a single accelerator",
      "kind": "limitation",
-     "note": "Pipeline partitions are whole layers, so very wide layers or large activations still need tensor splitting. Layers that use batch statistics need special handling across micro-batches."
+     "note": "This assumption became binding quickly. Embedding and output-softmax layers with 64K to 256K vocabularies, very wide feed-forward layers and mixture-of-experts layers all exceed what pipelining alone can place, and the first and last stages also carry extra parameters that unbalance the pipeline. The footnote's workaround, splitting a matmul sequentially across layers, would serialise it. The real fix was composition: tensor parallelism or expert parallelism inside a stage, and ZeRO or FSDP sharding of optimiser state, with pipeline parallelism as one axis among several."
     }
    ]
   }
+ ],
+ "evaluation": "The evaluation has three parts: capacity (Table 1, the largest model that fits), throughput scaling (Table 2 on TPUs, Table 3 on PCIe-connected P100 GPUs) and model quality (ImageNet and multilingual translation).\n\nThe capacity results are believable and show what re-materialisation and partitioning buy: AmoebaNet from 82M to 1.8B parameters on eight 8 GB devices, a uniform Transformer scaling linearly to 83.9B parameters on 128 TPUv3 cores. But they are capacity, not training, results. With a batch of 32 sequences, 128 stages would idle about 80 percent of the time by the paper's own formula, and the Naive-1 Transformer column looks like it has the parameter and activation memory rows swapped. The hardware labelling is inconsistent between Table 1 and the text.\n\nThe throughput tables are normalised to K = 2 and M = 1, a configuration where one device works at a time. Read them as efficiency relative to linear: the Transformer with eight partitions and 32 micro-batches gets 6.3, roughly 79 percent of linear, which matches the bubble formula at M = 4K. 'Negligible' bubble overhead is therefore about 18 percent. AmoebaNet gets 3.48, about 43 percent, because its layers are uneven. Table 3 shows that boundary activations are small relative to stage compute, so PCIe suffices; it does not test gradient all-reduce when GPipe is combined with data parallelism.\n\nWhat is missing:\n\n- **Baselines.** No comparison with data parallelism on a model that fits, with Mesh-TensorFlow, or with PipeDream on equal hardware.\n- **Recomputation cost.** Re-materialisation adds about one forward pass (roughly a third more compute); it is never measured or switched off where memory allows.\n- **Memory over time.** Fill-and-drain keeps boundary activations for all M micro-batches; the memory cost of raising M is not shown.\n- **Utilisation.** No FLOP utilisation or wall-clock time to accuracy for the 6B model.\n\nThe quality results show that pipelining made large models trainable, but they confound scale with technique: they are evidence that bigger models helped on these tasks, not evidence about the pipeline. EfficientNet matched the ImageNet number months later with a model 8.4 times smaller.",
+ "strengths": [
+  {
+   "point": "Synchronous semantics",
+   "detail": "Accumulating micro-batch gradients and applying one update makes training independent of the number of stages, so hyperparameters transfer and debugging does not have to separate systems effects from optimisation effects. This choice outlived the fill-and-drain schedule and is kept by every mainstream successor (PipeDream-Flush, interleaved 1F1B, Zero Bubble)."
+  },
+  {
+   "point": "Simple, general interface",
+   "detail": "A list of layers, a partition count and a micro-batch count is all a user specifies. That simplicity made the technique easy to port (torchgpipe, fairscale, PyTorch's pipelining module) and easy to reason about in interviews and in capacity planning."
+  },
+  {
+   "point": "Recomputation as a first-class partner of pipelining",
+   "detail": "Pairing pipelining with re-materialisation recognised that activation memory, not weight memory, limits micro-batching. Activation checkpointing became standard in large-model training, later in selective forms."
+  },
+  {
+   "point": "Low communication, demonstrated on slow links",
+   "detail": "Only boundary activations cross devices, and Table 3 shows the method scaling over PCIe without NVLink. This is exactly why pipeline parallelism is placed on the slowest links in 3D parallel training."
+  },
+  {
+   "point": "Real models trained",
+   "detail": "The paper trained a 6B-parameter, 128-layer Transformer in 2018 to 2019, among the largest dense models of its time, and reported the instability problems it hit and the fixes used."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Fill-and-drain wastes memory",
+   "detail": "Boundary activations for all M micro-batches stay live until the backward phase, so memory grows with the mini-batch, exactly when the bubble argument asks for larger M. PipeDream's 1F1B order caps live micro-batches at about K, and its flushed variant (Narayanan et al., 2021) replaced GPipe's schedule in practice."
+  },
+  {
+   "point": "Bubble overhead understated",
+   "detail": "At M = 4K the formula gives about 16 to 18 percent idle time, and the paper's own Table 2 shows about 79 percent efficiency at eight stages, yet the text calls it negligible. Interleaved schedules (2021), Zero Bubble (2024) and DualPipe (2024) were all needed to recover this."
+  },
+  {
+   "point": "Large global batch required",
+   "detail": "Keeping the bubble small needs many micro-batches per step, so pipeline depth forces batch size up. That fits language models with large critical batch sizes but limits deep pipelines elsewhere, and the 128-stage capacity result is unusable at its batch of 32."
+  },
+  {
+   "point": "Heuristic, compute-only partitioning",
+   "detail": "Minimising variance of estimated compute is not minimising the slowest stage, and memory and communication are ignored. AmoebaNet scaled at about 43 percent of linear; profiling-based and search-based partitioners (PipeDream, Alpa) did better."
+  },
+  {
+   "point": "Weak baselines and no utilisation numbers",
+   "detail": "Speedups are relative to a deliberately idle K = 2, M = 1 configuration, with no comparison to data parallelism, Mesh-TensorFlow or PipeDream, and no FLOP utilisation. Recomputation overhead is never measured."
+  },
+  {
+   "point": "Single layer must fit; batch-coupled layers awkward",
+   "detail": "Large embeddings, wide layers and MoE layers need tensor or expert parallelism inside a stage, and batch normalisation semantics depend on micro-batch size. Pipelining works only as one axis composed with others."
+  }
+ ],
+ "hindsight": "Pipeline parallelism became one of the three standard axes of large-model training on GPU clusters, and GPipe's synchronous micro-batch formulation is the one everybody kept. Its schedule did not survive. **PipeDream's 1F1B** order, made synchronous in PipeDream-Flush and 2BW (Narayanan et al., 2021), keeps GPipe's semantics and bubble while holding only about K micro-batches of activations instead of M. Megatron-LM's 2021 scaling study added **interleaved virtual stages**, which divide the bubble by the number of model chunks per device at the cost of more point-to-point messages, and made 'tensor parallel inside a node, pipeline across nodes, data parallel on top' the standard recipe that trained GPT-3-class models. **Zero Bubble** (Qi et al., 2024) split the backward pass into input-gradient and weight-gradient parts and scheduled the latter into the bubble, extending the paper's own observation that recomputation can be scheduled early. DeepSeek-V3's **DualPipe** (2024) fed micro-batches from both ends of the pipeline and overlapped expert-parallel communication with compute. Llama 3 405B (2024) trained with 16 pipeline stages and a modified interleaved schedule.\n\nRe-materialisation became universal and then selective: Korthikanti et al. (2022) showed that recomputing only the attention internals recovers most of the memory at a few percent of the compute, instead of GPipe's full extra forward pass.\n\nThe paper's dismissal of SPMD aged badly in one place: Google's own hardware. TPU pods with fast inter-chip links made tensor sharding cheap, and GShard (2020), GSPMD (2021) and PaLM (2022, trained on Pathways without pipeline parallelism) moved Google's largest models off pipelining. GPipe's claim that pipelining suits slow interconnect was right, and it explains where pipelining lives today: across the slow boundary between GPU nodes.\n\nWhat the paper did not anticipate:\n\n- **Failures and stragglers.** At thousands of GPUs a pipeline step waits for its slowest stage and one failure stalls every stage; Oobleck (2023) uses pipeline templates to reconfigure around failures, and straggler studies show pipeline stages amplify slow devices.\n- **Sharded data parallelism.** ZeRO (2020) and FSDP (2023) let many models avoid pipelining altogether by sharding weights and optimiser state, trading the bubble for more collective traffic.\n- **Uneven stages in real LLMs.** Embedding and output layers, and MoE layers, unbalance stages; production systems hand-tune stage boundaries.\n\nThe AmoebaNet result was overtaken by EfficientNet within months, a reminder that the paper's model results demonstrate feasibility, not that scale was the efficient path for every domain.",
+ "future": "Keep the synchronous semantics, gradient accumulation across micro-batches, and the idea of placing pipeline stages on the slowest links. Keep recomputation, but make it selective and driven by a memory budget.\n\nChange the schedule: use 1F1B with interleaved virtual stages as the baseline, and zero-bubble or DualPipe-style schedules where weight-gradient work can fill idle time, overlapping point-to-point sends and expert all-to-all traffic with computation. Choose stage boundaries with a profiler and a solver that minimises the slowest stage under per-stage memory limits, treating embedding and output layers and MoE layers specially. Compose pipelining with tensor, sequence, expert and sharded data parallelism, and let a planner (as Alpa and later auto-parallel systems attempt) choose the mix per cluster and model rather than hand-picking.\n\nOn modern clusters, plan for failure: a pipeline is a chain of single points of failure, so stage replicas, fast in-memory checkpoints and reconfigurable pipeline templates matter as much as bubble size. Re-evaluate whether pipelining is needed at all when NVLink domains grow to 72 GPUs (GB200 NVL72) or TPU slices span thousands of chips; larger fast domains shift the balance towards sharding.\n\nOpen problems: pipelines for heterogeneous models (multimodal encoders, MoE with uneven expert load, models with variable-length inputs) where stage times vary per step; schedules that stay efficient at small global batches; and pipelining for inference and reinforcement learning workloads, where batches are small and latency matters.",
+ "refs": [
+  "zero-bubble-2024",
+  "megatron-lm-at-scale-2021",
+  "zero-2020",
+  "pytorch-fsdp-2023",
+  "reducing-activation-recomputation-2023",
+  "pathways-2022",
+  "oobleck-2023",
+  "llama-3-infrastructure-2024",
+  "stragglers-2025",
+  "attention-is-all-you-need-2017"
  ],
  "terms": [
   {
-   "term": "Micro-batch",
-   "meaning": "A slice of a mini-batch that moves through the pipeline as one unit."
+   "term": "Cell (stage)",
+   "meaning": "A group of consecutive layers placed on one accelerator; the pipeline has K of them and runs at the speed of the slowest."
   },
   {
-   "term": "Pipeline bubble",
-   "meaning": "Device idle time at the start and end of each mini-batch, about (K-1)/(M+K-1) of the total."
+   "term": "Mini-batch and micro-batch",
+   "meaning": "The mini-batch of N examples is the unit of one optimiser update; it is split into M micro-batches of N/M examples that flow through the pipeline one after another."
+  },
+  {
+   "term": "Bubble",
+   "meaning": "Idle time on each device while the pipeline fills and drains in every step; with equal stages the idle fraction is (K-1)/(M+K-1)."
+  },
+  {
+   "term": "Fill-and-drain (pipeline flush)",
+   "meaning": "GPipe's schedule: all forward passes for the M micro-batches, then all backward passes, then one synchronous update, so the pipeline empties every step."
   },
   {
    "term": "Re-materialisation",
-   "meaning": "Discarding activations in the forward pass and recomputing them during backward, to save memory."
+   "meaning": "Keeping only stage-boundary activations in the forward pass and recomputing the stage's internal activations during backward, trading about one extra forward pass for memory."
   },
   {
-   "term": "Cell",
-   "meaning": "A group of consecutive layers placed on one accelerator."
+   "term": "1F1B",
+   "meaning": "PipeDream's schedule in which each stage alternates one forward and one backward pass in steady state, limiting live micro-batches to about K instead of M."
   },
   {
-   "term": "Weight staleness",
-   "meaning": "Using older parameter versions for gradients, as in asynchronous pipelines."
+   "term": "Weight stashing",
+   "meaning": "PipeDream's technique of keeping several versions of weights so each micro-batch's backward pass uses the weights its forward pass saw, needed because its updates are asynchronous."
+  },
+  {
+   "term": "SPMD (tensor) parallelism",
+   "meaning": "Splitting each operation's tensors across devices, as in Mesh-TensorFlow and later Megatron-LM and GSPMD; it scales layer width but needs collectives inside layers."
+  },
+  {
+   "term": "Interleaved schedule",
+   "meaning": "Megatron-LM's refinement where each device holds several non-adjacent chunks of layers, shrinking the bubble by the number of chunks at the cost of more communication."
+  },
+  {
+   "term": "Cost estimator",
+   "meaning": "A user-supplied per-layer compute cost that GPipe's partitioner sums per cell to balance stages; it ignores memory and communication."
+  },
+  {
+   "term": "3D parallelism",
+   "meaning": "The combination of data, tensor and pipeline parallelism, typically tensor inside a fast-interconnect node, pipeline across nodes, and data parallelism across pipeline replicas."
   }
  ],
  "questions": [
-  "Why does GPipe's pipelined schedule produce the same gradients as single-device training, and what does it give up compared with PipeDream to get that?",
-  "How does re-materialisation interact with the choice of M, and why do both matter for memory?",
-  "Derive the bubble fraction for K stages and M micro-batches, and explain the rule M of at least 4K.",
-  "Why does GPipe scale well on GPUs without NVLink while tensor-splitting methods need high-speed interconnects?",
-  "Why did AmoebaNet scale worse than the Transformer, and what would a better partitioner need to know?"
+  {
+   "q": "Derive GPipe's bubble fraction and say what it costs at realistic settings.",
+   "a": "With K equal stages and M micro-batches, the forward phase takes M + K - 1 time slots and each stage is busy for M of them, so each device idles (K-1)/(M+K-1) of the time, and the backward phase mirrors it. At K = 8 and M = 32 that is 7/39, about 18 percent, which matches the paper's 6.3 out of 8 in Table 2. Shrinking it means more micro-batches, which means a larger global batch or smaller micro-batches with worse per-kernel efficiency. Interleaved stages and zero-bubble schedules attack it without changing the batch."
+  },
+  {
+   "q": "Why did synchronous pipelining win over PipeDream's asynchronous design?",
+   "a": "Synchronous updates make the optimisation identical to single-device training, so hyperparameters transfer and convergence problems are not confounded by staleness. PipeDream kept devices busier but needed weight stashing, which costs memory, and its stale gradients changed the algorithm. The winning design took the best of both: PipeDream's 1F1B schedule for memory and GPipe's flush for semantics (PipeDream-Flush, 2021). The bubble is the accepted price."
+  },
+  {
+   "q": "GPipe stores only boundary activations. Why does its memory still grow with the number of micro-batches, and how does 1F1B fix it?",
+   "a": "In fill-and-drain, every micro-batch's forward pass finishes before any backward pass starts, so each stage holds the boundary activation of all M micro-batches at the peak. Raising M to shrink the bubble raises that term. 1F1B begins a micro-batch's backward pass as soon as its forward reaches the end of the pipeline, so in steady state each stage holds at most about K in-flight micro-batches. The bubble is the same; the memory is bounded by depth instead of by batch."
+  },
+  {
+   "q": "You have 1,024 GPUs in nodes of 8 with NVLink inside nodes and InfiniBand between them, and a 70B dense model. Where does pipeline parallelism go?",
+   "a": "Tensor parallelism goes inside the node, because it needs collectives in every layer and only NVLink makes that cheap. Pipeline parallelism goes across nodes, because it sends only boundary activations point to point, which tolerates slower links. A plausible layout is 8-way tensor parallel, 4 to 8 pipeline stages, and data or sharded data parallel across the remaining factor. Pipeline depth is kept low because each stage multiplies the micro-batches needed to hide the bubble; with sharded optimiser state a 70B model may need only a few stages."
+  },
+  {
+   "q": "What is the true cost of re-materialisation in GPipe, and how would you reduce it?",
+   "a": "Recomputing each stage's forward pass during backward adds roughly one forward pass, so about a third more compute per step, in exchange for storing only boundary activations. The paper never measures it. Selective recomputation (Korthikanti et al., 2022) recomputes only cheap but memory-heavy operations such as attention softmax and dropout masks and stores matmul outputs, recovering most of the memory for a few percent of compute. Fused attention kernels that never store the score matrix reduce the need further."
+  },
+  {
+   "q": "Why did Google's own largest models, such as PaLM, not use pipeline parallelism?",
+   "a": "On TPU pods the inter-chip interconnect is fast enough that SPMD sharding of every layer is affordable across thousands of chips, and it avoids the bubble, the large-batch requirement and stage balancing entirely. GShard and GSPMD built that as a compiler feature, and PaLM trained with data and model sharding across two pods on Pathways. Pipelining's advantage is tolerance of slow links, which matters most on GPU clusters where fast interconnect stops at the node or rack."
+  },
+  {
+   "q": "AmoebaNet scaled at about 43 percent of linear on eight stages. What goes wrong and what would you do?",
+   "a": "The pipeline runs at the speed of the slowest stage, and AmoebaNet's layers differ widely in compute and memory, so some stages wait on a heavy neighbour. GPipe's partitioner minimises variance of user-estimated compute, which is not the same as minimising the maximum, and ignores memory. I would profile per-layer time and memory, partition with dynamic programming to minimise the slowest stage under memory limits, and split heavy layers with tensor parallelism if no contiguous split balances."
+  },
+  {
+   "q": "Is the 83.9B-parameter result evidence that GPipe can train an 84B model efficiently?",
+   "a": "No. It is a capacity measurement: the model fits on 128 TPUv3 cores. With the batch of 32 sequences used, at most 32 micro-batches exist, so the bubble formula gives about 80 percent idle time. The paper trained nothing larger than 6B. Training at that scale needs a much larger batch, fewer stages combined with tensor and data parallelism, or both."
+  }
  ],
  "related": [
   {
-   "id": "megatron-lm-at-scale-2021",
-   "why": "Combines tensor parallelism with an interleaved pipeline schedule that improves on GPipe's bubble."
+   "id": "zero-bubble-2024",
+   "why": "Splits the backward pass into input and weight gradients to fill GPipe's bubble almost completely while keeping synchronous semantics."
   },
   {
-   "id": "zero-bubble-2024",
-   "why": "Splits backward passes to remove the pipeline bubble GPipe accepts."
+   "id": "megatron-lm-at-scale-2021",
+   "why": "Combines pipeline, tensor and data parallelism with an interleaved 1F1B schedule that replaced GPipe's fill-and-drain in practice."
   },
   {
    "id": "zero-2020",
-   "why": "An alternative route to larger models by sharding optimiser state across data-parallel workers."
+   "why": "Shards optimiser state, gradients and weights across data-parallel ranks, an alternative to pipelining for fitting large models that trades the bubble for collective traffic."
+  },
+  {
+   "id": "pytorch-fsdp-2023",
+   "why": "PyTorch's sharded data parallelism, often used instead of or alongside pipeline parallelism for models that do not fit on one GPU."
   },
   {
    "id": "reducing-activation-recomputation-2023",
-   "why": "Cuts the recomputation cost that GPipe's re-materialisation incurs."
+   "why": "Makes GPipe's full re-materialisation selective, recovering most of the memory at a fraction of the recompute cost."
   },
   {
-   "id": "tensorflow-2016",
-   "why": "GPipe is implemented under Lingvo on TensorFlow and uses its device placement ideas."
+   "id": "pathways-2022",
+   "why": "Google's runtime for PaLM, whose largest models used SPMD sharding across TPU pods instead of pipelining."
   },
   {
-   "id": "in-datacenter-performance-analysis-of-a-tpu-2017",
-   "why": "The TPU hardware generation on which GPipe was evaluated."
+   "id": "oobleck-2023",
+   "why": "Uses pipeline templates to keep pipeline-parallel training running through failures, a problem GPipe's design does not consider."
+  },
+  {
+   "id": "llama-3-infrastructure-2024",
+   "why": "A 2024 production example of 4D parallelism with 16 pipeline stages and a modified interleaved schedule."
   }
  ]
 }

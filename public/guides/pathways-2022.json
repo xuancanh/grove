@@ -1,111 +1,146 @@
 {
  "id": "pathways-2022",
- "tldr": "Pathways is Google's orchestration layer for ML on thousands of TPUs across several pods. It brings back a single controller that sees the whole program and manages all devices, but hides the usual dispatch cost with a sharded dataflow runtime, asynchronous gang scheduling and parallel dispatch, so it matches multi-controller JAX at roughly 100% utilisation on SPMD workloads.",
- "why": "Almost all large-model training was SPMD in the MPI style: every host runs the same program in lockstep. That is quick to dispatch but awkward for pipelines, sparse or expert models and multi-pod training, and it assumes exclusive ownership of hardware. Single-controller systems like TensorFlow v1 were more flexible but too slow at scale. Pathways showed the flexible design can be made as fast, and it became the runtime behind PaLM and later Google models.",
+ "version": 2,
+ "tldr": "Pathways is Google's orchestration layer for TPU training: one client program drives thousands of accelerators across several pods through a resource manager, a per-island gang scheduler and a sharded dataflow runtime (PLAQUE). The idea that makes a single controller fast enough is parallel asynchronous dispatch: because compiled XLA functions have static shapes, every host can allocate buffers and prepare its launch before upstream work has even been enqueued, so control-plane latency overlaps instead of adding up. Verdict: a convincing demonstration that single-controller costs can be hidden for large computations, evaluated almost entirely as parity with multi-controller JAX rather than on the sparse and multi-tenant workloads that motivated it.",
+ "why": "Pathways is the runtime under PaLM and the Gemini models, so it is the clearest public account of how Google drives multi-pod training. It is also the reference point for the single-controller versus multi-controller question, which has come back with multi-model post-training pipelines, MPMD pipeline parallelism in JAX and single-controller PyTorch frameworks. Read it for the dispatch argument and for what it leaves unmeasured.",
+ "context": "By 2021 nearly all large-model training ran as **SPMD under a multi-controller runtime**. JAX, PyTorch and the TPU configurations of TensorFlow (Mesh-TensorFlow, GShard) launched the same Python program on every host; each host enqueued compiled computations to its local accelerators over PCIe, and chips exchanged data only through collectives over the dedicated interconnect (ICI on TPU pods, NVLink and InfiniBand on GPUs). Dispatch was cheap because it never left the host. The cost was rigidity: every host runs the same program in lockstep, any communication beyond standard collectives must be hand-built, and the job owns its hardware exclusively for its lifetime.\n\nThe workloads Google wanted to run did not fit that mould. Pipelined models (GPipe 2019, PipeDream 2019, Megatron-LM's interleaved schedule in 2021) run different computations on different devices. Mixture-of-experts models (Shazeer 2017, GShard 2020, Switch 2021) route tokens to experts based on learned, data-dependent decisions. Jeff Dean's 2021 Pathways vision called for one sparse, multi-task model serving many tasks, and the hardware had outgrown a single pod: a TPU v4 pod is 4,096 chips, and anything larger has to cross the slower datacentre network (DCN), over which JAX had no collectives. Barham and Isard had already argued at HotOS 2019 that ML systems were stuck in a rut built around dense SPMD kernels.\n\nThe older alternative was the **single controller** of TensorFlow 1 (OSDI 2016): one client builds a graph, a coordinator partitions it and workers exchange tensors through Send and Recv nodes. It could express anything, but it failed at scale for three concrete reasons the paper lists. Every dispatch crossed DCN, roughly ten times slower than PCIe, and in a pipeline the destination host only started preparing its computation after the data arrived, so latencies accumulated per stage. It had no scheduler that could order computations from different programs consistently, which TPUs need because their kernels are not pre-emptible and mis-ordered collectives deadlock. And it materialised the full sharded graph, so an M-way to N-way edge became M times N edges and serialisation cost grew with the number of shards.\n\nThe authors (Barham, Dean, Ghemawat, Hand, Isard and others, several of them TensorFlow and Naiad veterans) bet that the flexibility of a single controller could be kept while matching multi-controller speed, by making three things first-class: a sharded dataflow representation where one node stands for a whole sharded computation, a centralised gang scheduler per island, and dispatch that runs ahead of the data because XLA's static shapes let resource needs be computed in advance. The bet also depended on TPU specifics: XLA programs that fuse long stretches of computation and collectives into a single launch, and large ICI islands that make scheduling at coarse granularity cheap.",
  "contributions": [
-  "A single-controller architecture with a client, a resource manager that hands out virtual devices, and per-island schedulers.",
-  "A sharded dataflow coordination layer (Plaque) in which a sharded computation is one node, so graph size does not grow with the number of shards.",
-  "Centralised gang scheduling across programs, so concurrent users sharing TPUs cannot deadlock on collectives.",
-  "Parallel asynchronous dispatch that runs host-side work for successive computations at the same time.",
-  "Evaluation showing parity with JAX at 2,048 TPUs, pipelined models across 16 stages, and about 97% efficiency across two islands (64B and 136B models)."
+  "A single-controller architecture for accelerators: a client that traces Python into a sharded dataflow IR, a global resource manager that hands out virtual slices of TPU meshes, and per-island schedulers.",
+  "A compact sharded dataflow coordination layer on PLAQUE in which each sharded computation is one node, with sparse shard-to-shard exchange and progress tracking.",
+  "Centralised per-island gang scheduling that gives all programs sharing an island one consistent order of SPMD computations, so concurrent tenants cannot deadlock on collectives.",
+  "Parallel asynchronous dispatch, which uses statically known shapes to run host-side preparation for every node of a program in parallel instead of after each predecessor is enqueued.",
+  "An evaluation showing parity with multi-controller JAX on T5 models up to 2,048 TPUs, 16-stage pipelines whose throughput survives being split across four islands over DCN, and about 97% of single-island throughput for 64B and 136B models trained data-parallel across two islands."
  ],
  "sections": [
   {
-   "title": "1-2 Introduction and Design Motivation",
+   "title": "Abstract and 1 Introduction",
    "page": 1,
-   "summary": "SPMD with collectives is hitting limits for pipelining and sparse models, and clusters are increasingly heterogeneous and shared. The authors compare multi-controller and single-controller designs and why existing single controllers were too slow.",
+   "summary": "The paper frames Pathways as a system built for workloads the authors expect rather than the ones that dominated in 2021. Three trends justify it: SPMD reaching its limits for pipelined and sparse models, clusters becoming heterogeneous so that jobs must use several smaller islands, and foundation models whose shared weights invite multiplexing many fine-tuning or inference tasks on the same accelerators. The headline claim is parity with state-of-the-art multi-controller systems on SPMD workloads, plus comparable throughput for pipelined and multi-island models. Note the shape of the promise: capability for the future, measured by not losing performance today.",
+   "notes": [
+    {
+     "page": 1,
+     "quote": "asynchronous distributed dataflow design that lets the control plane execute in parallel",
+     "kind": "key",
+     "note": "This clause is the whole technical contribution in compressed form. The data plane has true dependencies: stage B cannot compute until stage A's output arrives. The control plane (choosing devices, allocating buffers, exchanging addresses, ordering work with the scheduler) does not, as long as the sizes of A's outputs are known before A runs. Pathways separates the two and lets the control plane race ahead. Every later number in the paper, from the dispatch microbenchmarks to the 16-stage pipeline, is a test of how well that separation hides DCN round trips.",
+     "refs": []
+    },
+    {
+     "page": 1,
+     "quote": "with state-of-the-art systems when running SPMD computations over",
+     "kind": "critique",
+     "note": "Read the abstract's claim carefully: the evidence is parity on workloads that multi-controller JAX already ran well. The capabilities used to motivate the system (sparse routing, heterogeneous MPMD programs, fine-grained sharing of a foundation model between tasks) appear as a toy multi-tenancy benchmark and a short future-work section. That is a reasonable first paper for a runtime, but it means the abstract's ambition and its measured results are about different things. An interviewer asking whether Pathways is better than SPMD runtimes is probing whether you noticed this.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "2 Design Motivation",
+   "page": 2,
+   "summary": "The section contrasts the two architectures with Figure 1. Multi-controller systems dispatch over local PCIe and communicate only through collectives on dedicated interconnects, which is fast but leaves pipelining, sparsity, sharing and virtualisation to the user. TensorFlow 1's single controller is flexible but pays DCN latency for dispatch, cannot order computations across programs, and materialises sharded graphs whose size grows with the product of shard counts. The authors' conclusion is not that single controllers are slow, but that TF1's implementation choices were specialised for a small, exclusively owned island. Pathways keeps the model and changes those implementation choices.",
    "notes": [
     {
      "page": 2,
-     "quote": "Distributed ML systems for training state-of-the-art SPMD",
-     "kind": "context",
-     "note": "Multi-controller systems (MPI, PyTorch, JAX) run the same client program on every host, so dispatch only crosses PCIe. The price: anything beyond collectives (pipelines, MoE routing) needs hand-made coordination, and users own whole machines."
-    },
-    {
-     "page": 3,
-     "quote": "Gang-scheduling is essential in the case of TPUs",
-     "kind": "key",
-     "note": "TPUs run single-threaded, non-pre-emptible kernels, so if two programs enqueue communicating computations in different orders on different devices, the system deadlocks. A shared single controller needs a global ordering mechanism, which is why Pathways has per-island schedulers.",
+     "quote": "architecture is a poor match for modern ML workloads that",
+     "kind": "critique",
+     "note": "The paper states this more strongly than the period supports. Megatron-LM and DeepSpeed ran pipeline parallelism under multi-controller PyTorch at 3,072 GPUs in 2021, using point-to-point sends between stage ranks, and GShard ran 600B-parameter MoE models as SPMD with all-to-all collectives. What is true is narrower: in multi-controller systems the user, or a library, must write the coordination, and data-dependent routing has to be squeezed into fixed-capacity all-to-all. Four years on, most frontier MoE and pipeline training outside Google still runs multi-controller, which suggests that cost was tolerable.",
      "refs": [
-      "tensorflow-2016"
+      "megatron-lm-at-scale-2021"
      ]
-    },
-    {
-     "page": 3,
-     "quote": "a naive dataflow graph representing an edge between an M-way sharded computation",
-     "kind": "limitation",
-     "note": "TensorFlow v1 materialised every shard as a node, so M-way to N-way edges cost M x N edges, which is millions at thousands of shards. Pathways represents a sharded computation as one node."
-    },
-    {
-     "page": 3,
-     "quote": "combines the flexibility of single-controller frameworks with the performance of multi-controllers",
-     "kind": "key",
-     "note": "The thesis in one line. A single controller allows resource virtualisation, sharing and arbitrary MPMD graphs, and the design work is in recovering multi-controller speed through asynchronous dispatch."
     }
    ]
   },
   {
-   "title": "3 Programming Model",
+   "title": "2 Design Motivation (gang scheduling and sharded graphs)",
    "page": 3,
-   "summary": "Users write JAX (or TF) code, requesting virtual devices and placing compiled functions on them. A tracer can bundle many calls into one program graph.",
+   "summary": "The second half of the motivation names two further requirements. Concurrent MPMD programs on a shared cluster need gang scheduling, because TPUs run one non-pre-emptible kernel at a time and computations that communicate will deadlock unless every chip enqueues them in the same order. And the representation must be sharded: a naive graph between an M-way and an N-way sharded computation has M plus N nodes and M times N edges. TF1 failed both, and also triggered host-side dispatch only after a Send/Recv transfer completed, so per-stage latencies accumulated in pipelines.",
    "notes": [
     {
      "page": 3,
-     "quote": "These XLA computations are usually characterized by known input and output",
-     "kind": "definition",
-     "note": "Compiled functions have static shapes and bounded loops, so their resource needs are known before running. This regularity is what lets Pathways schedule and allocate ahead of time."
+     "quote": "essential in the case of TPUs, since they are single-threaded",
+     "kind": "key",
+     "note": "The deadlock is easy to construct. Programs P and Q both contain an all-reduce over chips 1 and 2. If chip 1 enqueues P then Q while chip 2 enqueues Q then P, chip 1 blocks in P's all-reduce waiting for chip 2, which blocks in Q's waiting for chip 1, and neither kernel can be pre-empted. A single program avoids this by construction; two programs on shared chips need an agreed global order. That is why Pathways puts a central scheduler per island on the dispatch path even though it costs latency: without it, multi-tenancy is unsafe rather than merely slow.",
+     "refs": []
     },
     {
      "page": 3,
-     "quote": "JAX today cannot scale beyond a single TPU pod",
+     "quote": "nodes and M × N edges, rapidly becoming unwieldy",
      "kind": "context",
-     "note": "JAX multi-controller moves data with XLA collectives over ICI, which exists only inside a pod. Pathways can use both ICI and the datacentre network, giving JAX programs multi-pod reach with no code changes."
+     "note": "TensorFlow 1 placed one subgraph per device and connected them with explicit Send and Recv pairs, so a 2,048-way data-parallel step followed by a resharding produced millions of edges that had to be built, serialised and shipped at graph construction time. Pathways borrows the fix from sharded dataflow systems such as Naiad and MillWheel: a node represents all shards of a computation, data tuples carry a destination shard tag, and the runtime expands the edge lazily. Graph size then depends on program structure, not on how many chips run it, which is what lets the client scale.",
+     "refs": [
+      "tensorflow-2016",
+      "naiad-2013",
+      "millwheel-2013"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "3 Pathways Programming Model",
+   "page": 3,
+   "summary": "Users write JAX (or TensorFlow); fragments wrapped for compilation become XLA computations with known shapes and bounded loops, which the paper calls compiled functions, and each maps to one sharded node in a Pathways program. Pathways can replace the JAX backend so unmodified code runs, now with access to all provisioned cores rather than only the local pod. To get more, a user requests virtual device sets with topology constraints, places compiled functions on them, and wraps a block of calls in a program tracer so that many functions become one dataflow program instead of one RPC each. A library converts FLAX models into pipelined Pathways programs.",
+   "notes": [
+    {
+     "page": 3,
+     "quote": "to estimate the resource requirements of computations",
+     "kind": "key",
+     "note": "Everything in Pathways rests on this property of XLA programs: known input and output shapes, bounded loops and functional conditionals mean the output buffer sizes of a computation can be known before it runs. That is what allows a downstream host to allocate its input buffers in advance and what makes parallel dispatch possible. It is also the system's main constraint. Dynamic shapes, data-dependent token counts per expert and variable-length generation either have to be padded into static shapes or fall back to slower sequential dispatch, which is one reason MoE routing in practice is written with fixed expert capacities.",
+     "refs": []
+    },
+    {
+     "page": 3,
+     "quote": "JAX today cannot scale beyond a single TPU pod since JAX",
+     "kind": "hindsight",
+     "note": "This limitation did not last, and it was removed without a single controller. In 2023 Google Cloud shipped Multislice training, in which multi-controller JAX programs span several TPU slices and XLA runs the cross-slice part of collectives over DCN. So multi-pod data parallelism, the main thing the paper's large-scale experiment demonstrates, became available to ordinary multi-controller JAX. What remains distinctive about Pathways is MPMD placement, multi-tenancy and the virtual-device indirection, not the ability to cross pods.",
+     "refs": []
     },
     {
      "page": 4,
-     "quote": "A P ATHWAYS user may request sets of “virtual devices”",
-     "kind": "method",
-     "note": "Programs name devices by topology constraints, not physical addresses. The indirection is what later enables migration, suspend and resume and elastic resizing without user cooperation."
+     "quote": "converts a FLAX model into a pipelined",
+     "kind": "context",
+     "note": "This is the MPMD capability that SPMD runtimes lacked in 2021: each stage is a different compiled function on a different virtual slice, and the runtime moves activations between them. The same idea later reappeared outside Google without a central runtime of this kind: NVIDIA's JaxPP (2024 onward) builds MPMD pipeline parallelism for JAX with a single controller driving per-stage SPMD programs, and Alpa (OSDI 2022) compiled models into pipeline stages run as mesh executables under a Ray driver. The need Pathways identified was real; its particular infrastructure was not the only way to meet it.",
+     "refs": [
+      "gpipe-2019",
+      "ray-2018"
+     ]
     }
    ]
   },
   {
-   "title": "4 System Architecture",
+   "title": "4.1 to 4.3 Resource manager, client and coordination",
    "page": 4,
-   "summary": "A resource manager allocates virtual slices on islands, a client lowers programs to a device-aware IR, Plaque coordinates across hosts, per-island schedulers gang-schedule, and a sharded object store holds buffers.",
+   "summary": "A global resource manager maps virtual slices with requested 2D or 3D mesh shapes onto physical devices and tracks devices as they are added and removed. The client registers computations (triggering background compilation), builds a device-agnostic IR in an MLIR dialect, and lowers it to a program with physical locations and explicit transfer, scatter and gather operations; the lowered program is reused while the mapping is unchanged. A sharded buffer abstraction keeps client bookkeeping per logical buffer, not per shard. All DCN coordination runs on PLAQUE, which supports one node per sharded computation, sparse exchanges between dynamically chosen shards with progress tracking, and low-latency messaging.",
    "notes": [
     {
-     "page": 5,
-     "quote": "The client in older single controller systems can quickly become a performance bottleneck",
-     "kind": "method",
-     "note": "A sharded buffer abstraction means reference counting and bookkeeping are done per logical buffer, not per shard, so client cost does not scale with accelerator count."
+     "page": 4,
+     "quote": "one to one mapping between virtual and physical devices",
+     "kind": "critique",
+     "note": "The virtual-device layer is presented as an enabler of migration, suspend and resume and elastic sharing, but the implementation described is a static one-to-one mapping chosen by a load-spreading heuristic, and the next paragraph defers transparent suspend and migration to future work. None of the paper's results depend on virtualisation actually moving anything. Moving a TPU computation means copying many gigabytes of HBM state and re-lowering the program, and the paper offers no cost for that. Treat the indirection as an architectural option the paper preserved, not a feature it evaluated.",
+     "refs": []
     },
     {
      "page": 5,
-     "quote": "First, the representation used to describe the P ATHWAYS IR must contain a single node for each sharded computation",
-     "kind": "key",
-     "note": "Chaining sharded computations A and B uses four nodes (arg, A, B, result) regardless of the number of shards N. Plaque also supports sparse exchanges between a dynamically chosen subset of shards, needed for data-dependent control flow.",
+     "quote": "P LAQUE is an existing (closed-source)",
+     "kind": "critique",
+     "note": "The coordination substrate carries the scalability claims, and it is proprietary and only described by its properties. Readers cannot see how PLAQUE batches messages, tracks progress or handles host failures, and nobody outside Google can reproduce the dispatch numbers. This is a recurring pattern in Google systems papers (Borg, Spanner's TrueTime hardware), but here it matters more than usual because the novelty claimed is largely in coordination engineering. The suggestion a page later that Ray could replace PLAQUE is plausible but unmeasured.",
      "refs": [
-      "naiad-2013"
+      "borg-2015"
      ]
     },
     {
-     "page": 6,
-     "quote": "The PATHWAYS runtime includes a centralized scheduler per island that consistently",
-     "kind": "method",
-     "note": "A per-island scheduler fixes one order for all computations on the island, at millisecond timescales. The current policy is simple FIFO, but the single point of control is what allows priorities and proportional shares later."
+     "page": 5,
+     "quote": "sent between a dynamically chosen subset of shards",
+     "kind": "context",
+     "note": "Sparse exchange with progress tracking is how Pathways intends to support data-dependent routing such as MoE: a shard sends only to the experts it needs, and a receiver learns from the progress-tracking protocol (the mechanism of MillWheel's low watermarks and Naiad's pointstamps) that no more messages will arrive. Two Pathways authors, Isard and Barham, co-wrote Naiad, so this is a deliberate transfer from stream processing. The paper never measures sparse exchange, though, and production MoE on TPUs uses dense all-to-all inside SPMD programs rather than this path.",
+     "refs": [
+      "naiad-2013",
+      "millwheel-2013"
+     ]
     },
     {
-     "page": 6,
-     "quote": "We therefore introduce a novel parallel asynchronous dispatch design shown in Figure 4b",
-     "kind": "key",
-     "note": "Sequential dispatch makes each node wait for its predecessor to be enqueued, so short computations stall the pipeline on host work. Since shapes of regular compiled functions are known in advance, the host work for all nodes is done in parallel, and falls back to sequential for data-dependent shapes."
-    },
-    {
-     "page": 6,
-     "quote": "Each host manages a sharded object store that is similar to",
-     "kind": "method",
-     "note": "A Ray-like object store extended to track HBM buffers, with ownership labels for garbage collection when a client dies and back-pressure when memory is full.",
+     "page": 5,
+     "quote": "Ray lacks, for example, an HBM object store",
+     "kind": "hindsight",
+     "note": "The gap named here was partly closed. Ray added Compiled Graphs (first called accelerated DAGs, 2024), which pre-allocate channels and move GPU tensors over NCCL without going through the host object store, precisely to cut per-call overhead for multi-GPU pipelines. Ray-based single-controller frameworks for RLHF such as OpenRLHF and veRL (HybridFlow, EuroSys 2025) and Meta's PyTorch Monarch (2025) all adopted the one-driver-many-workers shape for heterogeneous post-training jobs. The paper's claim that its design is portable to Ray aged well; its implied claim that the single controller would take over pre-training did not.",
      "refs": [
       "ray-2018"
      ]
@@ -113,130 +148,366 @@
    ]
   },
   {
-   "title": "5 Evaluation",
-   "page": 7,
-   "summary": "Micro-benchmarks of dispatch cost, multi-tenancy tests, then real training of T5 models and pipelined Transformers on up to 2,048 TPUs.",
+   "title": "4.4 Gang-scheduled dynamic dispatch and 4.5 Parallel asynchronous dispatch",
+   "page": 6,
+   "summary": "Each island has a central scheduler that orders all computations from all programs; the PLAQUE program enqueues local functions with buffer futures as inputs, enqueues network sends for their outputs, and asks the scheduler for a consistent order. Sequential asynchronous dispatch already overlaps a long predecessor's execution with the successor's preparation, but when computations are short the host-side work becomes the critical path (Figure 4a). Parallel asynchronous dispatch computes every node's buffer needs up front from static shapes and runs all hosts' preparation concurrently, sending the scheduler a single message per statically schedulable subgraph. It falls back to sequential dispatch when a node's resources depend on a predecessor's data.",
    "notes": [
     {
-     "page": 8,
-     "quote": "Figure 6 varies the amount of time spent in each computation",
-     "kind": "result",
-     "note": "Single-controller overhead is hidden once a computation lasts at least 2.3 ms on 128 TPUs or 35 ms on 2,048. Real training steps are far longer, so the overhead is invisible in practice."
+     "page": 6,
+     "quote": "enqueues work in FIFO order",
+     "kind": "critique",
+     "note": "The scheduler that makes multi-tenancy safe is, in this paper, a FIFO queue per island. Everything interesting about sharing accelerators (priorities, pre-emption of long gangs, packing small jobs around large ones, avoiding head-of-line blocking when one tenant submits a 30-second step) is policy, and the paper only shows that the mechanism is fast. There is also a scale question it leaves open: the scheduler must be consulted for every gang on an island of thousands of chips on a millisecond time-scale, and its throughput limit and failure behaviour are not measured.",
+     "refs": []
     },
     {
-     "page": 8,
-     "quote": "Ray shows about an order of magnitude worse performance",
-     "kind": "result",
-     "note": "Ray was about an order of magnitude slower per computation than Pathways, and TensorFlow was slow on many cores because its central barrier serialises gang-scheduled work. The lack of a device-side object store is part of why both lose in op-by-op mode."
+     "page": 6,
+     "quote": "shapes can in practice be computed before the predecessor",
+     "kind": "key",
+     "note": "This is the enabling observation for parallel dispatch, and it is worth being precise about what is new. Local asynchronous dispatch was already standard: JAX and PyTorch enqueue kernels before their inputs are ready. Pathways extends the same trick across hosts. Host B can allocate its input buffers and send their addresses to host A before A's computation has even been enqueued, so when A finishes its outputs go straight over ICI into B's buffers and B starts almost immediately. The gap between stages shrinks to roughly the data transfer time, independent of the number of control messages behind it.",
+     "refs": []
     },
     {
-     "page": 9,
-     "quote": "Over all tested model sizes, the two systems show identical performance",
-     "kind": "result",
-     "note": "T5 models up to 11B on 512 cores give identical tokens per second on JAX and Pathways (Table 1), so being a single controller costs nothing at realistic compute sizes."
-    },
-    {
-     "page": 10,
-     "quote": "Increasing the number of pipeline stages adds minimal overhead",
-     "kind": "result",
-     "note": "A 3B model on 128 cores gets 133.7k tokens/s with 4 stages and 131.4k with 16, slightly above SPMD (125.7k). Collective overhead in SPMD costs more than the pipeline bubble."
-    },
-    {
-     "page": 10,
-     "quote": "achieves ∼ 97% of the throughput as compared to",
-     "kind": "result",
-     "note": "A 136B model across two islands joined by the datacentre network reaches about 97% of the throughput of a single twice-as-large island, showing multi-pod training works over DCN."
+     "page": 6,
+     "quote": "falls back to the traditional model when a node’s resource",
+     "kind": "limitation",
+     "note": "The fast path exists only for regular programs, so the workloads that most need a flexible runtime are the ones that lose it. Data-dependent control flow, variable expert loads and dynamic sequence lengths all make a node's buffer sizes unknown until a predecessor finishes, and then every stage boundary pays the full host-side round trip again. Production systems avoid this by keeping shapes static (capacity factors in MoE, bucketing and padding for sequences), which is to say by making the program SPMD-like again. The paper does not measure how slow the fallback is.",
+     "refs": []
     }
    ]
   },
   {
-   "title": "6 Discussion",
+   "title": "4.6 Data management",
+   "page": 6,
+   "summary": "Each host runs a sharded object store, similar to Ray's but extended to track buffers in accelerator HBM. Clients hold opaque handles to remote objects so the system can migrate them; intermediate values live in the stores while awaiting transfer; ownership labels allow garbage collection when a program or client fails; and a computation that cannot allocate HBM is stalled by back-pressure until others free memory.",
+   "notes": [
+    {
+     "page": 7,
+     "quote": "We can use simple back-pressure to stall",
+     "kind": "critique",
+     "note": "Back-pressure on HBM allocation is the entire memory-management story for multi-tenancy, and it is thin. Large training jobs use nearly all HBM by design, so two tenants rarely fit together and the realistic options are pre-emption with state eviction or refusing co-location; stalling a gang-scheduled computation also stalls every chip in its gang. Deadlock is possible if two programs each hold memory the other needs. The multi-tenancy results later hold only when all programs fit in HBM at once, which this sentence quietly assumes.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "5 Evaluation, 5.1 Single-controller dispatch overheads",
+   "page": 7,
+   "summary": "Three TPU configurations are used: up to 512 hosts with 2,048 TPUs (A), up to 64 hosts with 512 TPUs (B), and four islands of 32 TPUs (C); Ray is run on single-V100 AWS VMs. The microbenchmark chains trivial gang-scheduled computations (a scalar all-reduce plus an addition) submitted OpByOp, Chained (128 nodes per call via the tracer) or Fused (128 computations inside one node). Pathways matches JAX for Fused up to about 1,000 cores and beats JAX OpByOp with Chained up to 256 cores; Figure 6 finds the smallest computation at which Pathways throughput equals JAX's, and Figure 7 shows parallel dispatch staying flat as pipeline stages grow while sequential dispatch degrades.",
+   "notes": [
+    {
+     "page": 7,
+     "quote": "When evaluating Ray on GPU we use Ray v1.3 and PyTorch",
+     "kind": "critique",
+     "note": "The Ray comparison is weak evidence in either direction. It runs on different hardware (one V100 per AWS VM, hosts linked by ordinary DCN) against TPUs on ICI, executes general Python actors rather than C++ dispatch, and stages results through host DRAM. The authors acknowledge the results are not directly comparable and then still read them as suggesting a Ray-based Pathways would perform comparably. That inference needs an experiment the paper does not run; the order-of-magnitude gap in Figure 5 mainly measures Ray's generality and the lack of a device object store.",
+     "refs": [
+      "ray-2018"
+     ]
+    },
+    {
+     "page": 8,
+     "quote": "overhead comes from the fact that the client waits",
+     "kind": "result",
+     "note": "In the OpByOp case the client issues an RPC, waits for the coordinator to enqueue the computation and return output handles, and only then issues the next, so throughput is bounded by a DCN round trip per computation. JAX's local Python loop avoids that, hence its lead in Figure 5. The authors call OpByOp unidiomatic, which is fair for training loops but not for every workload: interactive research code, reinforcement learning environments and token-by-token decoding naturally issue one small computation at a time, and they are exactly where a single controller's latency shows.",
+     "refs": []
+    },
+    {
+     "page": 8,
+     "quote": "a computation of at least 35 ms masks all of",
+     "kind": "result",
+     "note": "Figure 6 is the most informative number in the paper. Parity needs at least 2.3 ms per computation at 16 hosts and 35 ms at 512 hosts, so the fixed overhead of a single controller grows about fifteenfold as the island grows thirtyfold. For training steps of hundreds of milliseconds that is invisible. For a decode step of a large model, often 10 to 50 ms, or for a pipeline stage cut finely to shrink bubbles, it is the same order as the work. The curve says single control is cheap for coarse work at today's scale and gets more expensive with scale, which is the opposite of what a reader skimming the abstract would assume.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "5.2 Multi-tenancy",
+   "page": 8,
+   "summary": "With many clients submitting small programs concurrently, aggregate throughput on Pathways reaches at least JAX's, and for the smallest computations exceeds it, because a Pathways worker can accept work from many remote clients faster than one local Python process can dispatch. Traces show gangs from four clients interleaved at millisecond granularity, with the scheduler enforcing proportional shares of 1:1:1:1 and 1:2:4:8. The section shows that time-multiplexing works when all tenants fit in HBM together.",
+   "notes": [
+    {
+     "page": 8,
+     "quote": "there is no overhead to context switch between programs",
+     "kind": "critique",
+     "note": "The qualifier that follows (only when resources concurrently fit in HBM) carries the result. Switching between programs whose weights and activations all stay resident is just choosing which compiled function to launch next, so zero overhead is expected. The expensive case, where one tenant's state must be evicted to host memory over PCIe to make room for another's, is the one a shared foundation-model cluster would actually face, and it is not measured. The workloads here are tiny computations from benchmark clients, not two training jobs competing for a pod.",
+     "refs": []
+    },
+    {
+     "page": 9,
+     "quote": "can enforce proportional share in this multi-tenancy setting",
+     "kind": "hindsight",
+     "note": "Proportional share among gang-scheduled programs is shown working on a sample of cores, but no later public paper from Google reports Pathways running many independent research tenants on one island at millisecond granularity. Where accelerator sharing caught on in industry it took other forms: whole-slice or whole-node allocation by cluster schedulers, MIG partitions on GPUs, and inference engines such as vLLM batching many users inside one process. Fine-grained sharing of training gangs remains mostly a research topic; the mechanism is here, the demand turned out smaller than anticipated.",
+     "refs": [
+      "vllm-pagedattention-2023"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "5.3 Large scale model performance",
+   "page": 9,
+   "summary": "T5 models from 270M to 11B parameters on TPU v3 run at identical tokens per second on JAX and Pathways, at 32 and 512 cores. A 3B-parameter decoder model expressed in TensorFlow is compared as SPMD against GPipe-style pipelines of 4, 8 and 16 stages; the pipelines are slightly faster than the SPMD version, lose under 2% going from 4 to 16 stages, and scale linearly to 512 cores. The 16-stage pipeline gets the same throughput on one 128-core island and on four 32-core islands joined by DCN. Finally, 64B and 136B models trained data-parallel across two islands reach about 97% of the throughput of one island with twice the devices.",
+   "notes": [
+    {
+     "page": 9,
+     "quote": "does not have communication proportional to batch size, so it",
+     "kind": "critique",
+     "note": "Table 2's claim that pipelining beats SPMD for the 3B model rests on an SPMD baseline described in one footnote: a GShard-style sharding whose layout and mesh are not given. A 3B model fits comfortably in data parallelism on 128 TPU v3 cores, so model-parallel SPMD is a deliberately communication-heavy comparison, and the 6% gap could come from a poor sharding choice. The result shows Pathways runs pipelines efficiently. It does not show that MPMD pipelining is generally better than a well-tuned SPMD layout, and the paper's own wording limits it to this one case.",
+     "refs": [
+      "gpipe-2019"
+     ]
+    },
+    {
+     "page": 10,
+     "quote": "or 4 islands of 32 cores each",
+     "kind": "result",
+     "note": "Identical 131.4k tokens per second on one island and on four islands linked by DCN looks remarkable until you consider what crosses the island boundary: only the activations and their gradients between adjacent pipeline stages, a few megabytes per microbatch for a 2,048-wide model, overlapped with 64 microbatches of compute. Pipeline parallelism was always the parallelism best suited to slow links; that is why Megatron-LM puts it across nodes. The experiment confirms parallel dispatch keeps the stages fed across DCN, which is the system claim, but does not stress DCN bandwidth.",
+     "refs": [
+      "megatron-lm-at-scale-2021"
+     ]
+    },
+    {
+     "page": 10,
+     "quote": "a single island with twice as many devices",
+     "kind": "hindsight",
+     "note": "This experiment, two islands doing data parallelism with gradients exchanged over DCN once per step, is the recipe Google used for PaLM a month later: 540B parameters on 6,144 TPU v4 chips in two pods, model and fully sharded data parallelism inside each pod, and a cross-pod gradient exchange driven by Pathways, at 46.2% model FLOPs utilisation. The Appendix D trace shows the cross-island transfer is not overlapped with compute here, so the 3% loss is exposed DCN time; PaLM's report describes the same bursty cross-pod traffic. Gemini later spread training across multiple datacentres with the same single-controller model.",
+     "refs": [
+      "in-datacenter-performance-analysis-of-a-tpu-2017"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "6 Discussion, 7 Related work, 8 Conclusions",
    "page": 10,
-   "summary": "Notes on TPU versus GPU design assumptions, future resource management and sparse data-dependent control flow.",
+   "summary": "The discussion admits that TPU properties shaped many low-level decisions: XLA fuses long computations including collectives into one launch, and large ICI islands allow flexible placement, while GPUs dispatch many small kernels, need host-initiated NCCL calls and support dynamic shapes. The authors nonetheless expect the high-level architecture to transfer to GPUs. Resource management is future work beyond time-multiplexing, and data-dependent vectorised control flow for MoE-style routing is explicitly unsolved. The conclusion restates parity plus a solid mechanism base for future policies.",
    "notes": [
     {
      "page": 10,
-     "quote": "The biggest difference",
-     "kind": "limitation",
-     "note": "The design leans on TPU properties: rich control flow and communication fused into a single kernel, and large high-bandwidth islands. GPUs need more driver-side code per collective, so a GPU port would need extra work, though the authors think the architecture carries over."
+     "quote": "The use of TPU instead of GPU affects many",
+     "kind": "critique",
+     "note": "This caveat undercuts the claim that the architecture would carry over to GPUs more than the authors allow. Pathways hides dispatch latency because a TPU computation can be a whole training step with collectives fused in, launched once. A GPU step is thousands of kernels and NCCL calls issued by the host, so a remote controller would sit in a much tighter loop, unless something like CUDA Graphs captures the step. The GPU world kept a controller next to each device (multi-controller) and used single drivers only for coarse orchestration, which is consistent with this paragraph rather than with its optimistic last sentence.",
+     "refs": []
     },
     {
      "page": 11,
-     "quote": "Models like Mixture of Experts (MoE)",
-     "kind": "context",
-     "note": "Sparse models route sub-examples to different accelerators. A single controller with sparse sharded dataflow is the intended base for these, which is the vision (computational sparsity) behind the Pathways name.",
+     "quote": "is the subject of future work to support data-dependent",
+     "kind": "hindsight",
+     "note": "The capability that headlined the 2021 Pathways vision, sparse per-example routing through a huge multi-task model, is deferred here, and the way MoE actually scaled went another route. GLaM, Switch and later Google and DeepSeek MoE models express routing inside an SPMD program: fixed expert capacity, dense all-to-all collectives and expert parallelism, with dropless variants handled by kernels such as MegaBlocks' block-sparse and later grouped matrix multiplies. Static shapes won; routing became a kernel and collective problem rather than a dataflow runtime problem.",
      "refs": [
       "megablocks-2023"
      ]
     }
    ]
+  },
+  {
+   "title": "Appendices A to D",
+   "page": 17,
+   "summary": "Appendix A explains the hardware constraints behind the design: batching against HBM capacity, asynchronous dispatch to hide PCIe and kernel-launch latency, dedicated interconnects exposed through gang-scheduled MPI-style collectives, single tenancy because PCIe is too slow to page HBM, and the TPU versus GPU contrast. Appendix B defines compiled functions and notes that frameworks already enqueue them before predecessors finish. Appendix C moves input processing to CPU TensorFlow executors on Pathways workers. Appendix D gives traces for multi-tenancy and the 64B two-island run.",
+   "notes": [
+    {
+     "page": 18,
+     "quote": "TPUs are restricted to run a single program at a time",
+     "kind": "context",
+     "note": "This paragraph is the real reason for centralised gang scheduling, and it is buried in an appendix. TPU v4 chips write directly into each other's memory over ICI, so pre-empting one chip in the middle of a collective would leave peers waiting or corrupt their buffers; safe pre-emption would need distributed agreement. With no pre-emption and one program at a time, ordering is the only tool for sharing. The paper's further argument that GPUs also benefit from dedicating the device to one carefully sized computation at a time is plausible for throughput but is asserted, not shown.",
+     "refs": [
+      "tpuv4-resiliency-2024"
+     ]
+    },
+    {
+     "page": 18,
+     "quote": "contemporary ML frameworks exploit this property by en-",
+     "kind": "context",
+     "note": "A fair reading of the novelty claim needs this sentence. Asynchronous dispatch of compiled functions before their inputs are computed is how JAX and PyTorch already hide host latency on one machine. What Pathways adds is doing it across hosts with a central scheduler in the loop, which requires buffer addresses and futures to be exchanged over the network ahead of the data. The section 4.5 contribution is therefore a distributed generalisation of a familiar single-host technique, which is an honest systems contribution but smaller than the word novel in the text implies.",
+     "refs": []
+    }
+   ]
   }
+ ],
+ "evaluation": "The evaluation has two halves, and they test different things. The microbenchmarks (Figures 5 to 8) measure dispatch: trivial gang-scheduled computations, a scalar all-reduce plus an addition, issued one at a time, chained through the tracer or fused into one node, on TPU configurations of up to 512 hosts and 2,048 cores. They show where a single controller costs something (OpByOp, and any computation shorter than 2.3 ms at 16 hosts or 35 ms at 512 hosts) and that parallel dispatch removes the per-stage penalty in a pipeline. The end-to-end half (Tables 1 and 2, the two-island runs) shows that real training steps are long enough to hide all of it: identical T5 throughput to JAX, pipelines within 2% across 4 to 16 stages, the same throughput on four islands as on one, and about 97% of ideal for 64B and 136B models split across two islands.\n\nThe numbers to remember are the Figure 6 thresholds. They are the honest cost of the design and they grow with island size, so the paper effectively proves that single control is free for coarse-grained training and says nothing reassuring about fine-grained work.\n\nWhat is missing matters more than what is shown:\n\n- **The motivating workloads.** No MoE, no data-dependent routing, no multi-task model, no MPMD program beyond a balanced pipeline. Sparse exchange in PLAQUE and the sequential-dispatch fallback are never measured.\n- **Failure.** Nothing on controller, scheduler, resource-manager or host failure, recovery time, or how a lost island affects a multi-island program. A single controller is an obvious single point of failure at thousands of chips.\n- **Scheduler limits.** No measurement of the per-island scheduler's throughput, of FIFO head-of-line blocking, or of the virtual-device layer actually migrating anything.\n- **Realistic multi-tenancy.** Sharing is shown only for small programs that fit in HBM together; memory pressure, eviction and interference between real jobs are absent.\n- **Baselines.** The SPMD comparison in Table 2 uses an under-specified sharding; the Ray comparison uses different hardware; there is no comparison with GPU multi-controller stacks on comparable scale.\n\nThreats to validity are mostly about reproducibility: PLAQUE, the TPU clusters and the client are internal, so readers must take the engineering on trust. The claims in the conclusion (parity on current workloads, mechanisms ready for future policies) follow from the evidence. The stronger implication of the introduction, that single control enables workloads SPMD cannot handle, is not tested.",
+ "strengths": [
+  {
+   "point": "A precise diagnosis of why TF1's single controller was slow",
+   "detail": "The paper separates the programming model from three implementation failures (dispatch after data arrival, no cross-program ordering, unsharded graph representation) and fixes each one. Figure 5's TF curves and the parity results support the argument that single control was not inherently slow, which reopened a design option the field had abandoned."
+  },
+  {
+   "point": "Parallel asynchronous dispatch is a clean, reusable idea",
+   "detail": "Exploiting static shapes to run all control-plane work ahead of the data plane is simple to state, easy to reason about and directly measured in Figure 7. The same principle, prepare buffers and channels before the producer runs, reappears in Ray Compiled Graphs and in pipeline runtimes that pre-post receives."
+  },
+  {
+   "point": "Honest scaling thresholds",
+   "detail": "Figure 6 gives the minimum computation size for parity at two scales instead of reporting only the favourable end-to-end cases. That makes the cost model explicit: a reader can check a workload's step time against 2.3 ms or 35 ms and know whether a single controller will hurt."
+  },
+  {
+   "point": "Proven in production at frontier scale",
+   "detail": "The two-island data-parallel experiment is the configuration PaLM used weeks later on 6,144 TPU v4 chips, and Gemini's reports describe the same single-controller model across datacentres. Few runtime papers have their headline mechanism carry a flagship model this quickly."
+  },
+  {
+   "point": "Sharded dataflow representation",
+   "detail": "Representing a sharded computation as one node with tagged tuples keeps graph size independent of chip count, borrowing a proven idea from Naiad and MillWheel. It is what lets the client and scheduler stay cheap at thousands of shards, and it is the right abstraction for anyone building a controller over large meshes."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Motivation and evaluation do not meet",
+   "detail": "Sparse routing, heterogeneous MPMD models and fine-grained sharing justify the design, yet the evaluation shows parity on dense SPMD and a balanced pipeline. Data-dependent control flow is explicitly future work. The reader learns that Pathways costs nothing on today's workloads, not that it enables tomorrow's."
+  },
+  {
+   "point": "The fast path requires static shapes",
+   "detail": "Parallel dispatch works only when buffer sizes are known in advance; dynamic shapes fall back to sequential dispatch with unmeasured cost. That pushes users back towards padded, SPMD-like programs, which is how MoE capacity factors and sequence bucketing are handled in practice, and it limits the flexibility the single controller was meant to buy."
+  },
+  {
+   "point": "Fault tolerance is absent",
+   "detail": "A single client, a global resource manager and per-island schedulers are all on the critical path, and the paper does not discuss their failure or recovery. At 6,144 chips and beyond, hardware failures happen daily; later Google reports (TPU v4 resiliency, Gemini) describe the work needed around checkpoints, spares and fast restarts, none of which is visible here."
+  },
+  {
+   "point": "Policies are placeholders",
+   "detail": "The scheduler is FIFO, the resource manager is a static load-spreading heuristic with a one-to-one virtual mapping, and memory pressure is handled by stalling. Multi-tenancy, virtualisation and elasticity are mechanisms awaiting policies, so claims about utilisation gains are untested."
+  },
+  {
+   "point": "Closed and TPU-specific",
+   "detail": "PLAQUE, the client and the hardware are internal, so results cannot be reproduced, and the design depends on TPU properties: long fused XLA programs, no pre-emption and large ICI islands. The GPU discussion is an assertion. The open ecosystem stayed multi-controller for pre-training, and multi-slice JAX later crossed pods without a single controller."
+  },
+  {
+   "point": "Overhead grows with scale",
+   "detail": "The minimum computation for parity rises from 2.3 ms at 16 hosts to 35 ms at 512 hosts. Extrapolated to islands of 9,000 or more chips, fine-grained pipeline stages, small decode steps and RL loops sit near or below the threshold. The paper does not explain where the growth comes from or how it would be reduced."
+  }
+ ],
+ "hindsight": "Inside Google, Pathways became infrastructure rather than a research platform. PaLM (April 2022) was trained with it on 6,144 TPU v4 chips across two pods, using exactly the two-island data-parallel pattern of section 5.3, and the Gemini 1.0 report (December 2023) credits the single-controller programming model of JAX and Pathways for orchestrating training across multiple TPU superpods and datacentres, with a single Python process driving the whole run. Google later exposed Pathways to Cloud TPU customers (Pathways on Cloud, around 2024 to 2025), aimed mainly at multi-host inference and large JAX jobs. So the core claim, that a single controller can drive frontier-scale training without losing throughput, held.\n\nThe research agenda aged less well. The paper's motivating workloads, sparse per-example routing and many tasks sharing one model at millisecond granularity, did not arrive in the form predicted. MoE models (GLaM 2021, Switch, Gemini 1.5, DeepSeek-V3) kept routing inside SPMD programs with expert parallelism and all-to-all collectives, and dropless MoE was solved with kernels such as MegaBlocks and grouped GEMMs, not with sparse dataflow. Fine-grained multi-tenant training on shared pods is rarely reported; utilisation gains came instead from better schedulers at job granularity and from inference engines batching users within one process.\n\nOne specific limitation the paper used to motivate itself went away without its design: Cloud TPU Multislice (2023) let multi-controller JAX run collectives across slices over DCN. Outside Google the open stack stayed multi-controller for pre-training. Megatron-LM, DeepSpeed, PyTorch FSDP, MegaScale (2024) on 12,288 GPUs and Llama 3's 16K-GPU runs all launch one process per GPU and coordinate through NCCL, because GPU steps are thousands of host-issued kernels that a remote controller would slow down.\n\nThe single-controller idea came back where workloads are genuinely heterogeneous. RLHF and reasoning post-training run a policy, a reference model, a reward model and an inference engine on different GPU groups with different parallelism, and frameworks for it (OpenRLHF on Ray, veRL from the HybridFlow paper at EuroSys 2025) use a single driver over multi-controller workers, which is close to the hybrid Pathways describes. Meta's PyTorch Monarch (2025) offers a single-controller programming model for PyTorch, and NVIDIA's JaxPP brings MPMD pipelining to JAX under one controller. Ray itself added Compiled Graphs with GPU-to-GPU channels, filling the HBM object store gap the paper pointed out.\n\nWhat the paper did not anticipate is how much of the large-scale problem would be failure handling rather than dispatch. Later Google and Meta papers on TPU v4 resiliency, checkpointing and stragglers show that at tens of thousands of chips the controller's job is dominated by detecting failed hosts, swapping in spares and restarting quickly, topics Pathways does not mention.",
+ "future": "Keep the parts that proved their worth: one program that sees the whole job, a sharded dataflow representation whose size is independent of chip count, futures with handles to device-resident buffers, and control-plane work that runs ahead of the data plane wherever shapes allow. Keep gang ordering, because any system that shares accelerators running non-pre-emptible collectives needs it.\n\nChange the substrate and the failure model. Build on open components: Ray Compiled Graphs or a dedicated actor runtime for coordination, XLA or torch.compile for compiled functions, NCCL or ICI collectives inside islands. Replicate the controller and scheduler state in a consensus-backed store so that losing the driver does not lose the job, and design for restart from in-memory checkpoints with hot spares, since failure handling dominates at 10,000 chips and more.\n\nMake the hybrid explicit rather than accidental. Let each SPMD sub-computation run under a local multi-controller (fast kernel dispatch on GPUs) and keep the single controller for coarse decisions: which model runs where, data movement between stage groups, and scheduling across tenants. That is what successful RLHF frameworks converged on.\n\nOpen problems remain. Dynamic shapes still break ahead-of-time dispatch, so a future design needs a cheap way to size buffers speculatively or to allocate from paged pools, as vLLM does for KV caches. Multi-tenant sharing of training gangs needs real policies for pre-emption and HBM eviction. And the overhead growth seen in Figure 6 needs explaining and flattening before a single controller can drive fine-grained work on islands of tens of thousands of chips.",
+ "refs": [
+  "tensorflow-2016",
+  "naiad-2013",
+  "gpipe-2019",
+  "megatron-lm-at-scale-2021",
+  "megablocks-2023",
+  "pytorch-fsdp-2023",
+  "megascale-2024",
+  "llama-3-infrastructure-2024",
+  "tpuv4-resiliency-2024",
+  "ray-2018",
+  "vllm-pagedattention-2023",
+  "deepseek-v3-insights-2025"
  ],
  "terms": [
   {
    "term": "Single controller",
-   "meaning": "One client or coordinator that sees the whole program and dispatches work to all devices."
+   "meaning": "One client program that sees the whole computation and dispatches work to every device through a runtime, as in TensorFlow 1 and Pathways."
   },
   {
    "term": "Multi-controller",
-   "meaning": "The same program runs on every host, as in MPI, JAX or PyTorch, with devices coordinating by collectives."
+   "meaning": "The same program runs on every host and drives only its local devices, coordinating through collectives; MPI, JAX and PyTorch distributed work this way."
+  },
+  {
+   "term": "SPMD and MPMD",
+   "meaning": "Single program, multiple data: every device runs the same computation in lockstep. Multiple program, multiple data: different devices run different computations, as in pipeline stages or heterogeneous models."
   },
   {
    "term": "Island",
-   "meaning": "A group of accelerators joined by a fast private interconnect (ICI), such as a TPU pod; islands are linked by the slower DCN."
+   "meaning": "A group of accelerators joined by a fast private interconnect, such as a TPU pod on ICI; islands are linked only by the slower datacentre network."
   },
   {
-   "term": "Gang scheduling",
-   "meaning": "Launching all parts of a distributed computation in a consistent order so collectives cannot deadlock."
+   "term": "ICI and DCN",
+   "meaning": "Inter-chip interconnect, the TPU's direct chip-to-chip mesh, versus the datacentre network between hosts, about an order of magnitude slower for dispatch."
   },
   {
    "term": "Compiled function",
-   "meaning": "An XLA computation with known shapes and bounded loops, mapping to one sharded node in a Pathways program."
+   "meaning": "An XLA computation with known input and output shapes, bounded loops and functional conditionals, so its resource needs are known before it runs; one sharded node in a Pathways program."
   },
   {
-   "term": "Plaque",
-   "meaning": "Google's production sharded dataflow system used for cross-host coordination."
+   "term": "Gang scheduling",
+   "meaning": "Launching all shards of a communicating computation together and in a consistent order on every device, so collectives on non-pre-emptible accelerators cannot deadlock."
   },
   {
-   "term": "Virtual device",
-   "meaning": "A logical device handed to a client, mapped by the resource manager to physical hardware."
+   "term": "Parallel asynchronous dispatch",
+   "meaning": "Running every node's host-side preparation (buffer allocation, address exchange, scheduling) concurrently, using static shapes, instead of after each predecessor is enqueued."
+  },
+  {
+   "term": "Virtual slice",
+   "meaning": "A logical set of devices with a requested mesh shape, mapped by the resource manager to physical TPUs; in this paper the mapping is one to one and static."
+  },
+  {
+   "term": "PLAQUE",
+   "meaning": "Google's closed-source production sharded dataflow system, used by Pathways for all cross-host coordination over DCN."
+  },
+  {
+   "term": "Sharded buffer",
+   "meaning": "A client-side handle for a logical array spread over many devices, so bookkeeping and reference counting happen per array, not per shard."
+  },
+  {
+   "term": "Progress tracking",
+   "meaning": "A dataflow protocol that tells a receiver when no more messages can arrive for a given shard, needed when senders choose destinations dynamically."
   }
  ],
  "questions": [
-  "Why was the single-controller design of TensorFlow v1 too slow at scale, and which three Pathways mechanisms fix this?",
-  "Why does gang scheduling matter for TPUs, and what goes wrong if two programs enqueue collectives in different orders?",
-  "How does parallel asynchronous dispatch exploit the properties of regular compiled functions, and when does it fall back to sequential dispatch?",
-  "What does Figure 6 say about when single-controller overhead becomes invisible?",
-  "What capabilities does the virtual-device indirection enable that a multi-controller JAX job cannot offer?"
+  {
+   "q": "What is the difference between single-controller and multi-controller runtimes, and why did multi-controller dominate before Pathways?",
+   "a": "A multi-controller runtime runs the same program on every host, and each host dispatches to its own accelerators over PCIe, so launch latency is microseconds and communication happens only in collectives. A single controller runs one program that dispatches to all devices over the network, which makes heterogeneous computation, sharing and placement easy but puts DCN latency in the dispatch path. TF1 showed the latency cost, and for dense SPMD training the flexibility was not needed, so JAX and PyTorch chose multi-controller. Pathways' argument is that the latency can be hidden if control work runs ahead of data."
+  },
+  {
+   "q": "Explain parallel asynchronous dispatch. What property of the workload makes it possible, and what happens without it?",
+   "a": "Because XLA compiled functions have static shapes, the size of every intermediate buffer is known before execution. Each host can therefore allocate its inputs, send their addresses to the producer and register with the scheduler before the producer has even been enqueued, so the gap between stages shrinks to the data transfer. Without static shapes, a consumer cannot allocate until its producer finishes, and Pathways falls back to sequential dispatch where every stage boundary pays host-side work and a DCN round trip. That penalty grows with the number of stages and dominates when computations are short."
+  },
+  {
+   "q": "Why does Pathways need a centralised gang scheduler per island, and why only per island rather than globally?",
+   "a": "TPUs run one non-pre-emptible program at a time, so if two programs' collectives are enqueued in different orders on different chips, each chip blocks waiting for a peer that is stuck in the other collective. A per-island scheduler hands every chip the same order. Collectives only run within an island over ICI; traffic between islands is point-to-point transfers through futures, which cannot form that kind of cyclic wait, so a consistent order inside each island is enough and no global serialisation point is needed."
+  },
+  {
+   "q": "Figure 6 says Pathways needs 2.3 ms computations at 16 hosts and 35 ms at 512 hosts to match JAX. How would you use this number when choosing a runtime?",
+   "a": "It gives a lower bound on step or stage time below which the single controller's fixed overhead shows. Training steps of large models run hundreds of milliseconds and are safe. Finely cut pipeline stages, per-token decode steps of 10 to 50 ms, RL environment loops and interactive notebooks can fall near or below the threshold, especially at larger island sizes since the threshold grows with scale. For those, I would batch work into larger compiled programs, use the tracer to submit chains, or keep a local multi-controller inside each group and use the single controller only for coarse orchestration."
+  },
+  {
+   "q": "The paper reports Pathways pipelines beating SPMD for a 3B model, and four islands matching one island. What do these results actually show?",
+   "a": "They show the runtime can drive a 16-stage GPipe-style pipeline with negligible dispatch overhead, including across DCN. They do not show pipelining beats SPMD in general: the SPMD baseline is a GShard-style model-parallel layout described in a footnote, for a model small enough for plain data parallelism. The four-island result is unsurprising in bandwidth terms because only stage-boundary activations cross DCN, a few megabytes per microbatch, overlapped with 64 microbatches. A stronger test would put tensor or data parallelism across DCN or use an imbalanced MPMD program."
+  },
+  {
+   "q": "Pathways is motivated by mixture-of-experts and sparse routing. Why did production MoE end up as SPMD instead?",
+   "a": "Data-dependent routing breaks the static shapes that both XLA and parallel dispatch rely on, so a dataflow runtime would hit its slow sequential path on every routed layer. Expressing routing inside an SPMD program with a fixed expert capacity and all-to-all collectives keeps shapes static and lets the compiler overlap communication, at the cost of dropped tokens or padding. Later work fixed that cost at the kernel level (MegaBlocks' block-sparse kernels, grouped GEMMs) rather than in the runtime. Static shapes plus clever kernels beat flexible dataflow."
+  },
+  {
+   "q": "What are the risks of a single controller at 10,000 or more accelerators, and how would you mitigate them?",
+   "a": "The controller, resource manager and schedulers are single points of failure, and their throughput bounds how many small computations per second the system can launch. At that scale hardware fails daily, so recovery time matters more than dispatch speed. Mitigations: replicate controller state in a consensus-backed store, keep frequent in-memory checkpoints with hot spare hosts so a failed slice is swapped rather than the job restarted, and push fine-grained dispatch down to local controllers so the central component handles only coarse decisions."
+  },
+  {
+   "q": "Why did the open GPU ecosystem not adopt the Pathways model for pre-training?",
+   "a": "On TPUs a training step can be one fused XLA program with collectives inside, launched once, so a remote controller's latency is amortised. On GPUs a step is thousands of kernels and host-initiated NCCL calls, so control must stay next to each device. There was also no open PLAQUE, NCCL is built around one process per GPU, and dense SPMD training with Megatron-style 3D parallelism was fast enough. Single-controller designs appeared on GPUs where the workload is heterogeneous, such as RLHF pipelines on Ray, rather than for pre-training."
+  },
+  {
+   "q": "Multi-tenancy results show no context-switch overhead. Would you expect that to hold for two training jobs sharing a pod?",
+   "a": "No. The benchmark interleaves tiny programs whose state all fits in HBM, so switching is just launching a different compiled function. Two real training jobs each use most of HBM, so sharing would mean evicting weights and optimiser state over PCIe, which costs seconds, or refusing co-location. Gang-scheduled computations also cannot be pre-empted mid-flight, so a long step from one tenant blocks the other. The mechanism is sound; the realistic case needs pre-emption, eviction policies and admission control that the paper does not provide."
+  }
  ],
  "related": [
   {
    "id": "tensorflow-2016",
-   "why": "The single-controller dataflow system whose limits motivate Pathways."
-  },
-  {
-   "id": "ray-2018",
-   "why": "A general single-controller actor system compared in the micro-benchmarks."
+   "why": "The single-controller predecessor whose three implementation failures (DCN dispatch on the critical path, no cross-program ordering, unsharded graphs) Pathways is designed to fix."
   },
   {
    "id": "naiad-2013",
-   "why": "Progress tracking and sharded dataflow ideas used in the coordination layer."
+   "why": "Source of the sharded dataflow and progress-tracking ideas used for sparse exchanges, co-authored by two Pathways authors."
+  },
+  {
+   "id": "ray-2018",
+   "why": "The open alternative substrate the paper says could replace PLAQUE, and the base of later single-controller RLHF frameworks."
   },
   {
    "id": "gpipe-2019",
-   "why": "The pipelined training schedule that Pathways runs across islands."
+   "why": "The pipeline schedule Pathways runs as an MPMD program in its 3B and multi-island experiments."
   },
   {
    "id": "megatron-lm-at-scale-2021",
-   "why": "The multi-controller MPI-style approach to pipeline and tensor parallelism that Pathways is contrasted with."
+   "why": "The multi-controller competitor: 3D parallelism under one process per GPU, which remained the open-source default for pre-training."
   },
   {
-   "id": "tpuv4-resiliency-2024",
-   "why": "Describes the TPU pods and fault handling that Pathways-style systems run on."
+   "id": "megablocks-2023",
+   "why": "Shows how dropless MoE was solved inside SPMD with kernels, the route production took instead of Pathways' sparse dataflow."
   },
   {
    "id": "in-datacenter-performance-analysis-of-a-tpu-2017",
-   "why": "Background on TPU hardware."
+   "why": "The TPU lineage whose non-pre-emptible, compiler-scheduled execution model drives Pathways' gang scheduling and static-shape assumptions."
+  },
+  {
+   "id": "tpuv4-resiliency-2024",
+   "why": "Covers the failure handling on TPU v4 supercomputers that Pathways leaves out but frontier training on it requires."
   }
  ]
 }

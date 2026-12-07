@@ -1,234 +1,457 @@
 {
  "id": "megablocks-2023",
- "tldr": "MegaBlocks trains mixture-of-experts models without dropping or padding tokens by rewriting the expert computation as a block-sparse matrix product. A set of custom GPU kernels with a hybrid sparse format and a transpose index make the uneven, data-dependent expert batches run at nearly the speed of ordinary batched matrix multiplication.",
- "why": "MoE layers route each token to a few experts, but the usual implementations force every expert to process the same number of tokens (the capacity). Overflowing tokens are dropped, hurting quality, and under-filled experts are padded, wasting compute and memory. Raising the capacity factor to avoid drops makes training slower and adds a hyperparameter to tune. MegaBlocks removed this trade-off and gave a clean building block for later open MoE models.",
+ "version": 2,
+ "tldr": "MegaBlocks trains mixture-of-experts layers without dropping or padding tokens by recasting the expert computation as a block-sparse matrix product whose block-diagonal shape follows the router's uneven assignment each step. It ships new CUTLASS-based kernels for sparse inputs and outputs, a hybrid blocked-CSR-COO format and 'transpose indices' so the sparse pattern can change every layer and iteration at almost dense-GEMM speed. On 8 A100s it beats Tutel's padded dropless MoEs by 1.4x to 4.4x and token-dropping MoEs by up to 1.38x in time to equal loss. Verdict: dropless MoE was the right call and won, but the block-sparse framing was soon replaced by plain grouped GEMM, and the hard problems moved to the network, which this single-node study never touches.",
+ "why": "Every frontier MoE model since 2024 (Mixtral, DBRX, DeepSeek-V3, Qwen3, Llama 4) trains with dropless routing on variable-sized expert batches, and MegaBlocks is the paper that showed this could be done at full hardware speed. It is the cleanest example of a systems constraint (static shapes) leaking into a model hyperparameter (capacity factor) and of removing that leak with better kernels. Interviewers use it to probe whether a candidate understands where MoE training time actually goes.",
+ "context": "Mixture-of-experts layers replace a Transformer's feed-forward block with many expert MLPs and a learned router that sends each token to one or a few of them, so parameter count grows while FLOPs per token stay fixed. Shazeer's sparsely gated MoE (2017) revived the idea, and GShard (2020) and Switch Transformer (2021, trillion-plus parameters) made it the main route to very large models at Google. The obstacle was hardware and software. TPUs compiled through XLA need every tensor shape fixed at compile time, and the standard way to run many experts in parallel on any accelerator was a batched matrix multiply, which needs every expert to process the same number of tokens. A learned router guarantees nothing of the sort.\n\nThe frameworks of 2022 (GShard, Switch, Microsoft's **Tutel**, DeepSpeed-MoE, FastMoE) therefore gave each expert a fixed **capacity**, tokens divided by experts times a **capacity factor**. Tokens beyond capacity were dropped and passed through only on the residual path; experts below capacity were padded with zeros. That turned a systems limitation into a model hyperparameter with a direct quality cost: a low factor drops tokens, a high one wastes compute and activation memory on padding, and the right value differs per model and can drift during training. Tutel offered a dynamic capacity factor that grew until nothing dropped, which removed the quality loss but kept the padding, so the cost moved to memory.\n\nTrevor Gale had spent several years on sparse kernels for GPUs (the State of Sparsity study in 2019, the Sputnik kernels at SC 2020), where the lesson was that unstructured sparsity rarely pays on hardware built for dense tiles. MoE sparsity is different: it is enormously coarse, since an expert's slice of the computation is a dense block thousands of rows tall. The bet, made with Deepak Narayanan (of PipeDream and Megatron-LM at scale), Cliff Young (a TPU architect) and Matei Zaharia, was that if expert computation is posed as a block-sparse matrix product with 128x128 blocks, a kernel can track whatever shape the router produces each step and still run as fast as dense cuBLAS. Existing block-sparse libraries could not do this: cuSPARSE's blocked-ELL format forces equal nonzeros per row, and OpenAI's Triton Blocksparse precomputes lookup tables for a sparsity pattern fixed before training, as in sparse attention. MegaBlocks writes new kernels for a pattern that changes on every call.",
  "contributions": [
-  "A reformulation of an MoE layer as block-sparse matrix multiplication (a block-diagonal output with variable-height blocks), giving a dropless MoE (dMoE).",
-  "Block-sparse GPU kernels (SDD, DSD, DDS and transposed variants) built on CUTLASS with 128x128 blocks.",
-  "A hybrid blocked-CSR-COO format and transpose indices that make topology construction and transposed iteration cheap.",
-  "Up to 40% end-to-end speedup over the Tutel MoE library and 2.4 times over dense Megatron-LM Transformers at equal validation loss."
+  "Shows that the experts of an MoE layer are a block-diagonal matrix product, and that letting each diagonal block have as many rows as its expert received tokens turns dropless MoE into a block-sparse SDD followed by a DSD.",
+  "Quantifies the cost of token dropping on The Pile: a top-1, 64-expert MoE that drops nothing gains 0.26 in validation loss over its dense base, against 0.15 at capacity factor 1, at the price of more than twice the MoE-layer arithmetic when done by padding.",
+  "Builds block-sparse GPU kernels on CUTLASS for all six products of a two-layer expert's forward and backward passes, with metadata built on the GPU once per layer per step.",
+  "Introduces a hybrid blocked-CSR-COO format, which stores each nonzero block's row so an output-sparse kernel launches exactly one threadblock per block, and transpose indices, a secondary index for transposed iteration without copying values.",
+  "Demonstrates 1.38x to 4.35x faster end-to-end training than Tutel's padded dropless MoEs, 1.18x to 1.38x faster than tuned token-dropping MoEs, and 1.8x to 2.4x faster than dense Megatron-LM models to the same loss, with kernels at 98.6% of cuBLAS batched GEMM."
  ],
  "sections": [
   {
-   "title": "1-2 Introduction and Background: MoE layers",
+   "title": "1 Introduction",
    "page": 1,
-   "summary": "MoEs add model capacity without proportional compute, but dynamic routing and load imbalance clash with accelerators that like fixed shapes. A layer has a router, a permutation by expert, expert computation and an un-permutation.",
+   "summary": "The paper places MoEs within the long effort to make sparsity pay on accelerators, which favour dense regular work. MoEs are attractive because their sparsity is structured and coarse, but their routing is dynamic and unbalanced, and TPUs with XLA demand static shapes while GPU libraries offer no matching primitive. Frameworks sidestep this by trimming or padding each expert's tokens to a fixed size, which forces users to trade quality for efficiency through a tuned hyperparameter. The proposed fix is to express routing and expert computation with sparse primitives so no token is dropped and the hardware stays busy.",
    "notes": [
     {
      "page": 1,
-     "quote": "State-of-the-art frameworks for MoE training sidestep these",
+     "quote": "fine-grained sparse computation is less efficient",
      "kind": "context",
-     "note": "GShard, Switch, Tutel and others remove dynamism by trimming or padding each expert's token set to a fixed size. That gives static shapes (needed by TPUs and XLA) but creates the quality-versus-efficiency trade-off the paper attacks."
+     "note": "This is the first author's own research history speaking. Gale's earlier work showed that pruning-style sparsity rarely beats dense kernels on GPUs unless it reaches very high sparsity, because irregular access wastes the tensor cores. The reason MoEs are a better target is granularity: a 64-expert layer is about 98% sparse, but its nonzeros come in blocks thousands of rows tall and a whole FFN width wide. Read the rest of the paper as an argument that this sparsity is coarse enough to run at dense speed, which is a much easier claim than the one the sparse-training literature had been trying to win.",
+     "refs": []
     },
     {
-     "page": 2,
-     "quote": "We show how the computation in an MoE layer can be",
+     "page": 1,
+     "quote": "compiler require all tensor shapes to be known statically",
+     "kind": "hindsight",
+     "note": "Capacity factors exist largely because GShard and Switch were built on TPUs, where XLA compiles a fixed graph, and the GPU frameworks copied the formulation. The static-shape constraint was later relaxed on TPUs too: Google's MaxText added a Pallas grouped-matmul kernel for variable expert batches that it named megablox after this paper, and JAX added a ragged dot primitive. So the paper's framing of the problem as a software limitation rather than a law of the hardware turned out right on both kinds of accelerator.",
+     "refs": [
+      "in-datacenter-performance-analysis-of-a-tpu-2017"
+     ]
+    },
+    {
+     "page": 1,
+     "quote": "introduces a tradeoff between model quality and hardware",
      "kind": "key",
-     "note": "The contribution in one line: express expert computation as sparse operations so imbalance is just a different sparsity pattern, not a reason to drop tokens."
+     "note": "The core complaint is that a kernel's shape requirement has leaked into the model definition. The capacity factor is not a property of the learning problem; it exists so a batched GEMM can run. Removing a hyperparameter that changes model quality and must be tuned per model is worth more than the raw speedup, because each tuning run of a large model costs real money. That is also why the comparison in Section 6.2 against the best capacity factor understates the practical gain: in practice nobody knows the best factor in advance.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "2 Background: MoE layers",
+   "page": 2,
+   "summary": "An MoE layer has four steps, shown in Figure 1: a router scores tokens against experts and picks the top k; tokens are permuted so each expert's tokens are contiguous; experts run, usually as one batched matrix multiply; and outputs are un-permuted and scaled by the router probabilities. The batched multiply forces equal shapes, hence the capacity rule, the dropping of overflow tokens and the zero padding of underfull experts. Auxiliary load-balancing losses push the router toward even assignment, which also keeps every expert receiving gradient. The section's main job is to show exactly where the static-shape constraint enters.",
+   "notes": [
+    {
+     "page": 2,
+     "quote": "typical for tokens to be sent to a small number of experts",
+     "kind": "hindsight",
+     "note": "The paper evaluates only top-1 routing with 64 equal experts, the Switch design. Models since have moved in a different direction: DeepSeekMoE (2024) split experts into many smaller ones plus always-on shared experts, and DeepSeek-V3 routes each token to 8 of 256 experts; Qwen3 MoE uses 8 of 128. The block-sparse formulation handles larger k naturally, since a token simply appears in several experts' rows, but more and smaller experts mean fewer tokens per expert per device and narrower blocks, which is exactly where the paper's 'coarse-grained' assumption weakens.",
+     "refs": [
+      "deepseek-v3-insights-2025"
+     ]
     },
     {
      "page": 2,
-     "quote": "The standard primitive used by implementations is batched matrix",
-     "kind": "definition",
-     "note": "Batched matmul needs same-shape problems, so every expert needs equal tokens. A learned router gives no such guarantee, which is why capacity and auxiliary load-balancing losses exist."
+     "quote": "these improvements are a result of experts specializing to",
+     "kind": "critique",
+     "note": "The paper repeats the common story that experts specialise on parts of the data distribution, but nothing in its argument depends on it, and later evidence is mixed. The Mixtral report (2024) found no clear assignment of experts to topics or domains; routing correlated more with token-level syntax than with subject. The safer reading of MoE's benefit is capacity: more parameters per FLOP. That matters for system design because it means load balance cannot be assumed from the data mix and must be enforced, by losses, biases or capacity.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "2.2 Permutation and 3 Motivation: token dropping in MoEs",
+   "page": 3,
+   "summary": "Capacity is defined as tokens per expert under a uniform split times the capacity factor; overflow tokens skip the layer and survive only through the residual connection, and underflow is padded. Training top-1, 64-expert MoEs built on the Transformer-Small configuration on 10B tokens of The Pile with capacity factors 1, 1.5, 2 and Tutel's dynamic maximum shows loss falling steadily as capacity grows (Figure 2). The dropless model gains 0.26 in loss over the dense base against 0.15 at factor 1, enough to beat the dense Medium model, but needed over twice the MoE arithmetic. The required factor can be as high as 11 and can spike mid-training, and some large MoE studies did not tune it at all.",
+   "notes": [
+    {
+     "page": 3,
+     "quote": "and the model relies on a residual connection to reintroduce",
+     "kind": "critique",
+     "note": "Dropping has a second cost the paper does not spell out. Whether a token is dropped depends on how many other tokens in the same batch chose its expert, so a token's output depends on the batch composition, including later positions in its own sequence. In a causal decoder that is a small information leak during training, and it makes training and inference behave differently, since serving batches look nothing like training batches. A dropless layer computes each token's output from that token alone, which is part of why later decoder MoEs (Mixtral, DeepSeek-V3) avoid dropping altogether.",
+     "refs": []
     },
     {
      "page": 3,
-     "quote": "If the number of tokens assigned to an expert exceeds its capacity, the extra tokens are dropped.",
-     "kind": "definition",
-     "note": "Expert capacity is tokens divided by experts, times the capacity factor. Dropped tokens skip the experts and rely on the residual connection; short experts are zero-padded."
+     "quote": "The typical mechanism for doing so is auxiliary load",
+     "kind": "hindsight",
+     "note": "Auxiliary balancing losses trade model quality for balance, since the gradient that evens out the load fights the language-modelling objective. DeepSeek-V3 (December 2024) replaced most of that loss with a per-expert bias added to routing scores only for top-k selection and nudged after each step according to load, keeping a tiny sequence-level loss. That approach depends on dropless kernels: once balance is soft, some experts will be overloaded on some steps, and the system must absorb that rather than drop.",
+     "refs": [
+      "deepseek-v3-insights-2025"
+     ]
     }
    ]
   },
   {
-   "title": "3 Motivation: Token dropping in MoEs",
-   "page": 3,
-   "summary": "A small experiment shows dropping tokens costs real model quality, while avoiding it by raising the capacity factor costs real compute.",
-   "notes": [
-    {
-     "page": 4,
-     "quote": "While the MoE with capacity factor of 1 achieved a 0.15 reduction in validation loss",
-     "kind": "result",
-     "note": "On a 64-expert model, capacity factor 1 improves loss by 0.15 over the dense baseline while no-drop gives 0.26, 1.73 times the gain and enough to beat Transformer-Medium. Dropping throws away much of the MoE benefit."
-    },
-    {
-     "page": 4,
-     "quote": "Hwang et al. (2022) showed that some MoEs require capacity factors as high as 11",
-     "kind": "limitation",
-     "note": "Avoiding drops with padding is expensive and unpredictable: the needed factor can spike during training, and tuning it multiplies the number of training runs, which at large scale costs hundreds of thousands of dollars each."
-    }
-   ]
-  },
-  {
-   "title": "4 No-Token-Left-Behind with Block Sparsity",
+   "title": "4 No-Token-Left-Behind with block sparsity",
    "page": 4,
-   "summary": "The key idea: compute experts as a sparse-output matrix product whose output has block-diagonal structure, where blocks have variable height for load-imbalanced assignments. Large coarse blocks keep GPUs efficient.",
+   "summary": "This section reports the motivating numbers and then argues for block sparsity as the abstraction. Batched matrix multiply is equivalent to a block-diagonal product with equal blocks; allowing variable-height diagonal blocks, built from many small fixed-size blocks, captures any routing outcome. Block sparsity is chosen over a bespoke variable-size batched GEMM because MoE blocks are big enough for high tensor-core utilisation and because block-sparse kernels are general primitives reusable across sparse attention and sparse training. The authors add that the formulation recasts MoEs as dynamic, structured activation sparsity.",
    "notes": [
     {
-     "page": 5,
-     "quote": "The key insight behind our method is shown in Figure 3.",
-     "kind": "key",
-     "note": "Batched matmul equals a block-diagonal matmul with equal blocks. Letting blocks have different numbers of rows, built from many small fixed-size blocks, handles any token distribution with no padding to a common capacity."
-    },
-    {
-     "page": 5,
-     "quote": "With sufficiently large blocks, block-sparse matrix multipli-",
-     "kind": "method",
-     "note": "Experts have thousands of tokens and a hidden size of 1,024 to 8,192, far larger than a GPU tile. So the sparse blocks can be as big as a dense tile and reach high fractions of peak throughput."
+     "page": 4,
+     "quote": "avoided dropping tokens provided a reduction of 0.26",
+     "kind": "result",
+     "note": "This quality result is independent of MegaBlocks: it uses Tutel's dynamic capacity factor, which pads up to the largest expert. It is one model size, one seed, top-1 routing and only 10B tokens, a short horizon where routing is still settling. The direction is credible and consistent with Hwang et al., but the 1.73x ratio of gains should not be quoted as a general constant. The real takeaway is qualitative: dropping costs a model-size step of quality at this scale, so it is not a free efficiency knob.",
+     "refs": []
     },
     {
      "page": 4,
-     "quote": "First, as we show below, block-sparse matrices are a nat-",
-     "kind": "context",
-     "note": "Block sparsity is a general primitive, whereas a variable-size batched matmul would only serve MoEs as designed today. It also frames MoE as dynamic structured activation sparsity, linking it to sparse training research."
+     "quote": "increased by over 2 × in order to avoid dropping tokens",
+     "kind": "result",
+     "note": "This is the padding tax made concrete. With a dynamic capacity factor every expert is padded to the size of the busiest one, so if one expert gets twice its fair share, every expert computes twice its share. The waste is in activation memory as well as FLOPs, which is the effect that later dominates the end-to-end results: Tutel runs out of memory at small micro-batches long before it runs out of compute.",
+     "refs": []
+    },
+    {
+     "page": 4,
+     "quote": "We could similarly invest in variable sized batched",
+     "kind": "hindsight",
+     "note": "The authors weigh exactly the alternative that ended up winning and reject it for generality. Grouped GEMM, a single kernel launch computing many independent matrix products of different sizes, already existed in CUTLASS and became the industry's MoE primitive: MegaBlocks itself later added a grouped-GEMM path, Megatron-Core's MoE layer uses it, DeepSeek released DeepGEMM with grouped FP8 kernels in 2025, and PyTorch added a grouped matmul operator. The reuse argument for block sparsity did not pay off, because block-sparse training of dense models never became mainstream, while MoE grew into the largest consumer of such kernels by far.",
+     "refs": []
     }
    ]
   },
   {
-   "title": "5 MegaBlocks: a framework for efficient MoE training",
+   "title": "4.1 Expert computation with block sparsity",
    "page": 5,
-   "summary": "The system builds on Megatron-LM and adds block-sparse kernels, a sparse-matrix encoding suited to MoE training, and fused routing and permutation.",
+   "summary": "The key reformulation: the first expert layer is an SDD, a dense-times-dense product whose output is block sparse with the block-diagonal pattern, and the second is a DSD, block-sparse times dense; multi-layer experts alternate the two. Variable token counts become variable block heights, and in principle variable expert widths become variable block widths, though the authors do not explore that. Large blocks are justified because FFN widths run from 1,024 to 8,192 and tokens per expert run to thousands, far larger than GEMM tiles, so a block size can be chosen to match dense throughput. Figure 4 supplies the empirical basis for the block size.",
+   "notes": [
+    {
+     "page": 5,
+     "quote": "we could equivalently compute the experts as an SDD",
+     "kind": "key",
+     "note": "The trick is to treat the hidden activations of all experts as one big tokens by (experts times FFN width) matrix, of which only the diagonal band belonging to each token's expert is nonzero. The SDD computes only those blocks, and the DSD multiplies that sparse matrix by the stacked second-layer weights. No token is copied to a fixed-size slot, so the only waste is rounding each expert up to a block boundary. This is also why the backward pass needs transposed sparse products: the weight and data gradients read the same sparse matrix in the other orientation.",
+     "refs": []
+    },
+    {
+     "page": 5,
+     "quote": "we could also relax the constraint on the",
+     "kind": "hindsight",
+     "note": "Variable-width experts are the one genuinely new capability block sparsity offers over grouped GEMM with equal widths, and it went almost unused. Production MoEs went toward many identical small experts plus shared experts, which keeps expert parallelism and checkpoint layout simple and lets balancing treat experts as interchangeable. Heterogeneous expert sizes have appeared only in research papers. The lesson is that flexibility the system does not need is not a strong reason to choose an abstraction.",
+     "refs": []
+    },
+    {
+     "page": 5,
+     "quote": "corresponds to ffn hidden size , which is commonly between",
+     "kind": "critique",
+     "note": "The efficiency claim rests on two numbers being large: expert width and tokens per expert. Width held up (DeepSeek-V3's experts are 2,048 wide), but tokens per expert per device fell as expert counts rose to 128 or 256 and as long-context training cut micro-batch sizes. When an expert receives a few hundred tokens, rounding to 128-row blocks and launching small products wastes a visible fraction, and the paper's own MoE-Medium result shows efficiency dropping at small micro-batches. The design is sound for 2022's coarse experts and needs smaller tiles or different kernels for fine-grained ones.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "5.1 Efficient block-sparse kernels for MoEs",
+   "page": 6,
+   "summary": "A two-layer expert needs SDD and DSD forward and four transposed variants backward. cuSPARSE lacked transposed DSD and any SDD for blocked-ELL, whose equal-nonzeros-per-row rule defeats the purpose, and Triton Blocksparse precomputes tables for a fixed topology, which would have to be rebuilt every layer and step. The authors therefore extend CUTLASS. Benchmarking CUTLASS tile shapes on an A100 shows 128x128 tiles at or near the top across sizes, which is also cuBLAS's usual choice for these models, so blocks are 128x128 and tile size equals block size.",
    "notes": [
     {
      "page": 6,
-     "quote": "For our use case, the sparse matrix topology varies",
-     "kind": "limitation",
-     "note": "cuSPARSE's blocked-ELL needs equal nonzeros per row and no transposed input; Triton Blocksparse assumes a fixed topology and precomputes lookup tables. MoE topology changes every iteration and layer, so those costs would recur. Hence new kernels."
+     "quote": "across every iteration of training and every MoE layer",
+     "kind": "key",
+     "note": "This is the requirement that ruled out every existing library. Block-sparse kernels before MegaBlocks were designed for sparse attention or pruned weights, where the pattern is fixed and expensive preprocessing is paid once. Here the pattern is produced by the router on the GPU in the middle of a forward pass, so building it must be a cheap kernel with no host round trip, and the same metadata must serve all six products. Getting that per-step cost close to zero is the real engineering content of the paper.",
+     "refs": []
     },
     {
      "page": 6,
-     "quote": "we observed that 128x128 tiles consistently perform on-par or better",
-     "kind": "method",
-     "note": "A CUTLASS benchmark chose 128x128 blocks. Large blocks both keep tensor cores busy and keep metadata small relative to data."
-    },
+     "quote": "we opted to use 128x128 block sparsity",
+     "kind": "critique",
+     "note": "Tying block size to the A100's best GEMM tile is a sensible engineering choice but makes the format hardware-specific. On Hopper, the fastest kernels use warpgroup MMA with tile shapes like 128x256 and tensor memory accelerator loads, and FP8 adds per-block scaling factors, so the ideal block changes. A grouped-GEMM design sidesteps this because each expert's product can use whatever tiling the library picks, which is one practical reason it displaced fixed-block formats.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "5.1.3 to 5.2 Sparse formats, transpose indices and routing",
+   "page": 7,
+   "summary": "BCSR makes row iteration cheap but an output-sparse SDD needs each threadblock to know its block's row, and launching a dense grid with early exits wastes too much at 98% sparsity, so row indices are stored too, yielding a hybrid blocked-CSR-COO format. Transposed iteration, needed in backward, uses a separate array of offsets ordered by column, a secondary index over the same values. Metadata is cheap because there is one index per 16,384 values. Token groups are padded to a multiple of 128 inside fused permutation kernels, and topology and transpose metadata are built once per layer by a custom kernel.",
+   "notes": [
     {
      "page": 7,
-     "quote": "To efficiently parallelize SDD, we additionally materialize",
+     "quote": "observed that for MoEs the cost of launching these unused",
      "kind": "method",
-     "note": "Plain blocked CSR stores only column indices, so a threadblock computing an output block would have to search for its row. Storing row indices as well (a hybrid CSR plus COO) removes the search; the overhead is one index per 16,384 values."
+     "note": "Sputnik's trick of launching one threadblock per possible output position and exiting early works at 50 to 90% sparsity because few blocks are wasted. With 64 experts the output is about 98.4% empty, so a dense grid would launch roughly 63 idle threadblocks for every useful one, and scheduling them costs real time. Storing the row index per nonzero block turns the launch into exactly one threadblock per block of work. It is a small detail that shows how sparsity level, not just structure, changes the right kernel design.",
+     "refs": []
     },
     {
      "page": 7,
      "quote": "This idea is similar to a secondary index in a database",
-     "kind": "method",
-     "note": "Backward passes need transposed access. Instead of copying values into a transposed matrix, transpose indices store the memory offset of each block in transposed order, so iterating costs one extra indirection."
+     "kind": "key",
+     "note": "The analogy is exact. Values are stored once in row order, the primary order; transpose indices list, in column order, where each block lives. Backward passes that read the matrix by column follow that list instead of materialising a transposed copy. It is cheap only because blocks are large: one 4-byte index per 16,384 values. The cost appears later as poor locality in the weight-gradient kernel, the same trade a database makes when a secondary-index scan turns sequential reads into random ones.",
+     "refs": []
     },
     {
      "page": 7,
-     "quote": "we pad each group of tokens with zeros to the nearest multiple of 128",
-     "kind": "limitation",
-     "note": "Token counts are padded to the block size, but only to a multiple of 128 out of thousands, so padding is a tiny fraction compared with padding every expert up to a global capacity."
+     "quote": "we pad each group of tokens with zeros to",
+     "kind": "critique",
+     "note": "MegaBlocks is dropless but not padless. Each expert on each device rounds up to 128 rows, wasting on average about 64 rows per expert. The paper calls this minimal because experts get thousands of tokens, but with MoE-Medium's micro-batch of 8 sequences of 1,024 tokens spread over 64 experts on 8 GPUs, an expert sees roughly 1,000 tokens per step, so the waste is around 6%, and it grows with expert count. ScatterMoE (2024) and grouped-GEMM kernels that handle ragged edges remove it.",
+     "refs": []
     }
    ]
   },
   {
-   "title": "6 Experiments",
+   "title": "6.1 and 6.2 End-to-end training",
    "page": 8,
-   "summary": "End-to-end training of Transformers and MoEs on The Pile on 8 A100s, plus kernel microbenchmarks against cuBLAS.",
+   "summary": "All runs use 8 A100 80 GB GPUs, Megatron-LM's mixed precision, 8-way expert parallelism for MoE layers and data parallelism elsewhere, a 512-sequence global batch and the largest micro-batch that fits. To compare fairly the authors put Tutel's MoE layer inside Megatron-LM. Against Tutel's dropless mode, MegaBlocks trains XS, Small and Medium MoEs 1.38x, 2.0x and 4.35x faster, mostly because padding forced Tutel to 2x, 4x and 8x smaller micro-batches. Against dense Megatron-LM Transformers it reaches the same loss 1.8x to 2.4x faster, and against token-dropping Tutel at its best capacity factor 1.38x, 1.37x and 1.18x faster.",
    "notes": [
     {
      "page": 8,
-     "quote": "Compared to the prevalent padding-based approach for",
-     "kind": "result",
-     "note": "Versus Tutel's dropless MoE, MegaBlocks trains 1.38x, 2.0x and 4.35x faster for MoE-XS, Small and Medium. The advantage grows with model size because padding raises activation memory, forcing Tutel to use micro-batches 2x to 8x smaller."
+     "quote": "we extended Megatron-LM to additionally support MoE",
+     "kind": "critique",
+     "note": "Placing Tutel's layer inside the authors' own Megatron-LM fork controls for everything outside the MoE layer, which is good practice. It also means Tutel runs without the setting it was designed for: its adaptive parallelism switching and its all-to-all optimisations matter across many nodes, not on one NVLink-connected box. The comparison is fair for the kernel and memory question the paper asks, and silent on whether MegaBlocks would still lead once communication dominates.",
+     "refs": []
     },
     {
-     "page": 9,
-     "quote": "Compared to Transformer models trained with Megatron-LM, dMoEs trained",
-     "kind": "result",
-     "note": "dMoEs reach a given validation loss 1.8 to 2.4 times faster than dense Transformers. The authors note MoE weights eat memory, which cut the micro-batch size for the biggest model."
+     "page": 8,
+     "quote": "using 8-way expert model parallelism for MoE",
+     "kind": "critique",
+     "note": "Eight GPUs in one node is the friendliest possible setting for expert parallelism: the all-to-all that dispatches tokens to experts runs over NVSwitch at hundreds of GB/s, and per-device load imbalance is small with only 8 ranks. At hundreds of GPUs, dispatch and combine traffic crosses InfiniBand or RoCE, and the slowest rank, the one whose experts are most popular this step, sets the pace. Dropless routing makes that worse, not better, because no capacity limit caps how many tokens one rank can receive, which is the problem DeepSeek-V3's node-limited routing and DeepEP later attacked.",
+     "refs": [
+      "deepseek-v3-insights-2025"
+     ]
     },
     {
-     "page": 9,
-     "quote": "Even with the most efficient capacity factor for each MoE",
+     "page": 8,
+     "quote": "observed this increase in memory usage reduced the",
      "kind": "result",
-     "note": "Against token-dropping MoEs tuned to their best capacity factor, dMoEs still win by 1.38x, 1.37x and 1.18x at equal loss, and avoid tuning that factor."
-    },
-    {
-     "page": 9,
-     "quote": "On these problems, we observe that our block-sparse kernels",
-     "kind": "result",
-     "note": "On uniform routing, the block-sparse kernels reach 98.6% of cuBLAS batched matmul throughput on average (91% to 104%). So being general costs almost nothing. The transposed weight-gradient products are slowest due to poor locality."
+     "note": "This sentence explains the headline 4.35x. The speedup over Tutel's dropless mode is mostly not kernel speed: it is that padding activations to the largest expert ate memory, forcing Tutel's MoE-Medium down to a micro-batch of 1, where every GEMM is too small to use the GPU well. A Tutel run with activation recomputation or more devices would have narrowed the gap. The honest summary is that MegaBlocks saves memory, and on memory-bound configurations memory becomes speed.",
+     "refs": []
     }
    ]
   },
   {
-   "title": "7-8 Related work and conclusion",
+   "title": "6.2 Token dropping comparison and 6.3 Kernel performance",
+   "page": 9,
+   "summary": "For the token-dropping baseline the authors train nine Tutel models at capacity factors 1, 1.5 and 2 and estimate, from the loss-versus-time Pareto frontier, how long a dropping MoE would need to match each dMoE's loss; MegaBlocks wins by 1.18x to 1.38x and removes a hyperparameter. Megatron-LM's dense baselines reach 21% to 48% of the node's 2.5 PFLOP/s peak. The kernel microbenchmark runs 18 forward and backward problems with uniform routing and finds the block-sparse kernels at 98.6% of cuBLAS batched GEMM on average, between 91% and 104%. MoE-Medium suffers at its small micro-batch, which the authors suggest fixing with smaller tiles or selective recomputation.",
+   "notes": [
+    {
+     "page": 9,
+     "quote": "of the MoE that would achieve the same validation loss by",
+     "kind": "critique",
+     "note": "The 1.18x to 1.38x figures are interpolated, not measured: the time a token-dropping MoE would need to hit the dMoE's loss is read off a frontier drawn through three points per size. With single seeds and loss differences of a few hundredths, the uncertainty is comparable to the smallest claimed gain. The comparison also gives the baseline its best capacity factor in hindsight, which a practitioner would only find by training all three, so the paper's argument about tuning cost is arguably stronger than the speedup it reports.",
+     "refs": []
+    },
+    {
+     "page": 9,
+     "quote": "sustains between 21% and 48% of the 2.5 petaFLOP",
+     "kind": "context",
+     "note": "This is low utilisation by later standards, because the dense models are small (46M to 1.3B parameters) and their GEMMs are too small to saturate an A100. It cuts both ways for the 1.8x to 2.4x claim over dense: the baseline is well-implemented Megatron-LM, but at these sizes the MoE's advantage is measured in a regime where neither side is compute-bound. Whether MoE beats dense at equal compute is a modelling question that larger studies (Clark et al. 2022, and later DeepSeek and Mixtral reports) answered more convincingly.",
+     "refs": [
+      "megatron-lm-at-scale-2021"
+     ]
+    },
+    {
+     "page": 9,
+     "quote": "a uniform distribution of tokens to experts",
+     "kind": "result",
+     "note": "The 98.6% of cuBLAS figure measures overhead, not the benefit of handling imbalance: with uniform routing the block-sparse kernels do the same work as a batched GEMM, so this shows the sparse machinery costs about 1.4% on average. It also excludes metadata construction, which the authors argue amortises across six products. What it does not show is behaviour under skewed routing, where some experts have many blocks and others few, and tail effects in scheduling might appear. The end-to-end runs cover that implicitly, but only on top-1 routing on one node.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "6.3 (continued) and 7 Related work",
    "page": 10,
-   "summary": "Other routing algorithms and MoE systems are complementary to this one.",
+   "summary": "The authors attribute most kernel variance to L2 cache effects from the block-sparse tile order, and note that the weight-gradient DS^TD kernel loses throughput because the transpose index gives poor spatial locality, though it is a small share of runtime. Related work covers routing (BASE layers' balanced assignment, Sinkhorn approximations, hash routing, expert-choice routing) and distributed MoE systems (Tutel, FasterMoE), which the authors see as complementary. They close by noting that formats for efficient transposed access exist in the sparse literature and could be adapted to large blocks.",
    "notes": [
     {
      "page": 10,
-     "quote": "We expect that improved routing algorithms complement our method",
-     "kind": "context",
-     "note": "BASE layers, hash routing and expert-choice routing change which tokens go where. MegaBlocks changes how the resulting uneven batches are computed, so the two combine."
+     "quote": "this matrix exhibit little spatial locality which in turn reduces",
+     "kind": "limitation",
+     "note": "This is the price of the secondary-index design. Walking blocks in column order through an index means consecutive threadblocks read blocks scattered across memory, which defeats L2 reuse. The authors judge it minor because the weight-gradient kernels are a small slice of step time and the gap is under 10%. A grouped-GEMM formulation avoids the issue entirely, since each expert's weight gradient is an ordinary dense product over that expert's contiguous token rows.",
+     "refs": []
     },
     {
      "page": 10,
-     "quote": "Tutel implements optimized distributed communication primitives",
+     "quote": "from token dropping because the same token can be selected",
      "kind": "context",
-     "note": "Tutel and FasterMoE optimise all-to-all communication for expert parallelism, an area MegaBlocks leaves to those systems and says it could adopt.",
+     "note": "Expert-choice routing, where each expert picks its top tokens, guarantees perfect balance but can leave some tokens with no expert at all. It has a worse problem in decoders: an expert choosing among tokens in a batch looks at future positions, so it is not causal and cannot be used for autoregressive generation as is. That is why expert choice stayed mostly in encoder and vision models, while decoder LLMs kept token-choice routing and relied on dropless kernels plus balancing.",
+     "refs": []
+    },
+    {
+     "page": 10,
+     "quote": "benefit from these techniques, particularly for large-scale",
+     "kind": "hindsight",
+     "note": "This one sentence deferred what became the main problem in MoE training. Once kernels stopped wasting compute, step time at scale was set by the dispatch and combine all-to-alls and by the busiest rank. DeepSeek-V3 (2024) limits each token to experts on at most four nodes and overlaps communication with computation in its DualPipe schedule; DeepEP (2025) is a dedicated all-to-all library for this traffic; and work on MoE-specific compute and communication overlap followed. MegaBlocks solved the single-device half of the problem.",
      "refs": [
-      "megatron-lm-at-scale-2021",
-      "pathways-2022"
+      "deepseek-v3-insights-2025"
      ]
     }
    ]
   }
  ],
+ "evaluation": "The evaluation has three parts: a quality study of capacity factors (Section 3), end-to-end training against Tutel and Megatron-LM (Sections 6.1 and 6.2), and a kernel microbenchmark against cuBLAS (Section 6.3). Everything runs on one node of 8 A100 80 GB GPUs with mixed precision, training decoder-only models on The Pile for 10B tokens at sequence length 1,024. MoEs are 64-expert, top-1 versions of 46M to 356M parameter dense models, giving 839M to 13B total parameters.\n\nThe numbers to remember, and how to read them:\n\n- **4.35x over Tutel dropless** for MoE-Medium is a memory story. Padding to the largest expert forced Tutel's micro-batch from 8 to 1 (Table 3), and tiny GEMMs run badly. The kernel-level gain is far smaller.\n- **1.18x to 1.38x over tuned token-dropping MoEs** is the conservative headline, and it is what the abstract's 'up to 40%' refers to. It is interpolated from a three-point Pareto frontier per size, single seed.\n- **1.8x to 2.4x over dense Megatron-LM** to the same loss mixes a modelling result (MoE is more sample-efficient per FLOP) with a systems result (MegaBlocks does not waste that advantage). The dense baselines run at 21% to 48% of peak, small-model territory.\n- **98.6% of cuBLAS** shows the sparse machinery costs little, under uniform routing and excluding metadata construction.\n\nWhat is missing matters more than what is there. There is no multi-node run, so expert-parallel all-to-all over a network, the dominant cost at scale, never appears. There is no top-2 or higher routing, no fine-grained experts, no measurement of per-device load imbalance or of peak memory under skewed routing, and no study of what happens when routing collapses onto a few experts, which dropless training has no capacity limit to absorb. Models are small and trained briefly, and quality is judged only by validation loss, with no downstream tasks. No comparison is made against DeepSpeed-MoE or FasterMoE.\n\nThe claims that follow: dropless MoE is better than dropping at equal time on one node, and block-sparse kernels make it cost nearly nothing extra in compute and much less in memory than padding. The claims that do not follow from this evidence: that the approach scales as is, or that the speedups hold for the larger, more fine-grained MoEs that came next.",
+ "strengths": [
+  {
+   "point": "Removes a hyperparameter instead of tuning it",
+   "detail": "The capacity factor existed only to satisfy a kernel's shape rule, and it changed model quality. MegaBlocks makes it unnecessary, which saves tuning runs and removes a source of mid-training surprises when the needed factor spikes. Every major decoder MoE since has trained dropless."
+  },
+  {
+   "point": "A clean reduction to a known primitive",
+   "detail": "Seeing batched GEMM as a block-diagonal product, and dropless MoE as the variable-block version of it, gives a precise statement of what a kernel must do. It made the problem legible to anyone who knows sparse linear algebra, and the same insight carries over directly to grouped GEMM."
+  },
+  {
+   "point": "Kernel design fitted to dynamic sparsity",
+   "detail": "Hybrid blocked-CSR-COO and transpose indices are small, well-argued ideas that rely on the large block size to make metadata almost free. The microbenchmark backs them: within a few percent of cuBLAS across all 18 forward and backward shapes, with the one weak case, the transposed weight gradient, identified and explained."
+  },
+  {
+   "point": "Honest about where the speedup comes from",
+   "detail": "The paper reports micro-batch sizes alongside speedups and says plainly that memory, not arithmetic, drives the large gains over Tutel and limits its own MoE-Medium. That makes the results easy to reinterpret and points correctly at memory as the next problem."
+  },
+  {
+   "point": "Shipped and used",
+   "detail": "The code was released, became the MoE layer in MosaicML's and then Databricks' training stack, trained DBRX (2024), and was used in early Mixtral inference code. Few MLSys papers move from benchmark to production model this directly."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Single node only",
+   "detail": "All results use 8 GPUs with NVSwitch, where expert-parallel all-to-all is cheap and imbalance across ranks is mild. At hundreds of GPUs the network and the busiest rank dominate MoE step time, and the paper explicitly leaves that to other systems. DeepSeek-V3's node-limited routing and DeepEP were the later answers."
+  },
+  {
+   "point": "Dropless removes the memory bound",
+   "detail": "A capacity factor bounds how many tokens an expert, and so a device, can receive. Without it, a routing collapse or a skewed batch can push one rank's activation memory far above average and cause out-of-memory failures. The paper neither measures peak memory under skew nor proposes a safety valve; production stacks added soft balancing biases, optional capacity limits and memory headroom."
+  },
+  {
+   "point": "Top-1, coarse experts only",
+   "detail": "The design argument depends on many tokens per expert and wide experts. Fine-grained MoEs with 128 to 256 experts and top-8 routing reduce tokens per expert per device to hundreds, where 128-row padding and small products cost more. The evaluation never tests this regime."
+  },
+  {
+   "point": "Interpolated and small-scale quality comparisons",
+   "detail": "Equal-loss speedups against dropping MoEs are read off a three-point frontier with single seeds and 10B-token training runs, and quality is only validation loss on The Pile. The direction is convincing; the specific percentages are not precise."
+  },
+  {
+   "point": "The chosen abstraction lost to a simpler one",
+   "detail": "Block sparsity was chosen over variable-size batched GEMM for generality that MoE practice never used (variable-width experts, reuse in sparse attention). Grouped GEMM handles the same uneven shapes with less metadata, adapts better to new tile shapes and FP8 scaling, and became the standard, including inside MegaBlocks."
+  },
+  {
+   "point": "Dropless but not padless",
+   "detail": "Each expert is rounded up to a multiple of 128 tokens per device, which the paper dismisses as negligible. At MoE-Medium's own micro-batch it is around 6%, and it grows with expert count; later kernels such as ScatterMoE handle ragged edges without padding."
+  }
+ ],
+ "hindsight": "**Dropless won outright.** MegaBlocks was posted in November 2022 and appeared at MLSys 2023. Within a year dropless routing was the default for open decoder MoEs: Mixtral 8x7B (December 2023) was dropless, and its reference code and first vLLM integration leaned on MegaBlocks kernels before serving engines wrote fused MoE kernels of their own. MosaicML integrated MegaBlocks into its training stack, Databricks bought MosaicML in 2023 and took over the repository, and DBRX (March 2024, 132B total parameters, 16 experts with 4 active) was trained with it. Megatron-Core's MoE layer, Google's MaxText and DeepSeek's stack all train dropless by default, with token dropping kept only as an option.\n\n**The block-sparse framing did not.** The industry converged on **grouped GEMM**: one kernel launch over a list of independent products of different sizes, with each expert's tokens contiguous after permutation. MegaBlocks itself added a grouped-GEMM backend, Megatron-Core uses Transformer Engine's grouped linear layers, DeepSeek's DeepGEMM (2025) provides grouped FP8 kernels in contiguous and masked layouts, PyTorch added a grouped matmul operator, and on TPUs MaxText's Pallas kernel (named megablox) and JAX's ragged dot did the same. Grouped GEMM needs no block metadata, no transpose index and no fixed block size, and adapts more easily to Hopper's warpgroup tiles and FP8 block scaling. ScatterMoE (2024) went further and fused the gather into the GEMM to avoid copying and padding.\n\n**Model design moved toward the paper's weak spot.** DeepSeekMoE (2024) introduced fine-grained and shared experts, and DeepSeek-V3 (December 2024) uses 256 routed experts with 8 active plus one shared. That shrinks tokens per expert per device and makes padding and small products matter again, which the coarse-expert assumption here did not anticipate.\n\n**The bottleneck moved to the network and to balance across devices.** With kernels no longer wasting work, MoE training at scale became an all-to-all and straggler problem. DeepSeek-V2 restricted routing to a few devices per token and still dropped tokens at the device level; DeepSeek-V3 dropped nothing, limited each token to four nodes, balanced load with a bias-adjusted router instead of a large auxiliary loss, and overlapped dispatch and combine with computation in DualPipe. DeepEP (2025) is a library for exactly this traffic. Expert parallelism also became central to inference, where DeepSeek serves across many nodes with dedicated prefill and decode clusters.\n\nWhat aged well is the diagnosis: capacity factors are a systems artefact with a quality cost, and the fix is kernels that accept whatever shape the router produces. What aged badly is the claim that a general block-sparse primitive is the best vehicle, and the implicit assumption that a single node is representative.",
+ "future": "Keep the core position: never let a kernel's shape requirement become a model hyperparameter, and compute exactly the tokens the router assigns.\n\nChange the vehicle. Use grouped GEMM with per-expert problem sizes passed on the device, persistent kernels that walk a work list so tiny experts do not each launch their own grid, and FP8 or FP4 with fine-grained block scaling on Hopper and Blackwell. Handle ragged edges inside the kernel rather than padding to 128 rows, and fuse the permutation gather and scatter into the GEMM prologue and epilogue to avoid materialising permuted activations.\n\nDesign for many nodes from the start. Route with node or device limits so each token's fan-out over the network is bounded, overlap dispatch and combine all-to-alls with expert and attention computation, and size buffers for the realistic worst case. Because dropless removes the memory bound, add an explicit safety valve: a high capacity limit that only triggers in pathological steps, or rerouting of overflow to the next-best expert on an underloaded device, and monitor per-rank load as a first-class training metric.\n\nBalance load with bias adjustment rather than large auxiliary losses, and consider replicating hot experts across devices, as some inference systems do, so the busiest rank does not set the step time.\n\nOpen problems remain: predictable memory under dynamic routing, deterministic and reproducible MoE training when per-rank workloads vary, efficient kernels for very fine-grained experts with only tens of tokens each per device, and whether heterogeneous expert sizes, the one capability block sparsity offered for free, are worth anything.",
+ "refs": [
+  "megatron-lm-at-scale-2021",
+  "deepseek-v3-insights-2025",
+  "in-datacenter-performance-analysis-of-a-tpu-2017"
+ ],
  "terms": [
   {
-   "term": "Mixture of Experts (MoE)",
-   "meaning": "A layer made of several expert networks where a router sends each token to a few of them."
+   "term": "Mixture-of-experts (MoE) layer",
+   "meaning": "A layer, here replacing a Transformer FFN, made of many expert MLPs and a router that sends each token to its top-k experts and combines their outputs weighted by router probabilities."
   },
   {
-   "term": "Expert capacity and capacity factor",
-   "meaning": "The fixed number of tokens each expert may take, set as tokens per expert times a multiplier."
+   "term": "Capacity factor",
+   "meaning": "A multiplier on the uniform share of tokens per expert that sets each expert's fixed capacity; tokens beyond it are dropped and slots below it are padded."
   },
   {
-   "term": "dMoE",
-   "meaning": "Dropless MoE: every token reaches its chosen experts."
+   "term": "Token dropping",
+   "meaning": "Skipping the expert computation for tokens that exceed their expert's capacity, so they pass through the layer only on the residual path."
+  },
+  {
+   "term": "Dynamic capacity factor",
+   "meaning": "Tutel's mode that raises capacity each step to the smallest value with no drops, which keeps quality but pads every expert to the busiest one's size."
+  },
+  {
+   "term": "dMoE (dropless MoE)",
+   "meaning": "The paper's name for an MoE layer that computes every routed token, implemented with block-sparse products instead of fixed capacities."
   },
   {
    "term": "SDD, DSD, DDS",
-   "meaning": "Notation for matrix products in which output, left and right operands are sparse (S) or dense (D)."
+   "meaning": "Triton notation for matrix products naming output, left input and right input as sparse or dense; SDD is a dense-dense product computed only at a sparse output's nonzero blocks."
   },
   {
-   "term": "Blocked CSR-COO",
-   "meaning": "A block-sparse format storing column indices (CSR) and also row indices (COO) for each nonzero block."
+   "term": "Block sparsity",
+   "meaning": "Sparsity at the granularity of fixed square blocks, 128x128 here, so each nonzero block can be computed by a dense tensor-core tile."
+  },
+  {
+   "term": "Blocked-CSR-COO",
+   "meaning": "MegaBlocks' format: blocked compressed sparse row storage plus an explicit row index per nonzero block, so kernels can iterate rows or launch one threadblock per block."
   },
   {
    "term": "Transpose indices",
-   "meaning": "An index array giving the memory order of nonzero blocks when read transposed, without copying data."
+   "meaning": "An array of offsets listing nonzero blocks in column order, used to traverse the matrix as if transposed without copying values, like a database secondary index."
+  },
+  {
+   "term": "Expert parallelism",
+   "meaning": "Placing different experts on different devices and exchanging tokens with all-to-all collectives before and after the expert computation."
+  },
+  {
+   "term": "Grouped GEMM",
+   "meaning": "A single kernel that computes many independent matrix products of different sizes; the later standard alternative to MegaBlocks' block-sparse formulation."
+  },
+  {
+   "term": "Auxiliary load-balancing loss",
+   "meaning": "An extra training loss that penalises uneven token assignment across experts, trading some modelling quality for balance."
+  },
+  {
+   "term": "Threadblock",
+   "meaning": "The group of GPU threads that computes one output tile of a matrix product; launching unneeded ones costs scheduling time even if they exit at once."
   }
  ],
  "questions": [
-  "Why does the standard MoE implementation need a capacity factor, and what does it trade between quality and efficiency?",
-  "How does viewing expert computation as a block-diagonal matrix with variable-size blocks remove the need for padding or dropping?",
-  "Why were existing block-sparse libraries unsuitable for MoE training?",
-  "What are transpose indices and the hybrid blocked-CSR-COO format, and which problem does each solve?",
-  "Why does MegaBlocks' advantage over Tutel grow with model size?"
+  {
+   "q": "Why did MoE frameworks drop tokens in the first place, and what does dropping cost?",
+   "a": "Running all experts as one batched GEMM, and compiling for TPUs with XLA, both require every expert to process the same number of tokens, so frameworks fixed a capacity and dropped overflow. Dropped tokens skip the expert and survive only on the residual path, which costs quality: in this paper, a 64-expert MoE's gain over its dense base falls from 0.26 to 0.15 in loss at capacity factor 1. It also makes a token's output depend on the rest of the batch, a train-inference mismatch for decoders. Raising the factor fixes quality but pads every expert, costing compute and, more importantly, activation memory."
+  },
+  {
+   "q": "Explain how MegaBlocks represents uneven routing as a matrix product.",
+   "a": "Stack all experts' first-layer weights side by side; the hidden activations form a tokens by (experts times FFN width) matrix in which each token's row is nonzero only in its expert's columns. After permuting tokens by expert, that matrix is block diagonal with one block per expert whose height equals that expert's token count. Tiling each block with 128x128 tiles makes it a block-sparse matrix, computed by an SDD, and the second layer is a DSD against the stacked second-layer weights. Imbalance just means some diagonal blocks have more tiles than others."
+  },
+  {
+   "q": "The headline speedup over Tutel is 4.35x. Is MegaBlocks' kernel four times faster?",
+   "a": "No. Its kernels are at about 98.6% of cuBLAS, so per unit of useful work they are no faster than a batched GEMM. The gain comes from memory: Tutel's dropless mode pads every expert to the largest one, inflating activations so much that MoE-Medium could only run with a micro-batch of 1, against 8 for MegaBlocks, and tiny GEMMs use the GPU poorly. Remove padding waste and memory headroom becomes larger batches, which become throughput. A Tutel configuration with recomputation or more GPUs would have narrowed the gap."
+  },
+  {
+   "q": "What breaks first if you take MegaBlocks from 8 GPUs to 1,000?",
+   "a": "Communication and imbalance across devices. Expert parallelism needs two all-to-alls per MoE layer, which on one node run over NVSwitch but at scale cross the slower inter-node network. Dropless routing also removes the cap on how many tokens a device can receive, so the busiest rank sets the step time and can run out of memory. Later systems addressed this with node-limited routing, bias-based balancing and communication overlap (DeepSeek-V3), and dedicated all-to-all libraries such as DeepEP."
+  },
+  {
+   "q": "Why did grouped GEMM displace block-sparse kernels for MoE?",
+   "a": "Grouped GEMM computes each expert's product as an ordinary dense GEMM of whatever size it is, in one launch, so it needs no block metadata, no transpose index and no fixed block size. It inherits the library's best tiling on each new architecture, handles FP8 scaling naturally and avoids the poor locality of transposed sparse traversal. The generality block sparsity offered, variable-width experts and reuse for sparse attention, went unused. MegaBlocks itself added a grouped-GEMM path, which is a fair verdict."
+  },
+  {
+   "q": "Is dropless always better than capacity-limited routing?",
+   "a": "For quality per step, the evidence says yes for decoder LLMs, and it removes a tuning burden and a train-inference mismatch. For systems behaviour, capacity limits give a hard bound on per-device memory and work, which dropless gives up. Production stacks therefore train dropless but rely on balancing (losses or bias adjustment), monitor per-rank load and sometimes keep a high safety capacity. DeepSeek-V2 even dropped at the device level before V3 removed it, which shows the choice depends on how well balance is otherwise controlled."
+  },
+  {
+   "q": "Why are transpose indices cheap here when they would not be for ordinary sparse matrices?",
+   "a": "Their cost is one index per nonzero block, and blocks are 128x128, so the metadata is one integer per 16,384 values, negligible next to the data. For element-level sparse matrices an index per nonzero is as large as the data itself and the indirection destroys memory coalescing. Even at block level there is a cost, poor L2 locality in the transposed weight-gradient kernel, which the paper measures as under 10% on a small share of runtime."
+  },
+  {
+   "q": "How would fine-grained experts, such as 256 experts with top-8 routing, change the design?",
+   "a": "Tokens per expert per device fall to a few hundred or fewer, so rounding each expert to a 128-row block wastes a larger fraction and many products become too small to fill the GPU. You would want kernels that handle ragged edges without padding, persistent scheduling across many small problems in one launch, and fusion of the permutation into the GEMM. Communication also grows, since each token visits more experts, so node-limited routing becomes necessary."
+  }
  ],
  "related": [
   {
    "id": "megatron-lm-at-scale-2021",
-   "why": "The training framework that MegaBlocks extends, and the dense baseline in the evaluation."
+   "why": "MegaBlocks is built on Megatron-LM and benchmarks against its dense models; Narayanan co-authored both, and expert parallelism became a fourth axis next to Megatron's tensor, pipeline and data parallelism."
   },
   {
-   "id": "pathways-2022",
-   "why": "Targets sparse, data-dependent models such as MoEs from the orchestration side."
+   "id": "deepseek-v3-insights-2025",
+   "why": "Describes the fine-grained, dropless, node-limited and bias-balanced MoE design that shows where MegaBlocks' single-node assumptions stop holding."
   },
   {
-   "id": "flashattention-2022",
-   "why": "Another case of rewriting a primitive as a tiled GPU kernel that respects memory hierarchy."
+   "id": "reducing-activation-recomputation-2023",
+   "why": "The selective recomputation work the paper names as a way to relieve the memory pressure that limited its MoE-Medium micro-batch."
   },
   {
    "id": "zero-2020",
-   "why": "Memory-sharding techniques that combine with expert parallelism for large MoEs."
+   "why": "A complementary way to cut per-device memory for the large weight footprint of MoEs, which the paper identifies as the next constraint."
   },
   {
-   "id": "pytorch-fsdp-2023",
-   "why": "Sharded data parallelism often used alongside expert parallelism in MoE training."
+   "id": "in-datacenter-performance-analysis-of-a-tpu-2017",
+   "why": "The TPU line whose static-shape compiler model produced the capacity-factor formulation MegaBlocks removes."
+  },
+  {
+   "id": "flashattention-2022",
+   "why": "A contemporaneous example of the same method: restructure a model operation around what the GPU's memory hierarchy and tiles do well, then match the dense baseline's speed."
   }
  ]
 }

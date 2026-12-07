@@ -1,243 +1,433 @@
 {
  "id": "sarathi-serve-2024",
- "tldr": "Sarathi-Serve is an LLM inference scheduler that splits long prompts into fixed-size chunks and fills every batch up to a token budget, putting running decodes first and adding prefill chunks into the leftover room. Decodes never pause for a new prompt, so it keeps high throughput and low tail latency together.",
- "why": "LLM serving has two phases with opposite behaviour: prefill is compute-bound and decode is memory-bound. Systems such as vLLM and Orca prioritised new prefills to keep batches large, which made ongoing decodes freeze for seconds. Older decode-first systems avoided stalls but wasted the GPU. Operators were forced to choose throughput or latency, and pipeline-parallel deployments also suffered from uneven batch times.",
+ "version": 2,
+ "tldr": "Sarathi-Serve is an iteration-level scheduler that caps the number of tokens in every forward pass. Running decodes always go in first, and long prompts are cut into chunks that fill whatever budget is left, so a new prompt never pauses the requests that are already generating. Because a decode-only batch is memory-bound, the prefill chunk rides along almost free, and budget-sized batches also have uniform cost, which removes most pipeline-parallel bubbles. Verdict: the right default for a single replica, adopted by every major engine, but it moves cost into time to first token, which the paper's capacity metric does not constrain.",
+ "why": "Chunked prefill under a token budget is how vLLM, SGLang and TensorRT-LLM schedule mixed batches today, so this paper explains the knob (max batched tokens) that every serving engineer tunes. It is also one side of the main architectural argument in LLM serving, colocated chunked prefill against prefill/decode disaggregation, and it is a good paper for practising how to read capacity-under-SLO numbers and what they leave out.",
+ "context": "An LLM request has two phases with opposite costs. **Prefill** runs the whole prompt through the model in one pass; with hundreds or thousands of tokens it is a large matrix multiply and saturates the GPU's arithmetic. **Decode** produces one token per request per step; each step reads every weight from HBM to do a sliver of arithmetic, so it is memory-bound and gets cheaper per token almost linearly as more requests share the step. Throughput therefore comes from large decode batches, and users judge latency by two numbers: time to first token (TTFT) and the gap between later tokens (TBT), which governs how smooth streaming feels.\n\nBy 2023 schedulers made one of two choices. Request-level batching in FasterTransformer and Triton was **decode-prioritising**: no new prompt joined until the whole batch finished, so TBT was smooth but the batch shrank as requests ended and throughput was poor. **Orca** (OSDI 2022) introduced iteration-level batching, and Orca and **vLLM** (SOSP 2023) used it in a **prefill-prioritising** way: whenever memory allowed, new prompts were admitted and prefilled straight away so later decode steps would have a large batch. vLLM ran such prefills as separate iterations, so every running request waited for the whole prefill of every newly admitted prompt; with prompts of several thousand tokens on a 34B model that is seconds. The paper names this a **generation stall**. Orca could mix prefill and decode tokens in one batch, but with an unbounded prefill the mixed iteration was just as long. Shrinking the maximum batch size, the latency knob Orca suggested, cut throughput without fixing the cause.\n\nA second problem showed up with **pipeline parallelism**, which is how a model too large for one node is served over ordinary networks. Iterations of wildly different cost (a 4K-token prefill against a decode step) leave downstream stages idle, and micro-batching does not help when the micro-batches themselves are uneven.\n\nThe authors, from Microsoft Research India and Georgia Tech, had already proposed chunked prefill with decode piggybacking in **Sarathi** (2023), aimed at throughput. Sarathi-Serve turns it into a latency-aware scheduler. DeepSpeed-FastGen's Dynamic SplitFuse (November 2023) arrived at a very similar design at the same time, which shows how ripe the idea was. The bet is that the throughput-latency trade-off is not a property of the hardware but of how work is packed into iterations: if every iteration carries all running decodes plus a bounded slice of prefill, decode latency stays flat and the GPU's idle arithmetic during decode is put to use. The competing bet, made the same year by **DistServe** and **Splitwise**, was to put prefill and decode on different GPUs altogether.",
  "contributions": [
-  "A characterisation of the throughput versus latency trade-off, naming generation stalls and pipeline bubbles as the cost of prefill-prioritising schedulers.",
-  "Chunked prefill: split a prompt into pieces sized so each is still efficient on the GPU.",
-  "Stall-free batching: fill each iteration with all running decodes first, then prefill chunks up to a token budget.",
-  "A way to pick the token budget from the tail latency target using profiling.",
-  "Up to 2.6 times capacity for Mistral-7B, 3.7 times for Yi-34B and 5.6 times for Falcon-180B over vLLM or Orca."
+  "A taxonomy of schedulers into decode-prioritising and prefill-prioritising, with generation stalls and pipeline bubbles named and measured as the costs of the latter.",
+  "Chunked prefill: split a long prompt into chunks still large enough to keep the GPU's arithmetic busy, computed over several iterations against the KV of earlier chunks.",
+  "Stall-free batching: a per-iteration token budget filled in strict order (all running decodes, then ongoing prefill chunks, then new requests), which bounds iteration time regardless of prompt length.",
+  "A treatment of how to choose the budget from the TBT SLO, chunking overhead, GPU tile sizes and pipeline balance, using the Vidur simulator.",
+  "An evaluation on four models up to Falcon-180B showing up to 2.6x (Mistral-7B), 3.7x (Yi-34B) and 5.6x (Falcon-180B with pipeline parallelism) more capacity than vLLM under P99 TBT targets."
  ],
  "sections": [
   {
-   "title": "1-2 Introduction and background",
+   "title": "Abstract and 1 Introduction",
    "page": 2,
-   "summary": "Each request has a compute-heavy prefill and a memory-bound decode phase. Schedulers are either decode-prioritising (request-level batching) or prefill-prioritising (iteration-level batching like Orca and vLLM), and each has a weakness.",
+   "summary": "The introduction argues that existing schedulers force a choice between throughput and latency. Prefill is compute-bound and gains little from batching; decode is memory-bound and gains almost linearly. Decode-prioritising schedulers keep TBT smooth but waste the GPU, and prefill-prioritising ones keep batches large but stall ongoing decodes for as long as the newly admitted prefills take. Pipeline-parallel deployments add a second problem, bubbles from uneven iteration times. Sarathi-Serve answers both with chunked prefill and stall-free batching, which throttle prefill tokens per iteration so that iteration latency no longer depends on prompt length.",
    "notes": [
     {
      "page": 3,
-     "quote": "Therefore, decodes benefit significantly",
+     "quote": "phenomenon that we refer to as generation stalls",
      "kind": "key",
-     "note": "Batching is nearly free for decode because the cost is dominated by loading weights, but gives prefill almost nothing because prefill already saturates compute. This asymmetry drives the whole design.",
-     "refs": [
-      "orca-2022"
-     ]
+     "note": "A stall is invisible in throughput and in average latency, which is why engines optimised for those metrics produced it. It shows up only in tail TBT: a user watching a streamed answer sees the text freeze for seconds whenever someone else submits a long prompt. Under load the freezes are frequent, because each newly admitted batch of prompts stalls every running request. Naming the effect and measuring it at P99 TBT was a large part of the paper's influence, since it gave the field a metric that exposes the cost of eager admission."
     },
     {
      "page": 3,
-     "quote": "prioritizing prefills leads to high latency be-",
-     "kind": "definition",
-     "note": "A generation stall is when a new long prompt's prefill runs between two decode steps of an ongoing request, so the user sees a pause of seconds. Time between tokens (TBT) is the metric that exposes it.",
-     "refs": [
-      "vllm-pagedattention-2023"
-     ]
-    },
-    {
-     "page": 5,
-     "quote": "Capacity , defined",
-     "kind": "definition",
-     "note": "Capacity is the highest request rate the system can sustain while meeting latency targets. It converts a latency-throughput trade-off into one number, and higher capacity means fewer GPUs for the same load."
-    }
-   ]
-  },
-  {
-   "title": "3 Motivation",
-   "page": 6,
-   "summary": "Measurements show prefill throughput saturates at tiny batches while decode throughput grows almost linearly. Decode iterations leave compute idle, and mixing arbitrary prefills into batches both causes stalls and creates uneven iteration times in pipelines.",
-   "notes": [
-    {
-     "page": 6,
-     "quote": "Takeaway-1: The two phases of LLM inference",
-     "kind": "result",
-     "note": "Figure 3 shows decode tokens per second rising almost in proportion to batch size while prefill barely moves."
-    },
-    {
-     "page": 7,
-     "quote": "Takeaway-2: Decode batches operate in memory-bound",
-     "kind": "key",
-     "note": "Arithmetic intensity (math per byte fetched) is low for decode, so extra tokens can be added to a decode batch at almost no latency cost until the batch becomes compute-bound at roughly 200 to 600 tokens. That slack is what Sarathi-Serve fills."
-    },
-    {
-     "page": 7,
-     "quote": "Despite supporting hybrid batches, Orca cannot mitigate generation",
-     "kind": "limitation",
-     "note": "Orca can mix prefill and decode in one batch, but if the prefill is a whole 7k-token prompt that batch still takes seconds. Mixing is not enough; the prefill must also be bounded.",
-     "refs": [
-      "orca-2022"
-     ]
-    },
-    {
-     "page": 8,
-     "quote": "a bubble of ≈ 950 ms",
-     "kind": "result",
-     "note": "On Falcon-180B a 4k-token prefill takes about 1150 ms and a decode batch about 200 ms, so alternating them leaves one pipeline stage idle for roughly 950 ms. Uniform micro-batches fix this."
-    }
-   ]
-  },
-  {
-   "title": "4 Design: chunked prefills and stall-free batching",
-   "page": 8,
-   "summary": "A prompt is processed in chunks over several iterations. Each iteration packs every running decode, then a continuing prefill chunk, then new requests, until a token budget is reached.",
-   "notes": [
-    {
-     "page": 9,
-     "quote": "a prefill request with modest sequence",
-     "kind": "key",
-     "note": "A chunk of about 512 tokens already keeps the GPU busy, and prompts are thousands of tokens, so splitting loses little efficiency but turns one huge iteration into many small bounded ones."
-    },
-    {
-     "page": 9,
-     "quote": "we first pack all the running decodes in the next batch",
-     "kind": "method",
-     "note": "Order matters: decodes first (never delayed), partially done prefills second, new requests last. The token budget bounds iteration time, so TBT stays flat no matter how long incoming prompts are."
-    },
-    {
-     "page": 10,
-     "quote": "The token budget is determined based on two competing",
-     "kind": "method",
-     "note": "A small budget gives low latency but more chunks and so repeated KV cache reads and lower utilisation; a large budget does the reverse. The authors profile batch times once and take the largest budget that keeps TBT under the SLO.",
-     "refs": [
-      "flashattention-2022"
-     ]
-    },
-    {
-     "page": 10,
-     "quote": "is the tile-quantization effect [13]. GPUs compute matmuls",
+     "quote": "We classify recent schedulers Splitwise [58] and DistServe [77] under a",
      "kind": "context",
-     "note": "GPU matrix multiplies run best when dimensions are multiples of the tile size, so a chunk of 257 tokens can be 32% slower than 256. Budgets should be chosen with kernel behaviour in mind."
-    }
-   ]
-  },
-  {
-   "title": "5 Evaluation",
-   "page": 11,
-   "summary": "Tests cover four models on A100 and A40 GPUs with two real request traces, measuring capacity under strict and relaxed P99 TBT targets, and then pipeline parallelism and an ablation.",
-   "notes": [
-    {
-     "page": 11,
-     "quote": "we define the SLO on P99 TBT to be equal to 5 ×",
-     "kind": "method",
-     "note": "SLOs are 5 times (strict) or 25 times (relaxed) a clean decode iteration, so targets scale with model and hardware. Capacity also requires that median scheduling delay stays under 2 seconds."
-    },
-    {
-     "page": 12,
-     "quote": "Sarathi-Serve can sustain up to 4 . 0",
-     "kind": "result",
-     "note": "On Yi-34B with strict SLO, Sarathi-Serve sustains 4.0 times Orca's load and 3.7 times vLLM's. With pipeline parallelism it reaches 6.3 and 4.3 times for LLaMA2-70B."
-    },
-    {
-     "page": 13,
-     "quote": "Notably, the capacity of vLLM remains largely iden-",
-     "kind": "result",
-     "note": "Raising vLLM's maximum batch size from 32 to 128 does not help under tight SLOs because generation stalls cap it. Tuning batch size is the wrong lever; bounding iteration length is the right one.",
-     "refs": [
-      "vllm-pagedattention-2023"
-     ]
-    },
-    {
-     "page": 13,
-     "quote": "TP scales poorly across nodes.",
-     "kind": "result",
-     "note": "Cross-node tensor parallelism doubled median decode latency over 4-way TP plus 2-way PP. Sarathi-Serve's uniform batches make pipeline parallelism viable on ordinary Ethernet, giving 3.6 times vLLM's capacity under strict SLOs."
-    },
-    {
-     "page": 14,
-     "quote": "These results show that the two techniques work",
-     "kind": "result",
-     "note": "Hybrid batching alone raises TBT and chunking alone raises time to first token. Only together do both drop. Chunk overhead is at most about 25% at a 512 budget and negligible at 2048."
-    }
-   ]
-  },
-  {
-   "title": "6-7 Related work and conclusion",
-   "page": 14,
-   "summary": "The paper compares itself with serving systems, disaggregation approaches and model-level optimisations, and notes that disaggregated prefill is the main alternative.",
-   "notes": [
-    {
-     "page": 14,
-     "quote": "These solutions can entirely eliminate the interference",
-     "kind": "context",
-     "note": "Splitwise and DistServe run prefill and decode on separate GPUs, which removes interference but needs to move the KV cache between replicas and leaves prefill GPUs' memory underused. Chunking avoids transfers but makes prefills somewhat slower. The paper leaves a quantitative comparison for future work.",
+     "note": "Disaggregation is pushed into a footnote and a related-work paragraph, but it is the real alternative. Splitwise (ISCA 2024) and DistServe (OSDI 2024), both posted within months of Sarathi-Serve, remove prefill-decode interference entirely by running the two phases on different GPUs and shipping the KV cache between them. Sarathi-Serve reduces interference to a bounded amount instead. Which approach is better depends on scale, network and SLO tightness, and the paper never compares them quantitatively, leaving that for future work.",
      "refs": [
       "splitwise-2024",
       "distserve-2024"
      ]
     },
     {
-     "page": 14,
-     "quote": "APIServe [26] adopted chunked prefills",
+     "page": 3,
+     "quote": "it throttles the number of prefill tokens in each",
+     "kind": "key",
+     "note": "This is the actual mechanism, more than chunking itself. Orca already allowed hybrid batches; what it lacked was a cap. Once each iteration has a fixed token budget, its latency is roughly a function of the budget alone, so TBT becomes predictable and a scheduler can reason about it. Chunking is what makes the cap possible without starving long prompts, since a 7,000-token prompt can be admitted a slice at a time. The same idea, fixed-size forward passes composed from pieces of prompts, appeared concurrently as Dynamic SplitFuse in DeepSpeed-FastGen.",
+     "refs": [
+      "orca-2022"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "2 Background",
+   "page": 4,
+   "summary": "Background covers the decoder-only transformer, the prefill and decode phases, why batching helps decode, multi-GPU inference with tensor and pipeline parallelism, the TTFT and TBT metrics, and a capacity metric: the highest request rate a system sustains within latency targets. Algorithms 1 and 2 contrast request-level batching (admit only when no decodes remain) with vLLM's iteration-level batching (prefill new requests eagerly in their own iterations). Tensor parallelism needs two all-reduces per layer and belongs inside a node; pipeline parallelism sends activations point to point and is preferred across nodes.",
+   "notes": [
+    {
+     "page": 5,
+     "quote": "smaller KV-cache footprint compared to LLaMA-65B",
      "kind": "context",
-     "note": "Other systems reuse chunked prefill, and vLLM and similar engines have adopted variants, so it has become a common scheduling primitive."
+     "note": "Grouped-query attention matters to this design in a way the paper does not draw out. An eightfold smaller KV cache lets far more requests decode at once, so decode batches of 128 or more become normal. Every running decode consumes one token of the budget, so with a 512-token budget and 128 decodes only 384 tokens remain for prefill, and at larger batches the slack that chunked prefill relies on shrinks. The budget has to grow with the decode batch, or prefill progress slows and TTFT rises."
+    },
+    {
+     "page": 5,
+     "quote": "as the maximum request load (queries-per-second) a system",
+     "kind": "definition",
+     "note": "Capacity is the paper's headline metric, so its exact definition matters. In section 5 it becomes the highest Poisson arrival rate at which P99 TBT stays under the SLO and median scheduling delay stays under 2 seconds. TBT is constrained at the tail, while TTFT is constrained only through the median queueing delay. That choice suits a scheduler that protects TBT at the cost of later first tokens; a metric that bounded P99 TTFT, as DistServe's goodput does, would score the trade differently.",
+     "refs": [
+      "distserve-2024"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "3 Motivation",
+   "page": 6,
+   "summary": "The motivation section measures the asymmetry. Decode throughput rises roughly linearly with batch size while prefill saturates with one request (Figure 3), and linear layers dominate runtime for both phases (Figure 4). Arithmetic intensity analysis (Figures 5 and 6) shows linear-layer time almost flat until a few hundred tokens per batch and linear after, so a decode batch has idle compute that extra tokens can fill. Figure 7 walks through how vLLM, Orca and FasterTransformer schedule the same arrivals and where each stalls. The section ends with pipeline bubbles: iterations whose cost depends on the mix of prefill and decode tokens, with a 4K prefill on Falcon-180B taking about 1,150 ms against 200 ms for a decode step.",
+   "notes": [
+    {
+     "page": 6,
+     "quote": "still contribute more than 80% to the total time",
+     "kind": "critique",
+     "note": "This holds for Mistral-7B at sequence lengths up to 2K, which is what Figure 4 measures. At 32K to 128K contexts attention becomes the larger cost in prefill (quadratic in length) and a major cost in decode, where each request reads its own KV cache and nothing is amortised across the batch. The slack argument applies to the linear layers only: adding prefill tokens to a decode batch is nearly free for the weight-bound matmuls but not for attention. For long-context traffic the free-ride margin is smaller than this section suggests."
+    },
+    {
+     "page": 7,
+     "quote": "Theoretically, we expect the operators to become compute-bound at",
+     "kind": "context",
+     "note": "The theoretical knee is easy to derive. With fp16 weights, each 2-byte weight is used for 2 FLOPs per token, so a linear layer's arithmetic intensity is roughly the number of tokens in the batch. An A100 delivers about 312 TFLOPS against 2 TB/s, a ridge near 156 FLOPs per byte, hence about 150 to 200 tokens. An H100 is near 300, and FP8 changes the ratio again, so the right budget is hardware-specific. The observed 500 to 600 tokens at higher tensor-parallel degrees reflects fixed overheads and smaller per-GPU matrices."
+    },
+    {
+     "page": 7,
+     "quote": "only supports batches that contain either all prefill or all de-",
+     "kind": "context",
+     "note": "In 2023 vLLM ran prefill-only and decode-only iterations, so a stall lasted as long as the combined prefill of every request admitted in that round. Orca mixed phases but did not bound them, so its mixed iteration was as long as the prompt required. The contrast in Figure 7 is useful because it shows that mixing alone does not help; the bound does. vLLM later dropped the phase distinction entirely: its V1 engine (2025) schedules each request as a number of tokens to process this step under one budget, which is Sarathi-Serve's model.",
+     "refs": [
+      "vllm-pagedattention-2023"
+     ]
+    },
+    {
+     "page": 8,
+     "quote": "Interleaving of these iteration could result in a",
+     "kind": "result",
+     "note": "The 950 ms bubble is a worst case, one 4K prefill followed by a 200 ms decode step in a two-stage pipeline, but it makes the scale clear: a single stage can sit idle for most of a second. Of the three bubble types the paper lists, chunking removes the first two (varying prefill sizes and prefill against decode) by making every micro-batch cost about one budget. The third, variation in decode attention cost from different context lengths, is not addressed by chunking and grows with long contexts."
+    }
+   ]
+  },
+  {
+   "title": "4 Sarathi-Serve: Design and Implementation",
+   "page": 8,
+   "summary": "Chunked prefill rests on two facts: a prefill of a few hundred tokens already saturates the GPU, and real prompts are thousands of tokens long, so a prompt can be split into chunks that each remain efficient. Stall-free batching (Algorithm 3) fills each iteration first with one token for every running decode, then with chunks of partially prefilled requests, then with new requests sized to the remaining budget. Choosing the budget trades TBT against chunking overhead (repeated reads of earlier chunks' KV, fixed per-iteration costs), GPU tile quantisation (a 257-token chunk can be 32 percent slower than 256) and pipeline bubbles; the authors pick it offline with their Vidur simulator. The system is built on vLLM with FlashAttention-2 and FlashInfer kernels for paged chunked prefill.",
+   "notes": [
+    {
+     "page": 9,
+     "quote": "a prefill request with modest sequence",
+     "kind": "key",
+     "note": "The design depends on chunks being large enough to stay efficient and small enough to bound latency, and both hold in a window of a few hundred to a couple of thousand tokens on this hardware. Below it, chunk iterations are memory-bound and prefill slows; above it, the iteration is long enough to hurt TBT. Prompts much longer than the chunk are what make chunking worthwhile, and short prompts (under the budget) are admitted whole, so the mechanism only engages for exactly the requests that cause stalls."
+    },
+    {
+     "page": 9,
+     "quote": "we first pack all the running decodes in the next batch",
+     "kind": "method",
+     "note": "The ordering is what makes the scheduler stall-free, and it is decode-first: decodes are never left out, even if they alone exceed the budget, and new requests get only what is left. Under a decode-heavy load, prefill progress slows, queueing grows, and TTFT is where the system degrades. That is a deliberate choice of which latency to protect. It also means admission still depends on KV memory: if memory runs out, vLLM-style preemption still happens, and the evicted request's recomputation is itself chunked."
+    },
+    {
+     "page": 9,
+     "quote": "Naive hybrid batching leads to dramatic increase",
+     "kind": "result",
+     "note": "The 28.3x increase in iteration latency when a full prefill joins a decode batch (Figure 9) is the cleanest evidence in the paper that Orca-style mixing is not enough. The same figure shows that the relative cost of a fixed-size chunk falls as decode batch size and context length grow, because the decode part of the iteration gets more expensive while the chunk's cost stays constant. That makes the design most attractive exactly where batches are large, the regime operators want to run in."
+    },
+    {
+     "page": 10,
+     "quote": "sequence is split into N chunks, then the first chunk",
+     "kind": "critique",
+     "note": "The paper focuses on repeated KV reads and argues they are cheap because chunked attention stays compute-bound, which is true for chunks of several hundred tokens. The cost it underplays is TTFT for long prompts. A 64K-token prompt with a 512-token budget, minus decode tokens, needs well over a hundred iterations, each taking a full decode step's time, so its first token can be many seconds later than an unchunked prefill would deliver. The evaluation filters requests above 8K and 16K tokens, so this regime is never shown."
+    },
+    {
+     "page": 10,
+     "quote": "using chunk size of 257 can increase prefill time by 32%",
+     "kind": "method",
+     "note": "Tile quantisation explains why the budget, not the chunk, is the quantity to align. Decode tokens and prefill-chunk tokens pass through the linear layers as one matrix, so what must be a multiple of the tile size is their total. Sizing the chunk as the leftover budget does this automatically when the budget itself is a multiple of the tile, which is one reason a fixed token budget is better than a fixed chunk size. Engines that pick chunk sizes independently of the decode count lose a measurable fraction of prefill throughput."
+    },
+    {
+     "page": 10,
+     "quote": "a LLM inference profiler and simulator",
+     "kind": "critique",
+     "note": "The budget is set once per deployment from offline profiling, and the paper uses just two values, 512 for strict SLOs and 2,048 for relaxed. Traffic is not static: the mix of long and short prompts and the decode batch size change through the day, and the best budget changes with them. The paper names dynamic budgets as future work. In practice operators tune max batched tokens by hand per model and GPU, and later research systems set the budget per iteration from current TBT slack and queue pressure."
+    },
+    {
+     "page": 10,
+     "quote": "chunk prefill using FlashAttention v2",
+     "kind": "hindsight",
+     "note": "A hybrid batch contains two kinds of attention: prefill chunks, which are compute-bound, and decodes, which are memory-bound. Running them as separate kernels one after another wastes part of the benefit, since the decode kernel leaves compute idle and the prefill kernel leaves bandwidth idle. POD-Attention (ASPLOS 2025), from overlapping authors, fuses the two into one kernel that runs them concurrently on the same GPU. FlashInfer's later work on batched ragged attention also made mixed batches cheaper. The scheduling idea outran the kernels available in 2024.",
+     "refs": [
+      "flashinfer-2025",
+      "flashattention-2022"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "5 Evaluation",
+   "page": 11,
+   "summary": "The evaluation compares Sarathi-Serve with vLLM and a re-implementation of Orca on Mistral-7B (one A100), Yi-34B (two A100s, TP2), LLaMA2-70B (eight A40s, TP4 with PP2) and Falcon-180B (two four-A100 nodes over 100 Gbps Ethernet, TP4 with PP2). Traces take request lengths from openchat_sharegpt4 (median prompt 1,730 tokens) and arxiv_summarization (median 7,059) with Poisson arrivals. Capacity is measured at strict and relaxed P99 TBT SLOs set at 5x and 25x a clean decode step. Sarathi-Serve wins everywhere, with the largest gains under pipeline parallelism; vLLM's capacity does not improve with smaller maximum batch sizes; cross-node tensor parallelism doubles decode latency; chunking costs at most about 25 percent of prefill time at a 512-token chunk; and the two techniques only lower both TTFT and TBT when combined.",
+   "notes": [
+    {
+     "page": 11,
+     "quote": "removing requests with total length",
+     "kind": "critique",
+     "note": "The traces use real length distributions but synthetic Poisson arrivals and a cap of 8,192 and 16,384 total tokens. That cuts off precisely the long prompts where chunked prefill has the most to gain for TBT and the most to lose for TTFT, and where attention rather than linear layers dominates. Poisson arrivals are also smoother than real chat traffic, which comes in bursts, and bursts are when an admission policy's choice between protecting TBT and protecting TTFT matters most."
+    },
+    {
+     "page": 11,
+     "quote": "we define the SLO on P99 TBT to be equal to",
+     "kind": "critique",
+     "note": "Relative SLOs, a multiple of each setup's clean decode step, make results comparable across models but produce odd absolute targets. Table 3 shows P99 TBT limits of 1 second (strict) and 5 seconds (relaxed) for LLaMA2-70B and Falcon-180B; a 5-second gap between tokens is not an interactive service by any standard. Only the Mistral-7B and Yi-34B strict settings (100 and 200 ms) resemble a chat product. The large pipeline-parallel gains are therefore measured partly under targets no product would accept."
+    },
+    {
+     "page": 11,
+     "quote": "seconds on median scheduling delay",
+     "kind": "critique",
+     "note": "This is the only TTFT constraint in the capacity metric, and it is at the median. A scheduler that delays first tokens to protect TBT, which is what decode-first ordering does under load, pays its cost in the TTFT tail, and the metric does not look there. Table 4 shows the direction plainly: combining both techniques gives a median TTFT of 0.76 s against 0.53 s for unchunked hybrid batching on the chat trace. The headline capacity gains would shrink under a P99 TTFT bound."
+    },
+    {
+     "page": 12,
+     "quote": "in most scenarios, Orca and vLLM violate",
+     "kind": "result",
+     "note": "This sentence explains the headline numbers. The baselines hit the TBT limit long before they run out of throughput, so any mechanism that bounds iteration time would raise their capacity, and the comparison is between a scheduler with a token budget and schedulers without one. vLLM did not ship chunked prefill until later in 2024, and Orca is the authors' re-implementation without paged attention, which also limits its batch size. The gains are real but measure the value of the idea rather than a careful engineering contest."
+    },
+    {
+     "page": 13,
+     "quote": "Notably, the capacity of vLLM remains largely",
+     "kind": "result",
+     "note": "Figure 12 is the most persuasive experiment in the paper. Lowering vLLM's maximum batch size from 128 to 32, the latency knob Orca recommended, leaves capacity under tight TBT targets unchanged, because the stall comes from the length of admitted prompts, not from the number of decodes. The lesson generalises: when a tail latency comes from the size of individual work items, limiting concurrency does not help; bounding or splitting the work items does. Sarathi-Serve's budget is the right lever, and the curve shows it trading capacity for TBT smoothly."
+    },
+    {
+     "page": 13,
+     "quote": "high communication overhead due to cross-node all-reduces",
+     "kind": "critique",
+     "note": "The pipeline-parallel results come from a specific and weak network: two four-GPU Azure VMs joined by 100 Gbps Ethernet, against the eight 200 or 400 Gbps InfiniBand links per node of a typical training cluster. Falcon-180B in fp16 fits on one eight-GPU A100 80 GB node, where TP8 over NVLink would avoid cross-node traffic entirely; the split is forced by the VM shape. The result is useful for commodity clouds, but the 5.6x headline for Falcon-180B reflects that deployment more than a general property of the scheduler."
+    },
+    {
+     "page": 14,
+     "quote": "chunk size of 512, we observe a moderate overhead",
+     "kind": "result",
+     "note": "Up to about 25 percent extra prefill time at 512-token chunks, and almost none at 2,048, for Yi-34B with prompts up to 8K. That overhead is paid in prefill throughput and TTFT, the dimension the capacity metric barely constrains. It also grows with prompt length, since every chunk re-reads all earlier KV and pays fixed per-iteration costs. A deployment with strict TBT targets and long prompts is caught between a small budget that slows prefill and a large one that breaks TBT, which is exactly where disaggregation becomes attractive."
+    },
+    {
+     "page": 14,
+     "quote": "By using both hybrid-batching and chunked-prefills",
+     "kind": "result",
+     "note": "Table 4 is worth reading row by row. Hybrid batching without chunking gives the best median TTFT (0.53 s on the chat trace) but P99 TBT of 0.68 s, because long prefills still stall decodes. Chunking without hybrid batching flattens TBT (0.17 s) but doubles TTFT. Combining them gets 0.14 s TBT at 0.76 s TTFT: better TBT than either, but not the best TTFT. It is measured over only 128 requests on one model, so treat it as an illustration of the trade rather than a precise result."
+    }
+   ]
+  },
+  {
+   "title": "6 Related Work",
+   "page": 14,
+   "summary": "Related work places Sarathi-Serve among model servers (Clipper, Clockwork), transformer engines (Orca, vLLM, FasterTransformer, FlexGen) and schedulers (FastServe's preemption, the fairness work of Sheng et al.). It discusses disaggregation in Splitwise, DistServe and TetriInfer as removing interference entirely, at the cost of migrating KV caches between replicas and of leaving prefill replicas' memory unused, while granting that disaggregated prefills run at full efficiency. A quantitative comparison is deferred. It notes APIServe as an early adopter of chunked prefill.",
+   "notes": [
+    {
+     "page": 14,
+     "quote": "migrating the KV cache of each request upon the",
+     "kind": "hindsight",
+     "note": "The transfer cost turned out smaller than this paragraph implies. For LLaMA2-70B with GQA, KV is about 320 KB per token, so a 2K-token prompt is 640 MB, around 13 ms over a 400 Gbps link and less when streamed layer by layer during prefill. Large operators moved to disaggregation: Mooncake at Moonshot, DeepSeek's V3 deployment, and NVIDIA Dynamo and llm-d as open frameworks. Chunked prefill did not lose, though; it runs inside the prefill pools to bound long prompts and inside single-replica deployments, which are still the majority.",
+     "refs": [
+      "mooncake-2025",
+      "distserve-2024",
+      "splitwise-2024"
+     ]
+    },
+    {
+     "page": 14,
+     "quote": "adopted chunked prefills from Sarathi",
+     "kind": "hindsight",
+     "note": "Adoption went far beyond APIServe. vLLM added chunked prefill in 2024, turned it on by default for long-context models, and made a token-budget scheduler the only mode in its V1 engine in 2025. SGLang, TensorRT-LLM (as chunked context), TGI and LMDeploy all ship it. NanoFlow keeps a constant dense batch size by chunking prefills in Sarathi-Serve's style. Few OSDI papers have had their core mechanism become the default in every major open engine within a year.",
+     "refs": [
+      "nanoflow-2025",
+      "sglang-2024"
+     ]
     }
    ]
   }
  ],
+ "evaluation": "The evaluation is broad in models and hardware (7B to 180B, A100s and A40s, tensor and pipeline parallelism) and narrow in what it asks. Everything is reduced to **capacity**: the highest Poisson arrival rate at which P99 TBT stays within an SLO and median scheduling delay stays under 2 seconds. Sarathi-Serve wins every comparison: 2.6x vLLM for Mistral-7B, 3.7x for Yi-34B, up to 4.3x for LLaMA2-70B and 5.6x for Falcon-180B with pipeline parallelism.\n\nHow to read those numbers. The baselines are latency-limited, not throughput-limited: Orca and vLLM violate P99 TBT long before they saturate, so the comparison is effectively budgeted scheduling against unbudgeted scheduling. vLLM in early 2024 had no chunked prefill and Orca is a re-implementation without paged attention. Figure 12 is the strongest experiment because it removes the obvious objection: shrinking vLLM's maximum batch size does not recover capacity, so the improvement is not something a configuration change could have bought.\n\nWhat the metric hides. TTFT is constrained only at the median through queueing delay, yet decode-first ordering and chunking both push cost into first-token latency. Table 4 shows median TTFT rising from 0.53 s to 0.76 s on the chat trace when chunking is added to hybrid batching, and Figure 14 shows up to 25 percent prefill overhead at 512-token chunks. A P99 TTFT bound or a goodput metric of the kind DistServe uses would narrow the gains. The absolute SLOs are uneven: 100 ms for Mistral-7B is a chat target, but 1 s and 5 s P99 TBT for the 70B and 180B models are not, and those are where the largest multipliers come from.\n\nWhat is missing. No comparison with disaggregation (DistServe, Splitwise), which the paper concedes is the main alternative. No prompts above 8K or 16K tokens, where chunk counts, attention cost and TTFT would all look different. Arrivals are Poisson rather than bursty. The pipeline-parallel results use two four-GPU VMs over 100 Gbps Ethernet, a topology forced by the VM shape, since Falcon-180B fits on one eight-GPU node. No experiment varies the budget online or shows behaviour when KV memory, rather than compute, is the binding constraint.\n\nThe central claim follows: bounding per-iteration prefill work removes generation stalls and lets a replica run at much higher load within a TBT target. The implicit claim that this resolves the throughput-latency trade-off holds for TBT only; for TTFT it relocates the trade rather than removing it.",
+ "strengths": [
+  {
+   "point": "Correct diagnosis of tail TBT",
+   "detail": "Naming generation stalls and measuring them at P99 TBT exposed a cost that throughput and average latency hid. Figure 12 shows that the obvious fix, a smaller batch, does not work, which pins the cause on unbounded prefill work rather than concurrency."
+  },
+  {
+   "point": "A simple, composable mechanism",
+   "detail": "A token budget filled decode-first needs no new hardware, no KV transfer and no change to the model; it is a few dozen lines in a scheduler. That simplicity is why it was adopted by every major engine within about a year and why it composes with prefix caching, preemption and disaggregation."
+  },
+  {
+   "point": "Grounded in a cost model",
+   "detail": "The argument starts from arithmetic intensity: linear-layer time is flat until a few hundred tokens and then linear (Figure 6). That model predicts both why chunking is cheap and how to pick a budget, and it transfers to new hardware by recomputing the ridge point."
+  },
+  {
+   "point": "Pipeline parallelism made practical",
+   "detail": "Uniform budget-sized iterations remove most pipeline bubbles, turning pipeline parallelism into a viable option on commodity networks. Gains of 1.48x relaxed and 3.6x strict over vLLM with the same TP4-PP2 layout isolate the scheduling effect from the parallelism choice."
+  },
+  {
+   "point": "Honest ablation of the two parts",
+   "detail": "Table 4 shows that chunking alone hurts TTFT and hybrid batching alone hurts TBT, rather than presenting the combination as free. The overhead study in Figure 14 reports the cost of small chunks directly."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "TTFT is not constrained",
+   "detail": "Capacity bounds P99 TBT but only median queueing delay, while the design shifts cost into first-token latency through decode-first ordering and chunking overhead. Under a P99 TTFT target, the regime DistServe's goodput metric captures, the gains would be smaller."
+  },
+  {
+   "point": "No comparison with disaggregation",
+   "detail": "Splitwise and DistServe were the obvious alternatives in 2024 and the paper defers the comparison. Later production systems such as Mooncake and DeepSeek's V3 deployment chose disaggregation at scale, so the question the paper leaves open is the one practitioners most needed answered."
+  },
+  {
+   "point": "Static budget",
+   "detail": "One budget per deployment, chosen offline with Vidur, cannot follow changes in prompt length mix or decode batch size. As the decode batch grows, it eats the budget and slows prefill; the paper lists dynamic budgets as future work."
+  },
+  {
+   "point": "Short contexts only",
+   "detail": "Requests over 8K or 16K tokens are filtered out, and the cost model assumes linear layers dominate. With 100K-token prompts, attention dominates, chunk counts reach the hundreds and TTFT for a single long prompt can reach many seconds, which the same group later addressed with work on million-token contexts."
+  },
+  {
+   "point": "Weak baselines and uneven SLOs",
+   "detail": "vLLM lacked chunked prefill and Orca is a re-implementation without paged attention. The largest multipliers come from 70B and 180B setups with 1 s and 5 s P99 TBT targets over 100 Gbps Ethernet, which are far from what a chat product or a well-provisioned cluster looks like."
+  },
+  {
+   "point": "Hybrid-batch attention left inefficient",
+   "detail": "Prefill and decode attention in the same iteration ran as separate kernels, so neither saturates the GPU while the other runs. POD-Attention (ASPLOS 2025) later fused them to recover the lost overlap."
+  }
+ ],
+ "hindsight": "The mechanism won. vLLM added chunked prefill in 2024, enabled it by default for long-context models, and built its V1 engine (2025) around a single token budget per step in which a request is simply a number of tokens to process, with no separate prefill or decode phase in the scheduler. SGLang, TensorRT-LLM (chunked context), TGI and LMDeploy all ship equivalents, and max batched tokens is now one of the first parameters an operator tunes. DeepSpeed-FastGen's Dynamic SplitFuse, released the same season, is effectively the same idea, so credit is shared, but this paper gave the clearest argument and the vocabulary: generation stalls, stall-free batching, token budget.\n\nThe paper's framing, that much of the throughput-latency trade-off is a packing artefact rather than a hardware law, also held up. NanoFlow (OSDI 2025) builds on it, keeping a constant dense batch by chunking prefills in Sarathi-Serve's style and then overlapping compute-, memory- and network-bound operations within each iteration. POD-Attention (ASPLOS 2025) fixed the kernel-level inefficiency of hybrid batches by running prefill and decode attention concurrently.\n\nWhat did not settle in the paper's favour is the colocation argument. DistServe (OSDI 2024) argued that colocating the two phases couples their parallelism and still leaves interference, and measured goodput under both TTFT and TBT targets. At large scale the industry moved to disaggregation: Mooncake (FAST 2025) serves Kimi with separate prefill and decode pools around a distributed KV cache and reports that chunked prefill in vLLM still missed tight TBT thresholds on long-context traffic; DeepSeek's V3 deployment separates prefill and decode units; NVIDIA Dynamo and llm-d made disaggregation an open-source default for big deployments. The KV transfer cost that the paper treats as a barrier turned out to be tens of milliseconds over modern RDMA networks, small against TTFT. Chunked prefill survived inside these systems, bounding long prompts on prefill nodes.\n\nLong contexts exposed the other limit. With prompts of 100K tokens or more, a small budget means hundreds of chunked iterations and very slow first tokens, while a large budget breaks TBT. The same group's later work on million-token serving (Mnemosyne, 2024) adds sequence and context parallelism for prefill. The paper's measurements, capped at 16K, could not show this.\n\nFinally, the capacity metric aged less well than the mechanism. The field converged on goodput under joint TTFT and TBT SLOs, often at P99, and on bursty production traces rather than Poisson arrivals.",
+ "future": "Keep the token budget and decode-first packing; they are the right default for any replica that holds both phases. Make the budget adaptive: set it each iteration from the decode batch's remaining TBT slack and the oldest waiting request's TTFT pressure, and let interactive and batch request classes have different budgets or priorities, rather than one offline value.\n\nTreat chunked prefill and disaggregation as layers, not rivals. In a large deployment, run separate prefill and decode pools, chunk long prompts on the prefill side to bound their iteration times and allow preemption, and let decode nodes absorb short prefills locally when the network or prefill pool is the bottleneck. Choose the split per model and per traffic mix using goodput under joint P99 TTFT and TBT targets.\n\nIntegrate with prefix caching so that cached chunks skip compute and only the uncached tail is chunked, and with speculative decoding, whose verification tokens consume budget like prefill tokens. Use fused prefill-plus-decode attention kernels so hybrid batches use both compute and bandwidth at once.\n\nOpen problems: serving 100K to 1M-token prompts without either destroying TTFT or stalling decodes, which needs context parallelism for prefill; budgets for mixture-of-experts models, where the compute knee depends on expert routing and expert-parallel communication; and fairness across tenants, since a token budget bounds latency but says nothing about whose prefill gets the leftover room.",
+ "refs": [
+  "orca-2022",
+  "vllm-pagedattention-2023",
+  "distserve-2024",
+  "splitwise-2024",
+  "mooncake-2025",
+  "nanoflow-2025",
+  "flashinfer-2025",
+  "flashattention-2022",
+  "sglang-2024",
+  "fairness-in-serving-llms-2024"
+ ],
  "terms": [
   {
    "term": "Prefill",
-   "meaning": "The phase that processes the whole input prompt in parallel and produces the first output token."
+   "meaning": "Processing all prompt tokens in one forward pass to build the KV cache and produce the first token; compute-bound for prompts of a few hundred tokens or more."
   },
   {
    "term": "Decode",
-   "meaning": "The phase that generates remaining output tokens one per iteration using the KV cache."
+   "meaning": "Generating one token per request per iteration using the KV cache; memory-bound because every step reads all weights for little arithmetic."
+  },
+  {
+   "term": "TTFT",
+   "meaning": "Time to first token: from arrival to the first output token, including queueing and prefill."
   },
   {
    "term": "TBT",
-   "meaning": "Time between tokens: the gap between consecutive output tokens of one request."
+   "meaning": "Time between tokens: the gap between consecutive output tokens of one request; its P99 is the paper's latency target."
   },
   {
    "term": "Generation stall",
-   "meaning": "A long pause in a request's output because a large prefill occupied the GPU between its decode steps."
+   "meaning": "A long pause in a running request's output because one or more prefills were scheduled between its decode iterations."
+  },
+  {
+   "term": "Prefill-prioritising scheduler",
+   "meaning": "One that admits and prefills new requests as soon as memory allows to keep later decode batches large, at the cost of stalls (Orca, 2023-era vLLM)."
+  },
+  {
+   "term": "Decode-prioritising scheduler",
+   "meaning": "One that admits no new prompts while decodes are running (request-level batching in FasterTransformer), giving smooth TBT and poor throughput."
   },
   {
    "term": "Chunked prefill",
-   "meaning": "Splitting a prompt's prefill into several pieces processed in successive iterations."
+   "meaning": "Splitting a prompt's prefill into chunks processed over several iterations, each attending to the KV of earlier chunks."
+  },
+  {
+   "term": "Stall-free batching",
+   "meaning": "Filling each iteration with all running decodes first, then prefill chunks, up to a fixed token budget, so new prompts never pause decodes."
   },
   {
    "term": "Token budget",
-   "meaning": "The maximum number of tokens, decode plus prefill chunk, allowed in one iteration."
+   "meaning": "The maximum number of tokens, decode plus prefill, processed in one iteration; it bounds iteration latency and hence TBT."
+  },
+  {
+   "term": "Hybrid batch",
+   "meaning": "An iteration that contains both decode tokens and prefill tokens."
+  },
+  {
+   "term": "Capacity",
+   "meaning": "The highest request rate a deployment sustains with P99 TBT under the SLO and median scheduling delay under 2 seconds."
   },
   {
    "term": "Pipeline bubble",
-   "meaning": "Idle time of a pipeline stage waiting on work from the stage before it."
+   "meaning": "Idle time on a pipeline stage because micro-batches of uneven cost arrive at different rates from the previous stage."
+  },
+  {
+   "term": "Tile quantisation",
+   "meaning": "Wasted GPU work when a matrix dimension is not a multiple of the kernel's tile size, so a slightly larger batch can be much slower."
+  },
+  {
+   "term": "Arithmetic intensity",
+   "meaning": "FLOPs per byte read from memory; for a linear layer with fp16 weights it is roughly the number of tokens in the batch."
   }
  ],
  "questions": [
-  "Why does batching help decode far more than prefill, and how does Sarathi-Serve exploit the slack in decode batches?",
-  "How does a prefill-prioritising scheduler like vLLM create generation stalls even when it supports large batches?",
-  "What forces the token budget to be neither very small nor very large?",
-  "Why does stall-free batching also reduce pipeline bubbles?",
-  "What are the advantages and costs of chunked prefill versus disaggregating prefill and decode?"
+  {
+   "q": "P99 time between tokens spikes when load rises, but average throughput looks fine. What is happening and how do you fix it?",
+   "a": "Under a prefill-first scheduler, every time new prompts are admitted their whole prefill runs before running requests get their next token, so streaming output freezes for as long as those prefills take. More load means more frequent admissions and longer stalls. Lowering the maximum batch size does not help, as the paper's Figure 12 shows, because the stall comes from prompt length. Fix it by bounding per-iteration work: a token budget filled decode-first with chunked prefills, or by moving prefills to separate GPUs."
+  },
+  {
+   "q": "Why can a decode batch absorb a few hundred prefill tokens almost for free?",
+   "a": "A decode step is dominated by reading all the weights once, and the arithmetic per weight is tiny. For fp16 linear layers, arithmetic intensity is roughly the number of tokens in the batch, and an A100 becomes compute-bound only around 150 to 200 tokens (observed 500 to 600 with tensor parallelism). Below that knee, extra tokens fill idle arithmetic units without extending the iteration. It holds for linear layers only; attention for long contexts does not get this free ride."
+  },
+  {
+   "q": "How would you choose the token budget for a new model and GPU?",
+   "a": "Start from the TBT target: profile iteration time against total tokens and pick the largest budget whose iteration time, with the expected decode batch, stays under the target. Round it to the GPU tile size, since the total of decode and prefill tokens is the matmul dimension. Check prefill overhead at that budget for your prompt-length distribution, because small budgets slow prefill and raise TTFT. Under pipeline parallelism, prefer budgets that keep micro-batch costs uniform. Revisit it as the decode batch grows, or adjust it per iteration."
+  },
+  {
+   "q": "Chunked prefill or prefill/decode disaggregation: when would you choose each?",
+   "a": "Chunked prefill needs no KV transfer, uses every GPU's memory for KV and works on one replica, so it suits small and medium deployments and moderate TBT targets. Disaggregation removes interference entirely and lets each phase use its own parallelism and batch size, which wins under tight TBT targets, long prompts and large scale, provided the network can move KV within the TTFT budget; for a 70B GQA model that is tens of milliseconds over RDMA. Large providers use both: disaggregated pools with chunking inside the prefill pool."
+  },
+  {
+   "q": "What does Sarathi-Serve make worse, and how would you show it in an evaluation?",
+   "a": "It makes TTFT worse: decode-first ordering gives new prompts only leftover budget, and chunking adds overhead, up to 25 percent of prefill time at 512-token chunks. Table 4 shows median TTFT rising from 0.53 s to 0.76 s on the chat trace. Show it by reporting P99 TTFT alongside P99 TBT, by using goodput under joint SLOs, and by including prompts of 32K to 128K tokens, where a long prompt needs hundreds of chunked iterations before its first token."
+  },
+  {
+   "q": "Why are the gains largest under pipeline parallelism?",
+   "a": "Pipeline stages run micro-batches in sequence, so a stage that receives a cheap decode micro-batch after an expensive prefill one sits idle; a 4K prefill against a decode step on Falcon-180B leaves a bubble of about 950 ms. Budget-sized hybrid batches cost about the same every time, so stages stay busy. Part of the headline also reflects a weak 100 Gbps Ethernet link that makes cross-node tensor parallelism slow, so the baseline's best alternative was poor."
+  },
+  {
+   "q": "The paper's capacity metric constrains P99 TBT and median scheduling delay. Is that a fair metric?",
+   "a": "It suits streaming chat, where TBT smoothness is visible, but it is asymmetric in exactly the direction that favours this design. TTFT is bounded only at the median through queueing delay, so cost pushed into first-token latency barely registers. DistServe's goodput, the rate at which a given fraction of requests meet both TTFT and TBT targets, is a fairer basis. The relative SLOs also produce 5-second P99 TBT targets for the largest models, which are not interactive."
+  },
+  {
+   "q": "How does chunked prefill interact with prefix caching and speculative decoding?",
+   "a": "With prefix caching, the cached part of a prompt needs no compute at all, so only the uncached tail is chunked, which shortens chunked TTFT considerably for multi-turn chat. Chunk boundaries should align with cache block boundaries so completed chunks become reusable. Speculative decoding adds several verification tokens per request per step, which consume budget like small prefills and shrink the room for real prefill. A budget sized for plain decoding can therefore be too small once speculation is enabled."
+  }
  ],
  "related": [
   {
    "id": "orca-2022",
-   "why": "Introduced iteration-level batching, which Sarathi-Serve builds on and refines by bounding prefill work."
+   "why": "Introduced iteration-level batching and hybrid batches; Sarathi-Serve adds the per-iteration bound that Orca lacked."
   },
   {
    "id": "vllm-pagedattention-2023",
-   "why": "The main baseline and the codebase Sarathi-Serve extends; PagedAttention enables large batches."
-  },
-  {
-   "id": "splitwise-2024",
-   "why": "Separates prefill and decode onto different machines, the competing way to remove interference."
+   "why": "The main baseline and the codebase Sarathi-Serve is built on; vLLM later adopted chunked prefill and a token-budget scheduler."
   },
   {
    "id": "distserve-2024",
-   "why": "Another disaggregation design optimising goodput under latency SLOs."
+   "why": "The competing answer to prefill-decode interference: separate GPUs per phase, evaluated by goodput under TTFT and TBT targets."
+  },
+  {
+   "id": "splitwise-2024",
+   "why": "Concurrent disaggregation design motivated by cost and power, splitting phases across machine pools."
+  },
+  {
+   "id": "mooncake-2025",
+   "why": "Production disaggregated system that reports chunked prefill missing tight TBT targets on long contexts and chunks prefills inside its prefill pool."
   },
   {
    "id": "nanoflow-2025",
-   "why": "Pushes utilisation further by overlapping operations inside a device."
+   "why": "Builds on budgeted batches and overlaps heterogeneous operations within each iteration to raise throughput further."
   },
   {
-   "id": "flashattention-2022",
-   "why": "Efficient attention kernels used for chunked prefill, which must attend to earlier chunks."
+   "id": "flashinfer-2025",
+   "why": "Kernel library for paged and ragged attention used for chunked prefill, and part of making hybrid batches efficient."
   },
   {
    "id": "llumnix-2024",
-   "why": "Cluster-level scheduling and migration for LLM serving, complementary to per-replica batching."
+   "why": "Moves scheduling from one replica to the cluster, rescheduling requests across replicas that each run iteration-level batching."
   }
  ]
 }

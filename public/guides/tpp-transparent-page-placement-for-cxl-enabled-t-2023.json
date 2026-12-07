@@ -1,254 +1,447 @@
 {
  "id": "tpp-transparent-page-placement-for-cxl-enabled-t-2023",
- "tldr": "TPP is a Linux kernel mechanism that moves hot pages to local DRAM and cold pages to slower CXL-attached memory without any application changes. It demotes proactively by migration, keeps free headroom in local memory, and promotes only pages that look hot twice. Meta tested it on production services and got within 1 percent of an all-local system.",
- "why": "Memory is a large share of datacentre cost and power, and CXL lets servers add cheaper, slower memory that appears as a CPU-less NUMA node. Linux assumes memory is homogeneous, so it fills local memory with whatever came first and then pages out or leaves hot data stranded in the slow tier. TPP gives the kernel the missing policy, so a hyperscaler can shrink fast memory without tuning every application.",
+ "version": 2,
+ "tldr": "Meta and its collaborators profile production services to show that a large share of their memory sits idle for minutes, then change Linux so a slower CXL-attached memory node can hold that cold memory without hurting throughput. TPP demotes cold pages by migrating them to the CXL node instead of swapping, keeps a standing headroom of free local memory by reclaiming ahead of allocation, and promotes pages back only after a second touch. Verdict: a pragmatic, largely upstreamed design that got the kernel ready for CXL, evaluated mostly on dual-socket machines standing in for CXL, with throughput as the only application metric and no measurement of the cost savings that motivate it.",
+ "why": "CXL memory expansion and pooling are how hyperscalers plan to stop memory from dominating server cost, and TPP is the reference design for how an unmodified operating system manages a slower memory tier. Its mechanisms (migration-based demotion, allocation headroom, promotion with hysteresis) are now part of Linux's memory tiering, and the questions it leaves open, such as bandwidth versus latency, multi-tenant fairness and real-device behaviour, are where current research sits. It is a frequent reference for system design questions about tiered memory, far memory and page placement.",
+ "context": "Memory had become the most expensive part of a hyperscale server. Meta's Figure 3 puts it at about a third of rack cost and power by the latest generation, and DRAM scaling was slowing. Worse, memory was sold in rigid steps: each CPU generation supports one DDR generation, capacities come in powers of two, and getting more bandwidth means populating more channels and so buying more capacity. Services ended up with stranded memory on some machines and too little on others.\n\nEarlier attempts to add a cheaper tier had stalled. Intel's Optane persistent memory (2019) offered large, cheaper capacity next to DRAM, and a wave of research managed it: Thermostat (ASPLOS 2017) sampled huge pages to find cold data, Nimble (ASPLOS 2019) sped up page migration, HeMem (SOSP 2021) used PEBS sampling in user space, AutoTiering (ATC 2021) extended NUMA balancing. But Optane's high and asymmetric latency, its tie to Intel CPUs and finally its cancellation in 2022 ended that line in production. Remote memory over RDMA (Infiniswap, Fastswap, AIFM, LegoOS) offered pooling but at microseconds, which forces a swap or object interface rather than ordinary loads and stores. Meta's own TMO (ASPLOS 2022) offloaded cold memory to compressed memory and SSD using pressure-stall feedback, again through swap.\n\n**CXL** changed the options. It runs over the PCIe 5.0 physical layer, keeps caches coherent and lets a memory device appear to software as a NUMA node with no CPUs, reached by plain loads and stores at roughly 170 to 250 ns, about a remote socket's latency. Intel and AMD announced CPUs with CXL 1.1 support for 2022 and 2023, and Meta wanted its fleet ready. The catch is that Linux's memory management assumed all of a socket's memory was roughly equal. Default reclaim on a full node swaps or drops pages rather than moving them to another node, NUMA balancing assumes every node has CPUs that want their memory close, and first-touch allocation spills new pages onto whatever node has space.\n\nThe authors, Meta's kernel and hardware teams (including Johannes Weiner, a long-time Linux memory-management maintainer) with Michigan and NVIDIA collaborators, made a conservative bet. Rather than a new operating system for disaggregated hardware or an application-level API, they would characterise how much memory is actually cold in production services, then make small, upstreamable changes to the existing reclaim and NUMA-balancing machinery so that a CXL node behaves like a slower, larger tier for cold pages. Everything had to work transparently, without application changes, across a fleet of very different services.",
  "contributions": [
-  "Chameleon, a lightweight user-space tool using PEBS sampling to measure hot, warm and cold memory per page type across the Meta fleet.",
-  "Lightweight demotion by migration to the CXL node instead of swap, with a separate demotion watermark that decouples reclamation from allocation.",
-  "Promotion through NUMA hint faults limited to the CXL node, filtered by active-LRU state to prevent ping-pong.",
-  "Optional page-type aware allocation that sends file caches to the CXL node first.",
-  "Production evaluation: under 1 percent from all-local, up to 18 percent better than default Linux and 5 to 17 percent better than NUMA Balancing and AutoTiering. Most patches are in Linux 5.18."
+  "Chameleon, a user-space PEBS-based profiler that builds per-page, per-type heat maps at 3 to 5% of one core, and a characterisation of Meta's web, cache, data-warehouse and ads services showing that much allocated memory is cold for minutes and that anonymous pages are hotter than file pages.",
+  "Migration-based demotion: reclaim on the local node moves inactive anonymous and file pages to the CXL node asynchronously instead of swapping or discarding them.",
+  "Decoupled allocation and reclamation watermarks that keep a standing headroom of free local memory (2% by default, tunable through demote_scale_factor) for allocation bursts and promotions.",
+  "Promotion through NUMA hint faults sampled only on CXL nodes, filtered by the active LRU list so a page must be touched twice before it moves, plus optional page-type-aware allocation and new vmstat counters for observability.",
+  "An evaluation on production services showing throughput within about 0.5% of all-local memory at a 2:1 local-to-CXL ratio and up to 18% above default Linux, with most patches merged into Linux 5.18."
  ],
  "sections": [
   {
-   "title": "1-2 Introduction and motivation",
+   "title": "Abstract and 1 Introduction",
    "page": 1,
-   "summary": "Memory is a growing part of rack cost and CXL offers a middle tier with DRAM-like semantics. The question is how to place pages so the hot ones stay local.",
+   "summary": "The introduction frames memory as a growing share of datacentre cost and CXL as a way to add cheaper capacity that software sees as an ordinary, CPU-less NUMA node. Linux's memory management was built for uniform DRAM and performs badly when one node is slower. The paper first measures production applications with a new profiler, Chameleon, and reports four observations: much memory is warm or cold, anonymous memory is hotter than file memory, access patterns are stable for minutes to hours, and physical pages change temperature quickly as memory is reused. TPP is then built from three mechanisms (lightweight demotion, decoupled allocation and reclamation, reactive promotion) plus optional type-aware allocation, and is claimed to come within 1% of all-local memory.",
    "notes": [
     {
      "page": 1,
-     "quote": "From a software perspective, CXL-Memory appears to",
-     "kind": "definition",
-     "note": "CXL memory shows up as a NUMA node with no CPUs, byte-addressable and cache-coherent. That is why the kernel's NUMA machinery can be reused rather than building a new abstraction."
+     "quote": "TPP makes a tiered memory system performant as",
+     "kind": "critique",
+     "note": "The headline \"within 1% of an ideal all-local baseline\" holds for the production-like 2:1 ratio, where local memory is meant to hold the whole hot working set, so the bar is to avoid mistakes rather than to cope with scarcity. At 1:4, Cache2 loses 5%. More importantly, these numbers come mostly from a dual-socket server configured to imitate CXL, not from CXL hardware, and they report throughput only. The abstract's phrasing invites readers to conclude that CXL memory is free performance-wise; the evidence shows that good placement hides a remote-socket-like latency for these services at a generous ratio."
     },
     {
-     "page": 3,
-     "quote": "around 50-100 nanoseconds of extra latency over normal DRAM access",
-     "kind": "context",
-     "note": "CXL adds roughly 50 to 100 ns over local DRAM, giving 170 to 250 ns, similar to a remote socket. That makes it a good warm tier, far faster than SSD or network memory.",
-     "refs": [
-      "legoos-a-disseminated-distributed-os-for-hardwar-2018"
-     ]
-    },
-    {
-     "page": 3,
-     "quote": "find that 55-80% of an",
-     "kind": "result",
-     "note": "In four large production applications, 55 to 80 percent of allocated memory is idle in any two-minute window. This cold share is the opportunity for a cheaper second tier."
-    },
-    {
-     "page": 3,
-     "quote": "Even if a page gets multiple accesses within a tracking cycle, IPT-",
-     "kind": "limitation",
-     "note": "Idle page tracking only says whether a page was touched, works on physical addresses, and costs 20 to 90 percent overhead on big working sets. That motivated a new tool."
+     "page": 1,
+     "quote": "CXL-Memory appears to a system as a CPU-less NUMA node",
+     "kind": "key",
+     "note": "This single abstraction choice drives the whole design. Exposing CXL memory as a NUMA node, rather than as a block or swap device or a special allocator, means every existing interface (malloc, mmap, page cache, NUMA policies, migration) works unchanged, and pages stay byte-addressable wherever they live. The price is that Linux's NUMA logic assumes nodes have CPUs: NUMA balancing moves pages toward the CPU that touches them, and a CPU-less node has none, so default behaviour does nothing useful for it. TPP is essentially the set of changes needed to make the NUMA machinery treat one node as a lower tier rather than a peer."
     }
    ]
   },
   {
-   "title": "3 Characterising datacentre applications with Chameleon",
+   "title": "2 Motivation",
+   "page": 2,
+   "summary": "Memory's share of rack TCO and power has risen across Meta's hardware generations to about a third. Server memory design is tied to the CPU's supported DRAM generation, power-of-two capacities and a few fixed bandwidth-capacity points, which forces buying capacity to get bandwidth and strands resources. CXL, built on PCIe, offers coherent, byte-addressable memory at roughly remote-socket latency (50 to 100 ns more than local DRAM) with link bandwidth comparable to a socket interconnect, and lets memory of any technology be attached. Services rarely touch all their memory, so a slower tier could hold the idle part, but existing profilers based on idle page tracking or heavy PEBS use are too expensive and not page-type-aware.",
+   "notes": [
+    {
+     "page": 2,
+     "quote": "memory is becoming the more",
+     "kind": "critique",
+     "note": "Figure 3 establishes that memory is expensive, but the paper never closes the loop on cost. CXL memory built from the same DDR5 DRAM costs the same per gigabyte plus a controller, a card or backplane slot and its power, so a 2:1 local-to-CXL split saves money only if the CXL tier uses cheaper media (reused DDR4, denser lower-binned parts) or lets each server carry less total memory through pooling. None of that is quantified. Later Microsoft work on Pond (ASPLOS 2023) did put numbers on pooling savings, and industry discussion converged on reusing older DIMMs behind CXL controllers as the main economic case."
+    },
+    {
+     "page": 3,
+     "quote": "CXL adds around 50-100 nanoseconds of extra latency over normal DRAM",
+     "kind": "hindsight",
+     "note": "This latency claim, which the whole evaluation leans on, came from vendor guidance before devices existed. Measurements on real Sapphire Rapids systems with ASIC-based CXL memory, notably Sun et al.'s \"Demystifying CXL Memory\" (MICRO 2023), found latency roughly 1.5 to 2.5 times local DRAM depending on the device, often above a remote socket, and per-device bandwidth well below a full set of DDR5 channels. Those studies also found that for bandwidth-heavy workloads, deliberately interleaving some traffic onto CXL can beat keeping everything local. The NUMA-like picture is approximately right, but the slow tier is slower and narrower than the paper assumes."
+    },
+    {
+     "page": 3,
+     "quote": "utes interval (§3.2). Moving this cold memory to a slower memory",
+     "kind": "critique",
+     "note": "Compare the numbers here with section 3.2. This paragraph says 55 to 80% of allocated memory stays idle within any two-minute window; section 3.2 says the same applications use 22 to 80% of allocated memory within two minutes, which implies 20 to 78% idle, and Data Warehouse touches only 20%. The ranges are not consistent, and the motivation quotes the favourable end. The practical point survives (a large fraction is cold for minutes), but a two-minute idle window is a weak test of whether memory can live a few hundred nanoseconds further away: what matters is the access rate to the pages placed there, and Figure 11 shows many cold pages come back within ten minutes."
+    }
+   ]
+  },
+  {
+   "title": "3 Characterising datacentre applications (Chameleon)",
    "page": 3,
-   "summary": "Chameleon samples last-level cache misses with PEBS, rotates over core groups and aggregates per page in intervals, with a bitmap of activity. It is used on Web, Cache, Data Warehouse and Ads.",
+   "summary": "Chameleon samples last-level-cache misses for loads, and TLB misses for stores because x86 lacks a precise event for LLC-missing stores, at one sample per 200 events, rotating across core groups every 5 seconds. A worker thread translates sampled virtual addresses, keeps a 64-bit history per page with one bit per one-minute interval, and reports per-type heat. It costs 3 to 5% of a core on production machines and 7% throughput on a synthetic bandwidth-bound job. On web, cache, data-warehouse and ads services, much allocated memory is cold over two minutes; anonymous pages are far hotter than file pages except where tmpfs holds the cache's data; anon and file shares stay steady over hours; throughput tracks anon usage for some services; and many cold pages are re-accessed within ten minutes.",
    "notes": [
     {
      "page": 4,
-     "quote": "sampling rate is configured as one sample for every",
+     "quote": "Collector samples last level cache (LLC) misses",
      "kind": "method",
-     "note": "One sample per 200 events is the accuracy and overhead trade-off. Cores are duty-cycled in groups every 5 seconds, and a 64-bit bitmap per page records activity across intervals. CPU overhead is 3 to 5 percent of one core."
+     "note": "Sampling LLC misses rather than all accesses is the right definition of hotness for tiering, and it is easy to miss why. A page whose accesses hit in the CPU caches puts no load on memory, so it does not care which tier backs it; only accesses that reach DRAM pay the CXL penalty. Idle-page tracking, by contrast, sees the page-table accessed bit, which is set by cache hits too and records only whether a page was touched, not how often. The weakness is on the store side: TLB misses for stores are a different and noisier proxy, so write-heavy pages may be misjudged, a hardware gap the authors say they raised with vendors."
+    },
+    {
+     "page": 4,
+     "quote": "we chose servers where system-",
+     "kind": "critique",
+     "note": "Profiling only servers below 80% CPU and memory use, for a few hours, selects the periods when there is most slack and least pressure, which are not the periods that decide whether a slow tier is safe. Peak load is when working sets expand, allocation rates spike and the hot fraction is largest. The paper also observes that Chameleon costs 7% on a bandwidth-bound synthetic job, which suggests sampling perturbs exactly the memory-intensive cases of interest. The characterisation is good enough to show the opportunity exists, but not to size the local tier for peak; production sizing would need peak-hour profiles."
     },
     {
      "page": 5,
-     "quote": "However, the fraction of anons (anonymous pages) remain hot is higher than the fraction of files",
+     "quote": "Cache, and Ads use 95–98% of the system’s total memory capac-",
      "kind": "result",
-     "note": "In Web, 35 to 60 percent of anon pages are hot in two minutes, against 3 to 14 percent of file pages. Heap and stack data is hotter than file cache, so placement should know the page type."
+     "note": "Read Figure 7 as stacked bands: of the memory each service allocates, how much was touched in the last minute, two, five and ten minutes, and how much stayed cold. The striking cases are Web and Ads, which fill nearly all of the server's memory but touch well under half of it in two minutes, and Data Warehouse, which touches only about a fifth. That gap between allocated and active memory is the whole economic opportunity. Keep in mind that \"touched\" means sampled LLC misses at 1 in 200, so pages with light but steady access may appear cold when they are not, which biases the cold fraction upward."
     },
     {
      "page": 5,
-     "quote": "Observation: A significant portion of a datacenter application’s",
+     "quote": "Observation: A large fraction of anon pages is hot, while file",
+     "kind": "critique",
+     "note": "This generalisation becomes the basis for TPP's optional policy of placing file pages on the CXL node first, and the paper's own data shows where it breaks. Cache services keep their actual data in tmpfs, which the kernel accounts as file-backed and shared memory, and for Cache2 file pages are about as hot as anonymous ones over two minutes. So \"file means cold\" is a property of some services, not of page types. The safer statement is that page type is a useful prior that the promotion mechanism must be able to override, and the evaluation of type-aware allocation (Table 2) shows Cache2 still serving 28% of traffic from CXL under it."
+    },
+    {
+     "page": 5,
+     "quote": "Cold page re-access time varies for workloads.",
      "kind": "key",
-     "note": "Cold memory stays cold for minutes, and access patterns are steady over minutes to hours. That is enough time for a kernel policy to observe and act."
-    },
-    {
-     "page": 5,
-     "quote": "Cold pages often get re-accessed at a later point.",
-     "kind": "limitation",
-     "note": "Web re-accesses about 80 percent of cold pages within ten minutes. Randomly offloading cold memory hurts, so promotion must be as good as demotion."
+     "note": "This observation is why demotion must be reversible and why swapping is the wrong mechanism. Figure 11 shows that for Web about 80% of pages that go cold are touched again within ten minutes: they are warm, not dead. Sending them to swap would turn each return into a major fault and a page-sized read; leaving them on a slow node costs a few hundred nanoseconds per cache miss and lets the kernel promote them back if they heat up. Data Warehouse is the opposite case, where new allocations dominate, so the important mechanism there is making sure fresh pages land locally, which is what the allocation headroom addresses."
     }
    ]
   },
   {
-   "title": "4 Design principles",
+   "title": "4 Design principles of TPP",
    "page": 6,
-   "summary": "TPP is built in the kernel, using LRU lists and NUMA hint faults for temperature, and keeps load and store access to the CXL node rather than treating it as swap.",
+   "summary": "Three design questions are answered. Placement should live in the kernel, because a user-space migrator pays context switches and keeps duplicate page metadata that does not scale fleet-wide. Hotness detection should be cheap and portable: PEBS is vendor-specific and has too few counters for an always-on kernel feature, accessed-bit scanning needs TLB flushes, and huge-page sampling only suits huge pages. TPP uses the kernel's existing LRU lists to find cold pages locally and NUMA-balancing hint faults only on the CXL node to find hot pages there. CXL memory should be exposed as memory, not as swap, so that warm pages remain load-store accessible; Meta's TMO is treated as a complementary layer above.",
    "notes": [
     {
      "page": 6,
-     "quote": "Considering these, we design TPP as a kernel feature",
-     "kind": "method",
-     "note": "A user-space mover pays context switches and history memory that do not scale on every server. It is fine for short profiling but not as an always-on fleet component."
+     "quote": "as PEBS counters are not standardized across CPU vendors, a generic",
+     "kind": "context",
+     "note": "This rejects the hotness signal most later research chose. HeMem (2021) and Memtis (SOSP 2023) build placement on PEBS samples and get finer, more accurate hotness than LRU position, at the cost of being tied to Intel's event model, needing counters that compete with profiling tools, and running a sampling thread. TPP's choice reflects its goal of a vendor-neutral upstream kernel feature that is always on across a heterogeneous fleet, including AMD machines. Neither side is simply right: academic systems routinely beat TPP on placement accuracy in their own evaluations, while TPP's mechanisms are the ones that shipped in mainline Linux."
     },
     {
      "page": 7,
-     "quote": "Combining LRUs and NUMA Balancing, we can detect most",
+     "quote": "page fault as a temperature detection mechanism for CXL-Memory.",
      "kind": "method",
-     "note": "Hardware sampling counters are not portable across vendors. Existing LRU lists for local-node cold pages and page-fault sampling for the CXL node need no new hardware and run at near zero overhead."
+     "note": "Limiting hint-fault sampling to the CXL node is a neat cost argument: pages on the local node are already where a hot page should be, so faulting them yields no useful decision, and the slow node is expected to hold mostly cold pages, so few sampled pages fault. But the detection speed then depends on how fast the scanner covers the CXL node. NUMA balancing unmaps a fixed amount per scan period (256 MB by default per the paper), so on a large slow tier, such as the 1:4 configuration with hundreds of gigabytes, a newly hot page can wait a long time before it is sampled, and with the two-touch rule it needs two hits. Detection latency grows with CXL capacity."
     },
     {
      "page": 7,
      "quote": "However, we do not plan to use CXL-Memory as an in-memory",
      "kind": "key",
-     "note": "A swap abstraction would throw away cache-line load and store, since each access to a swapped page becomes a major fault that reads a whole page. That would push effective latency far over 200 ns."
+     "note": "The case against swap is quantitative. A swapped page costs a major fault (several microseconds of kernel work) plus copying 4 KB back on first access, then it lives locally again whether or not it deserves to. A page on a CXL node costs perhaps 100 to 150 ns extra per cache-line miss and stays there until promotion decides otherwise. For warm pages, accessed occasionally, the second is far cheaper; for truly dead pages, compression to zswap saves more capacity. That is why TPP and TMO compose: demotion handles warm data on the CXL tier, and pressure-driven swap handles cold data below it, as section 6.3.2 later shows."
     }
    ]
   },
   {
-   "title": "5 TPP for CXL-Memory",
+   "title": "5.1-5.2 Migration for lightweight reclamation and decoupled allocation",
    "page": 7,
-   "summary": "Four pieces: demote cold pages by migration, decouple the reclamation target from the allocation threshold to keep free headroom, promote trapped hot pages with a hysteresis filter, and optionally allocate file caches on the slow tier.",
+   "summary": "When the local node fills, default Linux reclaims by swapping or dropping pages, and new allocations spill onto the CXL node until reclaim catches up. TPP instead puts reclaim candidates from the inactive anonymous and file LRU lists on a demotion list and migrates them asynchronously to the nearest CXL node, falling back to normal reclaim only if migration fails; CXL nodes reclaim to swap as usual. Separately, it splits the watermark that triggers reclaim from the one that permits allocation: reclaim continues until free memory reaches a higher demotion watermark (2% of capacity by default), while allocation proceeds above a lower allocation watermark. The result is a standing headroom of free local pages for allocation bursts and for promotions.",
    "notes": [
     {
      "page": 7,
      "quote": "Migration to a NUMA node is orders of magnitude faster than",
-     "kind": "method",
-     "note": "Candidates picked by the normal LRU go to a demotion list and are migrated asynchronously. If migration fails, it falls back to standard reclaim. Inactive anon pages are scanned too, since demoted pages are still in memory."
+     "kind": "critique",
+     "note": "Faster than swapping to disk, certainly, but migration is not cheap, and the paper's cost accounting for it is thin. Moving a 4 KB page requires unmapping it in every process that maps it, shooting down TLB entries on all CPUs that may cache the translation, copying the data and remapping. For shared or heavily mapped pages the TLB shootdowns dominate and interrupt other cores. The paper reports a steady-state migration rate of 4 to 16 MB/s and calls the overhead negligible, which is plausible at that rate, but it does not measure CPU time spent in migration or the cost during warm-up bursts, when demotion runs 44 times faster than default reclaim."
     },
     {
-     "page": 8,
-     "quote": "we decouple the logic of ‘reclamation stop’ and",
-     "kind": "key",
-     "note": "Reclamation keeps going until a demotion watermark that sits above the allocation watermark. The headroom lets bursts of short-lived, hot allocations land locally and gives promotions somewhere to go."
-    },
-    {
-     "page": 8,
-     "quote": "reclamation starts as soon as only a 2% of the local node’s capacity",
-     "kind": "method",
-     "note": "A sysctl, demote_scale_factor, sets the threshold at 2 percent by default. Too aggressive and hot data thrashes between nodes when the hot set is larger than local memory."
-    },
-    {
-     "page": 8,
-     "quote": "Ping-Pong due to Opportunistic Promotion.",
+     "page": 7,
+     "quote": "As allocation on CXL-node is not performance",
      "kind": "limitation",
-     "note": "Default NUMA Balancing promotes on the first fault. Rarely used pages then take local space and are demoted again, wasting bandwidth in both directions."
+     "note": "The two-tier design treats the CXL node as the end of the line: it reclaims to swap with default policy, and when several CXL nodes exist the demotion target is chosen by static distance. That is adequate for one local DRAM tier and one CXL tier, but it does not handle chains (local DRAM, CXL DRAM, CXL with slower media, compressed memory) or different CXL devices with different latencies and bandwidths. Linux later added an explicit memory-tiers framework (around 6.1) where drivers report each node's abstract distance and demotion follows tiers rather than raw NUMA distance, a generalisation this paper's static rule anticipated but did not provide."
     },
     {
      "page": 8,
-     "quote": "we mark the page as accessed and",
-     "kind": "method",
-     "note": "A faulted page on the inactive LRU is moved to the active list and not promoted. It is promoted only if it faults again while active, which adds hysteresis. Separate anon and file LRUs give each type its own rate."
-    },
-    {
-     "page": 8,
-     "quote": "we allow an application allocating caches",
-     "kind": "method",
-     "note": "An optional policy puts file cache on the CXL node first and promotes only if it proves hot. This avoids cold caches filling local memory during warm-up and pushing anon pages out."
+     "quote": "allocation bursts (that are often related to request processing and,",
+     "kind": "key",
+     "note": "This is the least obvious and probably most important idea in TPP. Under default Linux, reclaim starts only when free memory falls below a low watermark and allocation waits until reclaim reaches the high one, so a burst of allocations outruns reclaim and the overflow lands on the CXL node. In request-serving code those pages are fresh, hot and short-lived, so they die before promotion could ever move them, and the service pays CXL latency on its hottest data. Reclaiming ahead to a higher target means bursts land locally, and the headroom also gives promotion somewhere to put pages. Section 6.2 shows promotion nearly halts without it."
     }
    ]
   },
   {
-   "title": "6 Evaluation",
-   "page": 9,
-   "summary": "On pre-production CPUs with FPGA CXL cards and emulated dual-socket setups, TPP is compared with default Linux, NUMA Balancing, AutoTiering and TMO at 2:1 and 1:4 local-to-CXL ratios.",
+   "title": "5.3 Page promotion from the CXL node",
+   "page": 8,
+   "summary": "Pages end up on the CXL node because allocations overflow or because demoted pages heat up again. TPP reuses NUMA balancing: a kernel task periodically unmaps sampled pages so the next access takes a minor hint fault, but TPP samples only CXL nodes and promotes to the local node of the faulting task, ignoring the allocation watermark so promotion can force further demotion of colder pages. Default NUMA balancing promotes on the first fault, which moves rarely used pages and causes ping-pong. TPP promotes only pages already on the active LRU list; a page found on the inactive list is marked accessed and moved to the active list, so a second fault promotes it.",
    "notes": [
+    {
+     "page": 8,
+     "quote": "While promoting a CXL-node’s trapped hot pages, we ignore",
+     "kind": "critique",
+     "note": "Ignoring the allocation watermark on promotion is a deliberate push: a hot page should win local memory even if that triggers reclaim of colder pages. It works when the hot set fits in local memory, which is the 2:1 production assumption. When it does not, every promotion forces a demotion, and the system pays two migrations per decision with no improvement in steady state. The active-LRU filter reduces this, but there is no rate limit on promotion in TPP itself. Upstream Linux later added promotion rate limiting and an automatically adjusted hotness threshold (Huang Ying's patches around 6.0), which address precisely this failure mode."
+    },
+    {
+     "page": 8,
+     "quote": "To solve this ping-",
+     "kind": "method",
+     "note": "The two-touch rule is a classic second-chance filter, the same idea as Linux's active and inactive lists themselves or the 2Q and ARC caches: one access may be noise, two accesses separated by a scan interval suggest reuse. Its cost is delay, roughly one more scan period before a genuinely hot page moves, which Figure 18 shows as about five extra minutes to converge. Its benefit is an 11 times reduction in promotions and a 48% higher promotion success rate. Note the subtle dependency: it relies on CXL-node LRU state, which only ages under pressure, hence the trick of moving faulted inactive pages to the active list immediately so the filter still works on an idle CXL node.",
+     "refs": [
+      "arc-a-self-tuning-low-overhead-replacement-cache-2003"
+     ]
+    },
+    {
+     "page": 8,
+     "quote": "This helps TPP add some hysteresis to page promotion. Besides,",
+     "kind": "hindsight",
+     "note": "Relying on the active and inactive LRU lists ties TPP to a kernel data structure that has since changed. Multi-Gen LRU, merged in Linux 6.1, replaces the two lists with generations and different ageing, so \"is this page active\" no longer means the same thing, and tiering code had to be adapted. The broader lesson is that TPP's hotness signal is whatever the reclaim subsystem happens to track. Research systems that use explicit access counts (PEBS samples in Memtis, hardware access counters proposed for CXL devices) decouple placement from reclaim, which makes them more precise and less fragile, at the cost of portability."
+    }
+   ]
+  },
+  {
+   "title": "5.4-5.5 Page type-aware allocation and observability",
+   "page": 8,
+   "summary": "As an option, applications can have page-cache and tmpfs allocations placed on the CXL node from the start while anonymous memory stays local, because services often read many files during warm-up and those caches otherwise crowd out anonymous memory and force later promotions. Hot file pages still get promoted. For operations, TPP adds vmstat counters for demotions and promotions by page type, promotion attempts and failures by cause, and a PG_demoted page flag to count pages that are promoted after being demoted, a direct measure of thrashing.",
+   "notes": [
+    {
+     "page": 9,
+     "quote": "To track the ping-pong issue mentioned in §5.3, we utilize the",
+     "kind": "context",
+     "note": "This small section reflects the paper's production origin more than any other. A placement policy that cannot be observed cannot be deployed across hundreds of thousands of servers, because when a service regresses an operator must be able to tell whether pages are thrashing between tiers, promotion is failing for lack of space, or the slow tier is simply too full. Counting demoted pages that come back as promotion candidates gives a direct thrash signal. Academic tiering systems rarely ship such counters; that TPP's became part of the upstream interface is one reason its design, rather than a more accurate research policy, ended up in mainline."
+    }
+   ]
+  },
+  {
+   "title": "6 Evaluation setup and 6.1 Effectiveness of TPP",
+   "page": 9,
+   "summary": "TPP runs on Linux 5.12 with production services on live traffic. Pre-production CXL 1.1 CPUs with FPGA CXL cards were used only for functional validation, because the FPGA adds about 250 ns over the target latency; performance runs use dual-socket servers with one socket's cores disabled so its memory acts as a CPU-less node. Two capacity ratios are used: 2:1 local to CXL (the intended production shape) and 1:4 (a stress test). At 2:1, default Linux loses 16.5% on Web because file pages from warm-up fill local memory and new anonymous pages land on CXL; TPP loses 0.5%. Cache services lose 2 to 3% on default Linux and under 0.5% with TPP; Data Warehouse is unaffected either way. At 1:4, Cache1 and Cache2 lose 14% and 18% on default Linux and 0.5% and 5% with TPP. Varying emulated CXL latency changes little for TPP.",
+   "notes": [
+    {
+     "page": 9,
+     "quote": "than our eventual target, we use them for the functional validation.",
+     "kind": "critique",
+     "note": "This is the largest threat to validity and it is easy to read past. All performance numbers come from a remote socket pretending to be CXL. The latency is about right per vendor guidance, but a remote socket differs in bandwidth (UPI links rather than a PCIe 5.0 x16 link per device), in how coherence traffic and queueing behave under load, and in tail latency. The FPGA cards that were real CXL were too slow to use. So the results establish that TPP places pages well on a two-node system with a 1.8x latency gap; whether real devices behave the same was left to later papers, which found them slower and narrower than assumed."
+    },
     {
      "page": 9,
      "quote": "Default Linux is 44 × slower than TPP during",
      "kind": "result",
-     "note": "On Web1 default Linux reclaims 44 times slower, so file cache from start-up fills local memory and anon pages end up stuck on CXL. Only 22 percent of accesses are local, and throughput falls 16.5 percent. TPP keeps 90 percent local and loses 0.5 percent."
+     "note": "The Web result is the clearest demonstration of what goes wrong without TPP, and it is mostly a warm-up story. During initialisation Web1 reads its bytecode and binaries, filling local memory with file pages. Default reclaim frees local memory 44 times more slowly than TPP's migration-based demotion, so the anonymous pages allocated as the service starts serving land on the CXL node, and nothing ever moves them back because default Linux has no promotion for a CPU-less node. Only 22% of accesses are local, costing 16.5% throughput. TPP fixes this by demoting the cold file pages quickly; a simpler alternative, preferring file pages on CXL from the start, gets nearly the same result (Table 2)."
     },
     {
      "page": 10,
-     "quote": "even though the local node’s capacity is only 20% of",
-     "kind": "result",
-     "note": "In the 1:4 setting for Cache1, TPP stays within 0.5 percent of baseline with local memory at 20 percent of the working set. Default Linux loses 14 percent."
-    },
-    {
-     "page": 10,
-     "quote": "This increases the average memory access latency",
-     "kind": "result",
-     "note": "Across several CXL latencies, default Linux leaves 22 to 25 percent of hot pages trapped, raising latency seven times and losing 2.2 to 2.8 times more throughput than TPP."
-    },
-    {
-     "page": 11,
-     "quote": "This reduces the page promotion rate by 11 × .",
-     "kind": "result",
-     "note": "The active-LRU filter cuts promotion rate 11 times and demote-then-promote cases by half, improving throughput 2.4 percent. Without decoupling, promotion nearly halts and throughput drops 12 percent."
-    },
-    {
-     "page": 11,
-     "quote": "NUMA Balancing helps when the reclaim mechanism can provide",
-     "kind": "result",
-     "note": "NUMA Balancing stops promoting when local memory is full and loses 17 percent on Web1. AutoTiering's fixed promotion buffer fills up and it crashed in the 1:4 setup. Table 1 shows TPP at 95 to 99.9 percent of baseline across workloads."
-    },
-    {
-     "page": 12,
-     "quote": "TPP with TMO. We run TMO with TPP and observe they are",
-     "kind": "context",
-     "note": "TMO offloads to swap based on pressure stalls. Together, TMO's reclaim first demotes to CXL, giving semi-hot pages a second chance, cutting stalls from TMO's major faults by 30 percent and adding 3 percent memory savings."
+     "quote": "Yet, throughput drop is",
+     "kind": "critique",
+     "note": "Cache2 at 1:4 is the case where the hot working set does not fit locally, with 41% of memory traffic still served from CXL, and TPP loses 5% throughput. That is the realistic result for aggressive memory expansion, and it is reported only as throughput. For a cache service, the user-visible effect of 41% of accesses taking an extra 100 ns or more is in request tail latency, especially for requests that touch many objects, and p99 latency is not reported anywhere in the evaluation. Operators deciding whether to put a latency-critical service on a 1:4 machine would need exactly that number."
     }
    ]
   },
   {
-   "title": "7 Discussion",
+   "title": "6.2 Impact of TPP components",
+   "page": 10,
+   "summary": "Using Cache1 at 1:4, the authors remove features one at a time. Without decoupled allocation and reclamation, the allocation rate is capped by reclaim, bursts land on CXL, freed local pages are consumed by allocations before promotions can use them, promotion nearly stops, 55% of traffic comes from CXL and throughput falls 12%; with decoupling, local allocation rises 1.6 times at the 95th percentile and promotion runs at 50 KB/s on average. The active-LRU filter cuts promotions 11 times and repeat promotions of demoted pages by half, raises promotion success 48% and throughput 2.4%, at the cost of five extra minutes to converge. Type-aware allocation gives near-all-local throughput for Web and Cache.",
+   "notes": [
+    {
+     "page": 11,
+     "quote": "Considering active LRU pages as promotion candidates helps TPP add",
+     "kind": "result",
+     "note": "Read these ablation numbers together. The filter cuts promotions by 11 times yet improves local accesses by only 4% and throughput by 2.4%, which says that most of the promotions it removes were useless rather than harmful, and that the main damage they did was consuming the local headroom so that useful promotions failed. That interaction between promotion and headroom is the point: the components are not independent, and the decoupled watermarks matter more (12% throughput) than the hysteresis. Only one workload and one ratio are used for the ablation, so how the components rank elsewhere is not shown."
+    }
+   ]
+  },
+  {
+   "title": "6.3 Comparison against existing solutions",
+   "page": 11,
+   "summary": "Against default NUMA balancing, which promotes on the first fault and relies on default reclaim, TPP wins clearly: on Web1 at 2:1, NUMA balancing reclaims 42 times more slowly, promotes 11 times more slowly, serves only 20% of traffic locally and loses 17.2% throughput. AutoTiering reclaims faster but keeps a fixed promotion buffer that fills in bursts, losing 13%; it crashes at 1:4, and TPP at 1:4 beats it at 2:1. TMO used with CXL as swap fills only 7 to 61% of CXL capacity because it only reclaims into it, against 83 to 92% for TPP. Run together, TMO creates headroom that cuts TPP's migration failures and TPP turns TMO's swapping into demote-then-swap, cutting stalls by 30% and saving 3% more memory.",
+   "notes": [
+    {
+     "page": 11,
+     "quote": "We can not setup AutoTiering with 1:4 configuration. It fre-",
+     "kind": "critique",
+     "note": "The baselines are weaker than the text suggests. AutoTiering is an academic prototype built for Optane-era kernels, run here on production services, and it crashes under the stress configuration; NUMA balancing was never designed for a CPU-less slow node. Neither is a tuned competitor. The fairer comparison, Intel's parallel upstream series for demotion and promotion (cited as Huang et al.), is discussed only in related work. HeMem and other PEBS-based systems are not compared at all. The comparison shows TPP beats what was available in the kernel, which was the practical question for Meta, not that it is the best placement policy."
+    },
+    {
+     "page": 12,
+     "quote": "TPP makes (z)swap a",
+     "kind": "key",
+     "note": "The TPP and TMO interaction is a clean argument for a hierarchy rather than a single mechanism. With CXL as a middle tier, a page leaving local memory first lands on CXL, where it is still load-store accessible, and continues down CXL's LRU toward zswap only if it stays cold. Semi-hot pages get a second chance, so fewer swapped pages are needed again, major-fault stalls fall by 30%, and because TMO throttles on stalls, it can reclaim more (16.5% against 13.5% of capacity). This is the operating-system version of an inclusive cache hierarchy, and it explains why Meta presented TPP and TMO as layers rather than alternatives."
+    }
+   ]
+  },
+  {
+   "title": "7 Discussion, future research and 8 Related work",
    "page": 12,
-   "summary": "Open problems: multi-tenant QoS, memory bandwidth expansion policies and use with huge pages.",
+   "summary": "The authors list three directions. Multi-tenant hosts need QoS-aware tiering because TPP lets tenants compete for local memory without regard to priority. Bandwidth-bound applications could benefit from placing some bandwidth-heavy, latency-tolerant pages on CXL deliberately rather than only cold pages. Hardware could help with memory-side caches and prefetchers on the CXL controller and with data-movement engines, though measured migration traffic of 4 to 16 MB/s is low. Related work contrasts TPP with hardware- and application-guided placement, address-space profilers that need TLB invalidations, in-memory swapping, Optane-era tiering (Nimble, AutoTiering, Huang et al.) and RDMA-based disaggregation.",
    "notes": [
     {
      "page": 12,
-     "quote": "TPP may provide sub-optimal performance.",
+     "quote": "Allocation Policy for Memory Bandwidth Expansion. For",
+     "kind": "hindsight",
+     "note": "This future-work paragraph turned out to name the main flaw in TPP's objective. TPP assumes the best placement is all hot pages local, which is true only when local bandwidth is not saturated. When it is, local access latency rises with queueing and moving some traffic to CXL lowers average latency. Colloid (\"Tiered Memory Management: Access Latency is the Key!\", SOSP 2024) built on this, balancing measured access latency across tiers instead of maximising local hits, and reported large gains over TPP-style placement under contention. Interleaving policies in Linux (weighted interleave, merged in 6.9) and the Caption work on real CXL devices pursue the same idea."
+    },
+    {
+     "page": 12,
+     "quote": "Tiered Memory for Multi-tenant Clouds. In a typical cloud,",
      "kind": "limitation",
-     "note": "With tenants of different priority sharing memory tiers, TPP is oblivious to QoS and may give poor results. The paper leaves a QoS-aware layer on top for future work."
+     "note": "TPP is a per-machine, per-page policy with no notion of who owns a page. On a shared host, a batch job with a large, moderately warm working set can push a latency-critical service's pages onto CXL simply by being busier. Meta's fleet mostly runs one main service per host, which is why this was deferred, but public clouds cannot defer it. Microsoft's Pond (ASPLOS 2023) took a different route for VMs: predict per VM how much memory it will not touch and give it that much pool memory as a separate NUMA node, making the split a provisioning decision with a feedback loop rather than a kernel placement policy.",
+     "refs": [
+      "memory-resource-management-in-vmware-esx-server-2002"
+     ]
     }
    ]
   }
  ],
+ "evaluation": "The evaluation answers one question well: on a two-node system with a roughly 1.8 times latency gap, does TPP keep the hot pages of Meta's services in fast memory? It does. At the production 2:1 ratio, throughput is within 0.5% of all-local for Web, Cache and Data Warehouse, against losses of up to 16.5% for default Linux, and local-access fractions rise to around 90%. At the 1:4 stress ratio, TPP holds Cache1 within 0.5% and Cache2 within 5%. Ablations on Cache1 at 1:4 show decoupled watermarks are the most important component and the active-LRU filter cuts useless promotions 11 times. Comparisons with NUMA balancing, AutoTiering and TMO, and the combined TPP plus TMO run, round it out.\n\nHow to read it critically:\n\n- **Emulated hardware.** Performance numbers come from dual-socket servers with one socket's CPUs disabled. Real CXL 1.1 FPGA cards were too slow and were used only to check function. Later measurements on ASIC devices found higher latency and lower bandwidth than the emulation, so absolute results are optimistic and bandwidth effects are untested.\n- **Throughput only.** No request latency percentiles are reported, though the services are request-serving and tiering usually shows up first in the tail. The Cache2 1:4 case, with 41% of traffic on CXL, is where this matters most.\n- **Favourable ratio.** At 2:1 the hot set fits locally by design, so the test is whether TPP avoids mistakes, which default Linux makes mainly during warm-up. A simpler fix for that specific failure, preferring file pages on CXL, does nearly as well.\n- **Baselines.** Default Linux and NUMA balancing were not designed for CPU-less nodes, AutoTiering is a research prototype that crashes at 1:4, and Intel's parallel upstream patches and PEBS-based systems such as HeMem are not compared.\n- **Single runs and selection.** Results are from live production traffic, which is realistic but uncontrolled, with no variance reported, and the ablation uses one workload at one ratio.\n- **Cost.** The motivation is TCO, yet there is no estimate of money or power saved, no comparison with simply buying less DRAM and using TMO, and no CPU cost accounting for migration and hint faults beyond a 2% figure relative to NUMA balancing.\n\nThe central claim, that a few kernel changes make a slower NUMA tier nearly invisible to these services at 2:1, follows from the evidence. Claims about real CXL performance, aggressive ratios and other workloads need the later independent studies.",
+ "strengths": [
+  {
+   "point": "Measured opportunity before building",
+   "detail": "Chameleon's fleet characterisation established that large fractions of production memory are cold for minutes, that anonymous and file pages behave differently, and that cold pages often return within minutes. Those observations directly justify reversible, migration-based demotion over swap and the headroom for fresh allocations."
+  },
+  {
+   "point": "Identified the allocation-burst failure",
+   "detail": "The decoupling of allocation and reclamation watermarks fixes a failure that hotness-based policies miss: fresh, hot, short-lived pages spilling onto the slow node during bursts and dying before promotion can help. The ablation shows it is the most valuable component, worth 12% throughput on Cache1 at 1:4."
+  },
+  {
+   "point": "Small, portable, upstreamed",
+   "detail": "TPP reuses LRU lists, NUMA hint faults and page migration, needs no application changes or vendor-specific counters, and most of it merged in Linux 5.18 alongside Intel's parallel work. It became part of the kernel's general memory-tiering support rather than a research artefact."
+  },
+  {
+   "point": "Evaluated on real services",
+   "detail": "Results come from Meta's web, cache, data-warehouse and ads services on live traffic, with their real warm-up behaviour, file and anonymous mixes and allocation patterns, which exposed problems such as warm-up file caches crowding out anonymous memory that synthetic benchmarks would not show."
+  },
+  {
+   "point": "Built to be operated",
+   "detail": "New counters for demotions, promotions, failures by cause and a demoted-page flag let operators detect thrashing and diagnose placement problems across a fleet, an aspect most academic tiering systems ignore."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Performance measured on emulated CXL",
+   "detail": "A remote socket stands in for CXL memory, matching vendor-quoted latency but not real device bandwidth, queueing or tails. Later measurements on real devices (Sun et al., MICRO 2023) found the slow tier slower and narrower than assumed."
+  },
+  {
+   "point": "Latency-only objective",
+   "detail": "TPP assumes all hot pages should be local, which fails when local bandwidth saturates and queueing raises local latency. Colloid (SOSP 2024) and weighted interleaving in Linux 6.9 showed that balancing load across tiers can beat TPP-style placement under contention."
+  },
+  {
+   "point": "No tail latency or cost results",
+   "detail": "Throughput is the only application metric, though tiering harms request tails first, and the TCO motivation is never quantified in money, power or DRAM saved. Readers cannot tell what the 2:1 design actually buys."
+  },
+  {
+   "point": "Coarse, reclaim-coupled hotness",
+   "detail": "Hotness is inferred from LRU list position and two hint faults, so detection is slow on large CXL nodes (convergence took minutes) and tied to reclaim internals that later changed with multi-gen LRU. PEBS-based systems such as Memtis (SOSP 2023) place pages more precisely."
+  },
+  {
+   "point": "Weak baselines",
+   "detail": "Comparisons are against policies not designed for CPU-less nodes and a crashing research prototype; Intel's concurrent upstream tiering patches and PEBS-based systems are not compared experimentally."
+  },
+  {
+   "point": "Single-tenant, two-tier assumptions",
+   "detail": "There is no notion of page ownership or priority, demotion targets are chosen by static distance, and promotion has no rate limit. Upstream later added a memory-tiers framework and promotion rate limiting, and multi-tenant QoS remains open."
+  },
+  {
+   "point": "Static tuning",
+   "detail": "The 2% headroom and related thresholds are set empirically for Meta's services; the paper proposes but does not evaluate adaptive control, and upstream exposes them as tunables, leaving operators to tune per workload."
+  }
+ ],
+ "hindsight": "TPP did what it set out to do for Linux. Together with Intel's parallel work (Dave Hansen's demotion during reclaim in 5.15 and Huang Ying's NUMA-balancing promotion for memory tiers in 5.18), it gave the kernel a working model of a slower memory tier: demote by migration, keep headroom, promote with a filter. Follow-on upstream work generalised it. A memory-tiers framework (around Linux 6.1) lets drivers describe each node's performance; promotion gained rate limiting and adaptive thresholds (around 6.0); weighted interleave (6.9) lets bandwidth-bound applications spread pages across tiers deliberately. What shipped is a blend of TPP and Intel's ideas rather than TPP verbatim, and the active and inactive list dependency had to be reconciled with multi-gen LRU.\n\nResearch moved on two fronts. On **hotness**, PEBS-driven systems such as Memtis (SOSP 2023) argued that LRU position and hint faults are too coarse and showed better placement, while hardware vendors and the CXL consortium discussed device-side access counters, the hardware support TPP's discussion asked for. On **objective**, Colloid (SOSP 2024) showed that \"keep all hot pages local\" is wrong under bandwidth contention, where balancing access latency across tiers wins; Nomad (OSDI 2024) kept shadow copies to avoid thrashing during migration. Microsoft's **Pond** (ASPLOS 2023), published at the same venue, took the pooling view: predict how much of a VM's memory will go untouched, back that part with pool memory as a zero-core NUMA node, and correct mistakes by migration, which suits multi-tenant clouds where per-page kernel policy cannot see tenant priorities.\n\nThe **hardware** arrived more slowly and differently than the paper implies. Intel Sapphire Rapids and AMD Genoa shipped CXL 1.1 memory expansion in 2022 and 2023, and independent measurements (Sun et al., MICRO 2023, among others) found latencies and bandwidths that vary widely by device and are often worse than a remote socket. Industry interest shifted toward using CXL to reuse older DDR4 DIMMs and to add bandwidth, not only capacity, and toward CXL-attached memory for in-memory databases and pods (for example Tigon, 2025). Broad production deployment of CXL memory tiers across hyperscale fleets was still limited, as far as public information shows, several years after the paper said Meta was ready to onboard its first generation.\n\nThe parts that aged best are the ones that do not depend on CXL specifics: treat a slow tier as memory rather than swap, keep headroom for fresh allocations, add hysteresis to promotion, and expose counters so operators can see thrashing.",
+ "future": "Keep the abstraction (a slow tier as a CPU-less NUMA node with load-store access) and the three mechanisms: migration-based demotion, allocation headroom and filtered promotion. They are cheap, portable and already upstream.\n\nChange the objective from maximising local hits to minimising average and tail memory latency given measured load on each tier, so that bandwidth-heavy, latency-tolerant pages may live on CXL on purpose, as Colloid and weighted interleave suggest. Replace LRU-position hotness with access-frequency estimates from whatever the hardware provides (PEBS or IBS sampling, CXL device access counters), keeping LRU as the fallback where none exists. Add promotion rate limits and adapt the headroom from pressure-stall information rather than a fixed 2%.\n\nMake placement multi-tenant: give each cgroup or VM a share of fast memory with priorities, and promote within shares, so a busy batch job cannot evict a latency-critical service's pages. For VMs, combine Pond-style per-VM prediction of untouched memory with in-guest or hypervisor tiering for the rest. Use memory-side caches and copy engines on CXL controllers to reduce migration cost and the effective latency of the slow tier.\n\nEvaluate on real CXL devices with request tail latency targets and report TCO: dollars and watts saved per server against simply buying less DRAM with compressed swap. Open problems remain in multi-tier chains (local DRAM, CXL DRAM, CXL flash, compressed memory), in sharing a CXL pool across hosts with failure isolation, and in huge-page handling, since splitting and migrating 2 MB and 1 GB pages is costly and TPP largely sidesteps it.",
+ "refs": [
+  "legoos-a-disseminated-distributed-os-for-hardwar-2018",
+  "memory-resource-management-in-vmware-esx-server-2002",
+  "arc-a-self-tuning-low-overhead-replacement-cache-2003",
+  "tigon-2025",
+  "the-tail-at-scale-2013"
+ ],
  "terms": [
   {
-   "term": "CXL-Memory",
-   "meaning": "Memory attached over the CXL interface, seen by the OS as a CPU-less NUMA node with higher latency than local DRAM."
+   "term": "CXL (Compute Express Link)",
+   "meaning": "A cache-coherent interconnect on the PCIe 5.0 physical layer that lets devices, including memory expanders, be accessed with ordinary loads and stores; CXL 1.1 supports directly attached memory expansion."
   },
   {
-   "term": "Demotion / promotion",
-   "meaning": "Moving a page from fast local memory to slow CXL memory, or the reverse."
+   "term": "CPU-less NUMA node",
+   "meaning": "How CXL memory appears to Linux: a memory node with no cores, so all its accesses are remote and default NUMA balancing has no local CPU to move pages toward."
   },
   {
-   "term": "Anon vs file pages",
-   "meaning": "Anonymous pages hold heap, stack and mmap data. File pages are page cache for files."
+   "term": "Local memory and CXL-Memory",
+   "meaning": "The paper's names for the fast, CPU-attached DRAM tier and the slower, CXL-attached tier of any media."
+  },
+  {
+   "term": "Anonymous (anon) pages",
+   "meaning": "Memory not backed by a file, such as heap, stack and private mmap regions; in these services usually hotter than file pages."
+  },
+  {
+   "term": "File pages",
+   "meaning": "Page-cache pages backing files, including tmpfs; often cold in these services, except where tmpfs holds a cache's data."
+  },
+  {
+   "term": "Chameleon",
+   "meaning": "The paper's user-space profiler that samples LLC-miss loads and STLB-miss stores with PEBS and keeps a per-page activity bitmap per one-minute interval."
+  },
+  {
+   "term": "Demotion",
+   "meaning": "Moving a cold page from local memory to the CXL node by page migration during reclaim, instead of swapping it out or discarding it."
+  },
+  {
+   "term": "Promotion",
+   "meaning": "Migrating a page from the CXL node back to local memory after NUMA hint faults show it is being accessed and it is on the active LRU list."
+  },
+  {
+   "term": "Demotion watermark and allocation watermark",
+   "meaning": "TPP's split thresholds: background reclaim continues until free local memory reaches the higher demotion watermark, while new allocations proceed above the lower allocation watermark, leaving headroom."
   },
   {
    "term": "NUMA hint fault",
-   "meaning": "A minor page fault deliberately triggered on sampled pages so the kernel learns which CPU accesses them."
+   "meaning": "A minor fault NUMA balancing causes by temporarily unmapping sampled pages, used to learn which CPU touches a page; TPP samples only CXL nodes."
   },
   {
-   "term": "Active / inactive LRU",
-   "meaning": "Linux lists ordering pages by recent use; pages on the active list have been referenced more than once."
+   "term": "Active and inactive LRU lists",
+   "meaning": "Linux's per-node lists that approximate recency for reclaim; TPP promotes only pages on the active list, giving a two-touch filter."
+  },
+  {
+   "term": "Ping-pong",
+   "meaning": "Repeated promotion and demotion of the same rarely used pages, wasting migration bandwidth and local headroom."
+  },
+  {
+   "term": "TMO",
+   "meaning": "Meta's Transparent Memory Offloading, which uses pressure-stall information to drive reclaim into compressed memory or SSD swap; complementary to TPP."
+  },
+  {
+   "term": "PEBS",
+   "meaning": "Intel's Precise Event-Based Sampling, hardware that records the address of sampled memory events; used by Chameleon but rejected for TPP's in-kernel hotness detection."
   }
  ],
  "questions": [
-  "Why does TPP use migration for demotion rather than swapping to the CXL device?",
-  "What problem does separating the demotion watermark from the allocation watermark solve?",
-  "How does checking the active LRU before promotion prevent ping-pong, and what does it cost?",
-  "Why are anon and file pages treated differently, and what does the optional allocation policy do for file caches?",
-  "Why does default Linux perform badly under CXL tiering even when only a small share of memory is hot?"
+  {
+   "q": "Why does TPP demote pages by migration rather than swapping them to CXL memory?",
+   "a": "A migrated page stays byte-addressable, so later accesses cost an extra hundred nanoseconds or so per cache miss, while a swapped page costs a major fault and a 4 KB copy on the next access and then moves back to local memory regardless of whether it deserves to. The characterisation shows many cold pages are touched again within ten minutes, so they are warm, not dead, and migration suits them. Swapping still has a place for truly cold data below the CXL tier, which is why TPP and TMO combine well as demote-then-swap."
+  },
+  {
+   "q": "What failure does decoupling the allocation and reclamation watermarks fix, and how would you detect it in production?",
+   "a": "Under default Linux, reclaim starts only when free memory falls below a low watermark, so allocation bursts outrun it and spill onto the CXL node; in request-serving code those pages are hot and short-lived, so they die before promotion can rescue them, and promotions fail because freed pages are immediately consumed. Reclaiming ahead to a higher target keeps headroom for bursts and promotions. In production you would see it as a high CXL share of fresh anonymous allocations, high promotion failure counts due to low local memory, and a gap between local-access fraction and hot-set size. TPP's vmstat counters expose the failure causes directly."
+  },
+  {
+   "q": "Why does TPP require a page to be on the active LRU list before promoting it, and what does that cost?",
+   "a": "Default NUMA balancing promotes on the first hint fault, so pages touched once get promoted, use up local headroom and are demoted again soon, which wastes migration bandwidth and causes promotions of genuinely hot pages to fail. Requiring the page to be active means two accesses across scan intervals, a second-chance filter like 2Q or Linux's own lists. It cut promotions 11 times and raised promotion success 48% in the ablation. The cost is detection delay, about five extra minutes to converge in Figure 18, and dependence on LRU ageing, which TPP patches by moving faulted inactive pages to the active list."
+  },
+  {
+   "q": "The evaluation used a remote socket instead of CXL hardware. What could that hide?",
+   "a": "The remote socket was chosen to match vendor-quoted CXL latency, but real devices have different bandwidth (a PCIe 5.0 x16 link versus UPI links and the remote socket's own memory channels), different queueing under load and different tail latencies, and the FPGA cards available were 250 ns slower still. Independent measurements on ASIC devices later found latency often above a remote socket and lower bandwidth. That would mostly hurt the aggressive 1:4 case and bandwidth-heavy services. The placement logic is probably still sound, but the near-zero overheads at 2:1 may not hold on every device."
+  },
+  {
+   "q": "Is \"all hot pages in local memory\" the right objective?",
+   "a": "Only when local memory bandwidth has slack. When a bandwidth-bound workload saturates local channels, queueing raises local latency well above idle, and serving some traffic from CXL can lower average latency and raise throughput. Colloid (SOSP 2024) formalised this by balancing measured access latencies across tiers, and Linux's weighted interleave lets applications split pages by bandwidth ratio. TPP's own discussion names bandwidth expansion as future work. A good modern design combines latency-based placement for hot pages with deliberate interleaving for streaming, bandwidth-heavy data."
+  },
+  {
+   "q": "How would you extend TPP to a multi-tenant host?",
+   "a": "Add ownership: track fast-memory usage per cgroup or VM, give each a guaranteed share and a priority, and only let a tenant's promotions evict pages from tenants over their share, much as memory cgroups already bound reclaim. Rate-limit promotions per tenant so a busy batch job cannot churn the tier. For VMs, provision fast and slow memory per VM from predicted untouched memory, as Pond does, and let in-guest or hypervisor tiering handle the rest. Expose per-tenant demotion, promotion and thrash counters so placement decisions can be audited."
+  },
+  {
+   "q": "TPP claims to reduce TCO. What would you need to measure to believe it?",
+   "a": "The cost of the CXL tier per gigabyte including controllers, slots and power, compared with the DRAM it replaces, and whether the slow tier uses cheaper media such as reused DDR4. Then the performance cost on real devices at the chosen ratio, in tail latency and CPU spent on migration and hint faults, translated into extra servers needed to hold the service-level objective. Finally a comparison with the cheaper alternative of buying less DRAM and relying on compressed swap through TMO. The paper reports none of these, so its TCO case rests on Figure 3's general observation that memory is expensive."
+  },
+  {
+   "q": "Why does TPP sample hint faults only on CXL nodes, and when does that become a problem?",
+   "a": "Faulting pages on the local node cannot lead to a useful action, since a hot local page is already where it belongs, so sampling there would only add overhead. The CXL node is expected to be mostly cold, so few sampled pages fault and overhead stays low. The problem is detection latency: NUMA balancing scans a fixed amount of address space per period, so on a large slow tier a page that becomes hot may wait a long time to be sampled, and two samples are needed to promote it. At aggressive ratios such as 1:4, with hundreds of gigabytes on CXL, that delay grows, which argues for hardware access counters or PEBS-guided scanning."
+  }
  ],
  "related": [
   {
    "id": "legoos-a-disseminated-distributed-os-for-hardwar-2018",
-   "why": "An earlier design for disaggregated memory using a processor-side cache, versus TPP's page migration in a standard kernel."
+   "why": "The radical version of the same goal, a new OS for fully disaggregated hardware; TPP is the incremental, deployed answer using a NUMA tier and an unchanged kernel interface."
   },
   {
    "id": "memory-resource-management-in-vmware-esx-server-2002",
-   "why": "Another classic on managing memory pressure transparently, by ballooning and page sharing."
+   "why": "An earlier production answer to cold-memory detection by sampling idle pages and reclaiming across tenants, the problem TPP defers for multi-tenant hosts."
   },
   {
-   "id": "google-wide-profiling-2010",
-   "why": "Fleet-wide measurement like Chameleon, used to find where the opportunity lies."
+   "id": "arc-a-self-tuning-low-overhead-replacement-cache-2003",
+   "why": "The recency-plus-frequency, second-chance idea behind TPP's active-list promotion filter and Linux's two-list LRU."
   },
   {
-   "id": "rust-for-linux-study-2024",
-   "why": "Also about changing the Linux kernel in practice."
+   "id": "tigon-2025",
+   "why": "A database designed for a CXL memory pod, showing where CXL memory is being used beyond transparent capacity expansion."
   },
   {
-   "id": "cloud-programming-simplified-a-berkeley-view-on-2019",
-   "why": "Frames disaggregated resources as part of the cloud's direction."
+   "id": "polardb-mp-2024",
+   "why": "Uses disaggregated shared memory for a multi-primary database, the application-level counterpart to TPP's transparent OS-level tiering."
+  },
+  {
+   "id": "the-tail-at-scale-2013",
+   "why": "The reason tail latency, which TPP's evaluation omits, is the metric that decides whether a slow memory tier is acceptable under request-serving services."
   }
  ]
 }

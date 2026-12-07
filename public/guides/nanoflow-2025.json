@@ -1,143 +1,205 @@
 {
  "id": "nanoflow-2025",
- "tldr": "NanoFlow argues that LLM serving on modern GPUs is compute-bound overall, yet engines run compute, memory and network operations one after another, leaving the compute units idle about 60% of the time. It splits each batch into nano-batches so different kinds of operations run at the same time on one GPU, with a solver that plans the overlap.",
- "why": "The common belief was that serving is limited by memory bandwidth, so engines concentrated on KV cache management, batching and kernels. That analysis treats operations one at a time. This paper does the arithmetic on a whole iteration and finds that large batched matrix multiplies dominate, so the ceiling is the GPU's compute, and existing engines reach only 22 to 38% of it.",
+ "version": 2,
+ "tldr": "NanoFlow argues that LLM serving at large batch is limited by compute, not memory, and that engines waste that compute by running compute-bound GEMMs, memory-bound decode attention and network-bound all-reduces one after another. It splits each batch into a few nano-batches so kernels with different bottlenecks can run at the same time on one GPU, and uses profiled interference tables plus a two-stage integer program to choose the split, order and resource share of each kernel. On LLaMA-2-70B across eight A100s it reports 1.91 times TensorRT-LLM's offline throughput and 68.5% of a self-defined optimum. Verdict: a correct and influential diagnosis for throughput serving at short contexts on A100-class hardware, with headline gains that owe as much to the rest of the engine and to dated baselines as to overlap itself.",
+ "why": "It is the clearest statement of why 'decode is memory-bound' does not mean 'serving is memory-bound', and of how to recover idle compute inside one GPU. The same overlap idea, under names like two-batch or dual-batch overlap, became standard in large mixture-of-experts deployments in 2025, so understanding NanoFlow's cost model, and where it breaks, is useful for any interview question about GPU utilisation in inference.",
+ "context": "By 2024 the main levers of LLM serving throughput were known. Orca (OSDI 2022) batched at iteration granularity, vLLM (SOSP 2023) paged the KV cache so batches could grow, and chunked prefill (Sarathi in 2023, DeepSpeed-FastGen's Dynamic SplitFuse in early 2024, Sarathi-Serve at OSDI 2024) mixed prompt tokens into decode batches so each forward pass carried a steady, large token count. Grouped-query attention, used by LLaMA-2-70B and every LLaMA-3 model, cut KV size per token by eight times, so far more requests fit in memory at once. The common intuition had not caught up. Because a single decode step reads all weights to produce one token per sequence, the field still described LLM inference as memory-bound and judged engines by memory bandwidth.\n\nThe NanoFlow authors (University of Washington, with Tsinghua, Berkeley and Michigan co-authors) point out that the intuition is per operation. Combine prefill and decode tokens and the dense layers see batches of a few thousand tokens, at which point a GEMM reuses each weight thousands of times and is firmly compute-bound. Decode attention still reads a unique KV cache per request and stays memory-bound, and tensor parallelism adds all-gathers and all-reduces over NVLink that are bound by the interconnect. Engines run these kernels in sequence on one CUDA stream. Each kernel uses its own bottleneck resource well, the paper measures around 80%, but while attention or communication runs, the tensor cores idle, and end-to-end compute utilisation falls to roughly 40%.\n\nOverlap was not new. Training systems had long overlapped gradient communication with backward computation, Megatron-style tensor parallelism had partial overlap tricks, pipeline parallelism (GPipe) split batches into micro-batches across devices, and compiler work such as Rammer (OSDI 2020) scheduled operators across GPU units. Inference engines had not applied it systematically within one device, partly because concurrent kernels on NVIDIA GPUs interfere unpredictably and the hardware exposes no direct way to divide compute and bandwidth between them.\n\nThe bet is that splitting the batch is affordable when the workload is compute-bound by a wide enough margin. Re-reading weights for each nano-batch costs memory traffic, which is the resource with slack, and in exchange memory- and network-bound kernels on one nano-batch can hide under GEMMs on another. Because the right split and resource shares depend on model, hardware and workload, the authors turn the choice into an automated search over profiled kernel behaviour rather than a hand-written schedule. The paper explicitly targets throughput, tokens per GPU per second, which is what large providers pay for, and treats latency as secondary.",
  "contributions": [
-  "A cost model showing that, for common models, hardware and workloads, an LLM serving iteration is bound by compute rather than memory or network, along with a closed-form optimal throughput.",
-  "Nano-batching and intra-device parallelism: overlap compute-bound, memory-bound and network-bound operations on different slices of a batch.",
-  "An auto-search stage using mixed integer linear programming with a measured kernel interference model to plan nano-batch counts, sizes, order and GPU resource shares.",
-  "A runtime with asynchronous batch formation, chunked prefill, memory prediction and KV-cache offload to host memory and SSD.",
-  "1.91 times the throughput of the best baseline on LLaMA-2-70B, reaching 68.5% of the derived optimum."
+  "A cost model of one serving iteration in memory, compute and network time, showing that with batched prefill and decode and grouped-query attention most popular models and traces are compute-bound on data-centre GPUs, validated per operation on LLaMA-2-70B.",
+  "A definition of optimal serving throughput in the compute-bound regime as profiled peak FLOPs divided by twice the parameter count, and a measurement that vLLM, DeepSpeed-FastGen and TensorRT-LLM reach 22% to 38% of it.",
+  "Nano-batching: splitting the dense batch and duplicating operations into independent nano-operations so compute-, memory- and network-bound kernels overlap within one GPU.",
+  "An auto-search that profiles kernel interference into a resource-exchange table and solves two mixed-integer programs, first for the number, size and order of nano-operations and then for each one's resource share.",
+  "A runtime with constant-size dense batches, CPU batch formation one iteration ahead, and layer-wise KV offload to host memory and SSD for multi-round chat, reaching 1.91 times TensorRT-LLM's throughput and 50% to 72% of optimal across six models."
  ],
  "sections": [
   {
-   "title": "1-2 Introduction and background",
+   "title": "Abstract and 1 Introduction",
    "page": 1,
-   "summary": "LLM serving cost is dominated by throughput per GPU. The paper reclassifies the main operations as dense (compute-bound), decode attention (memory-bound) and collective communication (network-bound), and argues the whole is compute-bound.",
+   "summary": "Large-scale serving is judged by throughput per device, and the common belief is that serving is memory-bound because each iteration reads the weights and the KV cache to produce one token per sequence. The authors argue that the whole workload is compute-bound once prefill and decode are batched, grouped-query attention shrinks KV reads, and models grow, while engines leave compute idle by running heterogeneous kernels sequentially. NanoFlow splits batches into nano-batches to overlap those kernels, chooses the pipeline by auto-search that accounts for interference, and reports 1.91 times the best baseline and 68.5% of the optimum on LLaMA-2-70B.",
    "notes": [
     {
-     "page": 2,
-     "quote": "LLM serving is often compute-",
+     "page": 1,
+     "quote": "serving has been commonly assumed to be memory-bound.",
      "kind": "key",
-     "note": "The central claim, which contradicts the common memory-bound view. Batching weights across many requests makes GEMMs compute-bound, grouped-query attention shrinks KV reads, and bigger models make GEMMs a larger share of the work."
+     "note": "The paper's main conceptual point is that boundedness is a property of an operation at a given batch size, not of a workload. A decode GEMM with one token per request is memory-bound; the same GEMM over 2,048 mixed prefill and decode tokens is compute-bound. So the answer depends on the operating point. Throughput serving with large batches sits on the compute side; latency-constrained serving with small batches, very long contexts or speculative decoding sits on the memory side. Stating which regime you are in is the useful habit this paper teaches."
     },
     {
      "page": 2,
      "quote": "individual operations have high utilization",
      "kind": "key",
-     "note": "Each kernel uses its own bottleneck resource at about 80%, but because kernels run one at a time and bottlenecks differ, total compute utilisation is only about 40%. The waste lies between operations, not within them."
-    },
+     "note": "This is the observation the whole design rests on: each kernel is efficient on its own resource (around 80%), yet the GPU as a whole is not, because resources take turns. The analogy is a CPU pipeline without out-of-order execution: every unit is fast but most sit idle at any moment. It implies that further kernel tuning has little left to give, and that the remaining gain lies in scheduling across kernels. Table 2 on page 7 quantifies the gap: about 225 ms of measured sequential time per iteration against 114 ms of estimated compute."
+    }
+   ]
+  },
+  {
+   "title": "2 Background",
+   "page": 3,
+   "summary": "The section classifies transformer operations. Dense operations (QKV, output, up, gate and down projections) multiply activations by shared weights; batching prefill and decode tokens together amortises weight reads and makes them compute-bound. Attention is compute-bound in prefill and memory-bound in decode because each request reads its own KV cache. Collectives for tensor parallelism are bound by interconnect bandwidth. Tensor parallelism is used within a node and pipeline parallelism across nodes.",
+   "notes": [
     {
      "page": 3,
-     "quote": "Dense operations. The KQV generation, O projection,",
-     "kind": "definition",
-     "note": "Dense operations are the KQV, O, Up, Gate and Down projections. Prefill and decode tokens share weights, so combining them in one batch amortises weight loading and makes these compute-bound.",
+     "quote": "the activations from both phases can be combined to further",
+     "kind": "critique",
+     "note": "The compute-bound conclusion depends on mixing prefill tokens into decode batches, which is what chunked prefill does. In a disaggregated deployment of the DistServe or Mooncake kind, decode nodes never see prefill tokens, so their dense batch is the number of running requests, often a few hundred, and the GEMMs drift back towards the memory-bound side. NanoFlow's analysis therefore describes colocated serving. The same overlap idea still helps disaggregated decode, but the margin by which compute dominates, and so the room to pay for nano-batching, is smaller.",
      "refs": [
-      "sarathi-serve-2024"
+      "sarathi-serve-2024",
+      "distserve-2024",
+      "mooncake-2025"
      ]
     }
    ]
   },
   {
-   "title": "3 Analysis: cost model and optimal throughput",
+   "title": "3.1 to 3.4 Cost model and workload classification",
    "page": 4,
-   "summary": "The authors write latency for one iteration as memory time, compute time and network time, compare them across models and accelerators, validate against profiling, and derive the throughput ceiling.",
+   "summary": "Throughput is counted as prefill plus decode tokens per second and depends on hardware, model, request lengths and batch size. Assuming the largest batch that fits in memory, the paper models one iteration as memory time (reading all of device memory once), compute time (two FLOPs per parameter per dense-batch token) and network time (activation volume of the tensor-parallel collectives). Network time is below compute for large models on NVLink-class links, and with grouped-query attention the dense batch for LLaMA-2-70B on eight A100s reaches about 2,048 tokens, making memory time well below compute. Heatmaps across models and traces show the same, and a per-operation validation on LLaMA-2-70B agrees with profiled kernel times except for prefill attention.",
    "notes": [
     {
      "page": 4,
-     "quote": "we assume that the system always operates at the largest batch size",
-     "kind": "method",
-     "note": "For an upper bound, the batch is as large as GPU memory allows after weights and KV cache. That makes memory time simply the time to stream all of device memory once per iteration."
-    },
-    {
-     "page": 5,
-     "quote": "ratio is typically less than 1, indicating that the network is not",
-     "kind": "result",
-     "note": "The network to compute time ratio comes out far below 1 for large models on data centre GPUs with NVLink, so interconnect is not the bottleneck. Table 1 shows these ratios are stable across vendors and generations."
-    },
-    {
-     "page": 6,
-     "quote": "Thus, the ratio T R is less than",
-     "kind": "result",
-     "note": "With GQA, LLaMA-2 70B on 8 A100s holds decode batches near 1,024 and dense batch near 2,048, so memory time falls below compute time. Only a long-decode workload on a small model gets close to 1."
-    },
-    {
-     "page": 6,
-     "quote": "the system’s optimal throughput is",
-     "kind": "key",
-     "note": "Optimal throughput is compute capacity divided by twice the parameter count, independent of memory size or sequence lengths. For LLaMA-2 70B on A100 it is 1,857 tokens per second per GPU."
-    },
-    {
-     "page": 7,
-     "quote": "vLLM, DeepSpeed-FastGen, and TensorRT-LLM achieve",
-     "kind": "result",
-     "note": "Existing engines reach only 22.0%, 22.9% and 37.8% of optimal offline throughput. The gap is the headroom NanoFlow tries to close."
-    }
-   ]
-  },
-  {
-   "title": "3.7-4.1 Intra-device parallelism and auto-search",
-   "page": 7,
-   "summary": "Nano-batching creates independent pieces of each operation so that operations with different bottlenecks overlap. An offline search chooses the pipeline using profiled kernels and an interference model.",
-   "notes": [
-    {
-     "page": 7,
-     "quote": "creating and process-",
-     "kind": "key",
-     "note": "Nano-batches repeat weight loads, which would hurt a memory-bound system. Because the workload is compute-bound by more than 2 times, the extra loads hide behind compute, so the trade is profitable."
-    },
-    {
-     "page": 8,
-     "quote": "kernel interference is",
-     "kind": "limitation",
-     "note": "Overlapping kernels slow each other by competing for execution units, caches and bandwidth, and NVIDIA GPUs give no direct control of that split. The authors measure it instead of assuming even sharing."
-    },
-    {
-     "page": 8,
-     "quote": "Instead, we use GEMM performance as a proxy R for",
-     "kind": "method",
-     "note": "Resource share R is defined as fraction of GEMM performance given up, and P is the performance the other kernel gets in return. A pairwise table mapping R to P is reused for all shapes, with under 5% variation."
-    },
-    {
-     "page": 9,
-     "quote": "auto-search begins its search by dividing all operations",
-     "kind": "method",
-     "note": "Stage I uses mixed integer linear programming to choose the number, size and order of nano-operations, ignoring interference. It starts with two splits per operation and adds more near compute bubbles. Stage II then assigns resource shares with interference, keeping the structure."
-    },
-    {
-     "page": 10,
-     "quote": "decode attention operation has resource utilization",
-     "kind": "result",
-     "note": "In the LLaMA-2 70B pipeline, decode attention gets R=0.4 of GEMM capacity and reaches 80% of its best speed. The search is run once per model and workload and takes about ten minutes."
-    }
-   ]
-  },
-  {
-   "title": "4.2 Runtime",
-   "page": 10,
-   "summary": "The runtime forms fixed-size dense batches, schedules asynchronously, and offloads KV cache to host memory and SSD for multi-round chats.",
-   "notes": [
-    {
-     "page": 10,
-     "quote": "NanoFlow prioritizes unfinished",
-     "kind": "method",
-     "note": "Batches are filled with running decodes first and chunked prefill fills the remainder to a fixed token count, following Sarathi-Serve. Constant dense batch size is also what keeps the pre-planned pipeline valid.",
+     "quote": "system always operates at the largest batch size at which the",
+     "kind": "critique",
+     "note": "This assumption carries the result. Throughput serving runs as large a batch as memory allows, so the analysis holds for offline jobs and saturated fleets. Interactive serving with a time-between-tokens target often cannot: larger batches lengthen each step, and Sarathi-Serve-style token budgets exist precisely to cap the batch. At smaller batches compute time falls linearly while memory time does not, so the regime can flip. The paper's own latency results show NanoFlow slightly slower at low load, which is this assumption showing through.",
      "refs": [
       "sarathi-serve-2024"
      ]
     },
     {
-     "page": 10,
-     "quote": "Asynchronous scheduling. Batch formation, including es-",
+     "page": 4,
+     "quote": "the entire device memory content needs to",
      "kind": "method",
-     "note": "The CPU builds batch i+2 while the GPU runs iteration i+1, so it cannot see an end-of-sequence token until one step later. The extra wasted decode token costs under 1% and hides CPU scheduling time."
+     "note": "Memory time is modelled as reading all of device memory once per iteration, because when the batch is maximal memory is full of weights and KV, and decode attention reads every live request's KV each step. That makes memory time a constant for a given GPU: 80 GB at 2 TB/s is about 40 ms on an A100. Compute time grows linearly with dense batch size, about 60 microseconds per token for a 70B model across eight A100s. The crossover is therefore near 700 tokens; above it the iteration is compute-bound. This one-line consequence is easier to remember than the heatmaps."
+    },
+    {
+     "page": 6,
+     "quote": "can reach 2048 while a non-GQA model with the same",
+     "kind": "key",
+     "note": "Grouped-query attention is the hinge of the argument. With eight query heads per KV head, KV per token drops eight times, so about 1,024 decode requests fit where 128 would with full multi-head attention, and the dense batch grows past the crossover. The datasets used have short contexts (mean inputs of 102 to 1,155 tokens). At 32K-token contexts each request's KV is thirty times larger, the decode batch shrinks accordingly, and decode attention's share of the iteration rises; at 128K the workload is memory-bound again. The conclusion is about short-context chat traffic, not long-context or reasoning traffic."
+    },
+    {
+     "page": 6,
+     "quote": "While the analysis is mainly conducted on an NVIDIA",
+     "kind": "critique",
+     "note": "The claim that compute-to-memory ratios are stable across hardware is contradicted by the paper's own Table 1, where compute per unit of memory bandwidth ranges from 107 to 486 and nearly doubles from the A100 80 GB (156) to the H100 (295). The ratio of memory time to compute time scales with that figure, so a workload that is 2.5 times compute-bound on an A100 is only about 1.3 times compute-bound on an H100 at FP16, and close to balanced once FP8 doubles tensor throughput. Newer GPUs make the case for overlap weaker, not stronger, unless batches grow too."
+    },
+    {
+     "page": 6,
+     "quote": "An exception is prefill attention",
+     "kind": "result",
+     "note": "Table 2 is worth reading closely. Summing the measured column gives about 225 ms per iteration against an estimated 114 ms of compute, so sequential execution reaches about half of peak compute. Three gaps stand out: network collectives take 48 ms against an estimated 31, decode attention 36 ms against 29, and prefill attention 4.6 ms against an estimated 0.4 because of kernel launch overhead. The communication line is large because the 70B model runs with tensor parallelism across all eight GPUs, which is the configuration where overlap has the most to hide."
+    }
+   ]
+  },
+  {
+   "title": "3.5 to 3.7 Optimal throughput, the gap, and intra-device parallelism",
+   "page": 6,
+   "summary": "In the compute-bound regime optimal throughput is the GPU's sustained compute divided by twice the parameter count, independent of memory size, bandwidth or request lengths. Using CUTLASS's profiled 280 TFLOPS per A100, LLaMA-2-70B's optimum is 1,857 tokens per second per GPU, of which vLLM, DeepSpeed-FastGen and TensorRT-LLM reach 22.0%, 22.9% and 37.8% offline. The shortfall comes from sequential execution leaving compute idle during memory- and network-bound kernels. Because the workload is compute-bound by more than two times, splitting a batch into nano-batches and re-reading weights for each is affordable if it lets heterogeneous kernels overlap.",
+   "notes": [
+    {
+     "page": 7,
+     "quote": "the profiled peak Compute is 280",
+     "kind": "critique",
+     "note": "The optimum is a ceiling the authors define, not a physical limit. It counts only dense-layer FLOPs, ignoring attention and sampling, assumes the maximal batch always exists, and uses a profiled FP16 GEMM rate at a 2,048-token batch. Percent-of-optimal is therefore comparable within the paper but not across papers or hardware. It also says nothing about techniques that reduce work rather than speed it up: prefix caching skips prefill FLOPs and speculative decoding produces several tokens per weight read, so a system using them can exceed this 'optimal' in delivered tokens."
+    },
+    {
+     "page": 7,
+     "quote": "only 22.0%, 22.9%, and 37.8% of the optimal throughput",
+     "kind": "result",
+     "note": "These numbers say as much about the baselines as about sequential execution. The gap between vLLM at 22% and TensorRT-LLM at 38%, both running sequential kernels, is larger than the gain NanoFlow later attributes to overlap alone, which shows that kernels, CPU scheduling overhead and batching policy matter at least as much. In mid 2024 vLLM spent a large fraction of each step in Python scheduling and output processing; vLLM 0.6 (September 2024) reported about 1.8 times higher throughput on a 70B model mainly by removing that overhead."
+    },
+    {
+     "page": 7,
+     "quote": "operate on finer-grained batches that we call nano-batches",
+     "kind": "key",
+     "note": "Nano-batching is micro-batching moved from across devices to within one. In GPipe, micro-batches let different stages on different GPUs work at once; here, nano-batches let different kernels on the same GPU work at once, because a nano-operation on batch half A has no dependency on one for half B. The cost is that each nano-operation reads the full weight matrix, so weight traffic doubles or quadruples, and each smaller GEMM is a little less efficient. The design only pays when memory bandwidth has slack, which is exactly what the compute-bound analysis establishes.",
+     "refs": [
+      "gpipe-2019"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "4.1 Automated Pipeline Search",
+   "page": 7,
+   "summary": "NanoFlow profiles GEMM, GEMV (decode attention) and collective kernels at batch sizes in steps of 128, choosing the best implementation for each. It then profiles pairs of kernels running together and expresses interference as an exchange rate: if a GEMM keeps a fraction R of its solo speed, the co-running kernel achieves performance P, giving a table from R to P. Stage I solves a mixed-integer program for the number, sizes and order of nano-operations ignoring interference, adding splits near compute bubbles until no gain remains; Stage II fixes that structure and assigns resource shares using the table, keeping total R at most one. A feasible plan takes about ten minutes. For LLaMA-2-70B the result uses four nano-operations around QKV and attention, where all three resources overlap, and two elsewhere.",
+   "notes": [
+    {
+     "page": 8,
+     "quote": "as NVIDIA GPUs do not give explicit control",
+     "kind": "hindsight",
+     "note": "This constraint shapes the whole search: since the GPU cannot be told to give 40% of its SMs to attention, NanoFlow controls shares indirectly by picking kernel implementations with different thread-block counts and measuring the result. CUDA has since added green contexts (from CUDA 12.4), which partition SMs between streams explicitly, and MPS has long allowed coarse limits. Explicit partitioning makes shares more predictable but not interference-free, since L2 cache and memory bandwidth remain shared, so profiling would still be needed, only with a cleaner knob."
+    },
+    {
+     "page": 8,
+     "quote": "we use GEMM performance as a proxy",
+     "kind": "method",
+     "note": "The exchange-rate table is the paper's neat trick. Rather than model hardware resources, it measures outcomes: give up 20% of GEMM speed and a co-running decode-attention kernel reaches 30% of its solo speed; give up 40% and it reaches about 80%. The relationship is non-linear and favourable, because a memory-bound kernel needs few SMs to saturate bandwidth. The table becomes a simple constraint in an integer program, and the authors report it varies by under 5% across GEMM shapes in their models, which is what makes one table reusable."
+    },
+    {
+     "page": 8,
+     "quote": "assumes that the R to P mapping profiled with pairwise",
+     "kind": "critique",
+     "note": "Interference is profiled for pairs (GEMM with GEMV, GEMM with a collective) and assumed to hold when three kernels run at once, which is exactly the case around QKV and attention where the search uses four nano-operations. Three-way contention for L2 cache, memory bandwidth and SMs need not compose additively, and the paper validates only end-to-end throughput, not the model's per-kernel predictions in three-way overlap. Figure 10's 68.5% compute utilisation, below the plan's target, suggests the model is optimistic, as the authors acknowledge."
+    },
+    {
+     "page": 9,
+     "quote": "pipeline can be found in approximately 10 minutes by",
+     "kind": "limitation",
+     "note": "Ten minutes is cheap once, but the plan depends on the model, the GPU, the dense batch size and the input-output mix, and the search reruns only when these change significantly. Production mixes shift by hour and by tenant; prompt lengths in particular change how many prefill tokens fill the dense batch. The paper does not measure how throughput degrades when the live mix drifts from the one the plan was searched for, or how often a re-search would be needed, so the operational cost of the auto-search is unknown."
     },
     {
      "page": 10,
-     "quote": "NanoFlow offloads the KV-cache of tokens",
-     "kind": "method",
-     "note": "Each layer's KV vectors are copied to host as soon as they are produced, during FFN compute, so offload does not wait for request completion. Later rounds of a conversation then reload instead of recomputing, saving 3.02 times compute on multi-round LMSYS-Chat at about 3% slowdown.",
+     "quote": "auto-search ends up using 4 nano-operations for this",
+     "kind": "result",
+     "note": "Figure 6 is the plan to study. Around QKV generation and decode attention, all three resources are busy, so the search splits into four nano-operations and gives decode attention a 0.4 share, which costs GEMMs 40% of their speed on that slice but lets attention run at 80% of its solo speed in parallel. Elsewhere it uses two nano-operations and gives GEMMs 0.9. It also rewrites an all-gather as an all-reduce where that fits the overlap better. The plan reads like a hand-tuned CUDA schedule, which is the point: the search finds what an expert would write."
+    },
+    {
+     "page": 10,
+     "quote": "parallelism for MoEs, in which FFN is implemented using",
+     "kind": "hindsight",
+     "note": "For Mixtral the paper uses tensor parallelism and grouped GEMM, avoiding expert parallelism because of load imbalance. Large mixture-of-experts models went the other way: DeepSeek-V3 (December 2024) is served with expert parallelism across many nodes, where all-to-all dispatch and combine dominate communication. The overlap idea transferred anyway. DeepSeek's inference system (published in early 2025) splits each batch into two micro-batches so one's all-to-all hides under the other's computation, and SGLang and vLLM added two-batch or dual-batch overlap in 2025, the nano-batching insight applied to expert communication.",
      "refs": [
+      "deepseek-v3-insights-2025",
+      "megablocks-2023"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "4.2 NanoFlow Runtime",
+   "page": 10,
+   "summary": "NanoFlow assumes an external control plane handles scaling, balancing and priorities, and that each instance has enough requests to fill its dense batch. Batches are built to a fixed token count: unfinished decodes first, then prefill chunks at token granularity to fill the rest, so dense operations see the same shape every iteration and prefill and decode shares settle into equilibrium. Memory admission predicts peak usage from average decode length, offloading to CPU on overflow. Batch formation runs on the CPU one iteration ahead, which costs one wasted token per finished request. For multi-round chat, KV is copied to host memory right after QKV generation, managed by LRU over DRAM and SSD, and reloaded via a contiguous staging buffer.",
+   "notes": [
+    {
+     "page": 10,
+     "quote": "assumes an abundance of requests and treats each request with",
+     "kind": "critique",
+     "note": "NanoFlow scopes itself to the data plane: it assumes a saturated instance with equal-priority requests and leaves routing, priorities and scaling to someone else. That is a legitimate division of labour, but it means the engine's advantage exists only when a control plane keeps each instance full, for example by running fewer, busier instances at low load. In practice that trades latency for throughput again: concentrating traffic raises queueing and step time. A Llumnix-style cluster scheduler, aware that NanoFlow instances want a fixed token count, would be the missing half.",
+     "refs": [
+      "llumnix-2024"
+     ]
+    },
+    {
+     "page": 10,
+     "quote": "capacity of a pre-selected best-performing dense batch",
+     "kind": "key",
+     "note": "A fixed token budget per iteration is the runtime's quiet strength. Every iteration has the same GEMM shapes, so the pre-searched pipeline stays valid and step time is nearly constant, which explains the tight tail later (P99 at 1.07 times the mean). The cost falls on prefill: as decode requests accumulate, fewer prefill tokens fit, so new requests' first tokens slow down until decodes finish. The paper describes this self-balancing dynamic but never reports time to first token, which is where it would show."
+    },
+    {
+     "page": 10,
+     "quote": "for typical workloads (See Table 4), the overhead of one extra",
+     "kind": "hindsight",
+     "note": "Forming batch i+2 while batch i+1 runs hides CPU scheduling time at the cost of one wasted decode step per finished request, under 1% when average outputs exceed a hundred tokens. This became standard soon after: SGLang's overlap scheduler (late 2024) and vLLM's later asynchronous scheduling do the same, and vLLM 0.6's gains came largely from removing CPU overhead of this kind. It also means part of NanoFlow's lead over 2024 vLLM was CPU-side engineering rather than GPU overlap, which the ablation baseline controls for but the headline comparison does not.",
+     "refs": [
+      "sglang-2024"
+     ]
+    },
+    {
+     "page": 11,
+     "quote": "first copies the data to a contiguous space on GPU and then",
+     "kind": "method",
+     "note": "Paged KV is scattered across GPU memory, and host-to-device copies into many small pages run far below PCIe bandwidth. Staging into one contiguous GPU buffer and scattering with a device kernel gives 7 to 10 times the bandwidth, the same lesson as Llumnix's block fusion for migration and Mooncake's sliced transfers. Offloading each layer's new KV right after QKV generation, during FFN GEMMs, costs 3% of throughput in the ablation and cuts compute by 3.02 times on multi-round LMSYS-Chat, which shows prefix reuse saves far more than overlap gains.",
+     "refs": [
+      "llumnix-2024",
       "mooncake-2025"
      ]
     }
@@ -146,114 +208,240 @@
   {
    "title": "6 Evaluation",
    "page": 11,
-   "summary": "On 8 A100 GPUs NanoFlow is compared with vLLM, DeepSpeed-FastGen and TensorRT-LLM for throughput, latency, ablations, resource usage and other models.",
+   "summary": "All experiments run on one node of eight A100 80 GB SXM GPUs with NVLink, FP16 weights, and LLaMA-2-70B with tensor parallelism across all eight. Baselines are vLLM 0.5.3, DeepSpeed-FastGen 0.2.3 and TensorRT-LLM 0.8.0, on Splitwise, LMSYS-Chat-1M and ShareGPT lengths plus constant-length sets. Offline, NanoFlow averages 1.91 times TensorRT-LLM, 3.45 times DeepSpeed-FastGen and 4.18 times vLLM on dataset lengths, reaching up to 68.5% of optimal. Online, it sustains 1.64 times TensorRT-LLM's request rate within a 200 ms average normalised latency on LMSYS-Chat, at slightly higher latency at low load. Ablations put nano-batching's cost at 13.2% and overlap's gain at 1.07 to 1.17 times over a non-overlapped version of the same engine.",
    "notes": [
     {
      "page": 12,
-     "quote": "NanoFlow has the highest through-",
-     "kind": "result",
-     "note": "With real length distributions NanoFlow averages 1.91 times TensorRT-LLM, 3.45 times DeepSpeed-FastGen and 4.18 times vLLM, reaching 68.5% of optimal. Baselines are weaker with variable lengths."
+     "quote": "v0.5.3.post1 (commit ID 38c4b7e)",
+     "kind": "critique",
+     "note": "Pinning versions is good practice, but these are a fast-moving target. TensorRT-LLM 0.8.0 dates from early 2024 and vLLM 0.5.3 from July 2024, just before vLLM 0.6 removed much of its CPU overhead. SGLang, which the paper cites as a sequential engine, is not among the baselines although it was the throughput leader on several benchmarks in 2024. The 1.91 times over TensorRT-LLM is the meaningful comparison; the 4.18 times over vLLM mostly measures vLLM's 2024 scheduler overhead."
     },
     {
      "page": 12,
-     "quote": "At lower rates, the NanoFlow instance has compara-",
-     "kind": "limitation",
-     "note": "A large fixed dense batch costs latency at low load. NanoFlow targets throughput-heavy serving, and its win appears as 1.64 times higher request rate within a 200 ms per-token SLO."
+     "quote": "is able to achieve 68.5% of the",
+     "kind": "result",
+     "note": "Read Figure 7 against the dashed optimum line, not just against bars. On constant lengths NanoFlow averages 1.73 times TensorRT-LLM; on dataset lengths 1.91 times, where variable lengths hurt baselines more than a fixed-budget engine. Throughput counts input and output tokens equally, and prefill tokens are the cheapest kind, so prefill-heavy traces such as Splitwise (1,155 input to 211 output on average) score higher than a user-facing measure of generated tokens would suggest. Decode tokens per second, the number a chat provider bills against, is not shown separately."
     },
     {
      "page": 12,
-     "quote": "splitting into nano-",
+     "quote": "normalized latency as 200 ms following prior works",
+     "kind": "critique",
+     "note": "Latency is measured as each request's end-to-end time divided by its output length, then averaged over requests, with a 200 ms target and five-minute exponential-arrival traces. That metric mixes queueing, time to first token and decode speed into one number and averages away the tail. Interactive services are judged on P99 time to first token and P99 time between tokens, neither of which is reported. A large fixed batch tends to lengthen both at moderate load, so the online story here is weaker than the offline one."
+    },
+    {
+     "page": 12,
+     "quote": "the NanoFlow instance’s 99th-percentile",
      "kind": "result",
-     "note": "Nano-batching alone, without overlap, loses 13.2% because weights are reloaded. Overlapping then gains 1.07 times from network overlap and 1.17 times from network and memory overlap over the non-overlapped baseline."
+     "note": "The P99 of normalised latency being 1.07 times its mean at near-maximum throughput is a real benefit of constant-shape iterations: no iteration suddenly grows when a long prompt arrives, because prompts are chunked into the fixed budget. But it is the 99th percentile of per-request averages, so a request that stalls for a second and then runs fast looks fine. Per-token percentiles would be the stronger evidence, and they are what a reviewer would ask for."
+    },
+    {
+     "page": 12,
+     "quote": "As shown in Figure 9, splitting into nano",
+     "kind": "critique",
+     "note": "The ablation is the most important figure in the paper and undercuts its framing. Against a version of NanoFlow with the same scheduler and kernels but no overlap, nano-batching costs 13.2% and overlap then yields only 1.07 times (prefill-only) to 1.17 times (decode-heavy) net. So overlap contributes perhaps a tenth to a fifth of throughput, while the engine's lead over TensorRT-LLM is 1.91 times. Most of the headline gain comes from the rest of the system: fixed-budget batching, asynchronous scheduling, kernel selection and offload. That is still a contribution, but not the one the title suggests."
     },
     {
      "page": 13,
-     "quote": "NanoFlow improves throughput to between 50% and 72%",
+     "quote": "NanoFlow improves throughput to between 50% and 72% of",
      "kind": "result",
-     "note": "Results for other models land at 50 to 72% of optimal, with LLaMA-3-8B at 78.5% in the figure. The remaining gap comes mostly from kernel interference."
+     "note": "The other models are compared only with vLLM, the weakest baseline, at one constant length (1,024 input, 512 output). LLaMA-3-8B on one GPU has no collectives to hide, so its pipeline overlaps only decode attention with the FFN, and Mixtral uses tensor-parallel grouped GEMM. The spread from 50% to 78.5% of optimal shows the search adapts to different shapes, but without TensorRT-LLM numbers it does not show how much of the gap the overlap closes for these models."
     }
    ]
   },
   {
-   "title": "7-8 Related work and conclusion",
+   "title": "7 Related Work and 8 Conclusion",
    "page": 13,
-   "summary": "NanoFlow differs from batching, chunked prefill and disaggregation systems by scheduling at the level of individual operations inside a device.",
+   "summary": "Related work separates request-level scheduling (Orca's continuous batching), phase-level scheduling (DistServe and Splitwise disaggregation, chunked prefill in DeepSpeed-FastGen and Sarathi-Serve) and operation optimisations (PagedAttention, quantisation) from NanoFlow's operation-level scheduling within a device. Operator-parallel compilers such as Rammer, Unity, ASPEN and Welder are said to ignore differing resource demands or to need recompilation. The conclusion restates that serving is compute-bound and that overlapping heterogeneous operations recovers idle compute, for 1.91 times higher throughput.",
    "notes": [
     {
      "page": 13,
-     "quote": "However, these works do not perform scheduling at the granularity of operations.",
-     "kind": "context",
-     "note": "Orca, Sarathi-Serve, DistServe and Splitwise decide what runs together at request or phase level. NanoFlow works one level below, treating a single GPU as three resources to keep busy at once.",
-     "refs": [
-      "orca-2022",
-      "distserve-2024",
-      "splitwise-2024"
-     ]
+     "quote": "do not perform scheduling at the granularity of operations",
+     "kind": "hindsight",
+     "note": "Two other approaches to the same bubbles appeared around the same time. Fine-grained communication-computation fusion (Flux from ByteDance in 2024, and tile-level overlap work for tensor parallelism) hides collectives inside GEMM kernels rather than running them as separate overlapped kernels. Megakernels (Hazy Research's single-kernel Llama decode and CMU's Mirage persistent kernel, both 2025) fuse a whole forward pass into one persistent kernel that schedules tiles itself, removing launch gaps and enabling overlap without stream-level interference profiling. Both attack the problem at a finer grain than NanoFlow's nano-operations."
     }
    ]
   }
+ ],
+ "evaluation": "The evaluation is careful about setup and thin about latency. Hardware is one DGX-style node of eight A100 80 GB SXM GPUs with NVLink, FP16 throughout. The main model is LLaMA-2-70B with tensor parallelism of eight; five other models (LLaMA-3-70B and 8B, Qwen2-72B, DeepSeek-67B, Mixtral 8x7B) are tested at one constant length. Workloads are Splitwise's production trace (mean 1,155 input, 211 output), 50,000 sampled LMSYS-Chat-1M conversations (102, 222) and ShareGPT (246, 322), plus constant 512/512, 1024/512 and 512/1024 sets. Baselines are pinned versions of vLLM (0.5.3), DeepSpeed-FastGen (0.2.3) and TensorRT-LLM (0.8.0), with batch limits tuned for throughput.\n\nThe numbers to keep: optimum 1,857 tokens per second per GPU; baselines at 22% to 38% of it; NanoFlow at up to 68.5%; 1.91 times TensorRT-LLM and 4.18 times vLLM on dataset lengths, 1.73 and 2.62 times on constant lengths; 1.64 times TensorRT-LLM's sustainable rate under a 200 ms average normalised latency on LMSYS-Chat; nano-batching costs 13.2%, overlap gains 1.07 to 1.17 times over the same engine without it; KV offload costs 3% and saves 3.02 times compute on multi-round chat.\n\nWhat the evidence supports: on A100s at short contexts, a fixed-budget, asynchronously scheduled engine with overlapped kernels delivers substantially more throughput than mid-2024 engines, and overlap itself adds roughly 10% to 20%.\n\nWhat is missing or weak:\n- **Attribution.** The headline compares whole engines; the ablation shows overlap is a minority of the gain, and no experiment isolates asynchronous scheduling or batching policy.\n- **Baselines.** Pre-vLLM-0.6 and early-2024 TensorRT-LLM; no SGLang.\n- **Latency metrics.** Only average normalised latency; no time-to-first-token or time-between-tokens percentiles.\n- **Hardware and precision.** No H100, no FP8, though both were standard for serving by 2025, and the paper's own hardware table predicts a smaller margin on them.\n- **Context length.** Traces have short prompts and outputs; no long-context or long-output (reasoning) workloads, where decode attention grows.\n- **Deployment choice.** Only TP=8 for 70B; running two TP=4 replicas reduces communication, the resource overlap hides best, and would be a fair alternative.\n\nThe claims follow for the tested configuration. Generality across hardware is argued from ratios, and the paper's own ratios argue against it.",
+ "strengths": [
+  {
+   "point": "Corrects a widespread misconception with arithmetic",
+   "detail": "The cost model is simple enough to check by hand and shows why large-batch serving is compute-bound once prefill and decode are mixed and GQA shrinks KV. Table 2 validates it per operation, so the argument rests on measurement rather than intuition."
+  },
+  {
+   "point": "Turns a hand-tuning problem into a search",
+   "detail": "The exchange-rate table and two-stage integer program replace guesswork about kernel overlap with profiled data, and produce plans that look like expert schedules. The approach adapts to new models by re-profiling rather than rewriting."
+  },
+  {
+   "point": "Stable iteration shape",
+   "detail": "A fixed token budget per iteration keeps GEMM shapes constant, makes the searched plan valid every step and gives a tight latency distribution, with P99 at 1.07 times the mean near saturation."
+  },
+  {
+   "point": "Honest ablation",
+   "detail": "The authors report that nano-batching alone costs 13.2% and that overlap's net gain is modest, which lets readers see exactly how much the core idea contributes."
+  },
+  {
+   "point": "Anticipated an industry pattern",
+   "detail": "Splitting a batch so communication or memory-bound work hides under computation became standard in 2025 large-scale MoE serving as two-batch overlap, confirming the diagnosis."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Headline gains are mostly not from overlap",
+   "detail": "Overlap yields 1.07 to 1.17 times over the same engine, while the lead over TensorRT-LLM is 1.91 times and over vLLM 4.18 times. CPU-side scheduling, batching policy and kernels explain most of the difference, and later baseline releases closed part of it."
+  },
+  {
+   "point": "Regime-specific conclusion",
+   "detail": "The compute-bound result assumes maximal batches, mixed prefill and decode, GQA and short contexts. Disaggregated decode, latency-capped batches, long contexts and long reasoning outputs all push the workload back towards memory-bound."
+  },
+  {
+   "point": "Hardware generality overstated",
+   "detail": "Compute per unit of memory bandwidth nearly doubles from A100 to H100 in the paper's own table, and FP8 doubles it again, shrinking the margin that pays for nano-batching. Only A100 FP16 is measured."
+  },
+  {
+   "point": "Interference model is approximate",
+   "detail": "Pairwise profiles are assumed to compose in three-way overlap, with GEMM speed as a proxy for resource share. Achieved compute utilisation (68.5%) falls short of the plan, and new kernels need new profiles."
+  },
+  {
+   "point": "Static plans for dynamic traffic",
+   "detail": "The pipeline is searched for one model, batch size and input-output mix. The effect of drift in the live mix, and how often to re-search, is not measured."
+  },
+  {
+   "point": "Latency story is thin",
+   "detail": "Average normalised latency is the only online metric; time to first token, which the fixed budget slows as decodes accumulate, and per-token tails are not reported. Low-load latency is slightly worse than TensorRT-LLM."
+  }
+ ],
+ "hindsight": "NanoFlow's diagnosis held up better than its framing. The claim that sequential execution of heterogeneous kernels wastes the bottleneck resource is now common knowledge in serving teams, and the cure spread quickly, though mostly not through NanoFlow's auto-search.\n\nWhat aged well:\n- **Batch splitting to hide communication.** DeepSeek's inference system for V3 and R1 (described publicly in early 2025) runs two micro-batches so one's expert-parallel all-to-all overlaps the other's computation, in both prefill and decode. SGLang shipped two-batch overlap for large expert-parallel deployments in 2025 and vLLM added dual-batch overlap. This is nano-batching with two slices, aimed at all-to-all rather than all-reduce.\n- **Per-operation, not per-workload, boundedness.** Interview answers and engine design now routinely distinguish memory-bound decode attention from compute-bound large-batch GEMMs, which is the paper's main conceptual contribution.\n- **CPU work off the critical path.** One-step-ahead batch formation became standard (SGLang's overlap scheduler in late 2024, vLLM's asynchronous scheduling), and vLLM 0.6's 2024 overhead reductions showed how much of the 2024 gap was CPU time.\n- **Fixed token budgets.** Constant-size iterations, from Sarathi-Serve and NanoFlow, are the default batching policy in mainstream engines.\n\nWhat aged less well:\n- **The compute-bound generalisation.** Three trends pushed serving back towards memory: reasoning models from late 2024 (OpenAI o1, DeepSeek-R1 in January 2025) produce thousands of output tokens, so long decodes and large KV dominate; long-context use grew; and Hopper and Blackwell GPUs at FP8 or FP4 raised compute far faster than memory bandwidth. Multi-head latent attention and FP8 KV push the other way by shrinking KV, so the balance depends on the model.\n- **Stream-level overlap with profiled interference.** Finer-grained approaches competed: communication fused into GEMM kernels (Flux, 2024), single persistent megakernels for decode (Hazy Research and Mirage, 2025), and POD-Attention (ASPLOS 2025), which runs prefill and decode attention in one kernel. Explicit SM partitioning with CUDA green contexts also reduced the need for indirect control.\n- **Tensor parallelism across eight GPUs for 70B.** With FP8 weights a 70B model fits on fewer GPUs, and many deployments use smaller tensor-parallel groups with more replicas, shrinking the collective time that overlap hides best.\n- **A standalone engine.** The ideas were absorbed into SGLang, vLLM and TensorRT-LLM as features rather than adopted as a separate system.",
+ "future": "Keep the cost-model discipline, the fixed token budget and the principle of overlapping kernels bound by different resources. Change how and where it is applied.\n\n- **Make it a compiler and scheduler pass inside mainstream engines.** Capture the graph, profile kernels on the target GPU, and emit a multi-stream or megakernel schedule automatically, rather than shipping a separate engine.\n- **Use explicit partitioning.** Green contexts or similar SM partitioning give cleaner shares than choosing thread-block counts; keep profiling for shared L2 and bandwidth.\n- **Optimise under SLOs.** Add time-between-tokens and time-to-first-token constraints to the search so it can choose a smaller dense batch or a different split when latency binds, rather than assuming maximal batches.\n- **Model modern precision and parallelism.** Include FP8 and FP4 GEMMs, expert-parallel all-to-all, and attention variants such as multi-head latent attention in the cost model; re-derive where the compute-bound crossover lies on H100, H200 and Blackwell.\n- **Adapt online.** Re-plan when the input-output mix drifts, with a cache of plans keyed by mix, and measure the loss from stale plans.\n- **Cover disaggregated pools.** Apply the analysis separately to prefill nodes (compute-bound, communication to hide) and decode nodes (often memory-bound, little slack for re-reading weights).\n\nOpen problems: a principled interference model for three or more concurrent kernels; overlap that survives rapid kernel churn; and the right split between intra-device overlap and inter-device disaggregation, such as attention-FFN separation, when both target the same heterogeneity.",
+ "refs": [
+  "orca-2022",
+  "vllm-pagedattention-2023",
+  "sarathi-serve-2024",
+  "distserve-2024",
+  "splitwise-2024",
+  "gpipe-2019",
+  "megatron-lm-at-scale-2021",
+  "deepseek-v3-insights-2025",
+  "sglang-2024",
+  "mooncake-2025",
+  "flashinfer-2025"
  ],
  "terms": [
   {
-   "term": "Compute-bound",
-   "meaning": "An operation whose time is set by arithmetic throughput rather than memory or network bandwidth."
-  },
-  {
-   "term": "Nano-batch",
-   "meaning": "A slice of a batch processed by its own copy of an operation so that it can run concurrently with other operations."
-  },
-  {
-   "term": "Intra-device parallelism",
-   "meaning": "Running operations with different bottleneck resources at the same time on one GPU."
+   "term": "Dense operations",
+   "meaning": "The weight-multiplying projections (QKV, output, up, gate, down) whose batch combines all prefill and decode tokens; compute-bound at large batch."
   },
   {
    "term": "Dense batch size",
-   "meaning": "Number of tokens, prefill plus decode, fed to the weight matrix multiplications in one iteration."
+   "meaning": "The number of tokens, prefill plus decode, that pass through the dense operations in one iteration; about 2,048 for LLaMA-2-70B on eight A100s."
+  },
+  {
+   "term": "Compute-bound regime",
+   "meaning": "An iteration whose estimated compute time exceeds its memory and network times, so throughput is limited by FLOPs rather than bandwidth."
+  },
+  {
+   "term": "Optimal throughput",
+   "meaning": "The paper's ceiling for compute-bound serving: profiled sustained FLOPs divided by twice the parameter count, in tokens per second per GPU."
+  },
+  {
+   "term": "Intra-device parallelism",
+   "meaning": "Running kernels with different bottlenecks concurrently on one GPU so compute, memory bandwidth and interconnect are used at the same time."
+  },
+  {
+   "term": "Nano-batch",
+   "meaning": "A slice of the dense batch processed by its own copy of each operation, with no data dependency on other slices."
+  },
+  {
+   "term": "Nano-operation",
+   "meaning": "One operation applied to one nano-batch; operations are duplicated into nano-operations so they can overlap."
   },
   {
    "term": "Kernel interference",
-   "meaning": "Slowdown of kernels that run concurrently because they share execution units, caches and memory bandwidth."
+   "meaning": "The slowdown kernels suffer when running concurrently because they compete for SMs, caches and memory bandwidth."
   },
   {
-   "term": "GQA",
-   "meaning": "Grouped-query attention: several attention heads share one set of keys and values, shrinking the KV cache."
+   "term": "Resource utilisation R and performance P",
+   "meaning": "R is the share of solo speed a GEMM keeps when sharing the GPU, used as a proxy for its resource share; P is the normalised speed the co-running memory or network kernel achieves."
+  },
+  {
+   "term": "Auto-search",
+   "meaning": "NanoFlow's two-stage mixed-integer optimisation: first the number, size and order of nano-operations, then each one's resource share using profiled interference."
+  },
+  {
+   "term": "Asynchronous scheduling",
+   "meaning": "Forming the next iteration's batch on the CPU while the GPU runs the current one, at the cost of detecting end-of-sequence one step late."
+  },
+  {
+   "term": "Normalised latency",
+   "meaning": "A request's end-to-end latency divided by its number of output tokens, averaged over requests; the paper's online SLO metric."
   }
  ],
  "questions": [
-  "Why does the paper conclude that LLM serving is compute-bound even though decode attention is memory-bound?",
-  "Why is the optimal throughput formula independent of memory size and sequence length?",
-  "Why does nano-batching pay off here, given that it repeats weight loading?",
-  "How does the interference model turn an unpredictable hardware effect into something a solver can use?",
-  "What would you expect to happen to NanoFlow's gains for a small model with long decodes on a memory-limited GPU?"
+  {
+   "q": "Decode attention is memory-bound. How can NanoFlow claim serving is compute-bound?",
+   "a": "Boundedness depends on the operation and batch size. With prefill and decode tokens batched together and GQA shrinking KV, the dense layers process around 2,048 tokens per iteration, so each weight is reused thousands of times and GEMMs dominate runtime. Memory time per iteration is roughly fixed (read device memory once, about 40 ms on an A100) while compute grows linearly with batch, so above roughly 700 tokens for a 70B model on eight A100s the iteration is compute-bound overall. Decode attention remains memory-bound but is a minority of the time."
+  },
+  {
+   "q": "What does nano-batching cost, and why is that cost acceptable here?",
+   "a": "Each nano-operation re-reads the full weights, multiplying weight traffic by the number of nano-batches, and smaller GEMMs run slightly less efficiently; the ablation measures 13.2% lost from splitting alone. That is acceptable only because the workload is compute-bound by more than two times, so memory bandwidth has slack to absorb extra weight reads, and overlap recovers more than the split costs. On hardware with more compute per byte of bandwidth, or at smaller batches, the slack shrinks and the trade can turn negative."
+  },
+  {
+   "q": "Why does NanoFlow need an interference model at all?",
+   "a": "Concurrent kernels on an NVIDIA GPU compete for SMs, L2 cache and bandwidth, and the hardware gives no direct way to allocate shares. Without measurements, an overlap plan can be slower than sequential execution, for example if a GEMM loses more speed than the co-running attention gains. NanoFlow profiles pairs of kernels and records an exchange rate between GEMM speed given up and memory or network speed gained, which turns the scheduling problem into a solvable integer program."
+  },
+  {
+   "q": "How much of NanoFlow's 1.91 times gain over TensorRT-LLM comes from overlap?",
+   "a": "Less than the framing suggests. Against the same engine without nano-batches, overlap nets 1.07 to 1.17 times. The rest of the lead comes from engine design choices that also appear in the non-overlapped baseline: fixed token budgets, asynchronous CPU scheduling, kernel selection, and comparison with early-2024 baseline versions. A fair summary is that overlap adds roughly 10% to 20% on top of a well-engineered throughput engine on A100s."
+  },
+  {
+   "q": "Would the analysis hold on H100s with FP8?",
+   "a": "Less strongly. The ratio of memory time to compute time scales with compute per unit of memory bandwidth, which the paper's own table shows nearly doubling from A100 80 GB to H100; FP8 doubles tensor throughput again. A workload that is 2.5 times compute-bound on A100 FP16 becomes roughly balanced on H100 FP8 at the same batch, so nano-batching's extra weight reads are no longer free. You would need larger batches, FP8 KV to fit them, or less splitting to keep the benefit."
+  },
+  {
+   "q": "How does NanoFlow relate to prefill/decode disaggregation?",
+   "a": "They address the same heterogeneity in opposite ways. Disaggregation separates compute-heavy prefill and memory-heavy decode onto different GPUs to avoid interference; NanoFlow keeps them together, relying on mixed batches to make dense layers compute-bound, and overlaps the remaining memory- and network-bound work inside each GPU. Disaggregated decode nodes have smaller dense batches and less compute slack, so NanoFlow's argument is weaker there, though splitting batches to hide communication still helps, as two-batch overlap in expert-parallel decode shows."
+  },
+  {
+   "q": "What latency metrics would you require before deploying NanoFlow for a chat product?",
+   "a": "P50 and P99 time to first token, since the fixed budget shrinks prefill share as decodes accumulate, and P99 time between tokens per request rather than per-request averages. I would also want goodput at a stated SLO, such as requests per second meeting a 1 s TTFT and 50 ms TBT at P99, compared with an engine tuned for latency. The paper reports only average normalised latency and admits slightly higher latency at low load."
+  },
+  {
+   "q": "Why did large MoE deployments adopt a version of this idea?",
+   "a": "Expert parallelism needs an all-to-all to send tokens to experts and another to bring results back, and on multi-node clusters that communication can rival computation time. Splitting each batch into two micro-batches lets one's all-to-all run while the other computes, the same reasoning as NanoFlow's overlap of collectives with GEMMs. DeepSeek's inference system used it for V3 and R1, and SGLang and vLLM added it in 2025. It needs only two slices because the dominant overlap is communication versus computation."
+  }
  ],
  "related": [
   {
    "id": "sarathi-serve-2024",
-   "why": "Provides the chunked prefill and stall-free batch construction that NanoFlow's runtime uses."
+   "why": "Chunked prefill with a fixed token budget, which NanoFlow uses to build constant-size dense batches that make GEMMs compute-bound."
   },
   {
    "id": "orca-2022",
-   "why": "Iteration-level batching, the starting point for all later batching work."
+   "why": "Iteration-level batching across requests; NanoFlow adds scheduling below the iteration, across operations within one GPU."
   },
   {
    "id": "vllm-pagedattention-2023",
-   "why": "A baseline and the source of paged KV cache management NanoFlow retains."
+   "why": "Paged KV memory and the weakest baseline; its 2024 CPU overheads explain part of NanoFlow's lead."
   },
   {
    "id": "distserve-2024",
-   "why": "Disaggregates prefill and decode, an alternative way to avoid interference."
+   "why": "Disaggregation separates the heterogeneous phases across GPUs, the inter-device alternative to NanoFlow's intra-device overlap."
   },
   {
-   "id": "splitwise-2024",
-   "why": "Phase-level scheduling across machines, in contrast to NanoFlow's work inside one device."
-  },
-  {
-   "id": "flashattention-3-2024",
-   "why": "Overlaps memory and compute inside an attention kernel, a related idea at kernel level."
+   "id": "gpipe-2019",
+   "why": "Micro-batching to overlap work across devices, the idea NanoFlow moves inside a single device."
   },
   {
    "id": "deepseek-v3-insights-2025",
-   "why": "Dual micro-batch overlap of communication and compute applies the same overlap principle across devices."
+   "why": "DeepSeek's serving of V3 overlaps two micro-batches to hide expert-parallel communication, the production descendant of nano-batching."
+  },
+  {
+   "id": "flashinfer-2025",
+   "why": "Kernel library work on efficient decode attention, the memory-bound kernel NanoFlow overlaps with GEMMs."
+  },
+  {
+   "id": "mooncake-2025",
+   "why": "Production disaggregated serving with tiered KV offload, the setting where NanoFlow's compute-bound assumption weakens on decode nodes."
   }
  ]
 }

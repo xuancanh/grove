@@ -1,230 +1,458 @@
 {
  "id": "pocket-elastic-ephemeral-storage-for-serverless-2018",
- "tldr": "Pocket is a distributed store for the short-lived intermediate data that serverless analytics jobs pass between stages. A controller sizes the cluster and picks storage tiers per job from hints, while metadata servers and dumb storage servers do the I/O.",
- "why": "Serverless tasks cannot talk to each other directly and have no local agent to hold shuffle data, so they use S3, Redis or a database. S3 is too slow and rate-limited, and Redis is fast but needs hand-sizing and costs a lot. Pocket treats ephemeral data as its own storage problem and shows how a managed service could give Redis-like performance at about 40 percent of the cost.",
+ "version": 2,
+ "tldr": "Pocket is a multi-tier (DRAM, NVMe, SSD, HDD) key-value store for the intermediate data that serverless analytics jobs pass between stages, with a controller that sizes each job's slice of the cluster from optional hints and a cluster that grows and shrinks by steering new data rather than moving old data. The idea that makes it work is that ephemeral data is short-lived and regenerable, so the store can skip replication and rebalancing and treat placement as a per-job decision made at registration. On AWS it matches ElastiCache Redis on three jobs at about 59% lower hourly storage cost. Verdict: a sound diagnosis and a clean three-plane design, but the headline saving rests on a provider-side pricing model, pre-warmed VMs and accurate hints, and no cloud ever shipped the service.",
+ "why": "Every system that runs elastic compute against remote state has to decide where intermediate data lives, how to size that store per job, and whether to pay for durability it does not need. Pocket is the cleanest statement of those choices for serverless, and its arguments (do not replicate regenerable data, do not migrate short-lived data, separate control, metadata and data planes) reappear in remote shuffle services, warehouse spill tiers and stateful serverless systems. It is a standard papers-interview reference for questions about shuffle on functions and about right-sizing storage.",
+ "context": "By 2017 AWS Lambda could start a thousand concurrent functions in seconds and bill them per 100 ms, and researchers began running analytics on it. **PyWren** (SoCC 2017) mapped Python functions over Lambda with S3 for inputs and outputs, ExCamera (NSDI 2017) encoded video with thousands of functions, and gg (Fouladi et al., ATC 2019, cited here as a preprint) compiled large code bases on Lambda. All hit the same wall once a job had more than one stage. A Spark executor keeps shuffle files on local disk and serves them to reducers over the network; a Lambda function has no long-lived agent, no inbound connections, no control over placement, and a lifetime limited to minutes. Data passed between stages therefore had to go through a remote service.\n\nThe services on offer were all built for something else. **S3** was durable and cheap but had tens of milliseconds of latency per request and, in early 2018, per-prefix request-rate limits that a shuffle with hundreds of mappers and reducers exceeded, since the number of intermediate objects grows with mappers times reducers. **DynamoDB** capped items at 400 KB and was priced for durable records. **ElastiCache Redis** was fast but was a cluster the user had to size in whole DRAM nodes, billed hourly and slow to resize. Flash-backed stores such as Aerospike and Apache Crail were cheaper per byte but still manually provisioned. None of them scaled with a job that needs 7.5 GB/s for two minutes and then nothing.\n\nThe authors came to the problem with three pieces already in hand: a characterisation study of ephemeral storage for serverless analytics (Klimovic et al., ATC 2018), **ReFlex** (ASPLOS 2017), a userspace remote-flash server that serves NVMe over plain TCP at close to local latency, and IBM's **Crail**, a tiered store with separated metadata and data paths designed for RDMA clusters. The bet was that a provider-run, multi-tenant store could give functions DRAM-class throughput at flash prices if it knew roughly what each job needed, and that the properties of ephemeral data (short life, write once, read once, regenerable) let it drop the two expensive features of a general store: replication and data migration on resize. The research question was less the data path, which mostly reused Crail and ReFlex, than the control plane: can a store size itself per job, at seconds granularity, across CPU, network and capacity on several media?",
  "contributions": [
-  "A characterisation of ephemeral data in serverless analytics: objects from hundreds of bytes to hundreds of megabytes, lifetimes of seconds, and fault tolerance that can be left to the compute framework.",
-  "A three-plane design: a controller, metadata servers and metadata-oblivious storage servers, each scaled on its own.",
-  "A hint-driven policy that picks throughput, capacity and storage tier (DRAM, Flash, disk) per job and scales the cluster to hold utilisation between 60 and 80 percent.",
-  "An evaluation on AWS Lambda with video analytics, 100 GB sort and distributed compilation, matching Redis performance at 59 percent lower cost."
+  "A characterisation of ephemeral data in three serverless analytics jobs (sort, video analytics, distributed compilation): object sizes from hundreds of bytes to hundreds of megabytes, lifetimes of tens to hundreds of seconds, and throughput needs up to 7.5 GB/s.",
+  "A three-plane architecture with a logically centralised controller, per-job metadata servers and metadata-oblivious storage servers on DRAM, NVMe, SSD and HDD, each plane scaled independently.",
+  "A job-registration API whose optional hints (latency sensitivity, maximum concurrency, capacity, peak throughput) drive a heuristic allocation, turned into a per-job weight map by online bin packing.",
+  "Elastic cluster sizing that keeps CPU, network and capacity utilisation in a 60 to 80% band and rebalances by steering new jobs' data, never by migrating stored data, plus PERSIST and DELETE lifetime hints.",
+  "An AWS evaluation showing sub-millisecond 1 KB access from Lambda, Redis-level job performance from NVMe for latency-insensitive jobs, and about 59% lower hourly cost than ElastiCache Redis under a fine-grained pricing model."
  ],
  "sections": [
   {
    "title": "1 Introduction",
    "page": 2,
-   "summary": "Serverless is attractive for interactive analytics, but multi-stage jobs need to exchange data between stages and tasks cannot address one another. Existing stores force a bad trade-off between performance, cost and manual management.",
+   "summary": "The introduction argues that serverless platforms suit interactive analytics because of their elasticity and fine billing, but that multi-stage jobs need to share intermediate data and functions cannot do it directly. Spark solves this with a long-running agent per node buffering shuffle data; serverless has no such agent and no placement control, so data must go through a remote store. Existing stores are either durable and slow, or fast and manually provisioned, and choosing among storage media and node types is itself a hard search (Figure 1). Pocket is presented as the first store aimed at this case, separated into control, metadata and data planes and intended to be run by the cloud provider.",
    "notes": [
     {
      "page": 2,
-     "quote": "there is no long-running application framework agent to manage local storage",
+     "quote": "no long-running application framework agent to manage",
      "kind": "context",
-     "note": "Spark workers keep shuffle data on local disk and serve it to peers. A serverless task has none of this: it may be gone seconds later and cannot be placed, so shared remote storage is the only route.",
-     "refs": [
-      "spark-rdds-2012",
-      "mapreduce-2004"
-     ]
+     "note": "This is the premise of the whole paper, and it was weaker than it looked. Lambda functions cannot accept inbound connections through the platform, but they can open outbound TCP, and later work punched through NAT to let functions talk directly: Boxer (CIDR 2021) and FMI (ICS 2023) both get point-to-point bandwidth between functions without any store. Those designs still lose data when a function exits, so a store remains the simplest answer for stages that do not overlap in time. Read the claim as: there is nothing that outlives the producer, rather than: functions cannot communicate."
     },
     {
      "page": 3,
-     "quote": "a strict separation of responsibilities across three planes",
+     "quote": "a strict separation of responsibilities across three",
      "kind": "key",
-     "note": "A control plane decides placement and sizing, a metadata plane routes, and a data plane just stores blocks. Because storage servers know nothing of metadata, they can be added or removed without data movement logic."
+     "note": "The separation buys one thing above all: because storage servers know nothing about objects, adding a server needs no resharding and removing one needs no metadata update beyond its blocks expiring. The price is an extra metadata round trip on every put and get, which the microbenchmarks put at about 140 microseconds, and a metadata server that sits on the path of every operation of its jobs. This is the GFS and HDFS split (central metadata, dumb chunk servers) applied at job granularity, inherited mostly from Crail; the genuinely new plane is the controller that sizes resources per job.",
+     "refs": [
+      "gfs-2003"
+     ]
     }
    ]
   },
   {
-   "title": "2 Storage for serverless analytics",
+   "title": "2 Storage for Serverless Analytics",
    "page": 3,
-   "summary": "Four requirements follow from the workloads: good performance across all object sizes, fine-grain automatic scaling, awareness of storage technologies and little need for fault tolerance. Each existing system fails at least one.",
+   "summary": "Section 2.1 turns the characterisation study into four requirements: good performance across six orders of magnitude of object size, automatic scaling at seconds granularity in several resource dimensions at once, awareness of storage media, and only modest fault tolerance. The last is justified by measured lifetimes of tens to hundreds of seconds and by the claim that frameworks recover lost data through lineage. Section 2.2 and Table 1 rank S3, DynamoDB, ElastiCache Redis, Aerospike and Crail against those requirements and find each lacking in elasticity, latency, object size or cost. The argument is persuasive for the three applications measured, but every requirement is derived from small, short jobs, and the fault-tolerance argument assumes lineage tracking that serverless frameworks of the time mostly did not have.",
    "notes": [
     {
      "page": 4,
-     "quote": "sorting 100 GB with 500 lambdas requires up to 7.5 GB/s of ephemeral storage throughput",
+     "quote": "with 500 lambdas requires up to 7.5 GB/s of ephemeral",
      "kind": "result",
-     "note": "Throughput demand is large and bursty, arriving within a fraction of a second. A small fixed cluster cannot absorb it, and an oversized one is expensive when idle."
+     "note": "Put this number beside the per-function network limit given later, about 0.6 Gb/s: 500 functions could in principle draw 37 GB/s, so the observed 7.5 GB/s peak means only a fifth of the nominal bandwidth is ever in use at once. That gap is exactly why hint-based sizing from concurrency alone over-allocates. The other hidden cost of a sort on functions is object count, not bytes: 500 mappers writing one object per reducer produce 250,000 objects, which is what broke S3 and what Locus later modelled explicitly.",
+     "refs": [
+      "shuffling-fast-and-slow-locus-2019"
+     ]
     },
     {
      "page": 4,
-     "quote": "ephemeral data has a short lifetime of 10-100s of seconds",
-     "kind": "key",
-     "note": "Short lifetime changes the design. Replication is unnecessary because the compute framework can recompute lost data, and migrating data to rebalance after scaling is not worth it."
+     "quote": "has a short lifetime of 10-100s of seconds",
+     "kind": "critique",
+     "note": "This one measurement carries three design decisions: no replication, no migration on scale-down, and deletion at job end. It comes from three jobs that each finish in a few minutes. Production analytics is far more skewed: Snowflake's NSDI 2020 study of its own ephemeral storage found intermediate data sizes varying across orders of magnitude and poorly predicted by the query, with long queries holding spill data for much longer. A store that drains nodes only when their data dies, and cannot rebuild lost data cheaply, degrades as the lifetime tail grows.",
+     "refs": [
+      "building-an-elastic-query-engine-on-disaggregate-2020"
+     ]
+    },
+    {
+     "page": 4,
+     "quote": "Hence, we argue that an ephemeral storage solution does",
+     "kind": "critique",
+     "note": "The argument leans on Spark's lineage, but the serverless frameworks Pocket served did not track lineage: PyWren reruns failed tasks only if the caller does, and a failed storage server here invalidates blocks belonging to every job striped onto it. Wide striping makes this worse, since a job spread over k servers is k times as likely to lose something. gg does keep a dependency graph and could rerun producers, but the paper never measures recovery time or how often it would happen. Skipping replication is defensible for minute-long jobs; it is argued here, not shown.",
+     "refs": [
+      "spark-rdds-2012",
+      "occupy-the-cloud-distributed-computing-for-the-9-2017"
+     ]
     },
     {
      "page": 5,
-     "quote": "S3 has high latency overhead (e.g., a 1 KB read takes ∼ 12 ms)",
-     "kind": "limitation",
-     "note": "S3 is durable and cheap but has coarse request-rate limits. A 100 GB sort with 500 or more workers hit rate-limit errors, so it fails outright rather than just running slowly."
+     "quote": "GB with 500 or more workers results in request rate limit",
+     "kind": "hindsight",
+     "note": "The experiments ran in April 2018. In July 2018 AWS raised S3's limits to 3,500 writes and 5,500 reads per second per key prefix, with no cap on the number of prefixes, so a shuffle that spreads keys across prefixes no longer hits this wall. Starling and Lambada (both SIGMOD 2020) then built serverless query engines that shuffle through S3 alone by batching and combining objects. S3's latency stayed high until S3 Express One Zone (2023) brought single-digit millisecond access. Much of the S3 gap in this paper is real, but part of it is a snapshot of S3 just before it changed.",
+     "refs": [
+      "shuffling-fast-and-slow-locus-2019"
+     ]
     }
    ]
   },
   {
-   "title": "3 Pocket design",
+   "title": "3 Pocket Design",
    "page": 5,
-   "summary": "Clients register a job with optional hints, learn which metadata server to use, then put and get blocks of 64 KB through it. Data is deleted when the job ends, unless flagged to persist or to be deleted on first read.",
+   "summary": "Pocket has a controller that allocates resources per job and resizes the cluster, metadata servers that own a job's namespace and route each block request, and storage servers that hold 64 KB blocks on one medium. Applications register a job (with optional hints), get a job ID and a metadata server, run their functions against an object API with buckets, puts and gets, and deregister at the end, which deletes non-persistent data. Large objects are written block by block with the client overlapping the next block's allocation RPC with the current block's data transfer. Failure handling is minimal: storage servers that miss heartbeats have their blocks marked invalid, metadata operations are logged to shared storage for replay, and the controller's replication is described but not evaluated.",
    "notes": [
     {
      "page": 6,
-     "quote": "accepts hints about a job’s characteristics (e.g., degree of parallelism, latency-sensitivity)",
-     "kind": "method",
-     "note": "Hints are optional. A job that says nothing gets a conservative, expensive allocation, and the more it says the cheaper the cluster it gets."
+     "quote": "each job is assigned to a single metadata server",
+     "kind": "critique",
+     "note": "One metadata server per job keeps consistency trivial, but it caps a job at that server's throughput. The paper's own numbers give the cap: 175,000 operations per second on four cores against a peak of 75 operations per second per function, so about 2,300 concurrent functions, and every 64 KB block of a large object costs one allocation RPC. That sufficed under 2018's default limit of 1,000 concurrent functions, not for today's jobs. Storage servers also split their capacity statically among metadata servers, so capacity can be free on a server yet unavailable to the job that needs it."
     },
     {
      "page": 6,
-     "quote": "Our analysis of ephemeral I/O characteristics for serverless analytics applications",
-     "kind": "method",
-     "note": "Most ephemeral objects are written once and read once, so a get with the DELETE flag frees the space immediately instead of at job end. The PERSIST flag allows data to survive to feed a later job."
+     "quote": "will be deleted as soon as it is read, allowing for more",
+     "kind": "critique",
+     "note": "Delete-on-read fits the write-once, read-once shuffle pattern and reclaims capacity mid-job (Figure 9), but it collides with how functions fail. Lambda retries failed asynchronous invocations, and analytics frameworks retry or speculatively duplicate stragglers; a reducer that reads its input with DELETE and then crashes leaves its retry with nothing to read, so the mapper must be rerun too. Safe use needs deletion tied to the consumer's successful completion, not to the read. The paper does not discuss this interaction."
     },
     {
      "page": 7,
-     "quote": "Pocket currently expects the application framework to re-launch serverless tasks to regenerate lost ephemeral data.",
+     "quote": "call stalls until these nodes are available.",
+     "kind": "critique",
+     "note": "Registration is where Pocket sizes a job, and if the cluster is short of capacity the job simply waits for servers to boot. Figure 7 puts a new NVMe VM at about 215 seconds including the container pull, longer than any job in the evaluation. Pocket is elastic only to the extent that a pool of warm VMs exists, and that pool is idle capacity somebody pays for, which is the cost the design set out to remove. A provider could run such a pool across tenants, but the paper's cost numbers do not include it."
+    },
+    {
+     "page": 7,
+     "quote": "storage. When a metadata server fails, its state can be re-",
      "kind": "limitation",
-     "note": "Failed storage nodes just mark blocks invalid. Durability is deliberately pushed to lineage-based recomputation, so Pocket is not a general store. Metadata is logged to shared storage for recovery."
+     "note": "Metadata durability is an append to a log on an NFS mount. Whether each operation waits for that append (adding NFS latency to every put) or returns first (losing recent entries on a crash) is not stated, and replay time grows with the log since there is no checkpointing described. A metadata server failure therefore stalls every job assigned to it, and with one server per job there is no partial failure: the job loses its namespace until replay ends. For short jobs the cheaper answer is the one the paper gives for data: rerun the job."
     }
    ]
   },
   {
-   "title": "4 Rightsizing resource allocations",
+   "title": "4 Rightsizing Resource Allocations",
    "page": 7,
-   "summary": "The controller turns hints into a throughput, capacity and media decision, packs the job on nodes with a weight map, and scales the cluster to keep utilisation inside a target range. New jobs are steered to new nodes rather than moving old data.",
+   "summary": "Allocation happens in two steps. At registration the controller turns hints into a target throughput, capacity and medium (Table 3): no hints means a conservative 50-node DRAM-first allocation; a concurrency hint N gives N times the per-function bandwidth; a capacity or throughput hint derives the other from the instance's ratio of capacity to bandwidth; a latency-insensitive hint moves the job off DRAM. Online bin packing then places the allocation on existing servers and launches new ones only when needed, recording the result as a weight map that metadata servers sample to place blocks. Separately, a reactive loop keeps every resource's cluster-wide utilisation between 60% and 80%, scaling CPU vertically first, adding servers above the band and draining them below it.",
    "notes": [
     {
      "page": 8,
-     "quote": "Given no hints about a job, Pocket uses a default resource allocation that conservatively over-provisions",
-     "kind": "method",
-     "note": "The default is 50 i3.2xl nodes with DRAM filled first. Each hint (max lambdas, latency sensitivity, capacity, peak throughput) lowers the estimate and the cost."
+     "quote": "our AWS deployment, this consists of 50 i3.2xl nodes,",
+     "kind": "critique",
+     "note": "This default is the baseline that every cost saving in Figure 8 is measured against. Fifty i3.2xlarge nodes cost about 31 dollars an hour at the paper's prices and give 50 GB/s, roughly seven times the largest job's measured peak. Showing that hints beat this allocation shows only that a 50-node default is generous; the interesting baseline would be a well-sized Redis or NVMe cluster chosen by a competent user, and the interesting failure case is a wrong hint, neither of which is measured."
     },
     {
      "page": 8,
-     "quote": "The weight map is an associative array mapping each storage server",
-     "kind": "definition",
-     "note": "A per-job map from storage server to a weight between 0 and 1. Metadata servers choose where to place each block by weighted random selection, which is how the controller controls placement without touching data servers."
-    },
-    {
-     "page": 9,
-     "quote": "Instead, Pocket focuses on steering data for incoming jobs across active and new storage servers",
-     "kind": "key",
-     "note": "Because data lives for seconds, new nodes get load by receiving a higher weight for new jobs. Removing a node means blacklisting it with weight zero and letting its data expire."
-    },
-    {
-     "page": 9,
-     "quote": "lower utilization threshold of 60% and a upper utilization threshold of 80%",
+     "quote": "hint is provided, Pocket allocates throughput equal to N",
      "kind": "method",
-     "note": "The band is tuned to node start-up time. Containers start in seconds, while a new VM can take minutes, so scaling policy must allow for the slowest case."
+     "note": "The concurrency heuristic works because in 2018 a Lambda function's network share, not its CPU or the store, was the binding limit, so peak demand is bounded by N times about 0.6 Gb/s. It overestimates whenever functions are compute-bound or out of phase, as the 7.5 GB/s sort peak shows. It is also tied to one platform generation: since December 2020 Lambda offers up to 10 GB of memory and six vCPUs with more bandwidth per function, and other providers differ, so the formula is a provider-specific constant dressed as a model."
+    },
+    {
+     "page": 8,
+     "quote": "The weight map is an associative array mapping each",
+     "kind": "definition",
+     "note": "A weight map is the whole interface between the controller's decision and the data path: per job, a probability of placing each new block on each storage server. Because metadata servers sample it per block, the controller can change placement for future writes instantly and without coordinating with storage servers. It also means a job's data is spread randomly at block granularity, so load balance is statistical and there is no locality between the blocks of one object, which is fine for whole-object reads over a flat network and wasteful for anything else."
+    },
+    {
+     "page": 9,
+     "quote": "hundreds of seconds (see Figure 3), migrating this data",
+     "kind": "key",
+     "note": "Steering instead of migrating is the most reusable idea in the paper: when data dies quickly, the cheapest rebalance is to point new writes elsewhere and wait. Its cost is that scale-down is bounded by the longest-lived data on a node, so one long job or a few PERSIST objects (pinned to long-running servers) can keep a node alive indefinitely. Consistent-hashing stores such as Redis Cluster pay migration cost up front; Pocket pays in delayed reclamation. The same idea shows up in log-structured systems that drain segments by letting data expire rather than copying it."
+    },
+    {
+     "page": 9,
+     "quote": "lower utilization threshold of 60% and a upper utiliza-",
+     "kind": "critique",
+     "note": "The policy is a Kubernetes-style reactive autoscaler with a hand-tuned band, and the paper admits the band depends on node start time. Running at 60 to 80% means 20 to 40% of every resource is always idle headroom, which is the price of reacting with one-second heartbeats to load that arrives faster than a container starts. Scaling down requires all three of CPU, network and capacity to be below 60% at once, so the cluster is quick to grow and slow to shrink. No experiment varies the band or shows oscillation behaviour under bursty arrivals."
     }
    ]
   },
   {
-   "title": "5-6.2 Implementation and microbenchmarks",
+   "title": "5 Implementation",
    "page": 10,
-   "summary": "Pocket is built on Apache Crail, ReFlex for NVMe Flash, Kubernetes for orchestration, and a Python client. Latency and throughput match Redis for the DRAM and NVMe tiers and beat S3 by a wide margin.",
+   "summary": "The controller is Python driving Kubernetes and kops, so scaling means starting containers and sometimes VMs. Metadata and the DRAM tier come from Apache Crail (Java), with a TCP RPC layer replacing Crail's RDMA transport because public clouds lacked RDMA. The NVMe tier is ReFlex, a DPDK and SPDK userspace server with polling and a quality-of-service scheduler for read and write interference on flash; a third tier serves any block device via libaio. Clients use a C++ core wrapped for Python. Most of the data-path performance is inherited from these prior systems, which matters when reading the evaluation as a test of Pocket's own ideas.",
+   "notes": [
+    {
+     "page": 10,
+     "quote": "since RDMA is not readily available in",
+     "kind": "hindsight",
+     "note": "True in 2018, and less so within two years. AWS shipped the Elastic Fabric Adapter with its SRD transport in 2019, and Azure moved its storage traffic onto RDMA at scale (described in its NSDI 2023 paper). With kernel-bypass networking the client-side latency floor drops from hundreds of microseconds to tens, and the DRAM tier's advantage over NVMe, invisible in this paper, becomes large again, as the Discussion predicts. The economic argument for flash survives; the measured parity with DRAM is an artefact of a slow network.",
+     "refs": [
+      "empowering-azure-storage-with-rdma-2023"
+     ]
+    },
+    {
+     "page": 10,
+     "quote": "can process up to 11 × more requests per core than a con-",
+     "kind": "context",
+     "note": "ReFlex, the first author's earlier work, is why the NVMe tier works at all: remote flash served through the Linux kernel stack costs enough CPU and latency per request that a DRAM tier would win clearly. With polling, userspace queues and an interference-aware scheduler, remote NVMe adds only around 100 microseconds over remote DRAM. This is the same bet NVMe over Fabrics later standardised. It also means the paper's flash results depend on a specialised server that a provider would need to operate."
+    }
+   ]
+  },
+  {
+   "title": "6.1-6.2 Methodology and microbenchmarks",
+   "page": 10,
+   "summary": "Pocket runs on EC2 (r4 for DRAM, i3 for NVMe, i2 for SATA SSD, h1 for HDD) under Kubernetes, with 3 GB Lambda functions in the same VPC. Three applications are used: THIS video analytics with MXNet classification (160 and 305 functions), a 100 GB MapReduce sort with 250 to 1,000 functions, and gg compiling cmake (up to 650 tasks). Microbenchmarks report unloaded 1 KB latency (Figure 5), aggregate 1 MB throughput from 100 functions (Figure 6), metadata throughput and node start times (Figure 7). They establish that the DRAM and NVMe tiers are close to Redis and far ahead of S3, and the authors drop SSD and HDD for the rest of the paper.",
    "notes": [
     {
      "page": 11,
-     "quote": "Pocket-DRAM has higher latency than Redis mainly due to the metadata lookup RPC",
+     "quote": "Pocket-DRAM has higher latency than Redis mainly due",
      "kind": "result",
-     "note": "The lookup costs 140 microseconds, but latency stays under 540 microseconds, over 45 times faster than S3. The extra hop buys per-job placement and elasticity without rehashing data."
+     "note": "Read Figure 5 as a breakdown: a 1 KB get costs about 230 microseconds on Redis, 317 on Pocket-DRAM and 422 on Pocket-NVMe, against roughly 12 milliseconds on S3. The Lambda-to-VPC round trip dominates all three fast options, the metadata RPC accounts for most of Pocket's gap to Redis, and the flash medium adds only about 100 microseconds on top. So the latency story is really: anything in the VPC beats S3 by 30 to 50 times, and in this network the medium barely matters. Client metadata caching would remove the extra hop only for objects read more than once, which ephemeral data rarely is."
+    },
+    {
+     "page": 11,
+     "quote": "neck is the 1 GB/s VM network bandwidth. With two",
+     "kind": "critique",
+     "note": "Figure 6 shows DRAM, NVMe and Redis tied in throughput, and that tie is the foundation of the cost argument, since it lets Pocket swap DRAM for flash with no loss. But the tie exists because each storage VM had an 8 Gb/s NIC, slower than either medium. On 2024-era instances with 50 to 100 Gb/s networking and a single NVMe drive at a few GB/s, the medium can become the bottleneck and the per-node economics change. The 19.7 times throughput per GB per dollar of NVMe over HDD is likewise driven by HDD random reads at 40 MB/s, not by anything in Pocket."
     },
     {
      "page": 12,
-     "quote": "the NVMe tier offers 19.7 × higher throughput per GB per dollar.",
+     "quote": "peak metadata request rate we observe for the serverless",
      "kind": "result",
-     "note": "Disk and old SSD tiers are far less cost-effective on AWS, which is why the rest of the evaluation focuses on DRAM and NVMe."
-    },
-    {
-     "page": 12,
-     "quote": "A single core metadata server on the m5.xl instance supports up to 90K operations per second",
-     "kind": "result",
-     "note": "A four-core server reaches 175K per second. With a peak of 75 operations per second per lambda, one metadata server covers jobs with thousands of lambdas, so the metadata plane is not the bottleneck."
+     "note": "The pair of numbers here, 175,000 operations per second per four-core metadata server and 75 operations per second per function at peak, defines Pocket's scale envelope. Since each job is pinned to one metadata server, a job tops out at roughly 2,300 functions before metadata becomes the bottleneck, regardless of how many storage servers it gets. That is a ceiling worth stating in an interview answer, and the fix the paper hints at (multiple top-level buckets hashed to different metadata servers) gives up the single-namespace simplicity that motivated the design."
     }
    ]
   },
   {
-   "title": "6.3-6.4 Rightsizing and comparison to S3 and Redis",
+   "title": "6.3 Rightsizing resource allocations",
    "page": 12,
-   "summary": "Hints cut allocation cost without changing job time, DELETE hints reclaim capacity early, and the cluster scales with job arrivals. Against Redis, Pocket has the same speed at 59 percent lower cost.",
+   "summary": "Figure 8 adds hints one at a time and shows allocation cost falling, mostly from the concurrency hint and from moving latency-insensitive jobs to NVMe, while execution time stays within 4% of the 50-node default. Figure 9 shows DELETE on read keeping the video job's footprint low instead of growing to 25 GB until deregistration. Figure 10 shows three jobs registering and leaving, with allocated bandwidth tracking demand and job times within 5% of the default. The experiments demonstrate the mechanism; they do not test the policy under wrong hints, many tenants or cold VMs.",
    "notes": [
     {
      "page": 12,
-     "quote": "Across all scenarios, each job’s execution time remains within 4% of its execution time",
-     "kind": "result",
-     "note": "Large cost drops come from using fewer nodes and cheaper NVMe instead of DRAM, with almost no slowdown, because these jobs are throughput-bound or compute-bound, not latency-bound."
+     "quote": "lar job execution time (within 4% of the execution time",
+     "kind": "critique",
+     "note": "Execution time barely moves because two of the three jobs are compute-bound and the third is bounded by per-function bandwidth, so any allocation above a threshold gives the same runtime. That makes the experiment a poor test of the heuristics: a policy that under-allocated by half might also show little difference on the compute-bound jobs. The cost axis is normalised to the 50-node default, so the bars say how much over-provisioning the hints remove, not how close the result is to the cheapest allocation that meets the job's needs."
     },
     {
      "page": 13,
-     "quote": "If the controller had to spin up new VMs to accommodate a job’s requirements",
-     "kind": "limitation",
-     "note": "Registration blocks until servers exist, so starting a new VM can delay a job by up to 215 seconds. The experiments pre-warm containers to avoid this, which flatters elasticity."
-    },
-    {
-     "page": 14,
-     "quote": "Pocket achieves the same performance as Redis for all three jobs while saving 59% in cost.",
-     "kind": "result",
-     "note": "Redis is costed as whole VMs because users manage it, and Pocket as fine-grain resources because a provider would run it. S3 is far cheaper but 40 to 65 percent slower on sort and video, so the comparison depends on that cost model."
+     "quote": "delayed by up to 215 seconds (see EC2 NVMe server",
+     "kind": "critique",
+     "note": "The elasticity experiment provisions seven VMs in advance with container images already pulled, so scaling means starting a container and registering capacity in a few seconds. The sentence here concedes that with real VM launches each job would wait up to 215 seconds, longer than the 158-second video job itself. Figure 10 therefore shows container-level elasticity on a pre-paid pool of seven VMs, three jobs in sequence, one tenant. The hard cases for bin packing and steering, dozens of overlapping jobs from different tenants, are not exercised."
     }
    ]
   },
   {
-   "title": "7 Discussion",
+   "title": "6.4 Comparison to S3 and Redis",
+   "page": 13,
+   "summary": "For the 100 GB sort, S3 fails outright at 500 and 1,000 functions with rate-limit errors, while Pocket-NVMe matches Redis. For video analytics, S3 raises per-function ephemeral I/O time by 3.2 and 4.1 times in the two stages. Distributed compilation runs equally fast on all three because it is limited by function CPU and serial link steps. Table 5 prices each job per hour: Pocket at fine-grained resource prices derived from EC2, Redis at whole-VM prices, S3 at reduced-redundancy list prices, giving the 59% saving over Redis and showing S3 cheaper by two orders of magnitude.",
+   "notes": [
+    {
+     "page": 13,
+     "quote": "the overall execution time for this job remains the same",
+     "kind": "result",
+     "note": "The compilation job is the honest result in the paper: faster storage shrinks each function's I/O fraction but not the job time, because archive and link steps serialise behind compute-bound compiles. Storage speed matters only for the I/O-bound share of a job's critical path, and for this job the cheapest store, S3, is the right answer. A real provider-run Pocket would need to recognise such jobs and send them to the cheapest tier, which the hint set (latency sensitivity, bandwidth) cannot express."
+    },
+    {
+     "page": 14,
+     "quote": "on the price of entire VMs, not only the resources con-",
+     "kind": "critique",
+     "note": "The 59% compares Pocket billed per core and per GB, with NVMe priced as the i3 minus r4 instance price difference, against Redis billed as whole user-managed VMs. Part of the saving is therefore the pricing model, not the system: a Redis run by a provider with the same per-resource billing would also look cheaper. The table also prices storage per hour rather than per job, and leaves out function time, even though S3 made sort and video 40 to 65% slower and Lambda bills by the millisecond. A total cost per job, storage plus compute, would be the fair comparison against S3."
+    }
+   ]
+  },
+  {
+   "title": "7 Discussion and 8 Related Work",
    "page": 14,
-   "summary": "The get and put API is enough for the studied jobs. Security uses single-use certificates, and learning job characteristics automatically is left as future work.",
+   "summary": "The discussion lists what is missing: a richer API than whole-object get and put (Crail's append-only streams could be exposed), throttling to stop a job exceeding its declared load, learning job characteristics from past runs instead of hints, and running storage servers on harvested idle resources. It suggests other users of an elastic temporary store, notably the shuffle backend of Google Cloud Dataflow and Snowflake's spill data. Related work places Pocket among reactive and predictive autoscalers, job-sizing tools such as CherryPick and the authors' own Selecta, and tiering systems such as EDT, arguing that ephemeral data is too short-lived to migrate between tiers.",
    "notes": [
     {
      "page": 14,
-     "quote": "Pocket currently relies on user or application framework hints",
-     "kind": "limitation",
-     "note": "Hints must come from developers or profiling. The authors suggest learning from recurring jobs, an idea that appears in later serverless storage work.",
+     "quote": "not currently prevent jobs from issuing higher load than",
+     "kind": "critique",
+     "note": "This admission undercuts the cost model. The 59% saving depends on many tenants sharing a provider-run cluster, yet a tenant that under-declares its hints or bursts above them takes bandwidth from others with nothing to stop it, and weight maps assume declared loads are true. Multi-tenant isolation (per-job token buckets at metadata servers, or bandwidth reservations at storage servers as ReFlex already supports for flash) is the part a provider would have to build first, and the paper evaluates no interference at all."
+    },
+    {
+     "page": 14,
+     "quote": "Learning job characteristics: Pocket currently",
+     "kind": "hindsight",
+     "note": "The hint interface is where later work pushed hardest. Jiffy (EuroSys 2022) argued that sizing a job once at registration, for its peak, wastes most of the allocation because ephemeral demand varies within a job, and allocated memory blocks to tasks at fine time granularity instead. SONIC (ATC 2021) picked the data-passing method per edge of a function DAG from observed sizes. Snowflake's experience suggests learning from past runs is harder than this paragraph implies, since intermediate data size is weakly predicted by the query."
+    },
+    {
+     "page": 15,
+     "quote": "fast, elastic storage for the intermediate data generated",
+     "kind": "hindsight",
+     "note": "This is where the problem actually got solved, though not by Pocket. Shuffle moved inside managed engines as an internal service: Dataflow Shuffle and BigQuery's in-memory shuffle tier at Google, Magnet push-based shuffle (VLDB 2020, merged into Spark 3.2), Uber's and Alibaba's remote shuffle services, the latter becoming Apache Celeborn. These are disaggregated, tiered and job-aware like Pocket, but the engine, not the user, supplies the hints, and the provider amortises the fixed cost across its own queries.",
      "refs": [
-      "cloud-programming-simplified-a-berkeley-view-on-2019"
+      "exoshuffle-2023",
+      "dremel-2020"
      ]
     }
    ]
   }
+ ],
+ "evaluation": "The evaluation runs on AWS in April 2018 with Lambda functions in a VPC talking to Pocket containers on EC2. It has two halves. Microbenchmarks (Figures 5 to 7) measure unloaded 1 KB latency, aggregate 1 MB throughput from 100 functions, metadata server capacity and node start times. Application experiments (Figures 8 to 11, Table 5) use three jobs: a 100 GB sort at 250 to 1,000 functions, THIS video analytics, and gg compiling cmake. Baselines are S3 and ElastiCache Redis in cluster mode.\n\nThe numbers that matter: Pocket's DRAM and NVMe tiers serve 1 KB in 0.3 to 0.5 ms against about 12 ms for S3; S3 fails the sort at 500 functions; NVMe matches Redis on all three jobs; and the hourly cost is about 59% below Redis. Each of these needs a qualifier.\n\n- **The medium does not matter because the network is slow.** DRAM and NVMe tie in Figure 6 because each node's 8 Gb/s NIC is the bottleneck. The flash substitution that drives the saving is a property of 2018 EC2 networking.\n- **The cost model is asymmetric.** Pocket is priced per resource as if a provider sold it; Redis is priced as whole VMs; S3 at list price comes out roughly 100 times cheaper and is waved off as unfair. Function compute time, which S3 inflates by 40 to 65% on two jobs, is not in the totals.\n- **Savings are relative to a strawman default.** Figure 8 normalises to a 50-node allocation, and execution time is flat because the jobs are compute- or function-bandwidth-bound.\n- **Elasticity is measured warm.** Seven VMs were pre-provisioned with images pulled; real VM launches would delay jobs by up to 215 seconds.\n- **Scale is small.** One tenant, at most three overlapping jobs, no interference experiment, no wrong-hint experiment, no tail latency under load, no failure experiment, one provider and region.\n\nThreats to validity include the S3 limits (raised three months later), the VPC cold-start penalty Lambda had at the time, and the reuse of Crail and ReFlex, so the data-path results say more about those systems than about Pocket's control plane. The claims that follow cleanly are that a VPC-resident store beats S3 for I/O-bound stages and that steering avoids migration cost. The cost claim follows only under the assumption of a provider-run, well-utilised, multi-tenant deployment that the paper does not build.",
+ "strengths": [
+  {
+   "point": "Requirements grounded in measurement",
+   "detail": "The design starts from measured object sizes, lifetimes and throughput of real serverless jobs (Figures 2 and 3, and the companion ATC 2018 study) rather than from a generic store's feature list. Each later decision, from no replication to no migration to lifetime hints, traces back to one of those measurements, which makes the reasoning easy to check and to challenge."
+  },
+  {
+   "point": "Steering new data instead of migrating old data",
+   "detail": "Weight maps sampled per block let the controller rebalance instantly by changing where future writes go, and let nodes drain by attrition. For short-lived data this removes the most expensive part of elastic storage, and the idea transfers to any store whose data has a known, short lifetime."
+  },
+  {
+   "point": "Clean separation of planes",
+   "detail": "Metadata-oblivious storage servers can be added or removed without resharding, and the controller can make per-job placement decisions without touching the data path. The cost, one extra RPC of about 140 microseconds, is measured and stated honestly."
+  },
+  {
+   "point": "Multi-dimensional, media-aware sizing",
+   "detail": "Pocket sizes CPU, network and capacity together and picks the medium per job, rather than scaling a single dimension like most autoscalers. Showing that NVMe served over a userspace stack can replace DRAM for throughput-bound jobs was a useful, quantified point for 2018 cloud economics."
+  },
+  {
+   "point": "Honest negative result",
+   "detail": "The compilation job shows that fast ephemeral storage does not help a compute-bound, serialised job, and the paper reports it instead of dropping it. That result is a better guide to when a Pocket-like store is worth paying for than the headline saving."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Cost saving depends on the pricing model",
+   "detail": "Pocket is billed per resource while Redis is billed per whole VM, and per-job function time is left out. A fair comparison would price both per resource and report total job cost including compute, under which the gap to Redis shrinks and S3 often wins for jobs that are not I/O-bound."
+  },
+  {
+   "point": "Elasticity assumes a warm pool",
+   "detail": "Registration blocks while new servers start, which takes up to 215 seconds with a cold VM, longer than the jobs themselves. The experiments pre-provision VMs, so the cost of the idle pool that makes elasticity real is not counted. Provider-scale pooling could amortise it, but that is the unbuilt part."
+  },
+  {
+   "point": "Hints do most of the work and are never wrong in the evaluation",
+   "detail": "Without hints Pocket allocates 50 nodes; with accurate hints it saves money. Over- and under-declared hints, gaming by tenants and the cost of profiling runs are not studied. Jiffy (EuroSys 2022) later replaced job-level peak allocation with fine-grained, time-varying allocation for this reason."
+  },
+  {
+   "point": "No multi-tenant isolation",
+   "detail": "The paper's economics need many tenants per cluster, yet there is no throttling and no interference experiment. A noisy job can take bandwidth from others on the same storage servers, and the weight maps assume declared load is real. Later remote shuffle services enforce per-application quotas for exactly this reason."
+  },
+  {
+   "point": "Fault tolerance argued, not measured",
+   "detail": "Storage-server failure invalidates blocks of every job striped onto that server, and recovery relies on lineage that most serverless frameworks lacked. Metadata durability is an NFS log of unspecified synchronicity, and controller replication is not evaluated. For longer jobs, erasure coding or replication of in-flight shuffle data would be cheaper than reruns."
+  },
+  {
+   "point": "Scale ceiling from one metadata server per job",
+   "detail": "At 175,000 operations per second per metadata server and 75 per function, a job caps at roughly 2,300 functions, and static capacity partitioning across metadata servers can strand space. Sharding a job across metadata servers is suggested but not built."
+  },
+  {
+   "point": "Delete-on-read conflicts with retries",
+   "detail": "The DELETE hint removes data at the first read, so a consumer that fails after reading leaves its retry or speculative copy without input. Safe designs delete on consumer completion or at stage boundaries, as remote shuffle services do."
+  }
+ ],
+ "hindsight": "The diagnosis held up; the product did not appear. Every serverless analytics system since 2018 has had to answer where intermediate data lives, and the answers converge on Pocket's ingredients: a disaggregated tier separate from both compute and durable storage, job awareness, flash as the bulk medium, no replication for short-lived shuffle data, and rebalancing by redirection. But no cloud provider launched a general ephemeral store for functions with registration and hints, and the Pocket code base, like the Apache Crail project beneath it, did not find a community.\n\nThree things happened instead. First, **shuffle moved inside managed engines**, where the engine knows the job's DAG and supplies the hints itself: Google's Dataflow Shuffle and BigQuery's in-memory shuffle tier, LinkedIn's Magnet push-based shuffle (VLDB 2020, in Spark 3.2), Uber's remote shuffle service and Alibaba's, which became Apache Celeborn. Exoshuffle (SIGCOMM 2023) went the other way and built shuffle as a library on Ray's object store. Snowflake's NSDI 2020 paper described a production ephemeral tier of local SSD spilling to S3, and found that intermediate data size is hard to predict, which undercuts sizing from hints.\n\nSecond, **the platforms removed the pain points**. S3 raised per-prefix request limits in July 2018, three months after these experiments, and S3 Express One Zone (2023) cut latency to single-digit milliseconds. Lambda's VPC cold-start penalty fell in 2019, functions grew to 10 GB and six vCPUs in 2020, and local `/tmp` grew to 10 GB in 2022. ElastiCache Serverless (2023) finally sold a Redis that scales without choosing node counts, which is the elasticity half of Pocket as a product. Starling and Lambada (SIGMOD 2020) showed that careful batching makes S3 alone adequate for many serverless queries.\n\nThird, **research reframed the problem**. Locus (NSDI 2019) modelled the mix of fast and slow storage per shuffle rather than replacing S3. Jiffy (EuroSys 2022), from collaborators of the Berkeley group, kept Pocket's far-memory idea but allocated at block and time granularity rather than per job at registration. Cloudburst (VLDB 2020) and Boki (SOSP 2021) put state next to functions with caches and shared logs, and Boxer and FMI made functions talk directly. The first author's next line of work, the tf.data service and Cachew for ML input pipelines, applies the same separate-and-autoscale reasoning to a different ephemeral workload.\n\nWhat the paper underestimated: how fast the underlying services would improve, how much the economics depend on the provider absorbing a warm pool and isolation, and how unpredictable intermediate data is outside small benchmark jobs.",
+ "future": "Keep the separation of planes, the refusal to migrate short-lived data, and the use of flash as the default medium. Change the rest.\n\n- **Make it a provider or engine service, not a user API.** The job's DAG, partition counts and past runs already live in the framework. Let the engine declare stage boundaries and sizes, as remote shuffle services do, and drop user-supplied hints.\n- **Allocate over time, not at peak.** Size per stage or per block lease, as Jiffy does, so that a job's footprint follows its phases, and spill to an object store (S3 Express or standard S3) under pressure instead of blocking registration.\n- **Isolation first.** Per-tenant token buckets at the metadata layer and bandwidth reservations at storage servers, so the multi-tenant amortisation the cost model needs is safe.\n- **Faster network, different media balance.** With 100 Gb/s NICs, EFA or RDMA, DRAM and CXL-attached memory tiers matter again for small objects, while large shuffle blocks still belong on NVMe.\n- **Completion-based deletion and cheap redundancy.** Delete on the consumer's successful finish, and erasure-code shuffle data for long jobs where reruns cost more than redundancy.\n- **Shard metadata per job** with consistent hashing of object names across metadata servers to lift the roughly 2,300-function ceiling.\n\nOpen problems remain: predicting intermediate data size before a stage runs, pricing ephemeral storage so tenants pay for bursts without paying for headroom, and deciding when direct function-to-function transfer beats any store.",
+ "refs": [
+  "occupy-the-cloud-distributed-computing-for-the-9-2017",
+  "shuffling-fast-and-slow-locus-2019",
+  "building-an-elastic-query-engine-on-disaggregate-2020",
+  "spark-rdds-2012",
+  "gfs-2003",
+  "empowering-azure-storage-with-rdma-2023",
+  "exoshuffle-2023",
+  "dremel-2020",
+  "cloudburst-stateful-functions-as-a-service-2020",
+  "anna-a-kvs-for-any-scale-2018",
+  "tf-data-service-2023"
  ],
  "terms": [
   {
    "term": "Ephemeral data",
-   "meaning": "Intermediate data produced and consumed within a job, such as shuffle files, that lives for seconds to minutes and can be regenerated."
+   "meaning": "Intermediate data produced and consumed within one analytics job, such as shuffle partitions, as opposed to the job's durable input and output. Pocket assumes it lives tens to hundreds of seconds and can be regenerated."
+  },
+  {
+   "term": "Control plane",
+   "meaning": "Pocket's logically centralised controller, which turns job hints into resource allocations, picks storage media, and adds or removes metadata and storage servers."
+  },
+  {
+   "term": "Metadata plane",
+   "meaning": "Metadata servers that own a job's namespace, allocate 64 KB blocks and route each client request to a storage server according to the job's weight map. Each job is assigned to one metadata server."
+  },
+  {
+   "term": "Data plane",
+   "meaning": "Storage servers that hold blocks on one medium (DRAM, NVMe, SSD or HDD) and know nothing about objects, so they can be added or drained without resharding."
+  },
+  {
+   "term": "Hints",
+   "meaning": "Optional job attributes passed at registration: latency sensitivity, maximum concurrent functions, total capacity and peak throughput. They replace a conservative 50-node default with a sized allocation."
   },
   {
    "term": "Weight map",
-   "meaning": "A per-job table giving the fraction of a job's data to place on each storage server."
+   "meaning": "Per job, a map from storage server to the fraction of the job's new blocks it should receive. Metadata servers place each block by weighted random choice over it."
   },
   {
-   "term": "Metadata-oblivious storage server",
-   "meaning": "A data node that stores blocks and does not know about objects or placement, so it can be added or removed easily."
+   "term": "Data steering",
+   "meaning": "Rebalancing by giving under-used or new servers higher weights for incoming jobs, and draining a server by giving it zero weight, instead of moving stored data."
   },
   {
    "term": "Rightsizing",
-   "meaning": "Choosing throughput, capacity and storage tier so a job meets its I/O needs at the lowest cost."
+   "meaning": "Choosing the smallest allocation of throughput, capacity and medium that does not slow the job, both per job at registration and for the cluster as a whole."
+  },
+  {
+   "term": "PERSIST flag",
+   "meaning": "A put option that keeps an object after the job deregisters, stored on long-running servers until deleted or timed out, for passing data between jobs."
+  },
+  {
+   "term": "DELETE flag",
+   "meaning": "A get option that deletes the object once read, for write-once, read-once data such as shuffle partitions, so capacity is reclaimed before the job ends."
+  },
+  {
+   "term": "ReFlex",
+   "meaning": "A userspace remote-flash server built on DPDK and SPDK with a quality-of-service scheduler; it serves Pocket's NVMe tier over plain TCP at close to local-flash latency."
+  },
+  {
+   "term": "Apache Crail",
+   "meaning": "IBM's tiered distributed store with separated metadata and data paths, originally for RDMA clusters; Pocket's metadata servers and DRAM tier are built on it with a TCP transport."
+  },
+  {
+   "term": "Target utilisation band",
+   "meaning": "The 60 to 80% range in which the controller tries to keep each resource's cluster-wide utilisation, adding capacity above it and draining below it."
   }
  ],
  "questions": [
-  "Why can Pocket skip replication and rebalancing, and what assumption about the compute framework does that rest on?",
-  "What does the extra metadata lookup cost, and what does it buy compared with Redis client-side hashing?",
-  "How does Pocket add capacity under load without migrating existing data?",
-  "Why do hints change cost without changing job time for the studied applications?",
-  "Why is the 59 percent cost saving over Redis sensitive to the cost model, and how does S3 compare?"
+  {
+   "q": "Why not just use ElastiCache Redis for intermediate data in serverless jobs?",
+   "a": "Redis performs as well as Pocket in the paper, so the argument is cost and elasticity. A user must size Redis in whole DRAM nodes and pay hourly, and resizing is slow, so a job that needs 7.5 GB/s for two minutes either over-provisions or waits. Pocket swaps DRAM for NVMe when the job is throughput-bound and sizes per job. But part of the 59% saving comes from billing Pocket per resource and Redis per VM, and ElastiCache Serverless (2023) has since removed the node-count burden, so the honest answer is that the gap is about provisioning model more than technology."
+  },
+  {
+   "q": "Pocket does not replicate data. When is that the right call, and when does it break?",
+   "a": "It is right when data lives for a minute or two, a failure during that window is rare, and the producer can be rerun cheaply, so expected rerun cost is below the steady cost of doubling storage and write bandwidth. It breaks as jobs get longer, as jobs stripe across more servers (any one failure hits the job), and when the framework has no lineage to know what to rerun, which was true of PyWren. A middle path is erasure coding shuffle data for long stages or checkpointing at stage boundaries to durable storage."
+  },
+  {
+   "q": "Why steer new data instead of migrating existing data when the cluster resizes?",
+   "a": "Migration moves bytes that will be deleted within seconds, spending network bandwidth exactly when the cluster is busiest. Steering changes the weight maps for incoming jobs, so load evens out as old data dies and new data lands on new servers. The cost is slow reclamation: a node can only be removed once its last block is freed, so one long job or PERSIST object can pin it. It works because lifetimes are short; for long-lived data consistent hashing with migration is the better trade."
+  },
+  {
+   "q": "What is the weakest assumption in Pocket's evaluation?",
+   "a": "Several compete, but the strongest candidate is that elasticity was measured with seven pre-provisioned VMs and images already pulled, so scaling took seconds. Cold VMs would delay each job by up to 215 seconds, longer than the jobs. The second is accurate hints: savings are measured against a 50-node default, never with wrong hints. Both point to the same gap: the economics need a provider-run warm pool and multi-tenant isolation that the paper does not build or price."
+  },
+  {
+   "q": "How far does Pocket scale for a single job, and what limits it?",
+   "a": "Each job is pinned to one metadata server, which handles about 175,000 operations per second on four cores, while functions peak at about 75 metadata operations per second each. That gives roughly 2,300 concurrent functions per job before metadata saturates, independent of how many storage servers are added. Large objects make it worse, since each 64 KB block needs an allocation RPC. The fix is to shard a job's namespace across metadata servers, which reintroduces the cross-server consistency the design avoided."
+  },
+  {
+   "q": "Why does the NVMe tier perform as well as DRAM in the paper, and would that hold today?",
+   "a": "Because the network dominates. A 1 KB get costs about 317 microseconds on DRAM and 422 on NVMe, mostly Lambda-to-VPC round trip, and aggregate throughput is capped by an 8 Gb/s NIC per storage VM, slower than either medium. ReFlex's userspace stack keeps flash overhead to about 100 microseconds. With RDMA or EFA and 100 Gb/s NICs, network latency drops to tens of microseconds and a single NVMe drive can become the bottleneck, so DRAM regains a real advantage for small objects, as the paper's own discussion predicts."
+  },
+  {
+   "q": "How would you design ephemeral storage for a serverless analytics engine today?",
+   "a": "Put it inside the engine rather than exposing a user API, so the DAG and partition sizes drive allocation, as Magnet and Celeborn do for Spark. Allocate per stage or per lease rather than at peak, spill to S3 or S3 Express under pressure instead of blocking job start, and enforce per-tenant quotas. Use NVMe for large shuffle blocks, memory for small objects and metadata, push-based merging so readers fetch few large blocks, and delete on consumer completion rather than on read so retries stay safe."
+  },
+  {
+   "q": "Is the 59% cost saving over Redis a fair number?",
+   "a": "Only under its assumptions. Pocket is priced per core and per GB using EC2 price differences, as if a provider sold it; Redis is priced as whole user-managed VMs; and costs are per hour of storage, excluding function compute time. A fair comparison would price both on the same basis and report total cost per job, including the Lambda time that a slower store inflates. S3 is two orders of magnitude cheaper per hour, so for compute-bound jobs like the compilation example it is the right choice despite its latency."
+  },
+  {
+   "q": "What goes wrong with the DELETE-on-read hint under function retries?",
+   "a": "Lambda retries failed asynchronous invocations and frameworks rerun stragglers, both of which assume inputs are still there. If a reducer reads with DELETE and then crashes, the retry finds nothing and the producing mapper must also be rerun, turning one failure into two. Deleting on the consumer's successful completion, or at stage end, keeps most of the capacity benefit while making retries idempotent."
+  }
  ],
  "related": [
   {
+   "id": "occupy-the-cloud-distributed-computing-for-the-9-2017",
+   "why": "PyWren exposed the intermediate-data problem on Lambda that Pocket was built to solve, and Pocket's sort workload copies its structure."
+  },
+  {
    "id": "shuffling-fast-and-slow-locus-2019",
-   "why": "Also addresses shuffle between serverless stages, mixing a slow cheap store with a fast expensive one."
-  },
-  {
-   "id": "spark-rdds-2012",
-   "why": "Lineage-based recomputation is the reason Pocket can skip fault tolerance."
-  },
-  {
-   "id": "mapreduce-2004",
-   "why": "Shuffle between map and reduce stages is the main workload Pocket serves."
+   "why": "Locus tackles the same shuffle problem by modelling a mix of fast and slow storage per job instead of building a new store."
   },
   {
    "id": "cloud-programming-simplified-a-berkeley-view-on-2019",
-   "why": "Names the lack of fast ephemeral storage as a serverless limitation."
+   "why": "The Berkeley View lists ephemeral storage for functions as an open gap and cites Pocket as a step towards it."
+  },
+  {
+   "id": "cloudburst-stateful-functions-as-a-service-2020",
+   "why": "Cloudburst moves state next to functions with caches over Anna rather than through a separate job-sized store."
+  },
+  {
+   "id": "anna-a-kvs-for-any-scale-2018",
+   "why": "A contemporary elastic key-value store that scales by replicating hot keys and tiering, competing for the same role."
   },
   {
    "id": "building-an-elastic-query-engine-on-disaggregate-2020",
-   "why": "Snowflake uses an ephemeral storage tier for intermediates with similar goals."
+   "why": "Snowflake's production ephemeral storage tier, with data showing intermediate sizes are hard to predict from hints."
+  },
+  {
+   "id": "exoshuffle-2023",
+   "why": "Rebuilds shuffle as a library over a distributed object store, a later answer to where intermediate data should live."
+  },
+  {
+   "id": "spark-rdds-2012",
+   "why": "Pocket's no-replication argument relies on RDD-style lineage that most serverless frameworks did not have."
   }
  ]
 }

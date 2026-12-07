@@ -1,240 +1,430 @@
 {
  "id": "slope-2024",
- "tldr": "μSlope is a log store from YScope and Uber that compresses JSON logs by 68 times on average and searches them without decompressing everything. It stores each distinct schema once, groups records by schema into small columnar tables, replaces repeated strings with dictionary ids, and uses the schema metadata and dictionaries to skip most of the data at query time. It uses no index.",
- "why": "Uber produces over 10 PB of JSON logs on a busy day. Elasticsearch indexed every word and cost too much, and ClickHouse compressed under 4 to 1 and needed SSDs for fast search, so logs were searchable for only a few days. Earlier semi-structured stores were built for small user data like tweets and store a schema description with every record, which dominates size for machine logs. Logs repeat the same few schemas and values enormously, and μSlope is designed around that.",
+ "version": 2,
+ "tldr": "μSlope (open-sourced as clp-s inside YScope's CLP project) is an archival store for JSON logs that compresses them losslessly and searches them without decompressing everything. Its one idea is to pull the schema out of every record: each distinct schema is stored once in a merged parse tree and schema map, and records are grouped by schema into small, perfectly typed columnar tables with dictionary-encoded strings. The same metadata lets a query be pruned, often to nothing, before any column is read. Verdict: the right design for cheap, searchable log retention, with a benchmark headline (68:1) about twice what production data gave (30.5:1) and search baselines run without the indexes they would use in practice.",
+ "why": "Log storage is one of the largest observability bills at any company running microservices, and most of it is now JSON. μSlope shows how far you get by treating semi-structured logs as many small relational tables discovered at ingest, and by answering part of a query from schema metadata alone. It is the reference answer to the interview prompt 'logs cost too much to keep searchable', and a useful counterpoint to both inverted-index stores (Elasticsearch) and columnar warehouses (ClickHouse).",
+ "context": "By the early 2020s most production logs at large companies were no longer printf lines but JSON objects. Logging libraries emit structured fields, and collectors (Uber's pipeline, CloudWatch, Loki's labels) wrap even plain-text lines in a JSON envelope, so at Uber semi-structured logs were about ten times the volume of unstructured ones and passed 10 PB on a busy day. Engineers want to search them by field, with boolean combinations and wildcards, long after the incident that produced them. At that volume the question is not whether search is possible but whether anyone can afford to keep the data searchable for more than a few days.\n\nUber had tried the two standard answers. **Elasticsearch** builds an inverted index over every token; the index is roughly as large as the data, wants SSDs, cannot cope with a key whose type changes between records (it drops the record), and suffers mapping explosion when keys are random (UUIDs or paths used as key names). Uber moved off it around 2019 to **ClickHouse**, with a home-grown layout: a few common fields as real columns, everything else flattened into parallel name and value arrays per type, plus the raw JSON kept for full-text search. That layout compressed below 4:1 and still needed SSDs.\n\nThe research systems for semi-structured data did not fit either. MongoDB's BSON, PostgreSQL's jsonb and Oracle's OSON interleave type and length metadata with every record. Sinew (SIGMOD 2014) and JSON Tiles (SIGMOD 2021) materialise frequent keys as columns but keep a per-record binary blob for the rest. Steed (SIGMOD 2017) introduced the merged schema tree that μSlope generalises, but still records structure per record. All were built and benchmarked on user data such as tweets, where per-record schema overhead is tolerable because data volume is small and queries are analytic.\n\nThe closest relative is the authors' own **CLP** (OSDI 2021), deployed at Uber for unstructured logs. CLP splits each line into a log type (the static template), variables and a timestamp, deduplicates templates and repeated variables in dictionaries, and compresses the resulting three-column table with Zstandard; the dictionaries double as a coarse index. Applied to JSON, CLP puts every field's value into one variables column, so a query on one field must decode them all, and its grep-style wildcard model cannot express field-scoped predicates. LogGrep (EuroSys 2023) refines CLP-style templates further but is equally text-shaped.\n\nThe bet μSlope makes is that machine-generated JSON is far more repetitive than user data: a dataset has dozens or hundreds of distinct schemas, each repeated tens of thousands of times, and each schema roughly corresponds to one kind of event emitted by one code path. If that holds, the schema can be stored once, the records behind it form a dense, typed table, and a columnar compressor and a dictionary do the rest, with no index at all.",
  "contributions": [
-  "A characterisation of machine-generated semi-structured logs and queries at Uber: few schemas repeated many times, mostly repetitive single-word string values, and many queries that match no schema.",
-  "A merged parse tree and schema map that store each schema once, separate from the values.",
-  "Encoded record tables, one per schema, stored in columns with dictionary encoding, so each table is well structured.",
-  "A search algorithm that refines a query syntax tree using the schema metadata and dictionaries, ending early or reading only the needed tables and columns.",
-  "Evaluation on 21 datasets and 434 TB of Uber logs, with limits shown on synthetic data."
+  "A characterisation of machine-generated JSON logs (16 Uber and 5 open-source datasets) and 23,091 Uber queries, showing few, heavily repeated schemas, dominant and repetitive single-word string values, frequent wildcard-key queries, and 29% of unique queries matching no schema.",
+  "A merged parse tree (MPT) and schema map that store each distinct schema once per archive, with extensions for random key names, invariant values, key-value pairs embedded in strings, and fine-grained string types.",
+  "Encoded record tables: one columnar table per schema with type-specific encoding (CLP-style log types and variable dictionaries for strings, epoch integers for timestamps, binary numbers), plus an ordering column so the original stream can be reconstructed exactly.",
+  "A query pipeline that rewrites a KQL query's syntax tree through key resolution, schema resolution and dictionary lookups, propagating false to terminate early, and decompresses only the tables and columns that survive.",
+  "An evaluation on 21 datasets against ClickHouse, MongoDB, PostgreSQL, Elasticsearch, CLP and general-purpose compressors, plus synthetic stress tests and 434 TB of Uber production logs."
  ],
  "sections": [
   {
-   "title": "1 Introduction and 2 Background",
+   "title": "Abstract and 1 Introduction",
    "page": 2,
-   "summary": "Explains why existing semi-structured data managers and log compressors do not fit machine-generated logs, and gives the data model and the merged schema tree that the design builds on.",
+   "summary": "The paper frames the problem as cost: Uber's JSON logs exceed 10 PB a day, so existing stores keep them searchable for days only. It argues that semi-structured stores were designed for small user datasets and pay for per-record schema information, that Elasticsearch and ClickHouse were tried and found too expensive, and that CLP and LogGrep are built around a text model that loses field structure. The proposal is to separate schema from values, partition records by schema into well-structured tables, and use schema metadata to plan queries. It also states up front that the design assumes repetitive data and gives up the speed of an index.",
    "notes": [
     {
      "page": 2,
-     "quote": "These systems need to store one schema structure",
+     "quote": "the overall storage size is still large as it is",
      "kind": "key",
-     "note": "The core inefficiency in earlier systems. When millions of records share a schema, storing its description with each record wastes space, and the paper notes that in systems that compress content well, schema structure still dominates total size."
+     "note": "The core diagnosis. BSON, jsonb and the like spend bytes on key names, type tags and lengths in every record; for a million log lines from one logging statement, those bytes are identical a million times. A general-purpose compressor recovers some of this, but only within its window and interleaved with values, which also ruins the locality that columnar compression exploits. μSlope's answer is to normalise the schema out entirely, the same move a relational database makes when the schema is declared, except here it is discovered at ingest."
     },
     {
      "page": 3,
-     "quote": "Even if we extend CLP",
-     "kind": "context",
-     "note": "CLP compresses unstructured logs by splitting them into timestamp, log type and variables. Treating JSON this way puts every field's values in one column, which hurts compression and forces a scan of the whole column to query any field.",
-     "refs": [
-      "scuba-2013"
-     ]
+     "quote": "achieved with a careful system design without having to use",
+     "kind": "critique",
+     "note": "Index-less is a deliberate position, and the paper is honest that it costs speed against Elasticsearch. But the choice is presented as binary when it is not. The expensive part of Elasticsearch is a full inverted index; a per-archive Bloom filter or min-max summary per column costs a fraction of a percent of storage and would rescue exactly the query μSlope loses later (a free-text UUID across all fields). The real claim the paper supports is narrower: metadata pruning plus dictionaries gets most queries close enough that a full index is not worth its storage."
+    },
+    {
+     "page": 3,
+     "quote": "Its overall compression ratio on our setup is less than 4:1, and",
+     "kind": "critique",
+     "note": "Read 'on our setup' carefully. The ClickHouse number reflects Uber's layout (name and value arrays per type, plus a retained raw JSON source column with an inverted index), not what ClickHouse can do on well-typed columns. Keeping the full raw JSON alongside the extracted fields roughly doubles storage by itself. The paper's later benchmark tries three ClickHouse layouts and the best one reaches about half of μSlope's ratio, which is a fairer statement of the gap than 4:1 versus 68:1."
+    }
+   ]
+  },
+  {
+   "title": "2 Background and Related Work",
+   "page": 3,
+   "summary": "Section 2 defines the JSON data model as a tree and the schema of a record as its tree of (key, type) nodes, so the same key with a different value type is a different node. It recalls Steed's merged schema tree, then surveys native stores (BSON, jsonb, OSON, Steed, Scuba) and RDBMS extensions (Sinew, JSON Tiles, Argo), arguing that each keeps per-record structure or produces sparse tables. It recounts Uber's Elasticsearch and ClickHouse experience, explains why LZ77-style compressors cannot be searched without full decompression, and describes CLP and LogGrep as text-log compressors whose dictionaries act as coarse indexes.",
+   "notes": [
+    {
+     "page": 4,
+     "quote": "The two nodes in their respective trees are",
+     "kind": "definition",
+     "note": "Identity of a schema node is (key path, value type), not key path alone. This single decision is what makes polymorphic fields cheap: 'request' as a string and 'request' as an object are simply different leaves, each with its own column in the tables where they occur. Elasticsearch and ClickHouse's JSON type of the time keyed fields by path and fixed the type on first sight, which is exactly why they later failed to ingest half of the benchmark datasets. The cost is pushed to query time, where a filter on an ambiguous key must expand into an OR over every typed variant."
     },
     {
      "page": 4,
-     "quote": "The schema trees of multiple records can be merged into a",
-     "kind": "definition",
-     "note": "A schema is a tree of keys and value types. Two nodes merge only if key name and type match and all ancestors merge, so a key that is a string in one record and an object in another gives two nodes."
+     "quote": "still keeps one schema structure for each record",
+     "kind": "context",
+     "note": "Steed is the paper μSlope owes most to and departs from most. Steed's merged tree replaces key strings with node ids, but its columnar mode splits every key into its own column across the whole dataset and then needs extra repetition and definition columns, Dremel style, to reassemble each record. μSlope avoids that machinery entirely by partitioning first: inside one schema table there are no missing fields, so no definition levels are needed. The trade is more, smaller tables in exchange for zero per-record structure."
     },
     {
      "page": 5,
-     "quote": "ClickHouse is a columnar RDBMS with features for han-",
-     "kind": "context",
-     "note": "Uber's ClickHouse setup stores common fields as columns and the rest in name and value arrays, with a raw JSON copy and an inverted index. It reached under 4 to 1 compression, which is the baseline μSlope beats."
+     "quote": "the compression ratio is around 1 because the large size of",
+     "kind": "critique",
+     "note": "This is a fair observation about storage but an unfair framing of JSON Tiles, which was built inside the Umbra in-memory database for analytical query speed, not archival compression. Its tiles group records with similar key sets, which is close in spirit to μSlope's per-schema tables, and its main lesson (extract frequent paths into typed columns, keep a fallback for the rest) is what Snowflake's VARIANT and later Parquet variant shredding adopted. The two systems are optimising different objectives, and the paper does not benchmark against it."
     }
    ]
   },
   {
-   "title": "3 Characterising semi-structured logs",
+   "title": "3 Characterizing Semi-structured Log Data",
    "page": 5,
-   "summary": "Measures 16 Uber datasets and 5 open-source ones, plus 23,091 real queries, to show where the redundancy is.",
+   "summary": "On 21 datasets capped at a million records each and 23,091 Uber queries (7,665 unique) over twenty days, the authors measure schema variety, key frequency, value types, repetition of single-word strings and query shapes. Schemas vary (median 40, maximum 6,176) but repeat heavily; most keys are rare, appearing in under a tenth of records; 70.8% of values are single-word strings with a median repetition ratio of 37.8; 41% of queries filter free text, many use a wildcard key, and 29% match no schema. Each finding is mapped to a design choice: track schemas precisely, group records by schema, dictionary-encode variables and search metadata first.",
    "notes": [
     {
      "page": 6,
-     "quote": "Despite the relatively large degree of variation, there also",
-     "kind": "result",
-     "note": "Datasets have a median of 40 unique schemas, but about 25,000 records per schema on average. Variation comes from individual keys, not combinations, since in 18 of 21 datasets keys outnumber schemas."
-    },
-    {
-     "page": 6,
-     "quote": "70.8% of the values in each dataset are",
-     "kind": "result",
-     "note": "On average 70.8 percent of values are single-word strings, and the median repetition ratio is 37.8. So a dictionary of unique values removes most of the volume and also gives a quick way to test whether a value appears at all."
+     "quote": "this is not the case with logs. In fact, in 18 out of 21",
+     "kind": "key",
+     "note": "This is the observation that makes per-schema tables viable, and its explanation is the program itself. A schema is roughly one logging call site: the logger adds fixed envelope keys, and the event-specific keys always appear together because the same code emits them. Keys therefore arrive in fixed bundles, not in arbitrary combinations, and the number of schemas tracks the number of event types rather than 2 to the power of the number of keys. It is the structured analogue of CLP's log type, the static template of a printf."
     },
     {
      "page": 7,
-     "quote": "Nearly one third (29%) of the unique queries do not match any of the",
-     "kind": "result",
-     "note": "Almost 29 percent of distinct queries match no schema, for example checking that an error key does not exist. If schemas are stored separately from values, these can be answered without touching any data."
+     "quote": "Importance of Schema Search. Nearly one third (29%) of",
+     "kind": "critique",
+     "note": "A striking number, but treat it with care. It counts unique queries, not executions, so a dashboard check that runs every minute counts once. It is measured against the dataset's schema set, while μSlope prunes per archive, where the hit rate could be higher still. And the examples given (checking that an error event has not happened) are queries whose correct answer is 'nothing', which any decent store with a field catalogue can answer cheaply. The insight is real; the size of the benefit for a typical engineer's session is not established."
     }
    ]
   },
   {
-   "title": "4 and 5 Design overview and compression",
+   "title": "4 Overview of μSlope",
    "page": 7,
-   "summary": "Introduces the merged parse tree (MPT), the schema map and encoded record tables, and shows how each value type is encoded. Archives are built in memory and compressed independently with Zstandard.",
+   "summary": "The architecture has three parts. The merged parse tree generalises Steed's merged schema tree with unnamed nodes for rare or random keys, nodes that hold invariant values, ordered child regions for key-value pairs parsed out of strings, and finer string types (timestamp, single-word variable, log text). The schema map identifies each schema by its set of MPT leaf ids. Records go into encoded record tables, one per schema, stored column by column; strings become dictionary ids. Ingest buffers tables, dictionaries and metadata in memory and, when the buffer fills, compresses them with Zstandard into a self-contained archive, which is the unit of parallelism for both compression and search.",
    "notes": [
     {
-     "page": 8,
-     "quote": "The schema map stores each unique schema in the log",
+     "page": 7,
+     "quote": "Multiple rare keys can be mapped to the same unnamed node",
      "kind": "method",
-     "note": "A schema is identified by the list of its leaf nodes in the tree, so the map is small. For real data the schema metadata is under 0.0001 percent of the compressed size."
+     "note": "Without this, one dataset that uses UUIDs or file paths as key names would create a new schema, and therefore a new table, for nearly every record, which the synthetic experiment later shows is the worst case. Collapsing such keys into one opaque node keeps the schema count bounded. The price is that anything under that node is stored row-wise in a BSON-like blob and can only be searched by decoding it. This is the same mapping-explosion problem that crashes Elasticsearch clusters, solved by giving up structure for the pathological part only."
     },
     {
      "page": 8,
-     "quote": "As a result, there can be thousands of",
+     "quote": "tables, one for each schema. The advantage is that each table",
+     "kind": "limitation",
+     "note": "Thousands of tables per archive is the structural risk of the design. Each table is compressed as its own Zstandard stream, so a table with a handful of rows gets almost no compression context and pays fixed per-stream and per-table overheads at search time. Real logs have a Zipfian schema distribution, so a long tail of tiny tables is normal, not exceptional. The authors acknowledge this in Section 9 and plan to pack small tables into shared streams, which is what columnar formats do with row groups."
+    },
+    {
+     "page": 8,
+     "quote": "it serves as coarse-grained index for search",
      "kind": "key",
-     "note": "One table per schema means every table has the same keys and types, so relational tricks apply: columnar layout compresses well because similar values are adjacent, and a query decompresses only the columns it needs."
+     "note": "This is how μSlope gets index-like behaviour without an index. Every distinct single-word string is stored once in an archive-wide variable dictionary, so checking whether a value exists anywhere in the archive is a dictionary lookup, and a miss eliminates the archive. The dictionary is not free: in the LogP breakdown it is about a quarter of the compressed bytes, and it must be loaded before a query can do anything. Its value as an index depends on high repetition; with mostly unique values it becomes a large, useless index that every query must read."
+    },
+    {
+     "page": 8,
+     "quote": "clears the buffer and dictionaries before compressing newly",
+     "kind": "critique",
+     "note": "Resetting dictionaries per archive makes archives independent, which gives easy parallelism, simple deletion by time and no global coordination. It also means archive size is the main tuning knob, and the paper never reports it. Larger archives amortise dictionaries and give Zstandard more context; smaller archives mean less to load per query and less skew, which is the fix the paper suggests twice in the evaluation. A reader trying to reproduce the 68:1 figure, or size a deployment, needs that number."
+    }
+   ]
+  },
+  {
+   "title": "5 Compression",
+   "page": 8,
+   "summary": "JSON is parsed with simdjson. Strings are classified by heuristics: timestamps become an epoch integer plus a format id in a timestamp dictionary; multi-word strings go through CLP's parser into a log-type id and a list of encoded variables; single-word strings become ids in a shared variable dictionary. Numbers and booleans are stored in binary, arrays are treated as log text by default, and an extra column records each record's position in the original stream. Keys that appear in under 1% of an archive's records are truncated into a row-oriented blob under an unnamed node, and values that never change are folded into the tree.",
+   "notes": [
+    {
+     "page": 9,
+     "quote": "It uses heuristics to detect if the string",
+     "kind": "critique",
+     "note": "Type inference on strings is where a lossless system is most likely to bite. A value that looks like a timestamp but has an unusual format, timezone or precision must round-trip byte for byte, and a heuristic that sometimes picks a different format id changes compression and query behaviour silently. The same applies to number-like strings with leading zeros. The paper gives no account of misclassification rates or of how range queries behave when a field is a timestamp in some records and plain text in others, which with per-type nodes becomes two columns."
     },
     {
      "page": 9,
-     "quote": "Splitting the records into different",
+     "quote": "adds a column in each ERT to store the",
      "kind": "method",
-     "note": "Grouping by schema loses cross-schema order, so each table gets a column with the record's position in the original stream. Timestamps cannot be used because records can share one."
+     "note": "Partitioning by schema destroys the original interleaving of records, and timestamps cannot restore it because many records share a millisecond. The order column is the price of being lossless rather than merely semantically equivalent, and it matters operationally: log readers expect events from one request in emission order. The paper does not report its storage cost. Within one table the values are increasing integers with gaps, which compress well with delta encoding, but plain Zstandard over raw integers is less effective, so this column may be a visible share of the bytes on high-variety datasets."
     },
     {
      "page": 9,
-     "quote": "The heuristic we use is that if a key does not appear in more than 1% of the",
-     "kind": "method",
-     "note": "Keys that appear in under 1 percent of an archive's records, such as UUIDs or paths used as key names, are truncated and stored in a row format. Values that never change are put in the tree. This keeps the schema metadata small despite noisy keys."
+     "quote": "we use is that if a key does not appear in more than 1% of the",
+     "kind": "critique",
+     "note": "The 1% threshold is computed per archive, so the same key can be a typed column in one archive and buried in the opaque blob in another, depending on traffic mix during that buffer's lifetime. Section 3 showed that rare keys are often the event-specific fields engineers search for, so the cost lands on precisely the queries the design was meant to help: a filter on a truncated key must decode the row-oriented blob of every candidate record. A frequency threshold is a reasonable proxy for 'random key name', but cardinality of the key name itself would be a sharper test."
     }
    ]
   },
   {
    "title": "6 Search",
    "page": 9,
-   "summary": "A query becomes a syntax tree that is refined in steps: resolve keys, resolve schemas, check dictionaries, and only then decompress the columns that remain.",
+   "summary": "A KQL query becomes an AST of filters joined by AND and OR. Key resolution maps each key, including partial wildcards and polymorphic types, to MPT leaves, replacing ambiguous filters with ORs and unmatched ones with false. Schema resolution converts the tree to an OR of ANDs and drops any conjunction whose leaves never co-occur in a schema. Dictionary search checks string filters against the log-type, variable and timestamp dictionaries and prunes on misses. Only then are the surviving tables' relevant columns decompressed and scanned, with bare '*' keys expanded per table at the last moment and an archive-level timestamp range used to skip whole archives.",
    "notes": [
     {
      "page": 10,
-     "quote": "Step 2: Key resolution further turns each key name into zero",
-     "kind": "method",
-     "note": "A wildcard key such as anything ending in traceID is expanded into the matching tree leaves, and an ambiguous value type becomes an OR over types. A filter with no matching leaf becomes false, which is propagated up and may remove the whole query."
+     "quote": "It first transforms the AST into OR of ANDs form",
+     "kind": "critique",
+     "note": "Converting to disjunctive normal form is what makes the co-occurrence check trivial: each AND becomes a set of leaf ids to intersect with each schema. But DNF can grow exponentially, and key resolution has already turned every wildcard or polymorphic key into an OR. The characterisation reports a query with 93 string filters, and a conjunction of a few ambiguous ORs multiplies out fast. The paper does not discuss a bound or fallback. A practical implementation would check co-occurrence on the original tree with set operations, or cap the expansion and skip schema pruning when it would explode."
     },
     {
      "page": 10,
-     "quote": "The key insight is that for an AND to ever",
+     "quote": "In archives that do not contain this uuid, this query can",
      "kind": "key",
-     "note": "In schema resolution, an AND can only be satisfied if all its keys occur together in some schema. Intersecting with each schema prunes whole tables, and often leaves one schema to scan."
-    },
-    {
-     "page": 10,
-     "quote": "The ability of the dictionaries to",
-     "kind": "method",
-     "note": "A search for a UUID that is not in the variable dictionary ends without reading any column. Dictionaries act as a coarse index without the cost of a real one."
+     "note": "Because both the JSON fields and the variables inside log text share one variable dictionary, a needle search for an id can be answered for an entire archive by one dictionary probe. This is CLP's central trick carried over, and it explains why a store with no index can still beat scanning engines on point lookups when most archives do not contain the needle. The caveat is that the dictionary must be loaded and decompressed first, which is why the synthetic test with low repetition shows a constant latency floor that grows with dictionary size."
     }
    ]
   },
   {
-   "title": "7 and 8 Implementation and evaluation",
+   "title": "7 Implementation and 8.1-8.2 Setup, compression and ingestion",
    "page": 10,
-   "summary": "Reports compression and ingestion on 21 datasets against CLP, ClickHouse, MongoDB, PostgreSQL, Elasticsearch, Zstandard and LZMA, search over 15 queries, a synthetic stress test and a 434 TB production run.",
+   "summary": "Implementation details are a bytecode-driven JSON serialiser generated per table for fast reconstruction, and concatenation of all tables in an archive into one file with an offset map, so searches read only needed tables in storage order. The single-thread evaluation runs on a 2014 Haswell Xeon with HDD-backed MooseFS, comparing against CLP, MongoDB, PostgreSQL, three ClickHouse layouts, Elasticsearch, Zstandard and LZMA, with no indexes on the database baselines. μSlope has the best ratio on every dataset, 68.1:1 on average, and ingests faster than every other fully parsing system, though slower than ClickHouse layouts that skip parsing.",
    "notes": [
     {
-     "page": 12,
-     "quote": "achieves the highest compression ratio on all JSON",
-     "kind": "result",
-     "note": "Average 68.1 to 1, with a range of 21.9 to 186.8. It beats Zstandard by 2.34 times, LZMA by 1.70 times and CLP by 1.50 times, and has roughly 6 times MongoDB's ratio. It does this while keeping search possible."
+     "page": 11,
+     "quote": "For these systems we do not create any index for a fair",
+     "kind": "critique",
+     "note": "This is the single most important caveat on the search numbers. It is fair for the question 'what does archival storage cost', because indexes would inflate the baselines' storage further. It is not fair for search speed, because nobody runs MongoDB or PostgreSQL over JSON logs without indexes, and ClickHouse would normally have at least skip indexes (Bloom filter or token indexes) on hot fields. The honest comparison is at equal storage budget: give each baseline as many indexes as fit in the space μSlope saves, and then compare latency. The paper does not do that."
     },
     {
      "page": 12,
-     "quote": "Out of the 710 MB",
+     "quote": "ingest 10 and Elasticsearch can only ingest 9",
+     "kind": "hindsight",
+     "note": "Read this as a finding in its own right: two widely deployed JSON stores of 2023 failed on half of real log datasets, mostly because a key changed type between records. It vindicates the (key, type) node identity in the MPT more convincingly than any ratio. It also biases the averages: each baseline's mean is over the datasets it could ingest, which tend to be the tidier ones, so the per-system ratios are not over the same data. ClickHouse's JSON type was rebuilt in 2024 around Variant and Dynamic types partly to fix this."
+    },
+    {
+     "page": 12,
+     "quote": "dard’s, LZMA’s, and CLP’s compression ratios by factors of",
      "kind": "result",
-     "note": "In one dataset the tree and schema map take 3.6 KB and 1.9 KB out of 710 MB, dictionaries 26.3 percent and tables 73.7 percent. Schema metadata is negligible, so the design removes exactly the cost it targeted."
+     "note": "The CLP factor is the number to remember. μSlope beats CLP, which treats each JSON line as text, by only 1.5x on compression. So most of the ratio over Zstandard comes from ideas CLP already had (dictionary-encoding variables, separating templates from values, columnar order), and per-schema structuring adds the last 1.5x. The large qualitative win over CLP is search semantics and speed on field predicates, not storage. Note also that all systems use Zstandard level 3; at higher levels or with long-range matching, Zstandard alone closes some of the 2.34x gap."
+    },
+    {
+     "page": 12,
+     "quote": "for 26.3% of the storage space, with the remaining 73.7%",
+     "kind": "result",
+     "note": "The LogP breakdown shows where bytes actually go after schemas are gone: about a quarter in dictionaries, three quarters in compressed columns, and essentially nothing in metadata. This tells you where future gains must come from. Columns are compressed with generic Zstandard rather than lightweight encodings (delta, frame-of-reference, run-length on ids), which BtrBlocks and modern Parquet writers show beat generic compression on integer columns for both size and decode speed. Dictionaries are reset per archive, so cross-archive deduplication of the same values is the other untapped source.",
+     "refs": [
+      "btrblocks-2023"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "8.3-8.5 Search, synthetic stress and scale",
+   "page": 12,
+   "summary": "Fifteen queries over two Uber datasets and MongoDB's logs, with OS caches cleared, show μSlope averaging 2.47x the fastest ClickHouse layout, 8.09x PostgreSQL and 6.74x MongoDB, winning 14 of 15; key-existence queries win by over 100x because only a few tables contain the key. Synthetic UUID logs with controlled schema and value repetition show compression and latency collapse only when nearly every record has its own schema, and low value repetition adds a constant dictionary-loading cost. On 434 TB of Uber production logs the ratio is 30.5:1, and a 26.2 TB search scales to 16 workers per container before skew limits it.",
+   "notes": [
+    {
+     "page": 13,
+     "quote": "tools by at least 116x on Query J. This query checks the",
+     "kind": "result",
+     "note": "The 116x is real but specific: Query J returns every record containing a key that only a few schemas have, so μSlope touches a few small tables while unindexed baselines scan everything. With a field-existence index or ClickHouse's per-part column listing, a baseline would also skip most data. The more informative number is in the next lines: 73% of μSlope's time on this query goes to loading dictionaries, not to metadata or tables. Dictionary loading, not scanning, is the floor on μSlope's latency for selective queries."
     },
     {
      "page": 13,
-     "quote": "The fast search performance comes from its use of metadata",
-     "kind": "result",
-     "note": "Average search speed is 2.47 times the best ClickHouse setup, 8.09 times PostgreSQL and 6.74 times MongoDB, and over 116 times on a query for key existence. It is slower on the one query with no key that needs every table decoded, where raw-string full-text search wins."
-    },
-    {
-     "page": 13,
-     "quote": "relies on the repetitiveness of schemas and variable values.",
-     "kind": "limitation",
-     "note": "Synthetic tests show the boundary. When every record has a unique schema, compression drops sharply and query time rises because there are many tiny tables, each its own Zstandard stream. Low repetition of values also enlarges dictionaries that must be loaded before any scan."
+     "quote": "For Query B, μ Slope is slower than ClickHouse-String and",
+     "kind": "critique",
+     "note": "The one loss is the most revealing data point. Query B searches every field for a UUID, the classic incident query, and the value exists, so dictionary pruning fails and μSlope must decode every table. ClickHouse with the raw string can run a vectorised substring search over contiguous bytes. Section 3 says wildcard-key queries are about 30% of unique queries, so this is not a corner case. A per-archive Bloom filter on variable values, or keeping a token index for high-cardinality values only, would be the obvious fix."
     },
     {
      "page": 14,
-     "quote": "average compression ratio of 30.5:1",
+     "quote": "We evaluate μ Slope on 434TB of production logs from Uber",
      "kind": "result",
-     "note": "On 434 TB of production logs across 1,378 datasets the average is 30.5 to 1, lower than the benchmark average. The worst datasets contain base64 blobs or random identifiers. Search scales to 16 workers per container, then skew limits it."
-    }
-   ]
-  },
-  {
-   "title": "9 Limitations and 10 Conclusion",
-   "page": 15,
-   "summary": "Lists what the system does not do: updates, joins, and heavily non-repetitive data.",
-   "notes": [
-    {
-     "page": 15,
-     "quote": "μ Slope is a system designed for storing and searching archival",
-     "kind": "limitation",
-     "note": "It is for append-only archives. There is no support for updates, deletes or joins, and queries that scan everything and return huge result sets still struggle. Faster index-based tools such as Elasticsearch would win for latency, at far higher storage cost."
+     "note": "This is the number to plan with, and it is less than half the benchmark average: 30.5:1 over 1,378 production datasets versus 68.1:1 over 21 selected ones. The gap is not a flaw, since production includes base64 blobs and UUID-heavy payloads that nothing compresses well, but it shows the 21 datasets were the friendlier end of the distribution. Even 30:1 is roughly an order of magnitude better than Uber's ClickHouse setup, which is the comparison that justifies the system."
     },
     {
      "page": 15,
-     "quote": "The current implementation of",
+     "quote": "was conducted before we implemented our optimizations for",
+     "kind": "critique",
+     "note": "The scalability results come from an earlier build than the rest of the evaluation, without the fast serialiser, so completion times for queries with many matches are pessimistic and not comparable to Figure 12. More important is what the experiment shows about skew: one archive with 5.9x the average matches, or all matching archives landing on one container, caps scaling at 16 workers. Archive-to-worker assignment is static. Work stealing, finer splitting of large archives, or result streaming would address this, and the paper's answer of smaller archives trades it against compression."
+    }
+   ]
+  },
+  {
+   "title": "9 Limitations and Future Work",
+   "page": 15,
+   "summary": "The authors restrict μSlope to immutable archival data: no updates or deletes, no joins, limited aggregation, and poor behaviour on queries that scan everything and return many rows. Compression depends on repetitive schemas and values. They plan to merge small tables into shared streams and split large tables by column so unqueried columns are not decompressed, and to add scan and aggregation improvements.",
+   "notes": [
+    {
+     "page": 15,
+     "quote": "semi-structured log data. It is not suitable for data that can",
      "kind": "limitation",
-     "note": "Each table is its own compressed stream. The authors plan to merge small tables into fewer streams and split large ones by column, which targets the many-small-tables weakness found in the synthetic tests."
+     "note": "No deletes sounds harmless for logs until a privacy request arrives. Logs routinely contain user identifiers and, by accident, personal data, and GDPR-style erasure or a leaked secret in a log line requires removing specific records. With immutable archives and per-archive dictionaries, that means rewriting whole archives, or keeping retention short enough that expiry is the deletion mechanism. Production log systems handle this with tombstone filters at query time plus background rewrite, and a deployment of μSlope would need the same."
+    },
+    {
+     "page": 15,
+     "quote": "optimizations to combine small tables into fewer streams (to",
+     "kind": "hindsight",
+     "note": "Both planned fixes converge on what general columnar formats already do. Packing many small tables into shared compression frames, and splitting large tables into independently compressed column chunks, is the row-group and column-chunk structure of Parquet and ORC. The same year, the lakehouse world went the other way and added semi-structured support to Parquet itself: the Variant type with shredding (Spark 4.0, Delta, Iceberg v3, 2024 to 2025) extracts typed columns for common paths and keeps a binary fallback, which is μSlope's MPT plus truncated blob expressed inside a standard format."
     }
    ]
   }
  ],
+ "evaluation": "There are three experiments, and they answer different questions.\n\n**Compression and ingestion (single thread, 21 datasets, Figures 10 and 11).** The Uber datasets are 30 to 103 GB each; the public ones come from running HiBench and YCSB against Spark, MongoDB, CockroachDB, Elasticsearch and PostgreSQL. Everyone uses Zstandard level 3 where they can (lz4 for PostgreSQL and Elasticsearch, LZMA level 6). μSlope wins on every dataset, 68.1:1 on average. The numbers that matter are not the big multiples over PostgreSQL and Elasticsearch, which store raw JSON plus metadata and were never contenders for archival storage, but three others: 1.5x over CLP (so schema structuring adds a modest increment over text-log techniques), 1.34x over ClickHouse's JSON type (on the 10 datasets it could ingest), and 2.34x over plain Zstandard. Ingestion is faster than every fully parsing system, which matters because parse cost, not compression, is usually the limit at petabyte ingest rates.\n\n**Search (15 queries, cold cache, Figure 12).** Queries A to I are Uber's most frequent queries on two datasets; J to O are hand-designed for MongoDB's logs. μSlope averages 2.47x the best ClickHouse layout and wins 14 of 15. The caveats are substantial. No baseline has an index, so the comparison is between μSlope's metadata pruning and full scans. CLP and Elasticsearch are absent from the search comparison. Single-threaded latency with results written to disk is reported as one number per query, with no repeated runs or variance. The query set rewards metadata pruning (key existence, selective conjunctions) and has exactly one full-field needle search, which μSlope loses.\n\n**Limits and scale (Figures 13 to 16).** The synthetic study is the most useful part for anyone deciding whether their data fits: compression degrades gently with value uniqueness and falls off a cliff only when schemas are nearly all unique. The production run, 434 TB over 1,378 datasets at 30.5:1, is the realistic ratio, and the distribution in Figure 15 shows a long low tail from binary payloads. The search scaling run on 26.2 TB used an older build and shows skew-limited scaling beyond 16 workers per container.\n\nWhat is missing: archive size and its effect on ratio and latency; memory needed at ingest for buffers and dictionaries; cost on object storage, where request count matters as much as bytes; tail latency or concurrency; comparisons against Grafana Loki, which targets exactly this cost point with a label-only index; and any equal-cost comparison where baselines are given indexes within μSlope's storage savings. The claims that follow are: much better compression than any JSON store tested, and competitive or better selective search on cold archival data. The claim that it is faster than existing systems in general does not follow.",
+ "strengths": [
+  {
+   "point": "The design follows from measured data",
+   "detail": "Each structural decision traces to a characterisation finding: few repeated schemas justify per-schema tables, dominant repetitive single-word strings justify the variable dictionary, rare arrays justify treating them as text, and queries that match no schema justify metadata-first planning. This makes the assumptions explicit and testable against your own logs, which is rare in systems papers."
+  },
+  {
+   "point": "Schemas stored once, structure for free",
+   "detail": "Removing per-record schema information shrinks metadata to kilobytes per archive and turns each schema's records into a dense, typed, NULL-free table. Every standard columnar technique then applies without the sparse-table or definition-level machinery that Sinew, Argo and Steed needed."
+  },
+  {
+   "point": "Polymorphic and unruly data handled without configuration",
+   "detail": "Treating a key's type as part of its identity, truncating random key names and parsing key-value pairs out of text let μSlope ingest all 21 datasets with no user annotation, where ClickHouse's JSON type managed 10 and Elasticsearch 9. For logs from hundreds of teams, accepting whatever arrives is a hard requirement, not a nicety."
+  },
+  {
+   "point": "Query pruning from metadata and dictionaries",
+   "detail": "Key resolution, schema co-occurrence checks and dictionary probes eliminate whole archives, tables and query branches before decompression. Combined with a per-archive time range, this gives index-like selectivity for common log queries at almost no storage cost, shown by the 100x-plus wins on key-existence queries."
+  },
+  {
+   "point": "Production validation at scale",
+   "detail": "Running on 434 TB of Uber logs across 1,378 datasets, and reporting the lower 30.5:1 ratio plus its outliers, gives a planning number that most compression papers do not. The open-source release inside the CLP repository makes the results checkable."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Search baselines without indexes",
+   "detail": "Running MongoDB, PostgreSQL and ClickHouse with no indexes compares μSlope's pruning against full scans. It is the right comparison for storage cost and the wrong one for speed. An equal-storage comparison, giving baselines skip indexes or Bloom filters within the space μSlope saves, is the experiment that would settle the search claim."
+  },
+  {
+   "point": "Benchmark ratio twice the production ratio",
+   "detail": "The 68.1:1 headline comes from 21 selected datasets; production over 1,378 datasets gave 30.5:1. The abstract and conclusion lead with the larger number and the best-case 186.8:1, which overstates what a typical deployment should expect."
+  },
+  {
+   "point": "Needle searches across all fields are the weak spot",
+   "detail": "When a wildcard-key value is present in an archive, μSlope must decode every table, and it loses to ClickHouse scanning raw strings (Query B). Such queries are about 30% of unique queries at Uber. A small per-archive membership filter would help, but the paper treats any index as off-limits."
+  },
+  {
+   "point": "Small-table and dictionary overheads",
+   "detail": "Each schema table is a separate Zstandard stream, so high schema variety means many tiny streams with poor compression and slow loading, and dictionaries must be loaded before any work (73% of time on Query J). The authors propose merging streams and smaller archives, which pull in opposite directions on compression."
+  },
+  {
+   "point": "Archive sizing and key truncation are unexplained knobs",
+   "detail": "The paper never reports archive size, though it governs ratio, dictionary size, latency and skew. The 1% truncation rule is per archive, so a rare but important field can be a column in one archive and an opaque blob in the next, making search cost on rare keys unpredictable."
+  },
+  {
+   "point": "Archive-only semantics",
+   "detail": "No deletes, no updates, no joins and limited aggregation. Erasure requests and leaked-secret clean-up require rewriting archives, and analytics over logs (counts by field over time) still needs a columnar engine alongside. Teams typically pair it with a hot store for recent data, which the paper does not discuss."
+  },
+  {
+   "point": "Dated and narrow measurement setup",
+   "detail": "Single-threaded runs on 2014 hardware with HDD-backed storage, single measurements per query, a scalability run on an older build, and no memory or object-storage cost figures. The trends are probably right, but the absolute numbers do not transfer to an S3 and NVMe deployment."
+  }
+ ],
+ "hindsight": "μSlope shipped as **clp-s**, the JSON half of YScope's open-source CLP project, alongside the original text-log path, and the Uber authors present it as running over Uber's production logs. How widely it has been adopted outside Uber and YScope's own customers is hard to judge from public information; it has not become a default the way Loki or ClickHouse have. Its ideas, however, have spread, mostly through convergent evolution in mainstream systems.\n\n**JSON stores fixed polymorphism.** The ingest failures in Figure 10 were a common complaint, and ClickHouse rebuilt its JSON type in 2024 (beta in 24.8, production-ready in 25.3) on new Variant and Dynamic column types: each path becomes a subcolumn, a path can hold several types, and rare paths overflow into a shared structure past a configurable limit. That is the MPT's (key, type) identity and truncation rule, applied as columns inside a general engine rather than as per-schema tables. Elasticsearch added a **logsdb** index mode in 8.17 (late 2024) with synthetic source, index sorting and better codecs, cutting log storage by roughly half to two thirds, an admission that storage cost, not query speed, was the problem for logs.\n\n**Lakehouses adopted shredding.** Snowflake had long extracted frequent VARIANT paths into hidden columns (described in its 2016 paper). In 2024 and 2025 the Parquet community standardised a binary Variant encoding with optional shredding of common paths into typed columns, adopted by Spark 4.0, Delta Lake and Iceberg v3. This is the same separation of structure from values that μSlope argues for, inside an open format other engines can read, which is the main thing μSlope's custom archive format lacks.\n\n**Cost became the observability story.** Since 2023 the industry conversation has moved toward cheaper log retention: object-storage-backed stores (Loki, VictoriaLogs from 2023, Quickwit), tiering raw logs to S3 with on-demand search, and wide-event platforms that want to keep everything. μSlope sits at the far end of that curve: maximum compression, slower search, no index. Its claim that index-less search is usually good enough has held up for time-bounded incident queries; the full-field needle search remains the case everyone indexes or filters for.\n\n**What the paper underplayed.** Two things. First, how much of the gain is CLP's: the 1.5x over CLP shows that dictionary encoding and template extraction did most of the work, and per-schema tables mainly fix query semantics. Second, the operational knobs (archive size, truncation threshold, small-table merging) decide whether the system works on a given dataset, and later CLP releases added a metadata database, packaging and object-storage support that the paper does not cover. Research on log compression continued along CLP and LogGrep's line (LogShrink, ICSE 2024, and others) mostly on unstructured logs, so μSlope remains the main published design for semi-structured log archives.",
+ "future": "Keep the central idea: discover schemas at ingest, store each once, and lay out records of one schema as dense typed columns, then plan queries against schema metadata and value dictionaries before touching data. Keep archives immutable and self-contained, and keep the per-archive time range.\n\nChange the container. Write archives as an open columnar format, either Parquet with per-schema row groups or Parquet Variant with shredding, so Spark, Trino, DuckDB and ClickHouse can read the same bytes, and keep μSlope's MPT and dictionaries as a sidecar catalogue for pruning. Use lightweight integer encodings (delta for order and timestamps, frame-of-reference and bit-packing for dictionary ids) before or instead of Zstandard, following BtrBlocks; they decode faster and often compress better on these columns. Pack small schema tables into shared row groups so variety does not mean thousands of streams.\n\nAdd cheap indexes where the measurements say they pay: a per-archive Bloom or binary fuse filter on variable-dictionary values for full-field needle searches, and per-column min-max for numeric ranges. Their cost is a fraction of a percent of storage.\n\nDesign for object storage: size archives to a few hundred MB so one archive is a handful of range GETs, keep a global catalogue of archive metadata so a query never lists millions of objects, and schedule archives to workers dynamically to absorb skew. Handle deletion with query-time tombstones and background compaction.\n\nOpen problems remain: choosing archive size and truncation thresholds automatically per dataset, sharing dictionaries across archives without coupling them, fast aggregations over the same compressed data so one copy serves both search and analytics, and handling high-cardinality values (trace ids, request ids) that defeat dictionaries but are the most common needles.",
+ "refs": [
+  "scuba-2013",
+  "dremel-2020",
+  "snowflake-2016",
+  "btrblocks-2023",
+  "c-store-2005",
+  "a-universal-algorithm-for-sequential-data-compre-1977",
+  "an-empirical-evaluation-of-columnar-storage-form-2024"
+ ],
  "terms": [
   {
-   "term": "Semi-structured log",
-   "meaning": "A log record in a tree format such as JSON where different records can have different keys and value types."
+   "term": "Schema (of a record)",
+   "meaning": "The tree of (key, value type) nodes of one JSON record. Two records have the same schema only if their trees are identical, including types."
   },
   {
    "term": "Merged parse tree (MPT)",
-   "meaning": "A tree that merges the schemas of all records in an archive, with extra nodes for truncated keys, invariant values and key-value pairs inside strings."
+   "meaning": "The union of all schema trees in an archive, extending Steed's merged schema tree with unnamed nodes for truncated keys, nodes holding invariant values, ordered regions for key-value pairs parsed from strings, and finer string types."
   },
   {
    "term": "Schema map",
-   "meaning": "A map from schema id to the list of tree leaf nodes that make up that schema, stored once per schema."
+   "meaning": "A hash map from schema id to the set of MPT leaf ids that make up that schema; each distinct schema is stored once per archive."
   },
   {
    "term": "Encoded record table (ERT)",
-   "meaning": "A columnar table holding the encoded values of all records with one schema."
+   "meaning": "The columnar table holding all records of one schema in an archive, with type-specific encodings and an extra column for original record order."
   },
   {
-   "term": "Variable dictionary",
-   "meaning": "A dictionary of unique single-word string values, so tables store only integer ids."
+   "term": "Variable",
+   "meaning": "A single-word string value, such as an id or a level, as opposed to multi-word log text. Variables are stored as ids into a shared per-archive dictionary."
+  },
+  {
+   "term": "Log type",
+   "meaning": "CLP's term for the static template of a free-text message with placeholders for its variables, stored once in a dictionary."
   },
   {
    "term": "Repetition ratio",
-   "meaning": "The number of variable values divided by the number of unique variable values, a measure of how much dictionary encoding can save."
+   "meaning": "Total variable values divided by distinct variable values in a dataset. High values mean dictionaries deduplicate well and work as a coarse index."
+  },
+  {
+   "term": "Key frequency (KF)",
+   "meaning": "The fraction of records in a dataset that contain a given key. Most keys in real logs have KF below 0.1."
+  },
+  {
+   "term": "Archive",
+   "meaning": "The self-contained unit of storage and parallelism: one buffer's worth of tables, dictionaries and schema metadata, compressed with Zstandard and searched independently."
+  },
+  {
+   "term": "Key truncation",
+   "meaning": "Replacing keys that appear in under 1% of an archive's records with an unnamed MPT node whose contents are stored row-wise in a BSON-like column."
+  },
+  {
+   "term": "Schema resolution",
+   "meaning": "The query step that rewrites the AST as an OR of ANDs and removes any conjunction whose MPT leaves never occur together in a single schema."
+  },
+  {
+   "term": "False propagation",
+   "meaning": "Replacing a filter that cannot match (missing key, missing value, impossible combination) with false and simplifying the AST upward, which can end a query without reading data."
+  },
+  {
+   "term": "Wildcard key",
+   "meaning": "A filter of the form *: value that matches the value under any key; common for id searches and the hardest case for field-oriented storage."
   }
  ],
  "questions": [
-  "Why does storing a schema description with every record limit compression for machine-generated logs, and how does μSlope avoid it?",
-  "Why does grouping records by schema help both compression and search?",
-  "How can a query be answered without scanning any table, and what share of real queries was found to be like that?",
-  "Which data properties make μSlope perform poorly, and what do the synthetic experiments show?",
-  "What does μSlope give up by using no index, compared with Elasticsearch?"
+  {
+   "q": "Why does storing the schema once per archive help both compression and search?",
+   "a": "Per-record structure (key names, type tags, lengths) is identical for every record from the same logging call site, so storing it per record wastes bytes and interleaves metadata with values, which hurts compressor locality. Once schemas are factored out, each schema's records form a dense typed table that compresses well column by column. For search, the metadata is a few kilobytes and can be checked for every archive: a key that does not exist, or keys that never co-occur, end the query with no data read. In Uber's query log 29% of unique queries matched no schema."
+  },
+  {
+   "q": "Is the comparison with ClickHouse, MongoDB and PostgreSQL fair?",
+   "a": "For storage cost, mostly yes: no indexes means the baselines are at their smallest. For search speed, no: those systems would normally run with indexes, so μSlope's metadata pruning is being compared with full scans. Averages are also over different subsets because ClickHouse's JSON type and Elasticsearch failed on about half of the datasets. The fair test is equal storage budget, giving each baseline the indexes that fit in the space μSlope saves, and including CLP and Loki."
+  },
+  {
+   "q": "Why is the production ratio 30.5:1 when the benchmark average is 68.1:1?",
+   "a": "The 1,378 production datasets include payloads of base64 binaries and UUIDs, which no compressor shrinks much, while the 21 benchmark datasets were among Uber's frequently used ones and skew repetitive. The benchmark's best case, 186.8:1 on MongoDB's own logs, comes from very regular server logs. For capacity planning use the production number and the distribution in Figure 15, and measure your own data, especially its repetition ratio and schema count."
+  },
+  {
+   "q": "What kind of data breaks μSlope, and what would you do about it?",
+   "a": "Records with nearly unique schemas (random key names not caught by truncation, highly varied nested arrays) produce one tiny table and one Zstandard stream per record, collapsing both compression and search, as the synthetic P near zero case shows. Mostly unique values make the dictionary large, useless as an index and expensive to load per query. Fixes: pack small tables into shared streams, truncate keys by name cardinality rather than frequency, keep random-valued fields out of the dictionary, and choose smaller archives so dictionary loads stay bounded."
+  },
+  {
+   "q": "How much of μSlope's gain over Zstandard is new compared with CLP?",
+   "a": "Less than the headline suggests. μSlope is 2.34x better than Zstandard but only 1.5x better than CLP, which treats each JSON line as text and already does template extraction, dictionary encoding and columnar layout. Per-schema tables add the last 1.5x on storage. The bigger change is semantic: CLP cannot express field-scoped boolean queries, and searching any field means decoding the shared variables column, whereas μSlope reads only the tables and columns a query needs."
+  },
+  {
+   "q": "A wildcard-key needle search, *: <trace id>, is slow. How would you fix it without a full inverted index?",
+   "a": "Add a per-archive membership filter (Bloom, xor or binary fuse) over the variable dictionary's values, at a few bits per distinct value, so archives without the id are skipped without loading the dictionary at all. Combine it with the time range filter, since such searches usually come with an incident window. For archives that do contain the value, keep a postings list from dictionary id to the tables (not rows) containing it, so only those tables are decoded. Trace ids are high-cardinality, so you might keep them out of the main dictionary and index them separately."
+  },
+  {
+   "q": "Why per-schema tables rather than one wide table with a column per key, or Dremel-style shredding?",
+   "a": "A wide table over hundreds or thousands of keys is mostly NULL, and polymorphic keys need several columns each. Dremel's repetition and definition levels handle sparsity and nesting for a known schema, but here the schema is unknown and changing, and Steed showed the machinery needed to reassemble records from global per-key columns. Partitioning by schema makes every table dense and reconstruction trivial (one bytecode program per table). The cost is many tables and the loss of cross-schema column locality, so a value common to many schemas is split across many columns."
+  },
+  {
+   "q": "Your company needs 90 days of searchable logs, with sub-second queries on the last hour. Where does μSlope fit?",
+   "a": "As the cold tier. Recent data, queried interactively and aggregated on dashboards, belongs in an indexed or in-memory store such as ClickHouse with skip indexes or a Scuba-like system. After a few hours or a day, compact it into μSlope-style archives on object storage, where 30:1 compression makes 90 days affordable and incident searches over a time window run in seconds to a minute. Keep a global catalogue of archive time ranges and schema metadata so cold queries prune before fetching, and handle deletions with tombstones."
+  },
+  {
+   "q": "What happens to a query on a field that appears in only 0.5% of records?",
+   "a": "Under the 1% rule, that field is truncated in any archive where it is rare: it lives in a row-oriented blob under an unnamed MPT node, so the query cannot use schema resolution or columnar scans for it and must decode the blob for candidate records. In an archive where the field crossed 1%, it is a normal column. Latency for the same query can therefore vary by archive. Since Section 3 suggests rare event-specific keys are often what engineers search, a better rule would truncate only keys whose names are high-cardinality, not keys that are merely rare."
+  }
  ],
  "related": [
   {
    "id": "scuba-2013",
-   "why": "Facebook's in-memory log and event store, a semi-structured store that μSlope contrasts with in its row-oriented design."
+   "why": "Facebook's in-memory store for raw events, which μSlope cites as a row-oriented system with dictionaries but no nesting; Scuba optimises fresh interactive queries where μSlope optimises cheap retention."
   },
   {
-   "id": "gorilla-2015",
-   "why": "Another observability store that wins by exploiting the regularity of its data, here time series."
+   "id": "dremel-2020",
+   "why": "Columnar storage for nested records with a declared schema, using repetition and definition levels; μSlope avoids that machinery by partitioning records by discovered schema."
   },
   {
-   "id": "monarch-2020",
-   "why": "Google's metrics store, a point of comparison for observability data management at scale."
+   "id": "snowflake-2016",
+   "why": "Its VARIANT type extracts frequent JSON paths into hidden columns automatically, the warehouse version of the same idea of structurising semi-structured data at ingest."
   },
   {
-   "id": "delta-lake-2020",
-   "why": "Columnar table storage over cloud object stores, a relative of the per-schema columnar tables."
+   "id": "btrblocks-2023",
+   "why": "Shows that cascades of lightweight encodings beat general-purpose compressors on columnar data, the main untapped improvement for μSlope's Zstandard-only columns."
   },
   {
-   "id": "canopy-2017",
-   "why": "Facebook's tracing pipeline also reshapes raw event data into queryable per-trace features."
+   "id": "c-store-2005",
+   "why": "The column-store design whose compression-aware execution μSlope relies on once each schema's records form a relational table."
+  },
+  {
+   "id": "a-universal-algorithm-for-sequential-data-compre-1977",
+   "why": "LZ77, the sliding-window scheme behind Zstandard and gzip, whose window limit and lack of random access are why μSlope reorganises data before compressing it."
+  },
+  {
+   "id": "an-empirical-evaluation-of-columnar-storage-form-2024",
+   "why": "Evaluates Parquet and ORC encodings and layouts, the open formats a redesign of μSlope's archive would most likely target."
   }
  ]
 }

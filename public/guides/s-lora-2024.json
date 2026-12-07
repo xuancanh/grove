@@ -1,56 +1,81 @@
 {
  "id": "s-lora-2024",
- "tldr": "S-LoRA serves thousands of LoRA fine-tuned variants of one base model on a single GPU by keeping the base weights shared and computing each adapter's small low-rank correction separately. Adapters live in host memory and are paged into a pool shared with the KV cache, with custom kernels and a tensor-parallel layout designed for this split.",
- "why": "LoRA made fine-tuning cheap, so a service may hold thousands of adapters for one base model. The standard serving advice was to merge an adapter into the weights, which gives one full model copy per adapter and no batching across adapters. Serving each merged model on its own is far too costly. S-LoRA keeps one base model and treats adapters as small, swappable data.",
+ "version": 2,
+ "tldr": "S-LoRA serves thousands of LoRA fine-tunes of one base model from a single machine by never merging adapters into the weights: the base product xW is batched across every request, and each request's small low-rank correction xAB is added by gather kernels that handle mixed ranks. Adapters live in host memory and are paged onto the GPU into one pool shared with the KV cache, and a tensor-parallel layout keeps the adapter path's communication tiny. Verdict: the unmerged, batched design is now how every major engine serves LoRA, but the evaluation leans on a crippled baseline and loose metrics, and the unified memory pool depends on shape assumptions that modern models break.",
+ "why": "Per-customer and per-task fine-tuning is now a product line at every model host, and multi-LoRA serving is the reason a fine-tuned model can cost about the same per token as its base. The paper is the clearest statement of the core argument (batch the shared base, gather the adapters) and a good interview subject because its weak points are easy to find once you compute the sizes: adapter bytes versus KV bytes, PCIe transfer times, collective counts and what a 6-second first-token SLO hides.",
+ "context": "By mid-2023 the open-model world had settled on a pretrain-then-finetune workflow, and **LoRA** (Hu et al., 2021) had become the default way to fine-tune. LoRA freezes the base weights and learns a pair of thin matrices per adapted layer, so the update is W + AB with rank r of 8 to 64 against a hidden size of 4,096 or more. A rank-16 adapter on the four attention projections of Llama-7B is about 17 million parameters, a quarter of one percent of the model. Hugging Face hosted tens of thousands of such adapters, and products such as per-customer assistants, per-tenant fine-tuning APIs and per-feature on-device models all wanted to keep many of them live at once.\n\nThe LoRA paper's serving advice was written for one adapter: fold AB into W ahead of time, so inference costs exactly what the base model costs. For many adapters that advice falls apart. Merged models are separate full copies, so a GPU that holds one 13 GB Llama-7B can hold two or three variants at most, and requests for different variants cannot share a batch. Since decode is limited by reading weights from HBM, giving up cross-request batching gives up most of the throughput. The alternative in the LoRA paper, adding and subtracting AB in place to switch adapters, is serial: the GPU serves one adapter at a time and pays a full pass over the attention weights at every switch.\n\nThe serving systems of the day did not help. **Orca** (OSDI 2022) had introduced iteration-level batching and **vLLM** (SOSP 2023) paged KV memory, but both assumed a single set of weights. General multi-model servers such as Clipper, Clockwork and AlpaServe (OSDI 2023) placed and multiplexed whole models. PetS (ATC 2022) batched parameter-efficient variants of BERT, but only small encoder models with no autoregressive decoding and no KV cache. Hugging Face PEFT could run adapters but was a library, not a server: no continuous batching and one adapter per batch.\n\nS-LoRA came out of the Berkeley Sky lab group behind vLLM, Vicuna and Chatbot Arena, with Ying Sheng and Lianmin Zheng, who went on to build SGLang. Its bet is that the base model and the adapters should be treated as different kinds of object: the base as shared, resident, batched compute, and adapters as small dynamic data, closer to KV cache than to models. Concretely, batch xW across all requests, compute xAB per request with custom kernels, keep all adapters in host memory, page in only those the current batch needs, and store them in the same paged pool as the KV cache so that neither fragments the other. The concurrent **Punica** (MLSys 2024), from the University of Washington, made the same decomposition with its SGMV kernel; S-LoRA's own kernels started from Punica's earlier code. S-LoRA's distinct claims are therefore the memory pool, the tensor-parallel layout and the scale demonstration.",
  "contributions": [
-  "Unmerged computation: batch the base model's xW across all requests and add each request's xAB separately",
-  "Unified Paging: one paged memory pool for both KV cache and adapter weights, with adapter pages of one hidden-size vector",
-  "Custom CUDA/Triton kernels (MBGMM and MBGMV) that batch adapters of different ranks in non-contiguous memory without padding",
-  "A tensor-parallel partition for LoRA that adds almost no communication",
-  "Up to 4 times the throughput of vLLM with packed models and up to 30 times that of HuggingFace PEFT, while serving thousands of adapters"
+  "Argues and measures that for many adapters, computing xW + xAB unmerged beats merging, because one batched base GEMM across all requests outweighs the extra low-rank work.",
+  "Unified Paging: one GPU memory pool, paged in units of one hidden-size vector, holding both KV cache entries and adapter weights of any rank, with adapters fetched from host memory and prefetched from the waiting queue.",
+  "Gather kernels for heterogeneous batches (MBGMM for prefill in Triton, MBGMV for decode adapted from Punica) that read mixed-rank adapters from non-contiguous pages without padding.",
+  "A tensor-parallel partition for the LoRA path aligned with Megatron-LM's, so the added communication carries only rank-sized tensors and one gather is folded into the base model's all-reduce.",
+  "A demonstration of 2,000 adapters on one A100 with throughput within about 5 to 10 percent of the few-adapter case, up to 4x over a merged-model vLLM setup and up to 30x over PEFT.",
+  "An early-abort admission policy that serves the newest feasible requests under overload, with a small optimality argument."
  ],
  "sections": [
   {
-   "title": "1-2 Introduction and background",
+   "title": "1 Introduction",
    "page": 1,
-   "summary": "LoRA adds a low-rank update to frozen weights and can be merged into the base for zero inference overhead. That works for one adapter but not for many concurrent ones.",
+   "summary": "The introduction frames LoRA as the dominant fine-tuning method and notes that nobody had studied serving many adapters at scale. It criticises the two options in the LoRA paper: merging gives zero overhead for one adapter, and in-place add and subtract allows switching, but both serialise across adapters and neither uses host memory to hold more of them. The paper's observation is that a shared base model is a batching opportunity, and that the base computation should be split from the per-adapter computation. It then lists the three things that make that split hard: memory management for adapters plus KV, batched kernels for mixed ranks in scattered memory, and multi-GPU parallelism.",
    "notes": [
     {
      "page": 1,
-     "quote": "it significantly reduces overall serving throughput and increases total latency when serving multiple adapters concurrently",
+     "quote": "paper proposes swapping adapters by adding and subtracting",
      "kind": "context",
-     "note": "Merging and unmerging adapters in the base weights works serially, but concurrent requests for different adapters then cannot share a batch. This is the baseline problem."
+     "note": "In-place switching has costs beyond seriality. Each switch is a full read-modify-write of the adapted weight matrices, around 2 billion parameters for the attention projections of Llama-7B, so it takes milliseconds and stalls everything. In fp16 or bf16, W + AB - AB does not round-trip exactly, so repeated switching slowly drifts the base weights unless a clean copy is kept. And requests for different adapters still cannot share a batch, which in decode is the only lever for throughput. These are the reasons the merged design is a dead end for multi-tenant serving, not just a slower option."
     },
     {
      "page": 2,
-     "quote": "LoRA introduces the update as W",
-     "kind": "definition",
-     "note": "The update is W' = W + AB with rank r far below the matrix size. The forward pass is then xW + xAB, so the large product xW is common to all adapters and only xAB differs."
+     "quote": "it is advantageous to separate the batchable base model",
+     "kind": "key",
+     "note": "This is the whole paper in one clause. Decode is bound by reading weights from HBM, so cost per step is roughly the bytes of weights read, almost independent of how many requests share the step. If every request uses the same W, those bytes are read once per step for the entire batch. The per-request path xAB reads only its own adapter, a fraction of a percent of the model for typical ranks. So the marginal cost of a request with a different adapter is close to that of one with the same adapter, which is what makes thousands of variants affordable."
     }
    ]
   },
   {
-   "title": "4 Batching and scheduling",
+   "title": "2 Background",
+   "page": 2,
+   "summary": "A short primer on LoRA (the frozen base, the W + AB update, applied to the attention projections only) and on LLM serving (prefill then autoregressive decode, the KV cache, Orca's iteration-level scheduling, vLLM's PagedAttention, and tensor, sequence and pipeline parallelism). Two details here matter later: adapters are attached only to the query, key, value and output projections, and the design inherits continuous batching and paged KV wholesale from prior work.",
+   "notes": [
+    {
+     "page": 2,
+     "quote": "this adjustment is only applied to the query, key,",
+     "kind": "hindsight",
+     "note": "Attention-only LoRA was the original paper's default, but practice moved away from it quickly. QLoRA (Dettmers et al., 2023) found that adapting every linear layer, including the MLP, was needed to match full fine-tuning quality, and most adapters trained since then target all linear layers. That matters for this system twice. MLP adapters have vectors of the intermediate size (11,008 for Llama-7B), not the hidden size, so they do not fit one-vector pages of H. And adapter bytes roughly triple, which shrinks the number that fit in GPU memory and lengthens every transfer."
+    }
+   ]
+  },
+  {
+   "title": "4 Batching and Scheduling",
    "page": 3,
-   "summary": "S-LoRA does not merge adapters. It batches the base computation for everyone and computes each adapter's small contribution on the fly, with adapter clustering and admission control as scheduling options.",
+   "summary": "Section 3 previews the three parts; section 4 sets out the batching argument. Merging leads to many weight copies and lost batching, so S-LoRA computes xAB on the fly and argues that the batched xW saves far more than the low-rank side path costs. A standard batched GEMM for the side path would need padding to the largest rank and longest sequence, so custom kernels are used instead. All adapters sit in host memory and only those used by the current batch are on the GPU, with Orca-style admission each iteration. Two scheduling ideas are sketched and deferred to appendices: clustering requests by adapter to cut the number of active adapters, and an early-abort admission policy for overload.",
    "notes": [
     {
      "page": 4,
      "quote": "the savings far exceed the additional overhead",
      "kind": "key",
-     "note": "Computing xAB separately costs extra work, but xAB is much cheaper than xW and batching xW across adapters saves much more. It also avoids a full copy of the model per adapter."
+     "note": "The claim is true in the regime the paper studies and false at its edges. The side path adds two thin matmuls per adapted projection; in prefill that is extra arithmetic of roughly 2r/h relative to the base (a few percent at r=64, h=4096), and in decode it is extra memory traffic for each distinct adapter in the batch. When one adapter carries nearly all the traffic, merging removes that tax and keeps batching, so it wins, as the paper's own ablation in Figure 9 shows. The real statement is that unmerged wins once traffic is spread over more than a couple of adapters."
     },
     {
      "page": 4,
-     "quote": "we store all LoRA adapters in the main memory and fetch only the LoRA adapters needed",
+     "quote": "would require significant padding and result in poor",
      "kind": "method",
-     "note": "Capacity is set by host memory, not GPU memory. A running batch involves only as many adapters as it has requests, so GPU needs room for that active subset."
+     "note": "Padding is expensive here because ranks differ by 8x within one batch (8 to 64 in setting S2), so padding a rank-8 adapter to 64 multiplies its side-path work and its bytes read by eight. Prefill adds a second ragged dimension, the prompt length. The fix is a segmented or gathered matmul: each group of tokens is multiplied by its own adapter, located through an index, with no copy into a contiguous padded buffer. This pattern is now standard, as Punica's SGMV, CUTLASS grouped GEMM and FlashInfer's segment GEMM, which is why the kernels are not the paper's lasting contribution.",
+     "refs": [
+      "flashinfer-2025"
+     ]
     },
     {
      "page": 4,
-     "quote": "adapter clustering comes with its own set of trade-offs",
-     "kind": "limitation",
-     "note": "Prioritising requests of the same adapter reduces how many adapters are resident, leaving more memory for KV cache and a larger batch. It can hurt latency and fairness across adapters, which the Fairness in Serving LLMs paper later targets.",
+     "quote": "needed for the currently running batch is manageable",
+     "kind": "critique",
+     "note": "Manageable depends on batch size and rank. A rank-64 adapter on Llama-7B's attention projections is about 134 MB in fp16, the same as roughly 260 tokens of KV cache. A decode batch of 200 requests with 200 distinct rank-64 adapters needs 27 GB just for adapters, more than the KV cache of many of those requests. The working set is bounded by the batch, but the bound is not small, which is exactly why adapters and KV compete for the same memory and why the paper needs both the unified pool and adapter clustering."
+    },
+    {
+     "page": 4,
+     "quote": "For example, it can hurt the average latency",
+     "kind": "context",
+     "note": "Clustering is batching by adapter, and it has the usual trade: a larger effective batch against starvation of rare adapters. The paper leaves it as an appendix ablation with small measured effects, which suggests the memory saving is minor at the ranks tested. The fairness question it raises became its own paper: VTC (OSDI 2024), by the same first author and built inside S-LoRA, schedules by tokens served per client rather than by arrival order or adapter affinity. Across replicas, the same idea reappears as adapter-affinity routing.",
      "refs": [
       "fairness-in-serving-llms-2024"
      ]
@@ -58,124 +83,332 @@
    ]
   },
   {
-   "title": "5 Memory management",
+   "title": "5 Memory Management",
    "page": 4,
-   "summary": "Adapter weights of varying rank and KV caches of varying length both fragment memory. Unified Paging uses one pool of fixed pages for both, and the system prefetches the adapters of the next batch.",
+   "summary": "Two problems follow from fetching adapters on demand: fragmentation from loading and freeing tensors of many sizes alongside growing and shrinking KV caches, and I/O latency. The answer to the first is Unified Paging. KV entries and adapter weights are both lists of vectors of length H (S tokens or R ranks), so a single statically allocated pool with one-vector pages can hold both, interleaved, and either can grow at the other's expense. The answer to the second is prefetching the adapters that the waiting queue says the next batch will need, while the current batch decodes. Section 5.3 describes the gather kernels MBGMM for prefill and MBGMV for decode, the latter derived from an early Punica kernel.",
    "notes": [
     {
      "page": 5,
-     "quote": "Both share a dimension size of H that can be leveraged to reduce fragmentation.",
-     "kind": "key",
-     "note": "A KV cache for a request is (S, H) and an adapter is (R, H). If a page is one vector of size H, the cache takes S pages and the adapter takes R pages, so both fit the same allocator and can interleave."
+     "quote": "adapter weights are loaded and cleared with each",
+     "kind": "critique",
+     "note": "The adapter lifecycle is tied to requests: load when a request needs it, free when no running request uses it. There is no GPU-side cache of hot adapters, no eviction policy beyond that, and no statement of what happens when the pool is full: whether a waiting request's adapter displaces KV, or the request simply waits. Under a skewed popularity distribution, a popular adapter that briefly has no running requests is freed and fetched again moments later. Later work such as Chameleon (2024) keeps popular adapters resident in otherwise idle memory and evicts them by a cost-aware policy."
     },
     {
      "page": 5,
-     "quote": "we predict the adapters required for the next batch based on the current waiting queue",
-     "kind": "method",
-     "note": "While one batch decodes, the next batch's adapters are copied in, overlapping IO with compute. This hides the cost of adapter swaps."
+     "quote": "Both share a dimension size of H that can be",
+     "kind": "critique",
+     "note": "The shared dimension is a property of 2023-era models, not of the design. With grouped-query attention, the KV vector per token per layer is the number of KV heads times the head size, an eighth of H for Llama-2-70B, while adapter vectors stay H wide. The paper's footnote to Table 1 admits the 70B runs used a non-standard architecture without GQA, which is how the shapes were kept aligned. MLP adapters add vectors of the intermediate size. A pool that must serve three widths either wastes space in each page or turns back into separate pools, which is roughly what production engines did."
     },
     {
      "page": 5,
-     "quote": "Multi-size Batched Gather Matrix-Matrix Multiplication (MBGMM)",
-     "kind": "method",
-     "note": "Because pages are non-contiguous, the kernels gather them. MBGMM handles prefill with many tokens, and MBGMV handles decode with one token. Padding to a common rank for a standard batched GEMM wastes compute."
+     "quote": "sequence length of S uses up S pages, while a LoRA weight",
+     "kind": "definition",
+     "note": "A page here is a single vector, one token's key or value in one layer, not a block of 16 tokens as in vLLM. That granularity comes from LightLLM, the engine S-LoRA is built on, whose token-level KV allocator removes internal fragmentation entirely at the price of per-token indexing in every attention and gather kernel. It is why the adapter rows can be dropped into the same pool with no rounding: a rank-R adapter takes exactly R slots. With vLLM-style multi-token blocks, adapters of rank 8 would waste half of a 16-slot block per layer and projection.",
+     "refs": [
+      "vllm-pagedattention-2023"
+     ]
+    },
+    {
+     "page": 5,
+     "quote": "batch, we predict the adapters required for the next batch",
+     "kind": "critique",
+     "note": "Prefetching works when the request waits in the queue long enough for its adapter to arrive, which happens under load but not when the server is lightly loaded and admits a request immediately. The paper never reports adapter load time or the first-token latency of a request whose adapter is cold. The numbers are modest from host memory: a rank-64 7B adapter of about 134 MB takes around 5 ms over PCIe 4.0. They are not modest from SSD or object storage, where adapters live once there are millions of them. CaraServe (2024) attacks this by starting the adapter computation on the CPU while the GPU copy is in flight."
+    },
+    {
+     "page": 5,
+     "quote": "We found the latter one was faster, so we used it in the",
+     "kind": "hindsight",
+     "note": "The kernel that ran in the experiments was a modified Punica kernel, which says something about where the kernel work was concentrated. Punica's segmented gather approach became the base layer for multi-LoRA in vLLM (which first shipped Punica's BGMV and SGMV kernels in 2024 and later moved to Triton versions), LoRAX and TGI. FlashInfer later packaged segment GEMM as a reusable primitive. The lasting idea is the gathered, rank-heterogeneous matmul, and credit for it is shared."
     }
    ]
   },
   {
-   "title": "6 Tensor parallelism",
+   "title": "6 Tensor Parallelism",
    "page": 5,
-   "summary": "The LoRA matrices are partitioned to line up with the base model's Megatron-LM layout, so that their communication is small and fused with the base model's.",
+   "summary": "For models that need several GPUs, S-LoRA partitions the adapter matrices so their inputs and outputs line up with the Megatron-LM partitioning of the base weights. For the first projection of an MLP-like pair, A and B are column-partitioned and an all-gather collects the small rank-sized intermediate. For the second, A is row-partitioned and its rank-sized partial sums are all-reduced, B is column-partitioned, and the gather of B's output is folded into the base model's final all-reduce. The cost analysis compares 5(N-1)Br/N bytes for LoRA against 2(N-1)Bh/N for the base and calls the difference negligible because r is much smaller than h, and notes that no weight is replicated.",
    "notes": [
     {
      "page": 6,
-     "quote": "our approach aims to align the partition strategies of inputs and outputs of the added LoRA computation",
+     "quote": "essentially fusing an all-gather operation for matmul 4",
      "kind": "method",
-     "note": "Matching the base model's partition avoids extra reshuffles. The LoRA intermediates have size r rather than h, so the all-gathers on them are small, and one all-gather is fused with the base model's final all-reduce."
+     "note": "The trick is that the base output of the row-partitioned W2 is a partial sum on every GPU, waiting for an all-reduce anyway. Each GPU's slice of the LoRA output from the column-partitioned B2 can be written into the matching columns of an otherwise zero tensor and added to that partial sum before the all-reduce. Summing across GPUs then assembles the full LoRA output and adds it to the base output in one collective. It is a neat use of the identity that an all-gather of disjoint slices equals an all-reduce of zero-padded slices."
     },
     {
      "page": 6,
-     "quote": "the additional communication cost intro-",
-     "kind": "result",
-     "note": "The base model's all-reduce costs about 2(N-1)Bh/N, while LoRA adds 5(N-1)Br/N. Since r is much smaller than h, the extra communication is negligible, and no weight matrix is replicated."
+     "quote": "by LoRA is negligible when compared to the",
+     "kind": "critique",
+     "note": "The comparison counts bytes, which is the right cost for large prefill batches and the wrong one for decode. A decode step with a few dozen tokens sends tensors of a few kilobytes, so each collective costs its fixed latency of tens of microseconds, not its bandwidth. The LoRA path adds an all-gather for the query, key and value intermediates and an all-reduce of rank-sized partial sums for the output projection, roughly doubling the number of collectives in each attention block. At 80 layers that is milliseconds per step, a cost the byte formula cannot show and the throughput-only Figure 8 does not isolate."
+    },
+    {
+     "page": 6,
+     "quote": "In terms of memory usage, our strategy is optimal because",
+     "kind": "hindsight",
+     "note": "Optimal memory is the least interesting property here, because adapters are small next to the base weights and KV cache. Replicating part of each adapter on every GPU costs a little memory and saves a collective, and engines mostly took that trade. vLLM's default shards only part of the LoRA computation and offers a fully sharded mode, along the lines of this paper's scheme, as an option for high ranks or large batches. The full scheme is worth it when adapters are large; for the common rank-8 to rank-16 case, fewer synchronisations win."
     }
    ]
   },
   {
    "title": "7 Evaluation",
-   "page": 7,
-   "summary": "Tested on Llama 7B to 70B over A10G and A100 GPUs, on synthetic Gamma-process traces with power-law adapter popularity and on traces derived from Chatbot Arena.",
+   "page": 6,
+   "summary": "S-LoRA is implemented on LightLLM and tested on Llama-7B, 13B, 30B and a modified 70B with ranks 8 to 64, on A10G, A100 40 GB and A100 80 GB. Baselines are Hugging Face PEFT, a vLLM-packed setup that runs one merged model per process under MPS, and ablated variants of S-LoRA. Synthetic traces use Gamma arrivals with power-law adapter popularity and uniform lengths of 8 to 512 tokens; a real trace maps Chatbot Arena's base-model popularity onto adapters. Headline results: 2,000 adapters on one A100 80 GB with throughput within 5 to 10 percent of the few-adapter case, up to 4x over vLLM-packed and 30x over PEFT, and better than linear throughput scaling from 2 to 4 GPUs.",
    "notes": [
     {
+     "page": 7,
+     "quote": "the number of adapters, limited only by the available main",
+     "kind": "critique",
+     "note": "Host memory is a real limit only in the tested range. At rank 8, 2,000 Llama-7B adapters are about 33 GB; at rank 64 they would be about 270 GB, close to the largest host in the paper. Per-user personalisation means millions of adapters, which live on SSD or in object storage, so a third tier with load times of tens to hundreds of milliseconds sits under the two the paper manages. That tier, and the policies for which adapters to keep in host memory, are where the hard engineering in a production multi-LoRA service is, and the paper does not touch it."
+    },
+    {
+     "page": 7,
+     "quote": "we merge the LoRA weights into the base model and serve",
+     "kind": "critique",
+     "note": "This baseline is built to fail. Five merged copies of a 13.5 GB model take 67 GB of an 80 GB A100, and the remainder is split statically across five MPS processes, so each has a sliver of KV memory and a tiny batch. It proves that merged copies do not scale, which no one disputed, but it is not a competing multi-adapter design. Fairer comparisons existed: Punica, or a single vLLM instance that swaps merged weights between batches, which the paper builds as S-LoRA-merge for the ablation but does not include in Table 3."
+    },
+    {
+     "page": 7,
+     "quote": "of requests that return the first token in 6 seconds",
+     "kind": "critique",
+     "note": "A 6-second first-token target is loose for interactive use, where a target under one second is typical, and the paper reports average latency rather than percentiles. More importantly, there is no time-between-tokens metric. The cost of heterogeneous batching falls on every decode step, so TBT is where a multi-adapter tax would show; averaged end-to-end latency over 8 to 512 output tokens dilutes it. The fairness and early-abort results are also measured only against this first-token threshold."
+    },
+    {
      "page": 8,
-     "quote": "S-LoRA achieves a throughput up to 4x higher than vLLM-packed",
+     "quote": "S-LoRA achieves a throughput up to 4x higher than",
      "kind": "result",
-     "note": "vLLM-packed runs one process per merged model and runs out of memory beyond about 5 adapters, while S-LoRA serves 2,000. PEFT can swap adapters but lacks batching, and is up to 30 times slower."
+     "note": "Read Table 3 carefully. The 4x is 8.05 against 2.04 requests per second for rank-8 Llama-7B with five adapters, the most vLLM-packed can hold. For Llama-13B with two adapters the gap is 4.49 against 3.83, under 1.2x, because two copies still leave vLLM room to batch. The 30x over PEFT compares a server with a library that lacks continuous batching and keeps a much smaller batch. The informative number in the table is in the S-LoRA column: 8.05 falling to 7.61 from 5 to 2,000 adapters, and 7.48 to 6.71 with mixed ranks."
     },
     {
      "page": 8,
      "quote": "once the number of adapters reaches a certain threshold",
      "kind": "result",
-     "note": "Throughput dips a little as adapters increase from 5, then stays flat, because the number of adapters active in a batch is bounded by the batch size. Total adapter count is limited by host memory only."
+     "note": "The plateau in Figure 5 has a simple cause: once every request in a batch has its own adapter, adding more adapters to the catalogue cannot add more distinct adapters to a batch. So the plateau measures the worst-case tax of fully heterogeneous batches, about 5 percent at rank 8 and 10 percent with ranks up to 64, which is the paper's best evidence. What is missing is the same engine serving the base model with no adapters on one GPU, the zero-tax reference that Figure 8 provides only for the multi-GPU case."
     },
     {
      "page": 8,
-     "quote": "S-LoRA achieves noticeably higher throughput and lower latency compared to S-LoRA-bmm",
+     "quote": "we treat the distribution of different base models as if they",
+     "kind": "critique",
+     "note": "The real-workload experiment is real arrival timing with invented adapter identities. Chatbot Arena's model popularity is a poor proxy for adapter popularity in a fine-tuning service, the sampled trace has only about 26 distinct models, and its requests are short (85 input and 165 output tokens on average). With 26 adapters the system never reaches the thousands-of-adapters regime the paper is about, so this section shows that the synthetic results are not an artefact of Gamma arrivals, and little more."
+    },
+    {
+     "page": 9,
+     "quote": "memory constraints, leading to superlinear scaling",
      "kind": "result",
-     "note": "The ablations show that both unified memory and the custom kernels matter. Padded batched matmul (S-LoRA-bmm) is far slower, and removing unified memory hurts throughput at high adapter counts."
+     "note": "Superlinear scaling is about KV capacity, not the partitioning scheme. Llama-30B in fp16 needs about 60 GB, so on two 40 GB A100s only around 20 GB is left for KV; on four there is about 100 GB, a fivefold increase, and batch size grows with it. Any tensor-parallel engine would show this. The evidence for the LoRA partition is the smaller gap between the S-LoRA bars and the bars with LoRA communication removed, which is small, and between S-LoRA and base only, which shows the compute tax."
+    }
+   ]
+  },
+  {
+   "title": "7.5 Ablation Study and 8 Related Work",
+   "page": 9,
+   "summary": "The ablations compare unmerged computation against merging the active adapter into the base model and switching when the queue builds, and compare early abort with first-come-first-served and last-come-first-served admission. Merging wins with one adapter and loses beyond two, more so when popularity is uneven. Early abort beats both alternatives on SLO attainment and the satisfaction metric, especially as burstiness grows. Related work positions S-LoRA against PetS, which handled only small encoder models, and against the concurrent Punica, which made the same base and adapter split; S-LoRA claims the memory pool and tensor parallelism as its distinct contributions.",
+   "notes": [
+    {
+     "page": 10,
+     "quote": "the merging approach outperforms the on-the-fly",
+     "kind": "hindsight",
+     "note": "Figure 9 contains the seed of a better system than the one the paper builds. If merging wins when one adapter dominates and unmerged wins when traffic is mixed, a server should switch between the two as the mix changes. dLoRA (OSDI 2024) does exactly that, merging the dominant adapter on a replica, unmerging when the mix spreads, and migrating requests between replicas to create skew where merging pays. Real adapter popularity is heavily skewed, so the regime S-LoRA concedes is common in practice."
+    },
+    {
+     "page": 10,
+     "quote": "adapters. Some of our CUDA kernels were developed based",
+     "kind": "context",
+     "note": "The relationship with Punica decides what S-LoRA can claim. Punica (posted October 2023, MLSys 2024) published the decomposition and SGMV kernel, and also a cluster scheduler that consolidates requests onto the fewest GPUs and migrates them when needed, which S-LoRA lacks. S-LoRA's novelty is therefore in memory management (the unified pool, host-memory capacity, prefetching) and multi-GPU layout. In interviews the useful framing is that the batching argument was found independently by two groups at once, which is usually a sign that the idea was ready."
+    }
+   ]
+  },
+  {
+   "title": "Appendix B Admission Control",
+   "page": 15,
+   "summary": "The appendix formalises admission under overload. With a reward that decreases in first-token latency and a fixed number of requests that can be served in time, it proves that the best choice is to serve the most recent requests in arrival order. The implemented heuristic aborts requests that would miss the SLO even if prefilled immediately, then admits the newest requests when the estimated arrival rate exceeds the service rate and the oldest otherwise. It is the same idea as adaptive LIFO in large web services.",
+   "notes": [
+    {
+     "page": 16,
+     "quote": "This is true due to the concavity of the reward function",
+     "kind": "critique",
+     "note": "The theorem as stated assumes only that reward never increases with latency, but the swap argument in the proof needs a non-increasing derivative, that is, concavity. The satisfaction function used in the evaluation is neither: it decreases until the SLO and then drops to zero, a discontinuity that a concave function cannot have, and SLO attainment is a step function. The proof also assumes unit service times, which LLM requests do not have. So the theorem motivates the policy but does not cover the setting where it is measured."
+    },
+    {
+     "page": 16,
+     "quote": "is temporarily overloaded, we will fetch the newest requests",
+     "kind": "context",
+     "note": "Serving newest-first under overload is a known operational pattern: Facebook's services switched queues from FIFO to adaptive LIFO under load for the same reason, since the oldest requests have likely been abandoned by their callers. The evaluation uses open-loop arrivals with no client retries, so it cannot show the main risk, which is that aborted requests return as retries and add load. A production version also needs priorities, so that a paying tenant's request is not dropped in favour of a newer free one, which is part of what VTC addresses.",
+     "refs": [
+      "fairness-in-serving-llms-2024"
+     ]
     }
    ]
   }
  ],
+ "evaluation": "The evaluation answers one question well and several others poorly. The question it answers is whether fully heterogeneous batches cost much: Table 3 and Figure 5 show throughput falling only from 8.05 to 7.61 requests per second between 5 and 2,000 rank-8 adapters on Llama-7B with an A100 80 GB, and from 7.48 to 6.71 with mixed ranks up to 64. Because the curve flattens once every request in a batch has its own adapter, that flat region is the worst-case tax, and it is small. The ablations against S-LoRA-bmm (padded batched matmul into contiguous copies) and S-LoRA-no-unify-mem show that the gather kernels and the shared pool both matter, with the kernels mattering most.\n\nThe comparisons with other systems carry less weight than the abstract suggests. vLLM-packed runs one merged model per MPS process with a static memory split, so at five adapters it has almost no KV memory; the 4x shrinks to 1.17x for 13B with two adapters. PEFT is a library without continuous batching. Punica, the obvious peer, is absent, as are LoRAX and any single-process engine that swaps merged weights, even though the authors built one (S-LoRA-merge) for Figure 9.\n\nThe metrics favour the design. SLO attainment means first token within 6 seconds, latency is averaged, and there is no time-between-tokens or tail measure, which is where per-step overhead from heterogeneous kernels and extra collectives would appear. Lengths are uniform on 8 to 512 tokens, so long prompts that stress prefill gathers and KV capacity are absent. The real trace is Chatbot Arena traffic relabelled as adapters, with about 26 of them.\n\nThings the evaluation does not measure at all: adapter load time and the first-token latency of a cold adapter, the effect of the pool filling up, host-memory or SSD tiers, GQA models (the 70B runs used a modified architecture without it), MLP adapters, and multi-replica behaviour. The superlinear tensor-parallel scaling in Figure 8 comes from freeing KV memory, not from the LoRA partition, whose own cost is shown by the small gap to the no-communication bars.\n\nThe central claim follows: unmerged, batched serving of many adapters costs little throughput. The claims about latency, real workloads and the memory pool's generality do not follow from this evidence.",
+ "strengths": [
+  {
+   "point": "The right decomposition",
+   "detail": "Treating the base as shared batched compute and adapters as small per-request data matches the cost model of decode, where weight reads dominate. The flat region of Figure 5 shows that the worst-case cost of heterogeneous batches is 5 to 10 percent, which is the number that makes multi-tenant fine-tuning economical. Every major engine now serves LoRA this way."
+  },
+  {
+   "point": "Adapters treated as data, not models",
+   "detail": "Keeping all adapters in host memory and paging in only the active set changes capacity from a handful of merged models per GPU to thousands of adapters per machine. Reusing the KV-cache machinery for them is a good instinct: both are dynamic, request-scoped and sized in units of vectors."
+  },
+  {
+   "point": "Communication-aware tensor parallelism",
+   "detail": "Aligning the adapter partition with Megatron-LM and folding the B2 gather into the base all-reduce is a clean piece of reasoning about where tensors are already partitioned or partially summed. Figure 8's small gap between the S-LoRA and no-LoRA-communication bars supports it at the batch sizes tested."
+  },
+  {
+   "point": "Honest about the merged case",
+   "detail": "The ablation in Figure 9 shows merging winning with one adapter rather than hiding it. That result defines the boundary of the design and was the starting point for dLoRA's adaptive merge and unmerge."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Weak baselines",
+   "detail": "vLLM-packed is crippled by five weight copies and a static MPS memory split, and PEFT is not a server. Punica, the concurrent design with the same split, is not compared end to end, so the headline multipliers mostly show that merging does not scale, which was the premise."
+  },
+  {
+   "point": "Shape assumptions behind Unified Paging",
+   "detail": "Sharing pages between KV and adapters relies on both being vectors of width H. GQA makes KV vectors several times narrower and MLP adapters add vectors of the intermediate size; the paper disabled GQA for its 70B runs. Production engines kept separate, statically sized adapter slots instead."
+  },
+  {
+   "point": "Latency left unmeasured",
+   "detail": "Only average latency and a 6-second first-token threshold are reported. Per-step overhead from gather kernels and extra collectives would appear in time between tokens and in tails, neither of which is shown, so the latency cost of the design is unknown from the paper."
+  },
+  {
+   "point": "No cold-adapter path",
+   "detail": "Prefetching from the waiting queue hides loads only under queueing. Adapter load times, cold first-token latency and an SSD or object-store tier are absent, though they dominate once adapters number in the millions. CaraServe and later adapter-caching work address this."
+  },
+  {
+   "point": "No GPU-side adapter caching or pool policy",
+   "detail": "Adapters are freed when their last request leaves, and the paper does not say what happens when KV and adapters together exceed the pool. Popular adapters can be reloaded repeatedly, and contention between KV growth and adapter loads is not studied."
+  },
+  {
+   "point": "Single machine, single base model",
+   "detail": "Placement of adapters across replicas, adapter-affinity routing and multiple base models are out of scope. Punica's cluster scheduler and dLoRA's cross-replica migration show that much of the benefit comes from that layer."
+  },
+  {
+   "point": "Admission theory does not match its metric",
+   "detail": "The optimality result needs a concave reward and unit service times, while the evaluation uses a step-like SLO and variable-length requests. Open-loop arrivals hide the retry load that aborted requests generate."
+  }
+ ],
+ "hindsight": "The core argument won completely. Within a year of the paper, multi-LoRA serving with batched base computation and gathered adapter kernels was built into vLLM (early 2024, first with Punica's kernels and later with Triton ones), Hugging Face TGI, NVIDIA's TensorRT-LLM and NIM, Predibase's LoRAX and SGLang, whose LoRA support was written by the same group. Hosted fine-tuning services such as Fireworks, Together and Predibase price many LoRA fine-tunes at or near base-model rates, which is only possible because one base deployment serves them all. Apple's 2024 on-device foundation model uses the same pattern at the other end of the scale, swapping task adapters over one resident base model.\n\nWhat did not survive in its original form is **Unified Paging**. vLLM reserves a fixed number of adapter slots sized for a maximum rank and keeps an LRU cache of adapters in CPU memory; SGLang uses a separate LoRA memory pool. Two things broke the shared-H premise: grouped-query attention, which made KV vectors far narrower than adapter rows, and the shift to adapting all linear layers after QLoRA (2023), which added MLP-shaped vectors. Separately sized pools are simpler, and the fragmentation they cause is small because adapters are small. The tensor-parallel scheme survived as an option rather than a default: replicating part of the adapter is cheaper than an extra collective when ranks are low.\n\nThe follow-up work fills the gaps the evaluation left. **Punica** (MLSys 2024) published the SGMV kernel and a cluster scheduler. **dLoRA** (OSDI 2024) turned the merge-versus-unmerge ablation into a dynamic policy with cross-replica request migration. **VTC** (Fairness in Serving LLMs, OSDI 2024), built inside S-LoRA, replaced arrival-order and adapter-affinity scheduling with token-based fair queuing across tenants. CaraServe (2024) hid cold-adapter loads with CPU-assisted prefill, and Chameleon (2024) added GPU-side adapter caching with cost-aware eviction. Delta-compression systems such as DeltaZip extended the share-the-base idea to full fine-tunes.\n\nIndustry also learned things the paper did not anticipate. Prefix caching interacts with adapters: LoRA on the key and value projections changes the KV cache, so a cached prefix is valid only for the same adapter, and cache keys must include the adapter identity. Adapter popularity is heavily skewed, which favours the merged or partly merged modes the paper set aside. And the hard operational problem is the adapter catalogue itself: storage, versioning, loading from remote stores and routing requests to replicas that already hold the adapter, which sits above anything a single-node paper can show.",
+ "future": "Keep the decomposition and the gathered, rank-heterogeneous kernels; they are correct and now commodity. Change the memory design to separate pools, or a pool with a page size chosen per tensor class, so that GQA KV, attention adapters and MLP adapters each fit without waste, and add an explicit GPU adapter cache with eviction based on popularity and reload cost rather than tying adapters to request lifetimes.\n\nTreat adapters as a three-tier storage problem: GPU, host memory and SSD or object storage, with fast loading in the style of ServerlessLLM and CPU-assisted or partial computation during loads in the style of CaraServe. At the cluster level, route requests by adapter affinity so hot adapters are resident on many replicas and cold ones are concentrated, and merge the dominant adapter on replicas where one adapter carries most traffic, as dLoRA does.\n\nScheduling should combine adapter affinity with tenant fairness (VTC) and SLO classes measured on time between tokens as well as first token. Prefix caching should be keyed by adapter, and adapters that share a system prompt could share KV only if LoRA is restricted to layers that do not touch keys and values, a quality trade worth measuring.\n\nOpen problems remain: serving adapters on quantised base models without dequantising per request, very high ranks or many adapters per request (adapter composition), and isolation, since one tenant's adapter traffic can still slow every other tenant's decode steps.",
+ "refs": [
+  "orca-2022",
+  "vllm-pagedattention-2023",
+  "fairness-in-serving-llms-2024",
+  "sglang-2024",
+  "flashinfer-2025",
+  "serverlessllm-2024"
+ ],
  "terms": [
   {
    "term": "LoRA",
-   "meaning": "Low-Rank Adaptation: fine-tuning by training small low-rank matrices A and B added to frozen weights, so W' = W + AB."
+   "meaning": "Low-rank adaptation: fine-tuning by learning two thin matrices A (h by r) and B (r by d) per adapted weight, so the layer computes xW + xAB with the base W frozen."
   },
   {
    "term": "Adapter",
-   "meaning": "The small set of LoRA weights for one fine-tuned task or user."
+   "meaning": "The set of LoRA matrices for one fine-tuned variant, typically tens to hundreds of megabytes for a 7B model depending on rank and which layers are adapted."
+  },
+  {
+   "term": "Rank (r)",
+   "meaning": "The inner dimension of the LoRA update; it sets the adapter's size and the side path's cost. The paper uses 8 to 64."
+  },
+  {
+   "term": "Merged versus unmerged serving",
+   "meaning": "Merged folds AB into W ahead of time, giving zero overhead for one adapter but a full model per adapter; unmerged keeps W shared and adds xAB per request at run time."
+  },
+  {
+   "term": "Heterogeneous batching",
+   "meaning": "Running one batch whose requests use different adapters of different ranks, with the base computation shared and the adapter computation gathered per request."
   },
   {
    "term": "Unified Paging",
-   "meaning": "A single paged memory pool storing KV cache and adapter weights as pages of one hidden-size vector."
+   "meaning": "S-LoRA's single GPU memory pool, paged in units of one hidden-size vector, that holds both KV cache entries and adapter rows."
+  },
+  {
+   "term": "MBGMM and MBGMV",
+   "meaning": "Multi-size batched gather matrix-matrix (prefill) and matrix-vector (decode) kernels that read mixed-rank adapters from scattered pages without padding."
+  },
+  {
+   "term": "SGMV",
+   "meaning": "Punica's segmented gather matrix-vector kernel, the concurrent and more widely adopted form of the same batched adapter computation."
   },
   {
    "term": "Adapter clustering",
-   "meaning": "Preferring requests for the same adapter in a batch to reduce the number of active adapters."
+   "meaning": "Preferring to batch requests whose adapters are already in the running batch, which reduces adapter memory at the cost of fairness and latency for rare adapters."
   },
   {
-   "term": "MBGMV",
-   "meaning": "Multi-size batched gather matrix-vector multiplication, the decode-time kernel that batches adapters of different ranks."
+   "term": "Early abort",
+   "meaning": "S-LoRA's admission policy under overload: drop requests that cannot meet the first-token SLO and serve the newest feasible ones first."
+  },
+  {
+   "term": "vLLM-packed",
+   "meaning": "The paper's baseline: one vLLM process per merged model under NVIDIA MPS, with GPU memory split statically between processes."
+  },
+  {
+   "term": "MPS",
+   "meaning": "NVIDIA Multi-Process Service, which lets several processes share one GPU concurrently; memory is not shared between them, so each holds its own weights."
   }
  ],
  "questions": [
-  "Why does merging adapters into the base weights hurt throughput when many adapters are served together?",
-  "Why can KV cache and adapter weights share one page size in Unified Paging?",
-  "Why is it acceptable to compute xAB separately even though it adds work?",
-  "What limits the number of adapters S-LoRA can serve, and why does throughput stop dropping once there are many?",
-  "Why is the extra communication from LoRA small under the S-LoRA partitioning?"
+  {
+   "q": "Why does merging LoRA adapters into the base weights fail for a multi-tenant service, and when is it still the right choice?",
+   "a": "Merged adapters are separate full models, so memory holds only a few, and requests for different adapters cannot share a batch, which in memory-bound decode throws away most of the throughput. In-place switching serialises adapters and costs a full pass over the adapted weights per switch. Merging is still right when one adapter carries almost all of a replica's traffic, since it removes the side-path cost while keeping batching; the paper's Figure 9 shows it winning with one adapter. dLoRA builds on exactly this by merging the dominant adapter dynamically and unmerging when the mix spreads."
+  },
+  {
+   "q": "Explain why KV cache and adapter weights could share one page size in S-LoRA, and whether that still holds for Llama-3-70B.",
+   "a": "In the tested models, a KV entry for one token in one layer is a vector of hidden size H, and an attention LoRA matrix of rank R is R vectors of size H, so one-vector pages fit both exactly. It does not hold for Llama-3-70B: with grouped-query attention and 8 KV heads, a KV vector is an eighth of H, and modern adapters on MLP layers have vectors of the intermediate size. The paper sidestepped this by running 70B without GQA. Production engines use separate adapter slots instead, accepting a little waste for simplicity."
+  },
+  {
+   "q": "Throughput barely drops from 100 to 2,000 adapters. What does that plateau actually measure?",
+   "a": "Once the catalogue is large enough that nearly every request in a batch uses a different adapter, adding more adapters cannot increase heterogeneity within a batch, so per-step cost stops changing. The plateau is therefore the worst-case cost of fully heterogeneous batches, about 5 percent at rank 8 and 10 percent with mixed ranks up to 64. It says nothing about host-memory limits being reached, cold-load latency or the tax relative to a base model with no adapters, which is not measured on a single GPU."
+  },
+  {
+   "q": "The paper says LoRA adds negligible tensor-parallel communication. Is that true for decode?",
+   "a": "In bytes, yes: the LoRA path moves rank-sized tensors, 5(N-1)Br/N against 2(N-1)Bh/N for the base, about 2 percent at r=64 and h=8,192. But decode batches are small, so each collective costs its fixed latency, tens of microseconds, not its bandwidth. The scheme adds about two collectives per attention block, which over 80 layers is milliseconds per step. A replicated or partially replicated adapter can trade a little memory for fewer synchronisations, which is the default many engines chose."
+  },
+  {
+   "q": "How would you design the adapter storage hierarchy for a service with ten million per-user adapters?",
+   "a": "Three tiers: object storage holds all adapters, host memory caches the warm set, GPU memory holds the active set plus a cache of hot adapters. Route requests by adapter affinity so a given adapter tends to hit replicas where it is already warm, and replicate the hottest adapters widely. Cold loads from object storage take tens to hundreds of milliseconds, so start the request on the CPU path or accept a cold first-token penalty and prefetch on login or session start. Evict by popularity and reload cost, not by request lifetime as S-LoRA does."
+  },
+  {
+   "q": "The paper's headline is 4x over vLLM. How would you challenge that number?",
+   "a": "Ask what the baseline is. vLLM-packed runs five merged 13.5 GB models under MPS on an 80 GB GPU with a static memory split, so it has almost no KV memory and tiny batches; with two 13B adapters the gap is only 1.17x. A fair baseline is a single engine that swaps merged weights or Punica's unmerged design, neither of which appears in Table 3. The meaningful number is S-LoRA's own small drop from few to many adapters."
+  },
+  {
+   "q": "How does prefix caching interact with multi-LoRA serving?",
+   "a": "LoRA on the key and value projections changes the KV cache, so a cached prefix computed under one adapter is wrong for another, even with an identical prompt. Cache keys must include the adapter identity, which fragments the cache: a shared system prompt is cached once per adapter. If adapters are restricted to layers that do not change keys and values, the base model's prefix cache could be shared, at some cost in adapter quality. This is one of the interactions the paper predates."
+  },
+  {
+   "q": "What does the early-abort policy optimise, and what can go wrong with it in production?",
+   "a": "It maximises the number of requests that meet the first-token SLO under overload by dropping requests that cannot make it and serving the newest feasible ones, like adaptive LIFO. Its proof assumes a concave reward and unit service times, neither of which matches the evaluation. In production, aborted requests come back as retries, which can amplify overload, and newest-first ignores priority or tenant fairness. You need retry budgets or backpressure on clients and a tenant-aware scheduler such as VTC alongside it."
+  }
  ],
  "related": [
   {
    "id": "vllm-pagedattention-2023",
-   "why": "Source of the paged KV cache idea that Unified Paging extends to adapter weights."
+   "why": "Supplies the paged KV cache that Unified Paging extends to adapter weights."
   },
   {
    "id": "orca-2022",
-   "why": "Provides the iteration-level scheduling S-LoRA adopts."
+   "why": "Iteration-level batching, which S-LoRA adopts unchanged and which makes cross-adapter batching worthwhile."
   },
   {
    "id": "fairness-in-serving-llms-2024",
-   "why": "Tackles the fairness problem across clients that adapter clustering can worsen."
+   "why": "Same first author, built inside S-LoRA; replaces arrival-order and adapter-affinity scheduling with token-based fair queuing across tenants."
+  },
+  {
+   "id": "sglang-2024",
+   "why": "Later engine from the same group whose multi-LoRA support descends from S-LoRA and which must key its prefix cache by adapter."
+  },
+  {
+   "id": "flashinfer-2025",
+   "why": "Packages segmented gather GEMM as a reusable kernel, the commodity form of S-LoRA's and Punica's adapter kernels."
   },
   {
    "id": "serverlessllm-2024",
-   "why": "Another approach to many model variants, loading checkpoints fast rather than sharing a base model."
+   "why": "Attacks the loading side of many-variant serving for whole models, the tier S-LoRA leaves out for adapters."
   },
   {
    "id": "aegaeon-2025",
-   "why": "Pools GPUs across many different models served concurrently, a related multi-model problem."
+   "why": "Multiplexes many distinct models on shared GPUs at token granularity, the multi-model problem when variants do not share a base."
   }
  ]
 }

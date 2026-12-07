@@ -77,7 +77,7 @@ test('reading guides: every shipped guide is well formed and links only to catal
   const { readdirSync, readFileSync } = await import('node:fs');
   const dir = new URL('../public/guides/', import.meta.url);
   const ids = new Set(catalog.papers.map((p) => p.id));
-  const kinds = new Set(['key', 'method', 'result', 'definition', 'limitation', 'context']);
+  const kinds = new Set(['key', 'method', 'result', 'definition', 'limitation', 'context', 'critique', 'hindsight']);
   const files = readdirSync(dir).filter((f) => f.endsWith('.json'));
   for (const f of files) {
     const g = JSON.parse(readFileSync(new URL(f, dir), 'utf8'));
@@ -91,5 +91,12 @@ test('reading guides: every shipped guide is well formed and links only to catal
       for (const r of n.refs ?? []) assert.ok(ids.has(r), `${g.id} ref ${r}`);
     }
     for (const r of g.related) assert.ok(ids.has(r.id), `${g.id} related ${r.id}`);
+    // Version 2: the critical review parts, answered questions and refs that point into the catalog.
+    if (g.version === 2) {
+      assert.ok(g.context && g.evaluation && g.hindsight && g.future, `${g.id} has the review parts`);
+      assert.ok(g.strengths?.length && g.weaknesses?.length, `${g.id} has strengths and weaknesses`);
+      for (const q of g.questions) assert.ok(typeof q === 'object' && q.q && q.a, `${g.id} question has an answer`);
+      for (const r of g.refs ?? []) assert.ok(ids.has(r), `${g.id} ref ${r}`);
+    }
   }
 });

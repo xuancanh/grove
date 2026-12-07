@@ -1,146 +1,179 @@
 {
  "id": "pipeann-low-latency-graph-based-vector-search-vi-2025",
- "tldr": "PipeANN speeds up on-disk graph vector search by dropping the strict compute-then-I/O order of best-first search. It issues SSD reads for the current best candidates while still processing earlier reads (PipeSearch), then adds a small in-memory entry-point index, a pipeline width that grows during the search, and a rule for handling bursts of finished I/Os to limit wasted reads.",
- "why": "Disk-based DiskANN-style indices serve billions of vectors cheaply, but their search latency is several times that of an in-memory graph because each search step waits for a batch of SSD reads and only then computes. Latency is hard to cut without wasting I/O and hurting throughput. Earlier fixes (SPANN, Starling) changed the index layout. PipeANN keeps the index and changes the search algorithm to fit SSD latency and parallelism.",
+ "version": 2,
+ "tldr": "PipeANN cuts the latency of SSD-resident graph search (DiskANN-style: full vectors and adjacency lists on SSD, PQ codes in RAM) by dropping the lock-step of best-first beam search. Instead of reading W candidates, waiting for all of them and then expanding, it refills each free I/O slot immediately with the best unread candidate from the in-memory pool and expands records as they arrive, keeping the pipeline narrow early in the search, where speculative reads are wasted, and widening it once the search has converged on the target's neighbourhood. On one NVMe SSD it reaches 39% of DiskANN's latency at 100M vectors and 1.14 to 2.02 times in-memory Vamana's latency at recall 0.9. Verdict: a sound, well-measured systems insight that buys latency with extra reads, evaluated on one machine with low-dimensional benchmark data, static indexes and a recall target where the SSD is not yet the bottleneck.",
+ "why": "Billion-scale vector search increasingly runs from SSD because RAM for full-precision embeddings is the dominant cost, and SSD graph indexes descended from DiskANN now sit behind several commercial and cloud vector services. PipeANN shows where their latency actually goes and is a clean case study, useful in interviews, of matching an algorithm's dependency structure to a device's characteristics, including the price paid in throughput.",
+ "context": "DiskANN (NeurIPS 2019) established the standard recipe for searching a billion vectors on one machine: build a Vamana graph, store each node's full-precision vector together with its neighbour list as one record on SSD, keep only short PQ codes (about 32 bytes per vector) in RAM, and run best-first **beam search** that reads the W best unexplored candidates in parallel each step. PQ distances computed in RAM decide which nodes to read; the reads supply exact distances and new neighbour lists. With W around 4 to 8, a query needs a few tens of sequential rounds of parallel 4 KB reads and finishes in about a millisecond at high recall, at a small fraction of the memory of an in-memory index.\n\nBy 2024 that latency was the problem. Retrieval-augmented generation and recommendation pipelines issue many vector queries per request, and on the authors' 100M SIFT setup DiskANN was 4.18 times slower than the same graph searched in memory at recall 0.9. Work on closing the gap had focused on **reading less**. Starling (SIGMOD 2024) reorders records so that a node's neighbours share its 4 KB block and adds an in-memory navigation graph over a sample to start near the query. DiskANN++ and LSH-APG improved entry points. Cluster-based indexes took a different route: **SPANN** (NeurIPS 2021) stores posting lists on SSD and finds the right lists with an in-memory graph over centroids, so a query needs essentially one round of parallel reads, at the cost of replicating boundary vectors and reading whole lists; SPFresh (SOSP 2023) added in-place updates to it.\n\nMeanwhile the I/O stack had changed. Datacenter NVMe drives deliver tens of microseconds per 4 KB read with deep queues, and io_uring (Linux 5.1, 2019) made low-overhead asynchronous I/O available without kernel-bypass frameworks like SPDK. At those latencies the CPU work per hop (computing PQ distances for roughly a hundred neighbours) is the same order of magnitude as the read itself, so an algorithm that alternates compute and I/O wastes nearly half its time. In memory this never mattered, because a DRAM access is far cheaper than the distance work, and best-first search inherited its strict step-by-step structure from that setting.\n\nThe authors, from Tsinghua's storage group, bet that the strict ordering is not needed for correctness, because a graph offers many paths to every node, and that the waste it causes can be traded for latency selectively, spending extra reads only in the part of the search where they are likely to be useful.",
  "contributions": [
-  "An analysis showing best-first search forces ordered compute and I/O and synchronous batch reads, which waste I/O time and leave the I/O pipeline under-used.",
-  "PipeSearch, which keeps a window of outstanding reads filled from the current candidate pool, regardless of ongoing compute.",
-  "The observation that I/O waste falls across search steps, motivating an approach phase and a converge phase with a dynamic pipeline width.",
-  "Entry-point optimisation, handling of simultaneous I/O completions, and io_uring with SQ polling.",
-  "Results on 100M and billion-scale data: lower latency than DiskANN, Starling and SPANN at 0.9 recall, and close to in-memory latency at recall 0.9 and above."
+  "A measurement showing that best-first beam search on SSD serialises compute and I/O (compute is 45.6% of I/O time at W = 8) and leaves the I/O pipeline 24 to 42% idle because each step waits for its slowest read.",
+  "PipeSearch: an asynchronous variant of best-first search that refills each free I/O slot from the in-memory candidate pool and explores fetched records as they arrive, halving latency at W = 8.",
+  "The approach-then-converge observation that wasted reads concentrate early in a search, used to start with a narrow pipeline (W = 4) after an in-memory entry-point graph and to widen it once the candidate pool stabilises.",
+  "A one-issue-per-exploration rule for bursts of completions that bounds how stale each read decision can be, recovering about 8% throughput.",
+  "An io_uring implementation with SQ polling and overlapped PQ table setup, evaluated on 100M and billion-scale datasets against DiskANN, Starling, SPANN and in-memory Vamana."
  ],
  "sections": [
   {
-   "title": "1 Introduction and 2 Background",
+   "title": "Abstract and 1 Introduction",
    "page": 2,
-   "summary": "Frames the latency gap between on-disk and in-memory graph search, names the two mismatches of best-first search with SSDs, and recaps on-disk graph layout and best-first search with a candidate pool and pipeline width W.",
+   "summary": "The introduction states the problem as a latency gap: DiskANN is 4.18 times slower than in-memory Vamana at recall 0.9 on 100M SIFT. The authors attribute it to two mismatches between best-first search and SSDs, ordered compute and I/O and synchronous batches, and argue best-first order is not required because graphs have many paths to each node. They introduce PipeSearch, its throughput cost, the two fixes that become PipeANN, and the headline results, and they state openly that PipeANN still has lower throughput than greedy best-first search.",
    "notes": [
     {
      "page": 2,
-     "quote": "in each search step, it explores the best neighbors",
+     "quote": "shown in Figure 1, the on-disk DiskANN has significantly",
      "kind": "context",
-     "note": "Best-first search keeps a candidate pool of the L nearest vectors and, each step, explores the W nearest unexplored ones in one batch. W is the I/O pipeline width, the number of parallel reads.",
+     "note": "Keep in mind what this gap compares. In-memory Vamana here is the same graph searched in RAM with exact distances, while DiskANN navigates with 32-byte PQ distances and reads records from SSD. Part of the gap is therefore the cost of reading, and part is that the in-memory search computes exact distances on 128-byte SIFT vectors, which is cheap. The paper later shows the gap shrinks on DEEP's float vectors because in-memory distance work grows while PQ cost does not, so the size of the gap, and of any win, depends on vector dimension and type.",
      "refs": [
+      "diskann-fast-accurate-billion-point-nearest-neig-2019"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "1 Introduction (continued): pseudo-dependency and limitations",
+   "page": 3,
+   "summary": "The key observation is that the next node to read can be chosen from the in-memory candidate pool, which holds neighbour IDs and PQ distances, without waiting for in-flight reads or for exploration of fetched records. PipeSearch exploits this to overlap compute with I/O and keep the queue full, at about half the latency of best-first search. The cost is wasted reads, which lower throughput; PipeANN adds a dynamic pipeline width and a rule against accumulating unexplored records. The authors claim the techniques extend to remote memory and accept a throughput loss in exchange for latency.",
+   "notes": [
+    {
+     "page": 3,
+     "quote": "candidate pool containing the neighbor IDs, without waiting",
+     "kind": "key",
+     "note": "This is the whole insight, and it rests on DiskANN's split between RAM and SSD. A node's PQ code lives in RAM, so its approximate distance is known the moment it enters the pool; only its full vector and its neighbour list are on SSD. Choosing the next read therefore never needs the SSD, but the choice is made with stale information: neighbours of records still in flight, or fetched but not yet explored, are missing from the pool. PipeSearch accepts that staleness, which is a form of speculation, and the rest of the paper is about bounding its cost."
+    },
+    {
+     "page": 3,
+     "quote": "is worthwhile in applications with ms-scale latency budgets",
+     "kind": "critique",
+     "note": "The trade is stated honestly but deserves scrutiny. In a shared service, throughput per SSD sets cost, and latency matters only until it is under the budget. DiskANN already answers in about a millisecond, inside most search and recommendation budgets and far inside a RAG pipeline where the language model takes hundreds of milliseconds. The argument that lower latency buys higher recall at the same budget is the stronger one, but it is not quantified at the system level. A reader should ask which workload is latency-bound at a millisecond while also having spare SSD IOPS."
+    }
+   ]
+  },
+  {
+   "title": "2 Background and Motivation",
+   "page": 3,
+   "summary": "On-disk graph indexes store each node as a record containing its vector and neighbour IDs, keep PQ codes in RAM to compute neighbour distances, and run best-first search that reads the top W unexplored candidates per step. In-memory indexes use W = 1 because reads are cheap; on SSD W > 1 hides some latency. Profiling on 100M SIFT at recall 0.9 shows compute is 9.5% of I/O time at W = 1 and 45.6% at W = 8 with no overlap, and the queue is only 76% full at W = 8 and 58% at W = 32 because each step waits for its slowest read.",
+   "notes": [
+    {
+     "page": 4,
+     "quote": "is stored on disk as multiple records . Each record consists of",
+     "kind": "hindsight",
+     "note": "This record layout is DiskANN's 2019 choice: one node per read, vector plus up to R neighbour IDs. For 128-dimensional uint8 SIFT with R = 96, a record is about 500 bytes, so most of each 4 KB read is wasted. Starling (SIGMOD 2024) showed that packing a node's graph neighbours into the same block and searching the whole block cuts reads substantially. PipeANN keeps the original layout, which is why at recall 0.99 it issues 1.94 times Starling's reads and loses on throughput. Layout and scheduling attack different halves of the cost, and the paper uses only one.",
+     "refs": [
+      "starling-an-i-o-efficient-disk-resident-graph-in-2024",
       "diskann-fast-accurate-billion-point-nearest-neig-2019"
      ]
     },
     {
-     "page": 2,
-     "quote": "incurs ordered compute and I / O across search steps",
-     "kind": "key",
-     "note": "Problem one. Compute on the neighbours of the fetched vectors must finish before the next batch of reads can be chosen, so I/O waits for compute and compute waits for I/O. They never overlap."
-    },
-    {
-     "page": 2,
-     "quote": "by observing that the best-first algorithm is not a must",
-     "kind": "key",
-     "note": "The enabling insight. A scalar B-tree has one path to each key, but a graph index gives each vector many in-edges and so many possible paths. Perturbing which vector is read next does not stop search from converging."
-    },
-    {
      "page": 4,
-     "quote": "the search latency on disk is 4.18",
+     "quote": "vectors in the SIFT dataset [10]. The target recall is 90%, as",
+     "kind": "critique",
+     "note": "Recall10@10 of 0.9 comes from the Big ANN benchmark convention and is where most headline numbers in this paper sit. Many production retrieval systems target 0.95 or higher, and the paper's own throughput results flip at higher recall: at 0.99, PipeANN delivers 0.80 times Starling's throughput because extra reads saturate the SSD. The choice of operating point therefore decides which system looks best, and readers should look at the full recall curves in Fig. 11 to Fig. 14, not only the 0.9 summaries.",
+     "refs": [
+      "results-of-the-big-ann-neurips-23-competition-2025"
+     ]
+    },
+    {
+     "page": 5,
+     "quote": "only 9.5% of I / O latency. Even when using W = 8 (the lowest",
      "kind": "result",
-     "note": "On 100M SIFT at 90 percent recall, best-first search on disk is 4.18 times slower than the in-memory Vamana graph, the gap the paper tries to close."
+     "note": "These numbers set the ceiling on what overlap can achieve. If compute is 45.6% of I/O time and they are fully overlapped, a step costs the I/O time instead of 1.456 times it, so overlap alone gives at most about 1.46 times at W = 8, rising towards 1.7 times at W = 32 where compute is about 75% of I/O. Compute grows with W because each step now explores W records and computes PQ distances for all their neighbours. The rest of the 2 to 2.5 times latency gain must come from keeping the queue fuller, which is the second mismatch."
+    },
+    {
+     "page": 5,
+     "quote": "latency depends on the tail latency of the I / Os. When waiting",
+     "kind": "key",
+     "note": "This is the straggler problem of fan-out services (Dean and Barroso's 'tail at scale') inside a single query. A batch of W reads finishes when its slowest read does, and SSD read latency varies with internal contention, garbage collection and channel conflicts, so most of the queue sits idle while one read lags. Because a query runs tens of such batches in sequence, each paying the maximum of W latencies, the effect compounds. Issuing reads one at a time as slots free turns the max of W into roughly the mean, which is why PipeSearch helps even where compute is small."
     }
    ]
   },
   {
-   "title": "3 Aligning best-first search with SSDs",
-   "page": 4,
-   "summary": "Measures where best-first search loses time, introduces PipeSearch, and shows that a fixed pipeline width cannot give both low latency and high throughput.",
+   "title": "3 PipeSearch",
+   "page": 5,
+   "summary": "The authors argue that tweaking best-first order cannot prevent convergence because each node has many in-edges, so a deviation lengthens the path at worst. PipeSearch keeps a candidate pool of length L and an I/O queue of width W, refills the queue from the pool whenever it is not full, explores the best fetched record while reads are outstanding, and polls for completions. It overlaps compute with I/O and keeps the queue full, halving latency at W = 8, but throughput drops to 88% (and 76% at W = 16) because larger W and records waiting to be explored both cause wasted reads.",
    "notes": [
     {
      "page": 5,
-     "quote": "compute latency is only 9.5% of I / O latency",
-     "kind": "result",
-     "note": "With W equal to 1, compute is small but I/O is long. With W equal to 8 (the lowest-latency setting) compute rises to 45.6 percent of I/O latency. Overlapping the two could save a large share."
+     "quote": "the search path, it does not prohibit search from convergence",
+     "kind": "critique",
+     "note": "The convergence argument is an intuition, not a proof. Multiple in-edges mean an alternative path usually exists, but graph indexes have no recall guarantee even under strict best-first order (Indyk and Xu, NeurIPS 2023), and nothing here bounds how much a stale ordering degrades the final pool. The evidence is empirical: at equal L, PipeANN reaches at least 95.9% of DiskANN's recall, and 98.8% above recall 0.9 (Fig. 19). That is reassuring on these datasets, but out-of-distribution queries, which already strain best-first search, are not tested.",
+     "refs": [
+      "worst-case-performance-of-popular-ann-implementa-2023"
+     ]
     },
     {
      "page": 5,
-     "quote": "the pipeline is only 76% full for W = 8, and 58% full for",
-     "kind": "result",
-     "note": "Problem two: a synchronous batch waits for its slowest read, so the SSD is idle part of the time. SSD latency varies, so the batch latency follows the tail."
-    },
-    {
-     "page": 5,
-     "quote": "each vector can be found in multiple paths using its multiple",
-     "kind": "method",
-     "note": "Why it is safe to reorder. Greedy search only estimates a short path to the target, not a unique one, so slightly stale choices do not break convergence."
-    },
-    {
-     "page": 6,
-     "quote": "Overlapping them is possible",
-     "kind": "method",
-     "note": "PipeSearch keeps W reads in flight. When one slot frees up, it issues the nearest unread candidate immediately and explores a finished vector while waiting. At W of 32 compute is 76 percent of I/O time, so overlap can give about a 1.7 times gain."
-    },
-    {
-     "page": 6,
-     "quote": "reduces latency but degrades throughput",
-     "kind": "result",
-     "note": "At W of 8 PipeSearch cuts latency by 50 to 56 percent but loses 12 to 18 percent of throughput, because choosing reads without the latest neighbour information causes I/O waste. The lowest-latency W is not the highest-throughput W."
-    },
-    {
-     "page": 6,
-     "quote": "The second is the accumulation of read-but-unexplored neighbor",
+     "quote": "low latency. If I / O latency is long, pipelining will degrade",
      "kind": "limitation",
-     "note": "A second source of waste: when exploring is slow, already-read vectors sit unexplored while new reads are chosen without their neighbours. The paper turns these two challenges into the design of PipeANN."
+     "note": "The technique only pays when compute and I/O are within the same order of magnitude, which holds for local NVMe at tens of microseconds and about a hundred PQ distance computations per record. On cloud block storage with hundreds of microseconds to milliseconds per read, or on object storage, compute becomes negligible and the remaining lever is parallelism, where cluster layouts with one or two rounds of reads (SPANN-style) are a better fit. Faster compute (GPUs, wider SIMD) or faster media shift the balance too. The design is tuned to a specific hardware ratio."
+    },
+    {
+     "page": 6,
+     "quote": "has 50.7% / 56.3% lower latency than best-first search in the",
+     "kind": "result",
+     "note": "Fig. 5 is the paper's central trade-off in one picture. At W = 8 the latency halves on SIFT and SPACEV, but throughput falls to 88.1% and 82.5% of best-first search with the same W, and at W = 16 to about 75%. Wider pipelines also make every query issue more reads: 2.44 times as many at W = 32 as at W = 8. Read the rest of the paper as an effort to keep the latency side of this figure while recovering the throughput side, and judge it by how much of the throughput loss is actually recovered (Fig. 16 and Fig. 18)."
+    },
+    {
+     "page": 6,
+     "quote": "The second is the accumulation of read-but-unexplored",
+     "kind": "key",
+     "note": "This second source of waste is subtle. When exploration falls behind I/O, fetched records queue up unexplored, and their neighbour lists, which may contain better candidates, are not in the pool when the next reads are chosen. The pipeline then fetches nodes that would have been ranked lower with full information. Even at the same W, PipeSearch issues 1.34 to 1.43 times best-first's reads. This is the same staleness problem as asynchronous parallel algorithms elsewhere, and the fix in section 4.3 is a staleness bound."
     }
    ]
   },
   {
-   "title": "4 PipeANN design",
+   "title": "4 PipeANN Design and Implementation",
    "page": 6,
-   "summary": "Splits a search into approach and converge phases, uses an in-memory index to skip the approach phase, grows the pipeline width during the converge phase, and avoids filling the pipeline when many reads complete at once.",
+   "summary": "PipeANN splits a query into an approach phase and a converge phase. The approach phase starts from entry points found in a small in-memory Vamana graph over a 1% sample and runs PipeSearch with W = 4; once about five top candidates are stable, the converge phase widens W by one each time more than 90% of recently fetched records remain in the candidate pool, up to 32. When several reads complete together, it alternates exploring one record and issuing one read, so each read misses at most W records of information. The implementation uses per-thread io_uring rings with SQ polling, overlaps the first read with building the query's PQ table, and needs under 40 GB of RAM for a billion vectors.",
    "notes": [
     {
      "page": 7,
-     "quote": "However, we observe that this dilemma is not fundamental",
-     "kind": "key",
-     "note": "The dilemma looked at one whole search. Per step, I/O waste is high early and falls to the ideal level after a turning point that arrives later for larger W. So use a small width early and a large one later."
+     "quote": "In this way, it ensures that the n th I / O is decided by the neigh-",
+     "kind": "method",
+     "note": "This is a bounded-staleness rule, the same idea as bounded staleness in parameter servers or a fixed window in TCP. Instead of filling the queue in a burst after several completions, which would make many reads on the same stale pool, PipeANN interleaves one exploration with one issue, so read n reflects everything except the last W records. It sacrifices a perfectly full queue briefly, but completion times spread out naturally afterwards. The ablation credits it with about 8% throughput and 8% fewer reads per query, so it is a refinement rather than the main gain."
+    },
+    {
+     "page": 7,
+     "quote": "P ipe S earch with a small L is approximately a subprocess",
+     "kind": "critique",
+     "note": "Fig. 8, which motivates the two phases, rests on treating a run with small L as a prefix of a run with larger L, so the slope between points measures reads per newly recalled vector. That is only approximately true: a shorter candidate pool truncates different nodes and changes later decisions, especially under speculative reads. The qualitative picture, high waste early and near-ideal waste late, is plausible and matches VBASE's observation, but the turning points in Fig. 8 are estimates of a derived quantity, not direct measurements of per-step waste."
     },
     {
      "page": 8,
-     "quote": "In the converge phase, the nearest vector in the candidate pool remains stable",
-     "kind": "definition",
-     "note": "Approach phase: candidates move quickly toward the target and few vectors are known to be useful, so speculative reads are wasted. Converge phase: the nearest is stable and many unverified top-k vectors are queued, so wide pipelines pay off.",
+     "quote": "In the converge phase, the nearest vector in the candidate",
+     "kind": "key",
+     "note": "The two-phase shape explains why speculation is cheap late. Early on, every exploration finds closer nodes, so the pool's ranking changes constantly and reads chosen on old rankings are often useless. Once the walk reaches the target's neighbourhood, the pool fills with true near neighbours not yet verified, and almost any of them is worth reading, so a wide pipeline wastes little. VBASE (OSDI 2023) described the same transition as relaxed monotonicity and used it to stop traversal for filtered queries; PipeANN uses it to set I/O width. Both rely on it being visible from the pool's state.",
      "refs": [
       "vbase-unifying-online-vector-similarity-search-a-2023"
      ]
     },
     {
      "page": 8,
-     "quote": "uses a 1% sample rate for the entry points",
+     "quote": "a smaller maximum out-degree, tolerating the connectivity",
      "kind": "method",
-     "note": "Skip most of the approach phase by searching a small in-memory Vamana graph over 1 percent of vectors first. Its out-degree is 32, lower than usual, since it is on the critical path and only needs to find good entry points.",
+     "note": "The entry-point graph is Starling's idea, tuned for speed: a 1% sample, out-degree 32 and a candidate pool of 10, accepting that some sampled nodes are poorly connected because the graph only needs to land the search near the query. It shortens the approach phase, the expensive part for speculation, and costs 2.4 to 3.1 GB at billion scale. It is built offline and never updated, so under inserts and deletes the sample drifts from the data, one of several ways the design assumes a static index.",
      "refs": [
       "starling-an-i-o-efficient-disk-resident-graph-in-2024"
      ]
     },
     {
-     "page": 9,
-     "quote": "we increase the pipeline width by 1",
-     "kind": "method",
-     "note": "Dynamic width: start at 4. After an estimated 5 vectors are recalled, widen by one whenever over 90 percent of the vectors being fetched are already in the candidate pool, meaning reads are likely useful."
+     "page": 8,
+     "quote": "After the estimated n v reaches a threshold (5 in our evalua-",
+     "kind": "critique",
+     "note": "The dynamic pipeline depends on several constants chosen for these datasets: start at W = 4, begin widening after an estimated five stable neighbours, widen when over 90% of fetched records stay in the pool, cap at 32. The paper compares the dynamic rule with a profiled static schedule (within 6 to 9%) but does not test sensitivity to the constants themselves. More importantly, W only grows within a query and ignores device load, so under heavy concurrency every query still widens its pipeline into an already saturated SSD, which is exactly the regime where the throughput loss shows up."
     },
     {
      "page": 9,
-     "quote": "by handling multiple I / Os one by one",
-     "kind": "method",
-     "note": "When several reads finish together, issue one read and explore one vector at a time instead of refilling the whole pipeline. Each read then sees fresher neighbour information, which cuts waste at almost no cost."
+     "quote": "Hence, we enable SQ polling of the io_uring engine.",
+     "kind": "critique",
+     "note": "SQ polling makes the kernel run a thread that spins on the submission queue, removing system-call overhead from each read. With a private ring per search thread, that can mean one spinning kernel thread per search thread, a CPU cost not counted in the throughput figures, which already use all 56 cores. The baselines were run with io_uring but with SQ polling disabled (section 5.1), so part of the latency gap may be I/O-stack configuration rather than algorithm. A fair ablation would give DiskANN and Starling the same polling, or report PipeANN without it."
     },
     {
-     "page": 9,
-     "quote": "we enable SQ polling of",
-     "kind": "method",
-     "note": "Implementation uses io_uring with per-thread rings and kernel submission-queue polling. Interrupt overhead was fine for batch reads, but fine-grained overlap needs low-latency issue and completion polling."
-    },
-    {
-     "page": 9,
-     "quote": "serves a similar phenomenon of two-phase vector indexing",
-     "kind": "context",
-     "note": "VBase calls the same two-phase traversal relaxed monotonicity and uses it for filtered queries. PipeANN uses it to reduce I/O waste.",
+     "page": 10,
+     "quote": "memory-efficient quantization (e.g., RaBitQ [7]) methods",
+     "kind": "hindsight",
+     "note": "Memory is set by 32-byte PQ codes, as in DiskANN, giving about a 1:15 ratio of RAM to disk at a billion vectors. The suggested fix is already well developed: RaBitQ (SIGMOD 2024) and its multi-bit extension (SIGMOD 2025) give compact codes with error bounds, and AiSAQ (2024) went further by moving PQ codes onto the SSD next to each record to make RAM nearly independent of dataset size. That trades the in-memory pool PipeSearch relies on for extra I/O, the opposite direction. With 768-dimensional embeddings, 32-byte PQ is also too lossy for good navigation, so the RAM budget would grow.",
      "refs": [
-      "vbase-unifying-online-vector-similarity-search-a-2023"
+      "rabitq-quantizing-high-dimensional-vectors-with-2024",
+      "product-quantization-for-nearest-neighbor-search-2011"
      ]
     }
    ]
@@ -148,124 +181,259 @@
   {
    "title": "5 Evaluation",
    "page": 10,
-   "summary": "Compares PipeANN with DiskANN, Starling and SPANN on 100M and billion-scale SIFT, DEEP and SPACEV datasets for latency and throughput, then with an in-memory index, with ablations and with the cost of its trade-offs.",
+   "summary": "On one server with two 28-core Xeons, 512 GB RAM and one Samsung PM9A3 SSD, PipeANN is compared with DiskANN (W = 8), Starling (W = 4) and SPANN (8-way replication) on 100M subsets of SIFT, DEEP and SPACEV, and with DiskANN alone on SIFT1B and SPACEV1B. At recall 0.9 and one thread it has 39.1% of DiskANN's and 48.5% of Starling's latency and 70.6% lower latency than SPANN; at 56 threads it has 1.35 times the best baseline's throughput at 0.9 but 0.80 times Starling's at 0.99. Billion-scale latency is 0.72 and 0.58 ms. Against in-memory Vamana it is 2.02 and 1.14 times slower at recall 0.9, and an ablation attributes most of the gain to pipelining itself.",
    "notes": [
     {
-     "page": 9,
-     "quote": "32GB for PQ-compressed vectors, 32 bytes per vector",
-     "kind": "context",
-     "note": "Memory for a billion vectors stays under 40GB, mostly PQ codes, with a small entry-point graph. The paper notes better quantisation (such as RaBitQ) could shrink it.",
+     "page": 10,
+     "quote": "able SQ polling for them. We use W = 8 for DiskANN and",
+     "kind": "critique",
+     "note": "The baselines are configured for their lowest single-thread latency, then reused unchanged for the 56-thread throughput runs. W = 8 is a poor throughput setting for DiskANN because it issues more speculative reads per query than W = 1 or 2, so the throughput comparison at recall 0.9 is against a baseline running in its latency mode. Section 5.7's 'ideal throughput' DiskANN addresses this and shows PipeANN behind by 17.5 to 34.1% at recall 0.8. Together with the SQ polling difference, it means the cleanest comparison is single-thread latency, not throughput.",
      "refs": [
-      "rabitq-quantizing-high-dimensional-vectors-with-2024"
+      "diskann-fast-accurate-billion-point-nearest-neig-2019"
      ]
     },
     {
      "page": 11,
-     "quote": "has 39.1% / 48.5% latency on average",
+     "quote": "(e.g., 0.8), P ipe ANN su ff ers from the overhead of approaching",
      "kind": "result",
-     "note": "At 0.9 recall on 100M vectors PipeANN needs about 39 percent of DiskANN's latency and 49 percent of Starling's, and 70.6 percent less than SPANN."
+     "note": "The SPANN comparison is the most informative one about index families. SPANN finds its posting lists in an in-memory graph and fetches them in one parallel round, so its latency is roughly one SSD read plus scanning, independent of how deep the search goes. Graph search needs several sequential rounds even with pipelining, so at low recall, where the walk is short and mostly approach phase, SPANN wins. PipeANN wins at 0.9 and above, where graph search reads fewer bytes per unit of recall. The crossover tells you which family to pick for a given recall target.",
+     "refs": [
+      "spfresh-incremental-in-place-update-for-billion-2023"
+     ]
     },
     {
      "page": 11,
-     "quote": "making it slower than SPANN",
-     "kind": "limitation",
-     "note": "At recall 0.8 the approach phase dominates and PipeANN is slower than SPANN, whose cluster reads are issued in parallel at once. PipeANN wins from recall 0.9 up."
+     "quote": "the disk bandwidth is not saturated, because other tasks (e.g.,",
+     "kind": "critique",
+     "note": "This sentence explains the throughput results. At recall 0.9 with 56 threads, the SSD is not the bottleneck; per-query CPU work such as PQ table setup is, so PipeANN's shorter critical path wins and its extra reads are free. At 0.99 the SSD saturates and the extra reads show up directly as 0.80 times Starling's throughput. In a production deployment sized for cost, the device would normally be driven close to saturation, which is the regime where PipeANN is weakest, so the 1.35 times figure should not be read as a capacity gain."
     },
     {
      "page": 11,
-     "quote": "outperforms other systems by 1.35",
-     "kind": "result",
-     "note": "Throughput at 0.9 recall is 1.35 times higher on average. The disk is not saturated there, so extra I/O costs little."
-    },
-    {
-     "page": 11,
-     "quote": "average disk I / O on average compared to Starling",
-     "kind": "limitation",
-     "note": "At recall 0.99 PipeANN has lower throughput than Starling (0.8 times) because it issues 1.94 times as many reads, since it lacks Starling's locality-based reordering. The two ideas are orthogonal and could be combined, but reordering is costly at billion scale.",
+     "quote": "Note that the design of P ipe ANN is orthogonal with Star-",
+     "kind": "critique",
+     "note": "Orthogonal is asserted, not shown. Starling's reordering makes each 4 KB read carry several useful neighbours, which changes the pool's composition and the value of speculative reads: if a block already contains the next few candidates, pipelined reads of separate blocks may be wasted more often. The combination might be additive, or the gains might overlap. The authors skip it because reordering a billion-vector graph is expensive in time and memory, a legitimate reason, but it leaves the most interesting systems question in the paper unanswered.",
      "refs": [
       "starling-an-i-o-efficient-disk-resident-graph-in-2024"
      ]
     },
     {
      "page": 12,
-     "quote": "achieves 35.0% latency in SIFT",
+     "quote": "P ipe ANN has 3.38 × higher latency than Vamana. Because",
      "kind": "result",
-     "note": "On SIFT1B, PipeANN's 0.9 recall latency is 0.719 ms and 35 percent of DiskANN's, with 1.71 times its throughput. The gain grows with scale because longer paths leave more room for pipelining."
-    },
-    {
-     "page": 12,
-     "quote": "the performance of P ipe ANN is close to the in-memory index",
-     "kind": "result",
-     "note": "From 0.9 recall up, PipeANN is within about 1.1 to 2 times the latency of in-memory Vamana. At low recall the approach phase cannot hide I/O and the gap is 3.38 times."
+     "note": "Fig. 15 qualifies the abstract's 1.14 to 2.02 times claim. At recall 0.8 the search is mostly approach phase, the pipeline stays narrow, and PipeANN is 3.38 times slower than in memory; the gap closes only at recall 0.9 and above, where the converge phase dominates. The DEEP result (1.14 times) benefits from in-memory Vamana paying for float distance computations while PipeANN uses PQ distances whose cost does not depend on vector type, so the authors expect the gap to shrink further with higher dimensions. That expectation is plausible but untested on modern 768-dimensional embeddings."
     },
     {
      "page": 13,
-     "quote": "the dynamic approach slightly outperforms the static approach",
+     "quote": "DiskANN at low accuracy. When recall = 0.8, the throughput",
      "kind": "result",
-     "note": "A profiled static width table gives results within about 6 to 9 percent, so the design is not sensitive to how the width is chosen."
+     "note": "Section 5.7 is the honest accounting and the number to quote in a design discussion. Against DiskANN run for throughput (W = 1, many queries interleaved per core), PipeANN loses 17.5 to 34.1% of throughput at recall 0.8 and 4.9 to 14.7% at 0.95. In capacity terms, a fleet sized for a fixed query rate needs up to a third more SSDs at low recall to get PipeANN's latency. Whether that is worth it depends on whether latency is the binding constraint, which is the question the introduction asserts rather than measures."
     },
     {
-     "page": 13,
-     "quote": "P ipe ANN has at least 95.9% recall compared to DiskANN",
+     "page": 14,
+     "quote": "P ipe ANN achieves the same accuracy with DiskANN using",
+     "kind": "result",
+     "note": "At the same candidate pool length L, PipeANN returns slightly lower recall, at least 95.9% of DiskANN's and 98.8% above recall 0.9, which the authors explain by treating it as best-first search with an effective pool of L minus W. All the headline comparisons are at equal recall, so they already include the larger L PipeANN needs. Practically this means the tuning knob changes meaning: an operator moving from DiskANN to PipeANN must re-sweep L for a recall target rather than reuse existing settings."
+    }
+   ]
+  },
+  {
+   "title": "6 Related Work and 7 Conclusion",
+   "page": 14,
+   "summary": "Related work is split into graph search optimisation (beam search in DiskANN, intra-query parallelism in iQAN, entry-point and early-termination methods such as LSH-APG, Starling and learned termination) and on-disk indexes (graph-based DiskANN and Starling versus cluster-based SPANN and SPFresh). The authors present PipeANN as orthogonal to entry-point and termination work and as the fix for graph indexes' sequential-read latency, while acknowledging that cluster-based indexes have one parallel round in the critical path and cheaper updates. The conclusion restates that aligning the algorithm with hardware pays off.",
+   "notes": [
+    {
+     "page": 14,
+     "quote": "indexes induces high overheads [22, 29].",
      "kind": "limitation",
-     "note": "At the same candidate pool size PipeANN can lose a little accuracy, which is why it needs a slightly larger pool to reach the same recall. Throughput is also up to about 32 percent below an ideal one-read-per-step baseline at low recall."
+     "note": "Updates are mentioned only here, as a known weakness of graph indexes, and PipeANN does not address them. Every experiment uses a static index built once. Real SSD-resident vector stores take continuous inserts and deletes, which change neighbour lists on disk, contend with search reads for IOPS, and stale the in-memory entry-point sample. FreshDiskANN (2021) and SPFresh (SOSP 2023) show how expensive that maintenance is, and SPFresh's argument that cluster layouts update more cheaply cuts against choosing a graph for latency. A mixed read-write evaluation is the obvious missing experiment.",
+     "refs": [
+      "spfresh-incremental-in-place-update-for-billion-2023",
+      "quake-adaptive-indexing-for-vector-search-2025"
+     ]
     }
    ]
   }
  ],
+ "evaluation": "The testbed is one dual-socket server (2 x 28-core Xeon Gold 6330, 512 GB DDR4) with a **single Samsung PM9A3 NVMe SSD**, Ubuntu 22.04. Datasets are 100M subsets of SIFT (128-d uint8), DEEP (96-d float) and SPACEV (100-d int8), plus SIFT1B and SPACEV1B (1.4B). Graphs use R = 96 at 100M and R = 128 at billion scale, with 32-byte PQ codes. Baselines are DiskANN (W = 8), Starling (W = 4, reordered blocks, in-memory entry graph) and SPANN (16 KB or 48 KB posting lists, 8-way replication), all switched from libaio to io_uring, but without SQ polling. The metric is recall10@10, summarised at 0.9 with curves from about 0.8 to 0.99.\n\nKey figures and how to read them:\n\n- **Fig. 11 and Fig. 12 (100M):** single-thread latency at 0.9 is 39.1% of DiskANN's and 48.5% of Starling's; 56-thread throughput is 1.35 times the best baseline at 0.9 but 0.80 times Starling's at 0.99, where PipeANN issues 1.94 times Starling's reads and the SSD saturates.\n- **Fig. 13 and Fig. 14 (billion scale):** 0.719 ms on SIFT1B and 0.578 ms on SPACEV1B at 0.9, 35% of DiskANN's latency, 1.71 times its throughput. Only DiskANN is compared, and DiskANN's SPACEV1B curve starts at 96% recall.\n- **Fig. 15 (versus memory):** 2.02 and 1.14 times in-memory Vamana at 0.9, 3.38 times at 0.8.\n- **Fig. 16 (ablation):** pipelining alone brings latency to 55.1% and throughput to 88.5%; the burst rule adds about 8% throughput; dynamic width cuts latency a further 19% at 0.99.\n- **Fig. 18 (ideal-throughput DiskANN):** PipeANN 17.5 to 34.1% lower throughput at 0.8, 4.9 to 14.7% at 0.95.\n\nThreats to validity and gaps:\n\n- **One SSD and one machine.** Multi-SSD arrays, cloud block storage and network-attached flash change the compute-to-I/O ratio the design depends on.\n- **Low-dimensional, small-record data.** All datasets are 96 to 128 dimensions with byte or float values; 768 to 1,536-dimensional embeddings produce records larger than a 4 KB page and weaker PQ navigation.\n- **Average latency only.** No p99 or p99.9, even though tail behaviour of SSD reads is the paper's own motivation.\n- **Baseline configuration.** Latency-optimised W reused for throughput runs, and SQ polling only for PipeANN.\n- **Static indexes and no filters.** No concurrent updates, deletes or filtered queries, and no out-of-distribution queries.\n- **No combination with Starling's layout**, though claimed orthogonal.\n\nThe central claim, that pipelining best-first search on NVMe roughly halves latency at high recall with a modest accuracy cost, is well supported. The throughput claims hold only where the SSD is not saturated.",
+ "strengths": [
+  {
+   "point": "Diagnosis before design",
+   "detail": "Section 2 quantifies both mismatches, compute at 45.6% of I/O time without overlap and pipeline utilisation of 76% and 58%, before proposing anything, and those numbers bound the achievable gain. The design follows directly from the measurements, which makes the paper easy to reason about and to check."
+  },
+  {
+   "point": "A small change with a large effect",
+   "detail": "PipeSearch changes the scheduling of an existing loop, not the index format, so it applies to any DiskANN-style index without a rebuild. Pipelining alone accounts for most of the latency gain in the ablation, a sign that the core idea, not tuning, carries the result."
+  },
+  {
+   "point": "Honest accounting of the cost",
+   "detail": "The paper states in the introduction that throughput is lower than greedy best-first search, measures the gap against an 'ideal throughput' DiskANN, reports accuracy at equal L, and shows the 0.99-recall case where Starling wins. Few systems papers include the experiment that makes them look worst."
+  },
+  {
+   "point": "The two-phase insight",
+   "detail": "Recognising that wasted reads concentrate in the approach phase turns an all-or-nothing speculation trade into a schedule, and it connects to VBASE's relaxed monotonicity. The same phase signal could drive other per-query decisions, such as early termination or re-ranking budget."
+  },
+  {
+   "point": "Billion-scale results on commodity hardware",
+   "detail": "Sub-millisecond latency at recall 0.9 for 1 to 1.4 billion vectors from one SSD and under 40 GB of RAM is a practical operating point, and the in-memory comparison shows that SSD graphs at high recall can come within 1.1 to 2 times of RAM."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Latency bought with reads",
+   "detail": "At recall 0.8, throughput is up to 34% below an ideal-throughput DiskANN, and at 0.99 it trails Starling because it issues nearly twice the reads. In a cost-optimised deployment, where SSDs run near saturation, this is the dominant effect, and the pipeline width does not react to device load."
+  },
+  {
+   "point": "Hardware-ratio dependence",
+   "detail": "The gain requires per-hop compute and per-read latency in the same order of magnitude. Cloud block storage, object storage, much faster SSDs or much faster compute all shift the ratio, and the paper evaluates only local NVMe; the RDMA and CXL claims are untested."
+  },
+  {
+   "point": "Static index only",
+   "detail": "No inserts or deletes are evaluated, the entry-point sample is built offline, and updates would compete for the same IOPS. SPFresh's case that cluster layouts update more cheaply is acknowledged but not answered."
+  },
+  {
+   "point": "Benchmark data unlike modern embeddings",
+   "detail": "SIFT, DEEP and SPACEV are 96 to 128 dimensional with small records. Modern text embeddings are 768 to 1,536 floats, making each record larger than a 4 KB page and making 32-byte PQ navigation less accurate, both of which change the balance of reads and compute."
+  },
+  {
+   "point": "Uneven baseline configuration",
+   "detail": "SQ polling is enabled only for PipeANN, and baselines run at their lowest-latency W in throughput tests. Part of the reported advantage may come from I/O stack settings rather than the algorithm."
+  },
+  {
+   "point": "Missing tail latency and combinations",
+   "detail": "Only mean latency is reported, though SSD tail behaviour motivates the design, and the claimed orthogonality with Starling's block layout is never tested."
+  },
+  {
+   "point": "Heuristic constants",
+   "detail": "Starting width, convergence threshold, usefulness ratio and maximum width are fixed values chosen on these datasets, with no sensitivity study beyond comparing static and dynamic schedules."
+  }
+ ],
+ "hindsight": "The paper is recent (OSDI 2025), so hindsight is limited to how it sits against the work around it and which of its choices already look exposed.\n\nThe general lesson has a long history and is likely to last: an algorithm's dependency structure should match the device. Best-first search with W = 1 is a DRAM-era habit, beam search with fixed W was DiskANN's first adaptation to SSDs in 2019, and PipeANN's asynchronous, slot-driven version is the natural next step, in the same way that database engines moved from synchronous page reads to prefetching and asynchronous I/O decades earlier. iQAN (ASPLOS 2023) had already relaxed best-first order for intra-query parallelism in memory, and GPU graph search such as CAGRA (ICDE 2024) expands many nodes per step, so 'best-first is not a must' was already true in practice on other hardware; PipeANN's contribution is the SSD-specific schedule and its cost accounting.\n\nThe choices most exposed to later work:\n\n- **Layout.** Keeping DiskANN's one-record-per-read layout leaves Starling's (SIGMOD 2024) savings on the table, and the 0.99-recall throughput loss shows the cost. A combined design looks like the obvious successor.\n- **Memory.** 32-byte PQ codes in RAM are now an old answer. RaBitQ (SIGMOD 2024) and its multi-bit extension (2025) give better-bounded codes, while AiSAQ (2024) moved codes to SSD to remove the RAM floor entirely, at the cost of the in-memory pool that makes PipeSearch's choices cheap.\n- **Index family.** SPANN and SPFresh argued that cluster layouts give one round of parallel reads and cheaper updates; PipeANN narrows graph indexes' latency disadvantage at high recall but concedes low recall and does not touch updates. Quake (OSDI 2025), from the same conference, pushes cluster indexes further with workload-adaptive partitioning.\n- **Deployment target.** Much new vector infrastructure is built on object storage with local SSD caching, where per-read latency is far higher and the right design is fewer, wider rounds, which favours clustered layouts over any pipelined graph walk.\n\nWhat seems most likely to survive is the approach-and-converge view of a query as having phases with different economics, already used by VBASE for filtered iteration and here for I/O width, and probably useful for deciding per query how much to read, how much to re-rank and when to stop.",
+ "future": "If I redesigned PipeANN today I would keep slot-driven asynchronous reads, the bounded-staleness issue rule, and the use of the query's phase to decide how much to speculate. I would change several things.\n\n- **Make width load-aware.** Feed device queue depth and recent completion latency into the width rule so queries narrow their pipelines when the SSD is busy and widen when it is idle, keeping the latency gain at light load and DiskANN-like efficiency at saturation.\n- **Combine with block-aware layout.** Reorder records so a read carries several likely neighbours (Starling), and make the issue policy block-aware, choosing the next read by expected useful records per block rather than by the single best candidate.\n- **Modernise codes and records.** Navigate with RaBitQ-style codes sized for 768 to 1,536-dimensional embeddings, store full vectors separately from adjacency so a hop reads only what it needs, and re-rank on demand.\n- **Handle change.** Support inserts and deletes with background consolidation that shares the I/O budget with search, and refresh the entry-point sample as data drifts.\n- **Measure the tail.** Report p99 latency under mixed load, multiple SSDs and cloud block storage.\n\nOpen problems include a principled model of when a graph walk beats a single clustered read round as a function of recall target, device latency and record size; whether speculation and early termination can be scheduled jointly from the same phase signal; and how any of this composes with filtered queries, where the candidate pool's composition depends on the predicate.",
+ "refs": [
+  "diskann-fast-accurate-billion-point-nearest-neig-2019",
+  "starling-an-i-o-efficient-disk-resident-graph-in-2024",
+  "spfresh-incremental-in-place-update-for-billion-2023",
+  "vbase-unifying-online-vector-similarity-search-a-2023",
+  "rabitq-quantizing-high-dimensional-vectors-with-2024",
+  "product-quantization-for-nearest-neighbor-search-2011",
+  "quake-adaptive-indexing-for-vector-search-2025",
+  "worst-case-performance-of-popular-ann-implementa-2023",
+  "results-of-the-big-ann-neurips-23-competition-2025",
+  "cagra-highly-parallel-graph-construction-and-ann-2024",
+  "efficient-and-robust-ann-search-using-hierarchic-2018"
+ ],
  "terms": [
   {
    "term": "Best-first search",
-   "meaning": "Graph search that repeatedly explores the nearest unexplored vectors in a candidate pool, in synchronous batches of W on disk."
+   "meaning": "Graph traversal that repeatedly expands the nearest unexplored candidates in a fixed-length pool; with W = 1 it is greedy search, with W > 1 DiskANN's beam search."
   },
   {
-   "term": "Pipeline width W",
-   "meaning": "The number of SSD reads allowed in flight at once during a search."
+   "term": "I/O pipeline width (W)",
+   "meaning": "The maximum number of SSD reads a query keeps in flight; equal to beam width in best-first search, and adjusted during the query in PipeANN."
+  },
+  {
+   "term": "Candidate pool (L)",
+   "meaning": "The in-memory list of the L nearest nodes found so far, ranked by PQ distance; L is the recall knob."
+  },
+  {
+   "term": "Record",
+   "meaning": "A node's on-disk entry: its full-precision vector and its neighbour IDs, fetched by one 4 KB read in DiskANN's layout."
+  },
+  {
+   "term": "Pseudo-dependency",
+   "meaning": "The paper's term for the apparent need to finish the current step before choosing the next reads; in fact the next read can be chosen from the in-memory pool alone."
+  },
+  {
+   "term": "PipeSearch",
+   "meaning": "The asynchronous variant of best-first search that refills each free I/O slot with the best unread candidate and explores fetched records while reads are in flight."
   },
   {
    "term": "I/O waste",
-   "meaning": "Reads of vectors that a strict best-first search would never have fetched."
+   "meaning": "Reads of records that a strict best-first search would not have fetched, caused by choosing reads with incomplete neighbour information."
   },
   {
-   "term": "Approach and converge phases",
-   "meaning": "Early search steps that move toward the target, then later steps that confirm the top-k neighbours."
+   "term": "Approach phase",
+   "meaning": "The early part of a query when the pool's best candidates change with every exploration; speculative reads are often wasted here."
   },
   {
-   "term": "Entry point optimisation",
-   "meaning": "Starting the disk search from vertices found in a small in-memory graph over sampled vectors."
+   "term": "Converge phase",
+   "meaning": "The later part of a query when the nearest candidate is stable and the pool holds many unverified true neighbours, so wide speculation wastes little."
+  },
+  {
+   "term": "Entry-point optimisation",
+   "meaning": "Searching a small in-memory graph over a 1% sample to start the on-disk search near the query, borrowed from Starling."
+  },
+  {
+   "term": "SQ polling",
+   "meaning": "An io_uring mode in which a kernel thread polls the submission queue so the application can issue reads without system calls, at the cost of a spinning thread."
+  },
+  {
+   "term": "Recall10@10",
+   "meaning": "The fraction of the true 10 nearest neighbours found in the returned 10, averaged over queries; the paper's main accuracy metric."
   }
  ],
  "questions": [
-  "Why does best-first search on SSD leave both the CPU and the SSD idle part of the time?",
-  "Why is it acceptable to reorder reads in a graph index, when the same trick would break a B-tree lookup?",
-  "How does I/O waste change across a search, and how does PipeANN use this to pick the pipeline width?",
-  "Why does PipeANN trade throughput at high recall, and how does the paper handle simultaneous I/O completions?",
-  "How are Starling and PipeANN complementary?"
+  {
+   "q": "Why is best-first beam search a poor fit for an SSD?",
+   "a": "Each step reads W records, waits for all of them, then computes on them before choosing the next W, so compute and I/O alternate instead of overlapping, and with compute at 45.6% of I/O time at W = 8 that is a large serial cost. The step also waits for its slowest read, and SSD latency varies, so the queue sits partly idle (76% full at W = 8). Over tens of sequential steps both effects compound. In DRAM neither matters because a memory access is much cheaper than the distance work."
+  },
+  {
+   "q": "What makes it safe to issue the next read before the current step finishes?",
+   "a": "Candidates are ranked by PQ distances held in RAM, so the next node to read can be chosen without the SSD. What is missing are the neighbour lists of records still in flight or not yet explored, so the choice uses stale information and is sometimes wrong, causing wasted reads. Correctness is preserved because every node has many in-edges and the final ranking uses exact distances from the fetched records; the cost is a slightly lower recall at the same L (at least 95.9% of DiskANN's), recovered by a larger L."
+  },
+  {
+   "q": "Why does PipeANN start with a narrow pipeline and widen it later?",
+   "a": "Early in a search, each exploration usually finds closer nodes, so reads chosen from the current pool are often obsolete by the time they return: speculation is expensive. Once the search reaches the target's neighbourhood, the pool fills with true near neighbours waiting to be verified and nearly any read is useful, so wide speculation is cheap and cuts latency. PipeANN detects the switch from the pool's state (about five stable candidates) and widens W by one whenever over 90% of recent reads stay in the pool. The in-memory entry graph shortens the expensive early phase."
+  },
+  {
+   "q": "You run a vector service on SSDs at 70% device utilisation. Would you adopt PipeANN?",
+   "a": "Probably not wholesale. Its latency gain comes from extra reads, up to a third more throughput cost than throughput-optimised DiskANN at low recall, and at high utilisation those reads raise queueing delay for everyone. PipeANN's own results show it losing to Starling at recall 0.99 once the SSD saturates. I would use it with a load-aware cap on W, or only for latency-critical query classes, and pair it with block reordering to cut reads per query. If latency targets are already met, the throughput-optimised configuration is cheaper."
+  },
+  {
+   "q": "Why does SPANN beat PipeANN at recall 0.8 but lose at 0.9 and above?",
+   "a": "SPANN finds candidate posting lists through an in-memory centroid graph and reads them all in one parallel round, so its latency is about one SSD read plus scanning regardless of depth. A graph walk needs several sequential rounds even when pipelined, and at low recall the walk is short and mostly approach phase, where PipeANN cannot widen its pipeline. At higher recall SPANN must read more and larger posting lists, including replicated vectors, while the graph walk reads fewer bytes per unit of recall and PipeANN overlaps most of its rounds."
+  },
+  {
+   "q": "How would PipeANN behave on cloud block storage or object storage?",
+   "a": "Its gain depends on per-read latency and per-hop compute being of the same order. On network block storage at several hundred microseconds per read, compute becomes a small fraction, so overlapping it buys little, and the main lever is how many reads run in parallel, while IOPS limits make wasted reads expensive. On object storage at tens of milliseconds, any multi-round walk is too slow, which is why such systems use clustered layouts with one or two rounds of large parallel reads. PipeANN's design is specific to local NVMe-like latency, and the paper's RDMA and CXL claims are untested."
+  },
+  {
+   "q": "What is the weakest part of the evaluation?",
+   "a": "The throughput comparison. Baselines use their lowest-latency W in the 56-thread runs and lack the SQ polling PipeANN uses, and at recall 0.9 the SSD is not saturated, so extra reads appear free. When the SSD saturates at 0.99, Starling wins, and against a throughput-tuned DiskANN PipeANN loses up to 34%. Add the absence of tail latency, updates, filtered queries and modern high-dimensional embeddings, and the solid conclusion is narrower: single-query latency at high recall on local NVMe roughly halves."
+  },
+  {
+   "q": "How would you combine PipeANN with Starling's block reordering?",
+   "a": "Reorder records so each 4 KB block holds a node and several of its graph neighbours, then make the issue policy block-aware: score each candidate block by how many likely useful records it contains, not just by its best candidate, and explore all records in a block when it arrives. This should cut reads per query, PipeANN's main weakness at high recall, while pipelining hides the remaining latency. The risk is that speculative block reads overlap more, so the width rule should count useful records per read, and the reordering cost at billion scale needs a cheaper algorithm."
+  }
  ],
  "related": [
   {
    "id": "diskann-fast-accurate-billion-point-nearest-neig-2019",
-   "why": "The on-disk graph index and best-first search that PipeANN restructures."
+   "why": "Defines the SSD graph layout, PQ-in-RAM navigation and beam search that PipeANN reschedules, and is its main baseline."
   },
   {
    "id": "starling-an-i-o-efficient-disk-resident-graph-in-2024",
-   "why": "Reduces I/O count through layout; PipeANN hides I/O latency through search order, and the two could combine."
+   "why": "Attacks the same latency gap by reading less (block reordering, in-memory entry graph); PipeANN borrows its entry graph and competes with its layout."
   },
   {
    "id": "spfresh-incremental-in-place-update-for-billion-2023",
-   "why": "SPANN-style cluster index used as a baseline, and the origin of its SPANN configuration."
+   "why": "The SPANN-family cluster index used as a baseline, representing the one-round, cheaper-update alternative to SSD graphs."
   },
   {
    "id": "vbase-unifying-online-vector-similarity-search-a-2023",
-   "why": "Describes the same two-phase traversal behaviour as relaxed monotonicity."
+   "why": "Observed the same two-phase traversal behaviour (relaxed monotonicity) and used it for filtered iteration rather than I/O scheduling."
   },
   {
    "id": "rabitq-quantizing-high-dimensional-vectors-with-2024",
-   "why": "A quantiser that could cut the PQ memory that dominates PipeANN's memory use."
+   "why": "The quantiser the authors suggest to cut PipeANN's 32-byte-per-vector RAM cost."
+  },
+  {
+   "id": "quake-adaptive-indexing-for-vector-search-2025",
+   "why": "A same-conference cluster-based index that adapts partitions to the workload, the other direction for low-latency vector search."
   },
   {
    "id": "efficient-and-robust-ann-search-using-hierarchic-2018",
-   "why": "HNSW and Vamana style graph search is the algorithm family being adapted to SSDs."
+   "why": "The in-memory graph index whose best-first beam search PipeANN adapts; its RAM requirement is what SSD graphs avoid."
   }
  ]
 }

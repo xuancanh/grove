@@ -1,221 +1,418 @@
 {
  "id": "sglang-2024",
- "tldr": "SGLang pairs a Python-embedded language for writing programs with several LLM calls and a runtime built to run them quickly. Its key runtime idea is RadixAttention, which keeps KV caches in a radix tree so any shared prefix is reused automatically across calls.",
- "why": "Agents, few-shot prompts, tree-of-thought and JSON output all issue many related LLM calls, but engines such as vLLM treated each request alone and threw away its KV cache when it finished. Writing such programs by string pasting was also painful. SGLang showed that knowing the program structure lets the runtime reuse far more computation, and its prefix caching became a standard feature across serving engines.",
+ "version": 2,
+ "tldr": "SGLang pairs a Python-embedded language for programs that make many LLM calls with a runtime built to run them. Its central runtime idea, RadixAttention, keeps the KV cache of finished requests in a radix tree with reference counts and leaf-first LRU eviction, so any later request sharing a prefix skips recomputing it; a longest-prefix-first scheduler raises the hit rate, and a compressed finite state machine appends forced text of regex-constrained output in one step. Verdict: the runtime idea was right and every major engine now has automatic prefix caching, but the language mattered far less than the paper suggests and the evaluation picks workloads and baselines that flatter it.",
+ "why": "Prefix caching is now the single biggest cost lever in LLM serving: agents, multi-turn chat, few-shot evaluation and RAG all resend long shared prefixes, and provider APIs price cached input tokens at a fraction of fresh ones. This is the paper that turned ad hoc KV sharing into a cache with a data structure, a replacement policy and a scheduler, and it is the design ancestor of SGLang the engine. Read it for system design interviews about LLM serving and for the reasoning behind cache-aware scheduling and routing.",
+ "context": "By late 2023 the way people used LLMs had changed faster than the engines serving them. Few-shot evaluation, ReAct-style agents, tree-of-thought search, LLM judges and RAG chains all make many generation calls per task, and those calls overlap heavily: the same system prompt, the same five worked examples, the same growing chat history, the same retrieved document. The engines of the time, **vLLM** (SOSP 2023), Hugging Face TGI and TensorRT-LLM, treated each call as a stateless request: prefill the prompt, decode, free the KV cache. vLLM's paged blocks could already be shared, but only inside one request group (parallel samples, beam search) or for a prefix the operator set up by hand. Every other repeated prefix was recomputed. On a 24 GB A10G serving a 7B model with full multi-head attention, where roughly 8 GB is left for KV at about half a megabyte per token, both the recomputed prefill and the duplicated KV came straight out of batch size.\n\nOn the programming side, **Guidance** (Microsoft) and **LMQL** (PLDI 2023) offered templated prompting with gen and select primitives, and **Outlines** (Willard and Louf, 2023) showed regex-constrained decoding by compiling a regular expression into a finite state machine over the vocabulary. Their runtimes were Hugging Face Transformers or llama.cpp: adequate for one user, with no batching across program instances and, in LMQL's case, per-token Python work. LangChain and DSPy sat higher up and called whatever API was available. People writing LM programs had either a good language on a slow runtime or a fast runtime that could not see the program.\n\nThe authors, largely the Berkeley and Stanford LMSYS group behind vLLM, Vicuna and Chatbot Arena, bet on co-design: a small embedded language that exposes structure (fork, join, a prompt state that behaves like an asynchronous stream) and a runtime that exploits it. The enabling fact is old and simple: a token's keys and values depend only on the tokens before it, so two requests with an identical prefix can share that prefix's KV exactly. The contribution is to treat this as a caching problem, with a structure that matches arbitrary prefixes, pinning for entries in use, an eviction policy, and a scheduler that orders work to raise the hit rate. Constrained decoding gets the same treatment: if the grammar forces the next several characters, there is no reason to spend one forward pass per token producing them.\n\nThe paper first appeared on arXiv in December 2023 and was revised for NeurIPS 2024. By then the runtime had already become a widely used open-source engine, so the paper describes an early version of a moving target, and some of its comparisons were overtaken by the time it was published.",
  "contributions": [
-  "A small language with gen, select, fork, join and extend that composes with ordinary Python control flow",
-  "RadixAttention: an LRU-managed radix tree of KV cache entries with reference counts, plus cache-aware scheduling",
-  "A compressed finite state machine that decodes several forced tokens in one forward pass for regex-constrained output",
-  "API speculative execution to cut calls and input-token cost on black-box models",
-  "Up to 6.4 times higher throughput than Guidance, vLLM and LMQL on a range of workloads"
+  "RadixAttention: retain the KV cache of finished requests in a radix tree over token sequences, stored in one-token pages, with per-node reference counts and leaf-first LRU eviction, sharing one memory pool with running requests.",
+  "Cache-aware scheduling: order the waiting queue by longest matched prefix, with a proof that depth-first order over the request tree is optimal offline when the cache holds the longest request.",
+  "A Python-embedded frontend (gen, select, fork, join, image, video) whose interpreter runs each prompt state as an asynchronous stream and sends fork prefixes to the runtime as hints.",
+  "A compressed finite state machine for regex-constrained decoding that merges forced single-transition edges so several tokens are appended per forward pass, with retokenisation to keep token boundaries natural.",
+  "API speculative execution for black-box models, letting one call run past its stop string and reusing the extra text to fill later gen calls.",
+  "An evaluation across a dozen LM-program workloads and a month of Chatbot Arena deployment, reporting up to 6.4x throughput and 52 to 74% production hit rates."
  ],
  "sections": [
   {
-   "title": "1 Introduction",
+   "title": "Abstract and 1 Introduction",
    "page": 1,
-   "summary": "LM programs are programs that interleave several model calls with control flow and need structured outputs. Existing systems make them tedious to write and waste computation on redundant prefixes and token-by-token constrained decoding.",
+   "summary": "The paper names its target, LM programs: code that interleaves several generation calls with control flow and needs structured inputs and outputs. It argues two problems: such programs are tedious to write because of string handling, parsing and parallelism, and they run inefficiently because engines discard KV state that later calls could reuse and decode constrained output one token at a time. The response is a two-part system, a frontend language and a runtime, that can be used together or separately. The introduction previews three runtime techniques (RadixAttention, the compressed FSM, API speculative execution) and the headline of up to 6.4x throughput.",
    "notes": [
     {
      "page": 2,
-     "quote": "executing LM programs is inefficient due to redundant computation",
-     "kind": "key",
-     "note": "General engines optimise latency and throughput without seeing the workload. Different calls in one program share system prompts, few-shot examples and chat history, but the engine cannot know that."
+     "quote": "have been optimized to reduce latency and improve throughput without direct knowledge",
+     "kind": "critique",
+     "note": "The framing is that engines are inefficient because they cannot see the workload, which sells the frontend. But the technique that delivers most of the gain, RadixAttention, needs no workload knowledge at all: it matches incoming token sequences against what is cached. Any plain OpenAI-style request stream with shared prefixes benefits, which is exactly how vLLM and others later adopted the idea without any language. The real gap in 2023 engines was cache lifetime, not program visibility: KV was scoped to a request and freed at its end. Keep the two claims apart when you summarise the paper."
     },
     {
      "page": 2,
-     "quote": "In existing inference engines, the KV cache of a request is discarded",
-     "kind": "context",
-     "note": "The cache depends only on the prefix tokens, so discarding it after each call is pure waste whenever another call starts with the same text. Compare vLLM's block sharing, which needed manual setup.",
-     "refs": [
-      "vllm-pagedattention-2023"
-     ]
+     "quote": "our system maintains an LRU cache of the KV",
+     "kind": "key",
+     "note": "This is the conceptual shift of the paper. KV stops being per-request working memory and becomes a cache keyed by content, with the usual cache machinery: lookup, insertion, pinning, replacement. The reason it is exact is that a token's keys and values in every layer depend only on the tokens before it, so identical prefixes have identical KV. The price is that memory now holds state for requests that have finished, which competes with the running batch; Section 3 resolves this by letting the cache occupy only memory the batch does not need."
     }
    ]
   },
   {
-   "title": "2 Programming model",
+   "title": "2 Programming Model",
    "page": 3,
-   "summary": "The language is embedded in Python and treats the prompt as an asynchronous stream. An interpreter submits primitives for background execution and blocks only when a result is fetched. A compiler mode is also described in the appendix.",
+   "summary": "SGLang is a domain-specific language embedded in Python. A program appends text and primitives to a prompt state with +=; gen generates into a named variable, optionally under a regex; select picks the most probable option from a list; fork copies the state for parallel branches and join merges them. The interpreter treats each prompt state as an asynchronous stream, so primitives are submitted without blocking and Python only waits when it reads a result. A compiler mode traces programs into a dataflow graph (Appendix D). The section positions SGLang as low level, like LMQL and Guidance, and as a compilation target for higher-level tools such as DSPy.",
    "notes": [
     {
      "page": 3,
-     "quote": "“ fork ” creates parallel forks of the prompt",
-     "kind": "definition",
-     "note": "fork copies the prompt state so that branches run in parallel and share the prefix, and join merges them. This is how tree-of-thought and branch-solve-merge are expressed, and it is also the signal the runtime uses to know where sharing exists."
+     "quote": "an equivalent program using an OpenAI API-like interface would",
+     "kind": "critique",
+     "note": "The only evidence offered for the language's programmability is that a hand-written equivalent takes 2.1 times as many lines. Line counts say little about whether a language is easier to write, debug or maintain, and there is no user study or comparison against a well-factored helper library. The claim matters because the paper's title and half its framing rest on the language. In practice the frontend saw modest uptake while the runtime became one of the main open serving engines, which suggests the systems contribution carried the paper."
     },
     {
      "page": 3,
      "quote": "This is similar to launching CUDA kernels",
      "kind": "method",
-     "note": "Non-blocking primitives let Python continue running while generation proceeds, and fetching a variable blocks until it is ready. That gives intra-program parallelism without the user writing threads."
+     "note": "The stream model is what lets one program's independent calls reach the runtime at the same time. That matters for more than latency: the three forked judge branches in Figure 2 arrive together, land in the same batch and share the prefix KV while it is hot. A synchronous client would issue them one after another and depend on the cache surviving between calls. The cost is the usual one of asynchronous APIs: reading a variable such as the related answer blocks, and any Python control flow on generated text is a synchronisation point that serialises the program."
     },
     {
      "page": 4,
-     "quote": "SGLang is a low-level system",
-     "kind": "context",
-     "note": "Unlike DSPy or LangChain, SGLang does not rewrite prompts for you. It is a target that higher-level tools can compile to, and the co-designed runtime is the point."
+     "quote": "High-level languages (e.g., DSPy) can be compiled to low-level languages",
+     "kind": "hindsight",
+     "note": "The vision of SGLang as the low-level target that agent frameworks compile to did not play out. DSPy, LangChain and most agent stacks settled on OpenAI-compatible HTTP APIs as their interface to any backend, and SGLang itself became mostly known as a server that speaks that API. What survived of co-design is weaker but real: request ordering and prompt layout chosen by the application (static content first) to maximise prefix hits, which the runtime then finds on its own by token matching."
     }
    ]
   },
   {
-   "title": "3 RadixAttention and cache-aware scheduling",
+   "title": "3 Efficient KV Cache Reuse with RadixAttention",
    "page": 4,
-   "summary": "KV cache for prompts and outputs is kept in a radix tree that maps token sequences to cache pages. Eviction is LRU on leaves, nodes in use are pinned by reference counts, and the scheduler orders waiting requests by matched prefix length.",
+   "summary": "The runtime keeps a radix tree whose edges are token sequences and whose nodes point at KV stored in one-token pages. A new request walks the tree, reuses the KV of its longest matched prefix and inserts the remainder; edges split when requests diverge mid-edge. Nodes used by running requests carry reference counts and cannot be evicted; otherwise eviction is LRU over leaves. Cache and running requests share one pool, so the cache shrinks to nothing when the batch needs the memory. A cache-aware scheduler sorts waiting requests by matched prefix length, which the authors prove equals a depth-first traversal and is optimal offline. Tensor parallelism needs no extra coordination; data parallelism is deferred to the appendix.",
    "notes": [
     {
      "page": 4,
-     "quote": "A radix tree is a data structure that serves as a space-efficient alternative",
-     "kind": "method",
-     "note": "Edges hold token sequences, so a long shared system prompt is one edge, and an edge is split when a new request diverges partway. Matching a prompt is a walk down the tree, which is cheap compared with a forward pass."
+     "quote": "where the size of each page is equivalent to one token",
+     "kind": "critique",
+     "note": "One-token pages make matching exact at any boundary: a prefix that diverges at token 1,037 reuses all 1,036 tokens. vLLM's later automatic prefix caching uses 16-token blocks identified by a hash chained over all earlier blocks, so it only reuses whole blocks and loses up to 15 tokens per match. The cost of one-token pages is per-token indirection: index tensors as long as the context, scattered memory access in attention, and more bookkeeping per step. Kernel libraries such as FlashInfer absorbed much of that cost, and later SGLang versions added larger page sizes as an option."
     },
     {
      "page": 4,
-     "quote": "evicts the least recently used leaf first",
-     "kind": "method",
-     "note": "Evicting leaves first keeps common ancestors alive for longer, since many descendants depend on them. A reference count stops nodes used by the running batch from being evicted."
+     "quote": "By evicting leaves first, we enable the re-use of their common ancestors",
+     "kind": "key",
+     "note": "Leaf-first eviction follows from the structure: a node's KV is usable only if every ancestor is also resident, so evicting an inner node would strand all its descendants. Evicting leaves means a shared system prompt survives as long as any conversation below it might hit. Note what LRU ignores: the cost to rebuild an entry (recomputing a 4,000-token edge costs far more than a 20-token one), its size, and the probability of reuse. Later tiered caches such as Mooncake's and SGLang's own hierarchical cache move cold entries to host memory instead of dropping them, which changes the eviction calculus.",
+     "refs": [
+      "mooncake-2025"
+     ]
     },
     {
      "page": 4,
-     "quote": "we do not preallocate a fixed-size",
-     "kind": "method",
-     "note": "Cache and running requests share one memory pool. When many requests are waiting, the cache shrinks to allow a larger batch, so cache does not compete with throughput."
-    },
-    {
-     "page": 6,
-     "quote": "prioritize requests with longer matched prefixes instead of",
-     "kind": "method",
-     "note": "Longest-shared-prefix-first is equal to depth-first traversal of the request tree, which the theorem shows maximises hit rate offline. The price is possible starvation of requests with short prefixes, left as future work."
+     "quote": "When enough waiting requests run, the system will evict all cached tokens",
+     "kind": "critique",
+     "note": "Sharing one pool avoids a cache-size knob, and it means the cache never costs batch size. It also means the cache is weakest exactly when load is highest: a busy server evicts history to admit new work, the next turn of each conversation misses, its prefill grows, and load rises further. The paper measures maximum throughput but not this feedback loop under a realistic arrival process. Production systems answer it by spilling evicted KV to host DRAM or SSD rather than discarding it, so that a miss in HBM costs a transfer instead of a recompute."
     },
     {
      "page": 5,
      "quote": "the frontend sends the prefix first as a hint",
-     "kind": "key",
-     "note": "On fork the interpreter sends the shared prefix before the branches, so it is in the tree when they arrive. This is a concrete benefit of designing the language and runtime together, and the ablation shows removing it hurts."
+     "kind": "method",
+     "note": "The hint solves a race that a pure runtime cache has. When three forks are submitted at once, none of their shared prefix is cached yet, so each would be prefilled independently and the tree would only learn the overlap afterwards. Sending the prefix first makes it a cached node before the branches arrive. A server without a frontend can get the same effect by noticing in-flight prefixes and delaying or coalescing the duplicates, which later engines do in their schedulers. The Figure 8(c) ablation shows that removing the hint costs measurable throughput."
+    },
+    {
+     "page": 6,
+     "quote": "prioritize requests with longer matched prefixes instead of",
+     "kind": "critique",
+     "note": "Longest-prefix-first trades fairness for hit rate. A request with no match, say a new user with a unique prompt, sinks to the back of the queue for as long as better-matching work keeps arriving, and the paper admits starvation and leaves the fix to future work. The Virtual Token Counter paper by overlapping authors (OSDI 2024) supplies one answer for multi-tenant fairness; simpler engineering answers are ageing, or reordering only within a bounded window so no request waits more than a fixed number of iterations. Any production design has to state its bound on queueing delay.",
+     "refs": [
+      "fairness-in-serving-llms-2024"
+     ]
+    },
+    {
+     "page": 6,
+     "quote": "we can achieve an optimal cache hit rate by visiting the radix",
+     "kind": "critique",
+     "note": "Read the theorem as intuition, not a guarantee. It assumes an offline batch, effectively processed one request at a time, a cache at least as large as the longest request, and that the tree is known up front. Real serving runs dozens of requests concurrently that all need memory, does not know output lengths (footnote 2 admits the unpredictable outputs force recomputation), and sees arrivals online. What carries over is the qualitative rule: finish the subtree under a hot prefix before moving on, so the prefix is computed once. Figure 13's 96% of optimal is the empirical support, not the proof."
     }
    ]
   },
   {
-   "title": "4-5 Constrained decoding and API speculation",
+   "title": "4 Compressed Finite State Machine and 5 API Speculative Execution",
    "page": 6,
-   "summary": "Regex constraints become a finite state machine. Runs of states with a single allowed transition are merged so multiple tokens are emitted in one pass. For API models, extra tokens are generated speculatively to fill later fields.",
+   "summary": "Regex-constrained decoding normally compiles the regex into an FSM, masks disallowed tokens at each step and decodes one token per forward pass, even through stretches the grammar fully determines. SGLang builds the FSM over characters, merges chains of singular transitions into compressed edges, and when decoding reaches such an edge appends its whole string at once, a step the appendix calls jump-forward. For black-box API models it offers a different trick: let the first gen call continue past its stop string, then match the surplus text against the program's next template pieces and skip the second call when it fits.",
    "notes": [
     {
      "page": 6,
-     "quote": "token-by-token approach, however, is inefficient when there are",
+     "quote": "compresses adjacent singular-transition edges in the FSM",
      "kind": "method",
-     "note": "A constant string such as the start of a JSON key has only one legal continuation, yet normal masking decodes it one token at a time with a full forward pass each. Compressing such edges lets the runtime append them in one step."
-    },
-    {
-     "page": 6,
-     "quote": "can only decode one token at a time because the lack of integration",
-     "kind": "context",
-     "note": "The speedup depends on the FSM sitting inside the model runner. Libraries that wrap an engine from outside cannot do this."
+     "note": "The gain depends on how much of the output is boilerplate: keys, quotes, braces and fixed separators in a JSON schema are forced, values are not. Appending a forced string is not free, since it still needs an extend step over those tokens to compute their KV, but that is one batched pass instead of several sequential ones. The idea survived as jump-forward decoding, while the masking work moved to dedicated grammar engines: XGrammar (2024) uses pushdown automata so it handles full context-free grammars rather than regexes, and became the default backend in SGLang, vLLM and TensorRT-LLM."
     },
     {
      "page": 7,
-     "quote": "we can enable speculative execution on the first call and let it continue",
-     "kind": "method",
-     "note": "For a black-box API the system generates a few extra tokens in the first call, ignoring the stop string, and matches them against later primitives. If the guess is right it saves a whole call and its input-token charge."
+     "quote": "with careful prompt engineering, the model can correctly match the",
+     "kind": "critique",
+     "note": "This optimisation is speculative in the loose sense: it bets the model will write the template text (here the job label) itself and checks afterwards. When it does not, the extra output tokens are wasted and the second call is needed anyway, and the evidence is a single extraction prompt on GPT-3.5. The motivation, paying twice for the same input context, was overtaken by providers: Gemini, Anthropic and OpenAI all introduced discounted prompt caching during 2024, which removes most of the input-token cost of the second call without any guessing."
     }
    ]
   },
   {
    "title": "6 Evaluation",
    "page": 7,
-   "summary": "Benchmarks include MMLU, HellaSwag, agents, tree-of-thought, JSON decoding, multi-turn chat and a DSPy RAG pipeline on Llama, Mixtral and LLaVA models. Ablations check each component.",
+   "summary": "The evaluation runs a dozen workloads (MMLU, HellaSwag, ReAct and generative-agent traces, tree- and skeleton-of-thought, an LLM judge, JSON decoding, short and long multi-turn chat, a DSPy RAG pipeline) mostly on Llama-7B on one A10G, plus Mixtral-8x7B and Llama-2-70B with tensor parallelism and two LLaVA models. Throughput is programs per second at a large batch and latency is the mean over programs run one at a time. SGLang beats vLLM 0.2.5, Guidance and LMQL by up to 6.4x in throughput and 3.7x in latency, with hit rates of 50 to 99%. Ablations show that the tree, the scheduler, frontend parallelism and hints each contribute; RadixAttention costs under 0.3% when nothing is reused; the compressed FSM adds 1.6x on JSON. A month in Chatbot Arena gives 52.4% and 74.1% hit rates.",
    "notes": [
     {
      "page": 7,
-     "quote": "SGLang improves throughput by up to 6 . 4 × and reduces latency by up to 3 . 7 × .",
-     "kind": "result",
-     "note": "The wins come from KV reuse, parallelism inside a program and faster constrained decoding. Cache hit rates ranged from 50 to 99 percent, and cache-aware scheduling reached 96 percent of the optimal hit rate on average."
+     "quote": "we used an earlier version for comparison",
+     "kind": "critique",
+     "note": "The footnote is candid and important: the vLLM baseline was chosen to predate its prefix caching, which vLLM shipped as automatic hash-based caching in early 2024. The vLLM comparison therefore measures prefix reuse switched on against switched off, on workloads selected because they share prefixes, rather than RadixAttention against the best alternative design. A fair 2024 comparison would pit the radix tree against hashed block caching with the same scheduler, which would isolate the value of token-granular matching and cache-aware ordering. The Guidance and LMQL gaps mostly measure serving engine against single-user library."
+    },
+    {
+     "page": 7,
+     "quote": "For latency, we execute a single program at a time without batching",
+     "kind": "critique",
+     "note": "Both metrics avoid the regime that matters for online serving. Throughput is taken at saturation with a large pre-loaded batch, where reordering for cache hits is free because nobody is waiting, and latency is taken at batch one, where there is no contention and no eviction. Neither shows time to first token or its tail under a Poisson or bursty arrival process, which is where longest-prefix-first scheduling could hurt unmatched requests and where the shared pool would evict history. The production numbers in the same section are the only evidence from a live arrival stream."
     },
     {
      "page": 8,
-     "quote": "For long outputs, because there is not much sharing between different chat sessions",
-     "kind": "limitation",
-     "note": "The speedup disappears when decoding dominates and there is little shared prefix. RadixAttention helps prefill, so it matters most for long prompts with short outputs."
+     "quote": "For long outputs, because there is not much sharing between different chat",
+     "kind": "result",
+     "note": "This is the most informative null result in the paper. Prefix caching saves prefill work and KV memory; when decode dominates a request's cost, the saving is a small fraction, so long-output chat shows almost no speedup. Use it to predict where caching pays: prompt-heavy agents with long tool outputs and history gain the most, while long-generation workloads such as 2025 reasoning models, with thousands of output tokens per request, gain proportionally less even at high hit rates, though the absolute prefill savings remain."
     },
     {
      "page": 8,
      "quote": "we observed a 52.4% RadixAttention cache hit rate",
      "kind": "result",
-     "note": "In production on Chatbot Arena, hit rates were 52.4 percent for LLaVA-Next-34B and 74.1 percent for Vicuna-33B, cutting first-token latency by 1.7 times for Vicuna. Hits come from system messages, repeated example images and chat history."
+     "note": "These are the only production numbers, and they deserve weight because they come from real traffic rather than chosen benchmarks: half to three quarters of prompt tokens were already cached, from system messages, repeated example images and chat history. Note the setup, though: one worker per model because traffic was low, so every request for a model hit the same cache. With many replicas the hit rate depends on routing, and naive load balancing scatters a conversation's turns across caches. That is why cache-aware routing became a separate problem.",
+     "refs": [
+      "mooncake-2025"
+     ]
     },
     {
      "page": 9,
-     "quote": "the time used for managing the RadixAttention data structures is only 0.2 seconds",
+     "quote": "the time used for managing the RadixAttention data",
+     "kind": "hindsight",
+     "note": "Under 0.3% overhead justifies turning the cache on by default, but the measurement is ShareGPT on an A10G, where each GPU step is slow and the CPU has slack. On H100s serving small models, per-iteration CPU work (tree matching, scheduling, building index tensors for one-token pages) became a visible share of step time, and SGLang later added an overlap scheduler (late 2024) that prepares the next batch on the CPU while the GPU runs the current one. The lesson is that cheap bookkeeping is relative to step time, which shrinks with every hardware generation."
+    },
+    {
+     "page": 9,
+     "quote": "redoing the preprocessing for each request makes the throughput",
      "kind": "result",
-     "note": "With no reuse available, overhead is under 0.3 percent, which justifies enabling it by default."
+     "note": "The 2.4x penalty for rebuilding the FSM per request points at the real practical pain of constrained decoding: compiling a grammar against a vocabulary of 32,000 to 150,000 tokens can take seconds for a complex JSON schema, which is worse than the decoding saving. Reusing the compiled machine across a batch helps only when requests share a schema. Later grammar engines attacked exactly this with precomputed token masks, caching keyed by schema, and overlapping mask computation with the GPU forward pass."
     }
    ]
   },
   {
-   "title": "7 Related work",
+   "title": "7 Related Work and 8 Future Directions",
    "page": 9,
-   "summary": "Other systems reuse KV cache in narrower ways. SGLang claims to be the first to treat the cache as a tree-structured LRU cache with scheduling and frontend hints.",
+   "summary": "Related work claims priority for treating the KV cache as a tree-based LRU cache with multi-level sharing, cache-aware scheduling and frontend co-scheduling, distinguishing it from vLLM's simple sharing, ChunkedAttention and Hydragen (kernels for shared prefixes), Prompt Cache (modular reuse with accuracy loss) and application-specific reuse. The future directions list is unusually accurate as a forecast: multi-tier caches, fuzzy matching, fair scheduling, more output modalities and compiler optimisations.",
    "notes": [
     {
      "page": 9,
-     "quote": "PromptCache [12] proposes the modular reuse of the KV cache beyond the prefix",
+     "quote": "Uniquely, our RadixAttention first proposes treating the KV cache as a tree-based LRU cache",
      "kind": "context",
-     "note": "Reusing non-prefix cache changes the computation because attention depends on earlier tokens, hence the reported accuracy drop. CacheBlend later tries to fix exactly this.",
+     "note": "The priority claim is narrower than it reads. Several groups converged on cross-request prefix reuse in late 2023 and early 2024: Prompt Cache (modular, non-prefix reuse at some accuracy cost), ChunkedAttention and Hydragen (attention kernels that read a shared prefix once for many queries), and vLLM's hash-based automatic prefix caching. The kernel papers are complementary, not competitors: a cache decides what is stored, a shared-prefix kernel decides how a batch reads it. What is distinctive here is the policy layer, eviction plus scheduling, wrapped around a lookup structure."
+    },
+    {
+     "page": 10,
+     "quote": "adapting RadixAttention to operate across multiple levels of the memory hierarchy",
+     "kind": "hindsight",
+     "note": "Nearly every item in this list became a 2024 or 2025 system. Multi-tier caching appeared as Mooncake's DRAM and SSD pool (FAST 2025), LMCache and SGLang's own hierarchical cache; fuzzy or non-prefix reuse became CacheBlend (EuroSys 2025), which recomputes a small fraction of tokens to reuse document KV at any position; fair scheduling became the Virtual Token Counter. The one item that did not pan out is the compiler direction: static optimisation of LM programs stayed a research topic.",
      "refs": [
-      "cacheblend-2025"
+      "mooncake-2025",
+      "cacheblend-2025",
+      "fairness-in-serving-llms-2024"
      ]
     }
    ]
+  },
+  {
+   "title": "Appendix A: KV cache background, scheduling proof and data-parallel RadixAttention",
+   "page": 14,
+   "summary": "The appendix illustrates four sharing patterns (few-shot examples, self-consistency, multi-turn history, tree-of-thought search), gives the scheduling algorithm with reference counting and eviction, proves the DFS optimality result and sketches its online approximation. It then describes data parallelism: each worker keeps its own tree and a router keeps a weakly consistent meta-tree of what each worker holds, dispatching by prefix affinity, with evictions reported back lazily. A four-worker MMLU run shows linear scaling.",
+   "notes": [
+    {
+     "page": 16,
+     "quote": "each worker maintains its own sub-tree, while the",
+     "kind": "hindsight",
+     "note": "This paragraph is the seed of what became the harder and more valuable problem: routing requests across replicas by cache affinity without creating hotspots. Pure affinity sends every request with a popular system prompt to one replica; pure load balancing scatters a conversation's turns and destroys hit rates. The evidence here is one four-worker MMLU run, a best case with one shared few-shot prefix. Later work made the trade-off explicit: Preble (2024), SGLang's cache-aware router, Mooncake's Conductor and NVIDIA Dynamo's KV-aware router all score replicas by expected prefix hit discounted by queue length.",
+     "refs": [
+      "mooncake-2025",
+      "llumnix-2024"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "Appendix B and D: compressed FSM details and compiler mode",
+   "page": 17,
+   "summary": "Appendix B defines singular transition edges and compressed edges, explains jump-forward decoding, and describes the tokenisation problem: the forced string must be turned back into tokens the way the model's tokenizer would, so SGLang retokenises the previous text plus the compressed edge. It then admits a deeper flaw, distorted probabilities when compressed edges cut across the model's choice among options. Appendix D describes compiler mode, which traces programs into a dataflow graph, and a case study where GPT-4 reorders prompt pieces to lengthen shareable prefixes.",
+   "notes": [
+    {
+     "page": 18,
+     "quote": "we use the original tokenizer to retokenize all the previous text",
+     "kind": "critique",
+     "note": "Retokenisation means jump-forward does not produce the same token sequence that step-by-step constrained decoding would. Joining the forced text to what came before can change how earlier characters tokenise, so earlier tokens may change and their KV must be recomputed, and the model is then conditioned on a tokenisation it chose differently. The output still satisfies the regex, but the claim that the compressed FSM merely speeds up the same decoding is not exact. This is why engines offer jump-forward as an option with caveats rather than as a transparent optimisation."
+    },
+    {
+     "page": 18,
+     "quote": "the runtime may inaccurately map an A to Above Average",
+     "kind": "limitation",
+     "note": "The example shows a general hazard of constrained decoding: the mask forces the model down whichever token path is legal, so the probability the model assigns to a whole option is not what the constrained sampler realises. Once the model emits A, the grammar forces Above Average even if the model meant something else, and options sharing a first token are compared by that token's probability alone. The authors' workaround of listing choices in the prompt reduces but does not fix it. Later work on grammar-aligned decoding (NeurIPS 2024) studies sampling that matches the model's distribution conditioned on the grammar."
+    },
+    {
+     "page": 19,
+     "quote": "we prompt GPT-4 to reorder graph nodes",
+     "kind": "critique",
+     "note": "The optimisation moves constant instructions ahead of variable content so more of the prompt is a shared prefix, and it changes the program's meaning in 3 of 15 cases. A compiler pass that is silently wrong a fifth of the time is not deployable, and the authors say so. The underlying advice, however, became standard practice: provider documentation for prompt caching tells developers to put stable instructions and tools first and per-request content last, and agent builders now design context layouts around cache hit rate by hand."
+    }
+   ]
   }
+ ],
+ "evaluation": "What is measured: throughput as program instances per second at a large batch, and latency as the mean over programs run one at a time. Most runs use Llama-7B in fp16 on one A10G (24 GB), with Mixtral-8x7B on eight A10Gs, Llama-2-70B on four A100s and LLaVA image and video models. Baselines are vLLM 0.2.5 behind its API server, Guidance 0.1.8 on llama.cpp and LMQL 0.7.3 on Hugging Face Transformers.\n\nThe numbers to keep: up to 6.4x throughput and 3.7x lower latency, best case across workloads (Figures 5 and 6); hit rates of 50 to 99%, on average 96% of the optimal rate (Figure 13); 1.6x from the compressed FSM on JSON; RadixAttention bookkeeping of 0.2 s in a 74.3 s run with no reuse; Chatbot Arena hit rates of 52.4% (LLaVA-NeXT-34B) and 74.1% (Vicuna-33B) with 1.7x lower first-token latency for Vicuna-33B.\n\nHow to read them. The bars are normalised per workload, so absolute throughput is hidden and you cannot tell whether a 5x bar is 5 programs per second against 1 or 500 against 100. The Guidance and LMQL gaps mostly measure a batching serving engine against single-user libraries; they say little about RadixAttention. The vLLM comparison is the meaningful one, and the footnote says its version was chosen to predate prefix caching, so it measures reuse on against reuse off, on workloads selected because they share prefixes. The A10G setup amplifies the effect: a 7B multi-head-attention model leaves room for roughly 16,000 tokens of KV, so every duplicated few-shot prefix shrinks the batch.\n\nThe ablation in Figure 8(c) is the most useful plot. Replacing the tree with a flat table, or using FCFS or random order, loses a large part of the gain, which supports the claim that the policy layer matters and not only the reuse. Figure 8(a)(b), produced by artificially disabling matches, shows that throughput and latency track hit rate roughly monotonically.\n\nMissing: latency under a realistic arrival process with tail percentiles, behaviour when the cache thrashes, starvation measurements for the scheduler, a breakdown of the headline into reuse, frontend parallelism and FSM, and any comparison against hashed block caching. The claims hold for reuse-heavy batch workloads; for general online serving the paper shows that the overhead is low, not that the gain is large.",
+ "strengths": [
+  {
+   "point": "Reuse framed as a cache problem",
+   "detail": "Reference counts, leaf-first LRU and a shared pool give automatic, exact reuse with no annotations and no fixed cache size. The 0.3% overhead with no reuse makes it safe to leave on, which is why the pattern spread to every engine."
+  },
+  {
+   "point": "Scheduling argued and measured",
+   "detail": "The paper does not stop at a data structure: it shows that request order determines the hit rate, gives a clean argument for depth-first order, and backs it with an ablation (FCFS and random orders lose much of the gain) and near-optimal measured hit rates in Figure 13."
+  },
+  {
+   "point": "Production evidence",
+   "detail": "A month of Chatbot Arena traffic with 52 to 74% hit rates and a 1.7x first-token latency cut is rare real-world evidence in a venue paper, and it shows reuse is common even in open-ended chat, not only in benchmarks built around shared prefixes."
+  },
+  {
+   "point": "A usable artefact",
+   "detail": "The runtime was released early and grew into a major open-source engine. Ideas tested in real deployments and adopted by competitors are stronger evidence than any single figure in the paper."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Baselines without the feature",
+   "detail": "vLLM was pinned to a version before its prefix caching, and Guidance and LMQL ran on single-user backends. The comparison that would isolate the design, radix tree against hashed block caching under the same scheduler, is absent."
+  },
+  {
+   "point": "No latency under load",
+   "detail": "Throughput at saturation and latency at batch one skip the online regime where reordering and eviction have costs. Starvation from longest-prefix-first is acknowledged but not measured, and fairness was left to later work."
+  },
+  {
+   "point": "Theorem with unrealistic assumptions",
+   "detail": "The optimality proof assumes an offline batch, a cache at least as large as the longest request and known structure, and the footnote concedes output lengths break it. It explains the heuristic but guarantees nothing about online behaviour."
+  },
+  {
+   "point": "Exact prefix matching only",
+   "detail": "Reused text that is not at the start of the prompt, such as RAG chunks retrieved in varying order, never hits, because a chunk's KV depends on what precedes it. CacheBlend (EuroSys 2025) attacked this with selective recomputation."
+  },
+  {
+   "point": "Single-instance focus",
+   "detail": "Data parallelism gets an appendix paragraph and one four-worker run on a best-case workload. Cluster-wide cache-aware routing, and spilling to host memory and SSD, were left to Mooncake, Preble and later routers."
+  },
+  {
+   "point": "Compressed FSM is not output-preserving",
+   "detail": "Retokenisation changes token boundaries and can invalidate earlier KV, and the appendix admits distorted probabilities. The technique is limited to regular expressions and was soon superseded by grammar engines such as XGrammar handling full context-free grammars."
+  },
+  {
+   "point": "Thin evidence for the language",
+   "detail": "Programmability is supported only by a lines-of-code ratio. Most production traffic reaches SGLang through an OpenAI-compatible API, so the language's role in the results is smaller than the framing implies."
+  }
+ ],
+ "hindsight": "The runtime idea won outright. vLLM added hash-based automatic prefix caching in early 2024 and turned it on by default in its V1 engine in 2025; TensorRT-LLM added KV reuse; and the commercial APIs made prefix caching a pricing feature, with Gemini context caching (mid 2024), Anthropic prompt caching (August 2024), DeepSeek's disk-backed context cache (August 2024) and OpenAI's automatic caching (October 2024). The radix tree versus hashed blocks debate turned out to matter less than the policy around it. A radix tree gives token-granular matches and natural leaf-first eviction; chained block hashes give constant-time lookups and an index that is easy to distribute, which is why cluster-scale systems such as Mooncake and NVIDIA Dynamo key their caches by block hash.\n\nCache-aware scheduling grew into **cache-aware routing**. Once a service runs many replicas, the question is which replica holds a request's longest prefix and whether its queue is short enough to justify going there. Preble (2024), SGLang's own router, Mooncake's Conductor (FAST 2025), Dynamo's KV-aware router (2025) and llm-d all solve versions of this. The future-work line about the memory hierarchy also came true: LMCache, Mooncake's DRAM and SSD pool and SGLang's hierarchical cache keep evicted KV in cheaper tiers, because reloading it is far cheaper than recomputing a long prefix.\n\nThe frontend language faded. Agent frameworks talk to OpenAI-compatible endpoints, and the runtime discovers sharing by matching tokens rather than through hints. Constrained decoding moved to dedicated grammar engines: **XGrammar** (2024) handles context-free grammars with pushdown automata and became the default in SGLang, vLLM and TensorRT-LLM, while Microsoft's llguidance and Outlines continued. Jump-forward survived as an option.\n\nSGLang the engine moved far beyond this paper: CUDA graphs and torch.compile, MLA-specific kernels for DeepSeek models, an overlap scheduler that hides CPU work, and in 2025 prefill-decode disaggregation and large expert-parallel deployments of DeepSeek-V3. Several things the paper did not anticipate changed the value of its idea. Grouped-query and multi-head latent attention shrank KV per token by 8x or more, making caches cheaper to hold and to move off the GPU. Agent contexts grew to tens or hundreds of thousands of tokens, so prefix hit rate became the main cost metric for agent builders. Prefix caches also turned out to leak information: work in 2025 on auditing prompt caching in commercial APIs showed that time-to-first-token differences reveal whether another user recently sent the same prefix, which pushed providers towards per-organisation cache isolation.",
+ "future": "Keep the core: content-addressed reuse of KV, reference counts for entries in use, eviction that prefers leaves, and a scheduler that knows what is cached. Change most of the surroundings.\n\nUse block-granular pages (16 to 64 tokens) identified by chained hashes, so attention kernels read contiguous tiles and the index can be shared across processes and machines; accept losing a partial block per match. Make the cache tiered (HBM, host DRAM, local NVMe, a remote pool over RDMA) and replace LRU with a cost-aware policy that weighs recompute cost, which grows with prefix length, against size and estimated reuse probability. Route across replicas by expected hit length discounted by queue depth, and bound the reordering any scheduler may do so no request waits longer than a fixed number of iterations.\n\nScope the cache by tenant by default, with explicit opt-in sharing for public prefixes, to close timing side channels. Expose cache state to applications: let a client pin a prefix with a time to live, and report hit counts per request so developers can tune prompt layout.\n\nFor structured output, call a grammar engine that handles context-free grammars, overlap mask computation with the forward pass, and use jump-forward only where tokenisation of the forced text is unambiguous.\n\nOpen problems remain: reusing KV for text that is not a prefix without quality loss (CacheBlend is empirical), caching for hybrid models whose state-space layers carry a recurrent state rather than per-token KV, and eviction policies that respect per-tenant latency targets rather than global hit rate.",
+ "refs": [
+  "vllm-pagedattention-2023",
+  "mooncake-2025",
+  "cacheblend-2025",
+  "fairness-in-serving-llms-2024",
+  "llumnix-2024",
+  "flashinfer-2025"
  ],
  "terms": [
   {
    "term": "LM program",
-   "meaning": "A program with several model calls interleaved with control flow, which takes and produces structured data."
+   "meaning": "A program that interleaves several LLM generation calls with ordinary control flow and structured inputs and outputs, such as an agent loop or a branch-solve-merge judge."
   },
   {
    "term": "RadixAttention",
-   "meaning": "Keeping KV cache in a radix tree keyed by token sequences, with LRU eviction and reference counts, so prefixes are reused automatically."
+   "meaning": "The runtime's KV reuse mechanism: a radix tree mapping token sequences to cached KV pages, with reference counts, leaf-first LRU eviction and a memory pool shared with running requests."
   },
   {
-   "term": "Compressed FSM",
-   "meaning": "A regex automaton in which chains of single-choice transitions are merged, so many tokens can be decoded in one forward pass."
+   "term": "Radix tree",
+   "meaning": "A compressed trie whose edges carry sequences of tokens rather than single tokens; an edge is split when a new sequence diverges partway along it."
+  },
+  {
+   "term": "Cache hit rate",
+   "meaning": "In this paper, the fraction of prompt (prefill) tokens whose KV was already cached, so prefill could skip them."
+  },
+  {
+   "term": "Leaf-first LRU",
+   "meaning": "Eviction that only removes leaves, least recently used first, so shared ancestors stay resident while any descendant might still hit."
   },
   {
    "term": "Cache-aware scheduling",
-   "meaning": "Ordering waiting requests by matched prefix length so shared cache entries stay hot."
+   "meaning": "Ordering the waiting queue by longest matched prefix instead of arrival time, approximating a depth-first walk of the request tree to avoid thrashing."
   },
   {
    "term": "Frontend hint",
-   "meaning": "The interpreter sending a forked prompt's shared prefix first so the runtime can insert it in the tree."
+   "meaning": "On fork, the interpreter sends the shared prefix to the runtime before the branches, so the prefix is cached once instead of being prefilled by each branch."
+  },
+  {
+   "term": "Prompt state as a stream",
+   "meaning": "The interpreter's execution model: primitives are queued asynchronously on a per-prompt stream, and reading a generated variable blocks until it is ready."
+  },
+  {
+   "term": "Singular transition edge",
+   "meaning": "An FSM edge whose source has one successor and which accepts exactly one string, meaning the grammar forces that text."
+  },
+  {
+   "term": "Compressed FSM",
+   "meaning": "An FSM in which chains of singular transition edges are merged into one edge, so forced text is recognised as a unit."
+  },
+  {
+   "term": "Jump-forward decoding",
+   "meaning": "Appending the whole string of a compressed edge in one extend step instead of decoding it token by token."
+  },
+  {
+   "term": "Retokenisation",
+   "meaning": "Re-running the model's tokenizer over earlier text plus forced text so token boundaries match what the model would naturally see; it can change earlier tokens."
+  },
+  {
+   "term": "API speculative execution",
+   "meaning": "For black-box API models, letting one generation run past its stop string and reusing the extra output to fill later template slots, saving a call when the guess matches."
   }
  ],
  "questions": [
-  "Why does evicting leaves first, rather than the oldest nodes, suit a prefix tree?",
-  "What does longest-shared-prefix-first scheduling gain and what does it risk?",
-  "Why can a compressed FSM only be done inside the inference engine rather than as a wrapper library?",
-  "When does RadixAttention give little or no speedup, and why?",
-  "How does the frontend hint show the value of designing the language and runtime together?"
+  {
+   "q": "Why does RadixAttention evict only leaves, and what does LRU miss?",
+   "a": "A node's KV is valid only with all its ancestors resident, so evicting an inner node strands every descendant; evicting leaves keeps shared prefixes such as system prompts alive as long as anything below them could hit. LRU ignores recompute cost, size and reuse probability: a 4,000-token document edge and a 20-token turn are treated alike. A better policy weighs cost to rebuild against bytes held and expected reuse, and spills to host memory instead of dropping. Leaf-first is a structural constraint; LRU is just the simplest ordering within it."
+  },
+  {
+   "q": "Radix tree or hashed blocks for prefix caching? Which would you build?",
+   "a": "A radix tree matches at token granularity and makes leaf-first eviction natural, at the cost of per-token indirection and a structure that lives in one process. Chained block hashes, as in vLLM's automatic prefix caching, lose up to a block per match but give constant-time lookups, contiguous pages for kernels and an index that is easy to share across workers and machines. For one GPU server either works; for a cluster with a shared KV pool I would use block hashes, because routing and remote lookups need a compact, distributable key."
+  },
+  {
+   "q": "How do you extend prefix caching across many replicas?",
+   "a": "Route each request to the replica most likely to hold its longest prefix, but discount that by the replica's queue so a popular system prompt does not create a hotspot. The router needs an approximate global view of cache contents, kept weakly consistent from worker updates as in the paper's meta-tree. Add a shared lower tier (host DRAM or a remote pool) so a miss on one replica can be filled by transfer instead of recompute. Measure hit rate and TTFT together, since pure affinity maximises one and wrecks the other."
+  },
+  {
+   "q": "Longest-prefix-first can starve requests. How would you fix it without losing most of the hit-rate gain?",
+   "a": "Bound the reordering: only reorder within a window, or add an age term so a request's priority rises with waiting time until it overtakes better-matching work. For multi-tenant services, layer a fairness scheduler such as the Virtual Token Counter above the cache-aware order so a tenant with unique prompts still gets its share. Most of the hit-rate gain comes from grouping requests under a hot prefix over short horizons, so a window of a few iterations keeps much of it. State the worst-case queueing delay as part of the design."
+  },
+  {
+   "q": "Is the compressed FSM output-preserving?",
+   "a": "It always produces text that satisfies the regex, but it is not equivalent to token-by-token constrained decoding. Forced text is retokenised together with earlier text, which can change earlier tokens and their KV, and the model is then conditioned on that tokenisation. The appendix also admits distorted probabilities when compressed edges cut across options that share a first token. So it is a speed optimisation with small semantic effects, which is why engines expose it as an option."
+  },
+  {
+   "q": "When does prefix caching not help?",
+   "a": "When requests share little (unique prompts, per-user documents), when decode dominates cost (the paper's long-output chat shows almost no gain), and when the server is so loaded that the shared pool evicts history before the next turn arrives. It also fails for reused text that is not at the front of the prompt, such as RAG chunks in varying order. With many replicas and naive load balancing, hit rates fall even for workloads with heavy sharing. Measure the fraction of prefill in total GPU time before expecting large gains."
+  },
+  {
+   "q": "Should a prefix cache be shared across tenants?",
+   "a": "Sharing raises hit rates for common prefixes such as popular system prompts, but it opens a timing side channel: a fast first token reveals that someone recently sent the same prefix, and 2025 audits of commercial APIs showed this is measurable. The safe default is to scope cache keys by tenant or organisation and share only prefixes explicitly marked public. The cost is lower hit rates and duplicated memory for common prefixes. This is a design trade-off the paper never discusses."
+  },
+  {
+   "q": "Critique the evaluation. What would you add?",
+   "a": "Compare against the strongest alternative, a current engine with hashed prefix caching and the same scheduler, rather than a version without caching. Run online experiments with Poisson or trace-driven arrivals and report TTFT and TBT percentiles, plus queueing delay for requests with no prefix match, to quantify starvation. Show absolute throughput, not only normalised bars. Include low-sharing workloads to bound the downside, and a multi-replica experiment with realistic routing, since that is where production hit rates are decided."
+  }
  ],
  "related": [
   {
    "id": "vllm-pagedattention-2023",
-   "why": "Paged KV blocks that RadixAttention builds on, with simpler prefix sharing."
-  },
-  {
-   "id": "cacheblend-2025",
-   "why": "Extends reuse beyond exact prefixes for RAG chunks."
+   "why": "Builds on its paged KV memory and limited sharing, extending reuse from within one request group to across all requests."
   },
   {
    "id": "mooncake-2025",
-   "why": "Distributed prefix cache across a cluster, scheduling around cache placement."
+   "why": "Takes the same cache-centric view to cluster scale, with KV pooled in DRAM and SSD and scheduling around where the cache lives."
   },
   {
-   "id": "flashinfer-2025",
-   "why": "Supplies the attention kernels SGLang uses and supports shared-prefix attention."
+   "id": "cacheblend-2025",
+   "why": "Attacks the case prefix caching structurally misses: reused text that is not at the start of the prompt."
   },
   {
    "id": "fairness-in-serving-llms-2024",
-   "why": "Addresses the starvation problem that greedy cache-aware scheduling leaves open."
+   "why": "From overlapping authors; its Virtual Token Counter is one answer to the starvation that longest-prefix-first scheduling causes."
+  },
+  {
+   "id": "flashinfer-2025",
+   "why": "Supplies the attention kernels SGLang uses to read one-token-page and shared-prefix KV layouts efficiently."
+  },
+  {
+   "id": "sarathi-serve-2024",
+   "why": "Complementary scheduling work on mixing prefill and decode within a step; SGLang later adopted chunked prefill alongside its cache-aware ordering."
+  },
+  {
+   "id": "orca-2022",
+   "why": "Provides the iteration-level continuous batching that RadixAttention's scheduler and reference counting are built around."
   }
  ]
 }
