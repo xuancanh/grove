@@ -1,307 +1,476 @@
 {
  "id": "ursa-a-lakehouse-native-data-streaming-engine-fo-2025",
- "tldr": "Ursa is a Kafka-compatible streaming engine with no partition leaders and no broker disks. Brokers are stateless, a metadata service assigns offsets, data lands first in a write-ahead log on object storage (or BookKeeper), and a compaction service rewrites it as Parquet files registered in Iceberg or Delta tables.",
- "why": "Leader-based Kafka replicates every byte across availability zones and onto disks, which dominates cost on cloud networks, even though lakehouse ingestion often tolerates 200 to 500 ms latency. Teams also run connectors that copy the same data again into tables. Ursa asks what you can drop if latency can be relaxed, and shows that streams and tables can share one set of files.",
+ "version": 2,
+ "tldr": "Ursa is StreamNative's Kafka-compatible engine with no partition leaders and no broker disks. Stateless brokers batch records from many partitions into one write-ahead-log object on S3 (or BookKeeper for low latency), a quorum-replicated metadata service (Oxia) assigns offsets when it commits the object's index entries, and a compaction service rewrites the log into per-partition Parquet files registered in Iceberg or Delta tables, so one copy serves both Kafka consumers and SQL engines. The move that makes it work is separating durability (object storage, already replicated across zones) from ordering (a metadata commit), which removes cross-zone replication traffic at the price of sub-second rather than millisecond latency. Verdict: a sound design that the industry was converging on, in a vendor paper whose evaluation measures Ursa alone, prices Kafka in a tiny and loosely specified cost study, and asserts exactly-once and failure behaviour without showing either.",
+ "why": "Diskless, object-storage-backed Kafka became the main direction for the log in 2024-2026 (WarpStream, Confluent Freight, AutoMQ, Kafka's KIP-1150), and turning topics directly into Iceberg or Delta tables is the other big shift (Confluent Tableflow, Redpanda Iceberg topics, Bufstream). Ursa is the first peer-reviewed description of both together. It is a good interview vehicle for cloud cost reasoning: where cross-zone bytes come from, what a separate sequencer buys, and how much latency object storage costs.",
+ "context": "Kafka was designed in 2010 for LinkedIn's data centres, where disks were local and nobody billed per byte crossing a rack. Each partition has a leader broker that orders writes on its local log and followers that copy it, so durability and order both come from the replicated disk log. In a public cloud with three availability zones the same design produces a bill dominated by things that were free on premises. AWS charges about $0.01 per GB in each direction for traffic between zones, and a three-zone Kafka cluster pays it on producer-to-leader traffic (about two-thirds of producers sit in another zone), on replication (two remote copies per byte) and on consumers reading remote leaders. Disks are provisioned block volumes sized for peak and retention, three times over. Vendor analyses, including StreamNative's and WarpStream's, put cross-zone transfer at well over half the infrastructure cost of a busy cluster.\n\nThe first round of fixes kept the leader. Follower fetching (KIP-392, 2019) lets consumers read a replica in their own zone. Tiered storage (KIP-405, early access in 2023) moves closed segments to object storage, shrinking disks but leaving the hot path and its replication unchanged. Confluent's **Kora** (VLDB 2023) built a multi-tenant cloud service on tiered storage and cells, still with leaders and cross-zone replication. **Pulsar**, which StreamNative commercialises, had separated serving brokers from BookKeeper storage since 2016, but each topic still had an owning broker and BookKeeper still replicated across zones.\n\nThe second round removes the leader. WarpStream (2023) showed commercially that a Kafka-protocol service could write every batch straight to S3, which replicates across zones without per-byte transfer charges to the customer, and keep ordering in a separate metadata service; Confluent bought it in 2024. The price is latency: an S3 PUT of a few megabytes takes tens to hundreds of milliseconds, so produce latency rises from single-digit milliseconds to hundreds.\n\nMeanwhile most Kafka data was ending up in lakehouse tables. **Delta Lake** and Iceberg made object storage transactional, and the standard pipeline became Kafka plus a connector fleet that reads each topic again, converts it to Parquet and writes a second copy, with its own failures, schema handling and lag. Ursa's bet is that the two trends meet: if the log already lives in object storage, the table can be the log's cold tier, maintained by the streaming engine itself, and the connector and the second copy disappear. StreamNative frames the condition as a trade-off among cost, availability and latency tolerance, and targets the workloads, chiefly ingestion into analytics, that can accept sub-second latency.",
  "contributions": [
-  "A leaderless, stateless-broker architecture where a metadata service, not a partition leader, fixes the order of records",
-  "A pluggable write-ahead log: object storage for cost, BookKeeper for low latency",
-  "Stream-table duality: compacted Parquet files serve Kafka reads and are committed to Iceberg or Delta tables, so no connector or second copy is needed",
-  "A distributed compaction pipeline with exactly-once outputs, schema evolution handling and Kafka topic compaction",
-  "Zone-aware routing and a per-zone read cache that avoid cross-AZ traffic and object-store read amplification, with a measured 78 to 92 percent cost reduction"
+  "A leaderless Kafka-compatible broker design in which any stateless broker can accept writes or serve reads for any partition, with no partition data on broker disks.",
+  "Late binding of order: brokers write multi-partition WAL objects first, and offsets are assigned only when a transactional metadata commit appends each partition's range to its offset index.",
+  "A pluggable WAL with a cost-optimised mode on S3 (batches of about 200 ms or 4 MB) and a latency-optimised mode on BookKeeper (single-digit millisecond writes).",
+  "Stream-table duality on one copy of the data: a compaction service rewrites WAL objects into per-partition Parquet files, swaps them into the offset index and commits them to Iceberg or Delta tables in the same pass.",
+  "Zone-aware routing that hashes topic, partition and zone to a broker in the client's zone, plus a per-zone read cache, so produce and consume traffic stay inside a zone.",
+  "A cost study reporting 92% lower cost than Kafka on local disks and 78% lower than Kafka with tiered storage, and production claims from two years on StreamNative Cloud."
  ],
  "sections": [
   {
-   "title": "1-2 Introduction and motivation",
+   "title": "Abstract and 1 Introduction",
    "page": 1,
-   "summary": "Lakehouses and Kafka are usually run as two systems joined by connectors. The paper lists five cost drivers of that setup: inter-zone transfer, disk replication, overprovisioned compute, connectors and duplicate copies.",
+   "summary": "The paper names two problems. Leader-based logs such as Kafka, Pulsar and Redpanda pay for cross-zone replication and over-provisioned disks to deliver sub-100 ms latency that lakehouse ingestion does not need, and moving data from Kafka into a lakehouse needs connectors that copy data again and delay it. Ursa's answer is to separate compute from storage, write straight to object storage and keep one dataset that is both a stream and a table. The abstract's strongest claims, performance matching Kafka, exactly-once semantics and a tenfold cost reduction, are the ones the rest of the paper supports least.",
    "notes": [
     {
      "page": 1,
-     "quote": "However, lakehouse ingestion often",
-     "kind": "key",
-     "note": "The premise of the whole paper. Leader-based replication buys sub-100 ms latency, but analytics ingestion needs only sub-second. Paying for the faster tier is the waste being removed.",
+     "quote": "Ursa matches the performance of traditional",
+     "kind": "critique",
+     "note": "Hold this sentence up against Section 7. The throughput and latency experiments measure Ursa alone; Kafka appears only in the cost table, never in a performance figure. Throughput of about 5 GB/s on twelve broker and metadata nodes is credible, but p99 publish latency just under a second is one to two orders of magnitude above a well-run Kafka cluster with acks=all, which typically sits in single-digit to tens of milliseconds. The design deliberately trades latency for cost, which is legitimate; claiming parity hides the trade instead of stating it.",
      "refs": [
-      "lakehouse-2021"
+      "kafka-2011"
      ]
     },
     {
+     "page": 1,
+     "quote": "only requires sub-second latencies",
+     "kind": "key",
+     "note": "This is the bet the whole design rests on, so ask who it excludes. Ingestion into analytics tolerates 200-500 ms easily. Event-driven microservices, change capture feeding operational caches, fraud checks on a payment path and Kafka Streams applications often do not, and the cost compounds: a pipeline of five topics with a processing step between each pays the produce latency five times, turning seconds of end-to-end delay into a product decision. The BookKeeper WAL exists for these workloads, but it brings back replicated disks and cross-zone traffic, so the headline savings apply to the first group only."
+    }
+   ]
+  },
+  {
+   "title": "2 Background and Motivation",
+   "page": 1,
+   "summary": "Lakehouses built on Iceberg and Delta combine cheap object storage with transactions and schema evolution, but real-time data reaches them through a separate Kafka cluster and a connector layer. Section 2.2 lists five cost drivers: cross-zone transfer from leader-based replication and remote leaders, replicated broker disks (only partly relieved by tiered storage), compute over-provisioned because it is coupled to storage, connector fleets, and duplicate copies of the same data. It is an accurate description of a three-zone Kafka deployment on AWS, though it carries no numbers until the cost study in Section 8.",
+   "notes": [
+    {
      "page": 2,
-     "quote": "Because Kafka couples com-",
+     "quote": "Even when tiered storage is employed, core replication overhead",
      "kind": "context",
-     "note": "Coupling storage to brokers means adding disk means adding machines and rebalancing partitions. Even Kafka's tiered storage keeps leader replication on the hot path, so these costs shrink but do not vanish.",
+     "note": "Tiered storage moves closed segments to object storage, which shrinks disks but leaves the hot path alone: producers still send to a leader that may be in another zone, and the leader still replicates every byte to followers in other zones before acknowledging. Kora, Confluent's cloud engine, took exactly this route. That is why the cost table later shows tiered storage cutting Kafka's storage bill by over 80% while its cross-zone network line is unchanged. Removing transfer charges requires removing the leader from the data path, not the disk.",
      "refs": [
       "kora-a-cloud-native-event-streaming-platform-for-2023"
      ]
+    },
+    {
+     "page": 2,
+     "quote": "Connector Overheads. Transferring data from Kafka into",
+     "kind": "hindsight",
+     "note": "Connector overhead was the cost driver the industry moved on fastest. Confluent announced Tableflow in 2024 to materialise Kafka topics as Iceberg or Delta tables inside its service; Redpanda shipped Iceberg topics; Buf's Bufstream wrote Iceberg directly; and Apache Fluss, from Alibaba, built streaming storage that tiers into lake formats and entered the Apache incubator in 2025. Ursa's distinguishing claim is that the table files are the log's own cold tier rather than a second copy, and that holds only for its internally managed tables.",
+     "refs": [
+      "lakehouse-2021"
+     ]
     }
    ]
   },
   {
-   "title": "3 Overview and architecture",
+   "title": "3 Overview",
    "page": 2,
-   "summary": "Sets four goals (cost, lakehouse-native, elasticity, stream-table duality) and describes three layers: a metadata service, stream storage (WAL then columnar) and stateless brokers. A compaction service links the layers.",
+   "summary": "The design goals are cost, native lakehouse writes, elasticity without rebalancing, and stream-table duality. A 'new CAP theorem' says cost, availability across zones and latency tolerance cannot all be maximised, which motivates a pluggable WAL. The architecture has three layers: a metadata service (Oxia) that assigns offsets and holds partition, transaction and membership state; stream storage made of a WAL plus Parquet files in lakehouse tables, all reachable through a per-partition offset index; and stateless brokers that speak the Kafka protocol and route clients to brokers in their own zone. A compaction service converts WAL objects into Parquet and registers them in Iceberg or Delta, either in Ursa-managed tables (SBT) or in external catalogs (SDT).",
    "notes": [
     {
      "page": 2,
-     "quote": "Ursa’s development revealed that no single configuration can opti-",
-     "kind": "key",
-     "note": "The paper's tongue-in-cheek CAP: you cannot minimise cost, keep multi-zone availability and demand very low latency at once. Object-storage WALs pick cost and availability and give up latency, which is why the WAL is pluggable."
-    },
-    {
-     "page": 3,
-     "quote": "Ursa separates storage from compute by persist-",
-     "kind": "method",
-     "note": "Incoming records go to an external WAL, not a local log. Because durability and replication belong to the storage service, a broker holds nothing that must be moved or elected when it fails."
-    },
-    {
-     "page": 3,
-     "quote": "Oxia offers essential primitives for building distributed",
-     "kind": "method",
-     "note": "The metadata store holds the offset index, group state and broker membership. It becomes the single ordering authority, so it must be fast and strongly consistent. Alternatives such as etcd or Spanner are said to fit the same interface.",
+     "quote": "for data streaming, identifying trade-offs among",
+     "kind": "critique",
+     "note": "Calling this a theorem invites a comparison it cannot bear. Brewer's CAP is an impossibility result about consistency and availability under partitions; this is an observation about one cloud's price list. On AWS, traffic between zones is billed per byte while S3's internal cross-zone replication is not billed to the customer, so routing durability through S3 converts a variable network cost into a small request cost. On clouds or private deployments that do not bill traffic between zones, the trade-off moves. Latency against cost is a real trade; the theorem label is marketing.",
      "refs": [
-      "spanner-2012"
+      "brewer-s-conjecture-and-the-feasibility-of-cap-2002"
      ]
     },
     {
      "page": 3,
-     "quote": "Acknowledgments to producers are deferred until the WAL ob-",
+     "quote": "metadata service functions as the single authoritative source",
      "kind": "key",
-     "note": "Durability is preserved by ordering: data first, index second, acknowledgement last. This matches the guarantee of acks=all without any follower replicas."
+     "note": "Leaderless describes the brokers, not the system. Ordering for every partition now lives in an Oxia shard, and each shard has an elected leader that replicates commits to a quorum, so the partition leader has moved from the data path into the metadata path. This is the shared-log pattern from Corfu and Scalog: a sequencer assigns positions, storage holds bytes, and the two scale separately. It works because metadata per batch is tiny, about one index entry per partition per flush, so one metadata leader can order far more traffic than a Kafka leader could carry. Oxia's availability and latency now bound every produce request.",
+     "refs": [
+      "lazylog-2024",
+      "raft-2014"
+     ]
+    },
+    {
+     "page": 3,
+     "quote": "This conversion makes newly ingested data immediately",
+     "kind": "critique",
+     "note": "Immediately overstates it. Data becomes visible to Spark or Trino only after the compaction service has read the WAL, written Parquet and committed a batch of 100 to 1,000 files to the table, which for most topics means minutes, not the sub-second latency Kafka consumers see. The conclusion's last future-work item, exposing live WAL objects to query engines, concedes the gap. Lakehouse freshness is bounded by compaction cadence, and a faster cadence means smaller files and more catalog commits."
+    },
+    {
+     "page": 3,
+     "quote": "storage to achieve p99 latencies from the single-digit",
+     "kind": "critique",
+     "note": "The latency-optimised mode is the paper's answer for latency-sensitive topics, and it gets a sentence and no evaluation. BookKeeper replicates each entry to a quorum of bookies, which in a multi-zone deployment means bookies in different zones and therefore cross-zone transfer on every byte, plus provisioned disks. That reintroduces most of the cost drivers listed in Section 2.2. Every number in Sections 7 and 8 uses the S3 WAL, so the cost savings should not be applied to topics that need the BookKeeper path."
     }
    ]
   },
   {
-   "title": "4.1 Stream format and offset index",
+   "title": "4.1 Stream Format",
    "page": 4,
-   "summary": "A stream is an append-only topic-partition made of WAL objects (many streams per object, row format) and compacted objects (one stream, Parquet). An index in the metadata service maps offset ranges to objects.",
+   "summary": "Each topic-partition is a stream with monotonically increasing offsets, stored in two kinds of objects: WAL objects that hold batches from many streams in row format, sorted by stream id, and compacted objects, which are per-partition Parquet files. A per-stream offset index in Oxia maps contiguous offset ranges to objects, keyed by stream id, exclusive end offset and cumulative byte size, with values giving location, file type, counts and positions inside the object. A read at offset x finds the smallest key whose end offset exceeds x. Because compacted objects are Parquet, they join Delta or Iceberg tables through ordinary add-file and remove-file actions, which the authors compare to Delta UniForm and Apache XTable but for stream-to-table rather than table-to-table interoperability.",
    "notes": [
     {
      "page": 4,
-     "quote": "Ursa sorts entries",
+     "quote": "To maximize write efficiency, Ursa sorts entries",
      "kind": "method",
-     "note": "A WAL object mixes many partitions to avoid millions of tiny object-store writes, and sorting by stream id keeps the per-stream slices contiguous so the index stays small."
-    },
-    {
-     "page": 5,
-     "quote": "This mapping uses a composite key formed from ’StreamID’,",
-     "kind": "definition",
-     "note": "Each index entry is keyed by stream, exclusive end offset and cumulative bytes. Reading offset x is a lookup for the smallest key with OffsetEnd greater than x, a plain ordered scan in the key-value store."
-    },
-    {
-     "page": 5,
-     "quote": "each newly produced Parquet file can be incorporated via",
-     "kind": "key",
-     "note": "The same Parquet files are referenced by the stream index and committed to a Delta or Iceberg log. That is the whole duality trick: two metadata views over one set of bytes, not two copies.",
-     "refs": [
-      "delta-lake-2020"
-     ]
+     "note": "Mixing partitions in one object is what makes S3 affordable as a log. An S3 PUT costs $0.005 per thousand, so one object per partition every 200 ms would cost about $65 per partition per month in requests alone, around $650,000 a month for 10,000 partitions. One object per broker per flush bounds request cost by broker count instead. Sorting by stream id keeps each partition's bytes contiguous inside the object, so a tail reader issues one range read and the index needs one entry per partition per object. The cost moves to catch-up reads, which Section 4.3 has to repair."
     }
    ]
   },
   {
-   "title": "4.2 Access protocols and failure recovery",
-   "page": 5,
-   "summary": "Append is buffer, write WAL object, then commit index entries atomically in the metadata store. Reads look up the index and fetch from the WAL or Parquet. Failure of a broker needs no data movement.",
+   "title": "4.2 Access Protocols",
+   "page": 4,
+   "summary": "An append buffers entries, writes the whole WAL object durably, then runs a metadata transaction per stream that reads the last index key and puts a new one extending its end offset and cumulative size, so ranges never overlap and commits are linearisable. A writer that crashes between the object write and the commit leaves an orphaned object that compaction later deletes. Reads look up the index and range-read the object, converting Parquet back to Kafka's row format when needed, with Oxia notifications telling readers when entries change. Compaction swaps several WAL entries for one Parquet entry in one transaction. Failure handling covers broker loss after about 5 seconds of missed heartbeats, eviction of brown-out brokers whose latency stays above p99 plus three standard deviations for 30 seconds, and Oxia shard-leader failover, all claimed to lose and duplicate nothing.",
    "notes": [
     {
-     "page": 6,
-     "quote": "By sequencing the steps of appending entries to the WAL and",
-     "kind": "key",
-     "note": "Writers to the same partition run in parallel and only the metadata commit orders them. The cost is orphaned WAL objects when a writer dies between the two steps, which compaction later cleans up."
-    },
-    {
-     "page": 6,
-     "quote": "Although this conversion introduces",
-     "kind": "limitation",
-     "note": "Kafka's wire protocol is row-based, so Parquet data must be converted back on read. The paper accepts the CPU cost and hopes protocol support for Arrow removes it."
-    },
-    {
-     "page": 6,
-     "quote": "Linearizable writes. All partition metadata—offset indices,",
-     "kind": "method",
-     "note": "Linearizability comes from the metadata store, whose shards replicate with a Raft-style quorum. Brokers keep only ephemeral caches, so a lost broker rebuilds from the WAL and index.",
-     "refs": [
-      "raft-2014",
-      "linearizability-1990"
-     ]
+     "page": 5,
+     "quote": "invokes a transactional update in the metadata service to",
+     "kind": "critique",
+     "note": "The pseudocode commits one stream at a time, but a WAL object holds batches for many streams, and the paper never says whether those commits are atomic together. If streams A and B commit and C fails, the object is partly referenced, C's producers must get an error, and garbage collection must reason about byte ranges rather than whole objects. Collecting orphans safely also needs a way to tell an orphan from an object whose commit is still in flight, such as a grace period or an intent record. These are the details where object-storage logs tend to lose or resurrect data."
     },
     {
      "page": 6,
      "quote": "flagged degraded when its publish/fetch latency exceeds",
-     "kind": "method",
-     "note": "A slow-but-alive broker is evicted once latency exceeds p99 plus three standard deviations for 30 seconds, then readmitted after 60 seconds of good behaviour. Reassignment costs nothing because there is no state to copy."
+     "kind": "critique",
+     "note": "An outlier rule relative to the cluster's own p99 works for one sick broker and fails for correlated problems. If S3 slows down across a region or an Oxia shard leader stalls, many brokers cross the threshold together; evicting them shifts load onto the survivors, which then slow down as well. The paper gives no cap on concurrent evictions, no damping beyond the 60-second readmission window and no experiment. Automatic remediation in distributed systems generally needs a rate limit, a lesson Kafka operators learned with aggressive leader rebalancing."
+    },
+    {
+     "page": 7,
+     "quote": "no duplicate emitted, and linearizability as well as",
+     "kind": "critique",
+     "note": "These guarantees are asserted, not demonstrated: there is no failure experiment anywhere in the paper, no broker kill under load, no metadata failover, no partition between a broker and S3. No duplicates across a broker crash requires that a producer retrying an unacknowledged batch through a different broker be recognised as a duplicate, which depends on Kafka's idempotent-producer sequence checks being enforced inside the metadata commit, and the pseudocode shows no such check. For a system replacing Kafka under exactly-once applications, failure-injection testing is the evidence that matters.",
+     "refs": [
+      "how-reliable-are-streams-2025",
+      "consistency-and-completeness-rethinking-distribu-2021"
+     ]
     }
    ]
   },
   {
-   "title": "4.3-4.6 Compaction, schema and topic compaction",
+   "title": "4.3 to 4.6 Compaction, External Tables, Schema Evolution and Topic Compaction",
    "page": 7,
-   "summary": "WAL objects interleave streams, which makes catch-up reads touch many small ranges. A MapReduce-like service of leader, workers and batched commits rewrites them into per-partition Parquet and handles schema changes, bad records and key compaction.",
+   "summary": "Interleaving many streams in one WAL object fragments catch-up reads, so a compaction service rewrites WAL data into per-partition Parquet. A leader splits each stream's uncompacted offsets into tasks sized by throughput and checkpoints progress to Oxia every 30 seconds; workers decode records with their schema-registry ids and write Parquet; the leader commits batches of 100 to 1,000 files to the offset index and to the Iceberg or Delta table, then deletes the WAL objects. External catalogs get a second Parquet copy laid out for them. Schema changes rotate output files and union-merge the table schema, malformed records go to a dead-letter topic, and Kafka key compaction reuses the same pipeline with a key-to-offset map.",
    "notes": [
     {
      "page": 7,
-     "quote": "While WAL objects enable high-throughput, low-latency appends, interleaving many streams in one file hurts catch-",
+     "quote": "interleaving many streams in one file hurts",
      "kind": "key",
-     "note": "A lagging consumer would otherwise read most of each shared object to get a small share of its bytes. Compaction trades extra background work for sequential reads and a lakehouse-ready layout."
+     "note": "This paragraph is the honest centre of the design. Writes are cheap because objects mix partitions; reading old data is expensive for the same reason, since a consumer lagging on one partition must fetch a slice from every object written during its lag. Compaction is the fix, and its cadence sets three things at once: how long catch-up reads stay amplified, how long two copies of the data exist, and how fresh the lakehouse table is. Faster compaction helps all three but produces smaller Parquet files and more catalog commits, which slow queries and stress Iceberg's optimistic commit protocol."
     },
     {
      "page": 7,
-     "quote": "The leader gathers metadata from the workers and batches the",
-     "kind": "method",
-     "note": "The leader swaps many index entries for new Parquet entries and does the table commit together, typically 100 to 1,000 files at a time to limit metadata churn. Old WAL objects are only deleted after both succeed.",
+     "quote": "an atomic commit via Iceberg or a comparable API to register these",
+     "kind": "critique",
+     "note": "Two systems are updated here, Oxia's offset index and the lakehouse catalog, each atomically but not atomically together. If the index swap succeeds and the catalog commit fails, Kafka readers see the new Parquet files while the table does not; the reverse leaves query engines reading files the stream still treats as WAL-backed, and deleting the WAL early would be unsafe. Recovery needs idempotent retries keyed by task and a reconciliation step, which the leader's 30-second checkpoints presumably support but the paper does not describe.",
      "refs": [
-      "mapreduce-2004"
+      "delta-lake-2020"
      ]
+    },
+    {
+     "page": 7,
+     "quote": "While this creates two Parquet copies",
+     "kind": "critique",
+     "note": "The single-copy claim holds only for Ursa-managed tables. Enterprises whose analytics run in Databricks Unity Catalog or Snowflake, much of the target market, get a second copy written in the catalog's preferred layout, which is the connector pattern the paper set out to remove, now running inside the engine. Both platforms have since added support for externally managed Iceberg tables through REST catalogs, so a later version could plausibly register one copy in the customer's catalog, giving up some control over layout and maintenance in exchange."
     },
     {
      "page": 8,
      "quote": "rotates to a new Parquet file whenever",
-     "kind": "method",
-     "note": "Schema ids ride on every record and a new file starts at each change. Producers never fail on write-time checks, and the table schema is the union of all versions, with removed fields kept as nullable columns."
+     "kind": "critique",
+     "note": "Rotating files on every change of schema id keeps each file self-consistent, but during a rolling deploy producers on old and new versions interleave record by record, and a compaction task can then emit one tiny file per run of identical ids. Small files are the classic lakehouse performance problem: they multiply manifest entries and slow query planning. Grouping records by schema id inside a task, or a later merge pass, would fix it; the paper mentions neither.",
+     "refs": [
+      "analyzing-and-comparing-lakehouse-storage-system-2023"
+     ]
     },
     {
      "page": 8,
-     "quote": "the compaction worker routes the offending",
-     "kind": "method",
-     "note": "Records that do not match their declared schema go to a dead-letter topic, but their offsets stay in the main index so ordering has no gaps."
+     "quote": "The result is zero write failures",
+     "kind": "critique",
+     "note": "Zero write failures means validation has moved, not disappeared. A record that does not match its declared schema is accepted by the broker and discovered later by a compaction worker, which routes it to a dead-letter topic. The producer never learns, the offset still exists in the main index with no row in the table, and Kafka consumers and table readers now see different data for the same offsets. Kafka with broker-side schema validation rejects such records at produce time; Ursa trades that early failure for producer availability, which suits ingestion but should be a stated choice."
     }
    ]
   },
   {
-   "title": "5 Data flow",
+   "title": "5 Data Flow",
    "page": 8,
-   "summary": "Zone-aware broker discovery keeps clients talking to a broker in their own availability zone. A produce path batches records into WAL objects, and a consume path uses a local buffer plus a zonal cache.",
+   "summary": "Kafka clients normally find each partition's leader and connect to it. Ursa keeps the protocol but fills the leader field with a zonal owner, a broker in the client's zone chosen by hashing topic, partition and zone onto a consistent-hash ring, with the zone taken from a tag in the client id. Produce requests for many partitions are buffered into one WAL object, written, committed to Oxia and only then acknowledged, matching Kafka's acks=all. Offsets are assigned at the commit, so ordering is fixed then and several brokers can write one partition concurrently. Reads go to the same zonal owner, which serves tail reads from its write buffer and older data through a per-zone distributed cache, so each chunk is fetched from S3 once per zone.",
    "notes": [
     {
      "page": 8,
-     "quote": "hashes <topic, partition, zone> to pick a zonal owner—the",
-     "kind": "method",
-     "note": "Kafka metadata replies name a leader, so Ursa fills that field with a consistent-hash owner inside the client's zone. The system stays leaderless, but clients and partitions get stable locality for batching and caching."
-    },
-    {
-     "page": 9,
-     "quote": "Cost-Optimized WAL. Data may be buffered for up to",
-     "kind": "key",
-     "note": "The latency trade-off in numbers: object-store WAL flushes at about 200 ms or 4 MB, while a BookKeeper WAL flushes within 5 ms or 512 KB. Object stores already replicate across zones, which is why no cross-zone traffic is billed."
-    },
-    {
-     "page": 9,
-     "quote": "Ordering is finalized upon the metadata commit",
+     "quote": "Even with rack-aware reads this design causes",
      "kind": "context",
-     "note": "Offsets are assigned at commit and not at flush time, so many brokers can write to the same partition at once."
+     "note": "Follower fetching already let Kafka consumers read a replica in their own zone, so the remaining cross-zone bytes in Kafka are producers sending to remote leaders, about two-thirds of produce traffic in a three-zone cluster with leaders spread evenly, and replication to two followers in other zones. Per byte produced that is roughly 2.7 zone crossings, each costing about $0.02 per GB on AWS. Ursa removes both. The Kafka baseline in Section 8 does not say whether follower fetching was enabled, which affects how much of the claimed saving is new."
+    },
+    {
+     "page": 8,
+     "quote": "hashes <topic, partition, zone> to pick a zonal owner",
+     "kind": "key",
+     "note": "The zonal owner quietly reintroduces a leader per zone, for locality rather than correctness. All traffic for a partition in one zone meets at one broker, which lets tail reads come from the write buffer and makes batching effective; it also binds a hot partition to one broker per zone, just as a hot Kafka partition is bound to its leader. With three zones, up to three brokers write the same partition concurrently and Oxia orders them. The Kafka protocol has no notion of a producer's zone, so the zone travels in the client id, the same workaround WarpStream uses, and clients that omit it lose the locality."
     },
     {
      "page": 9,
-     "quote": "Ursa reduces read amplification by ensuring data is fetched from storage only",
-     "kind": "method",
-     "note": "Without leaders, any broker may serve any fetch, which could multiply object-store reads. A designated cache broker per zone fetches each chunk once and serves the others from memory."
+     "quote": "ordering is finalized upon the metadata commit, rather than when",
+     "kind": "key",
+     "note": "Data first, order later: bytes become durable in the WAL without positions, and the metadata commit assigns them, so writers never coordinate with each other on the data path, the same separation Corfu, Scalog and LazyLog explore. It works with unmodified Kafka clients because Kafka's v2 record batch keeps its base offset outside the checksummed region, so a broker can stamp offsets on a batch when serving it without rewriting or re-checksumming the payload. The cost is that a produce acknowledgement waits for two sequential steps, the object write and then the commit.",
+     "refs": [
+      "lazylog-2024",
+      "kafka-2011"
+     ]
+    },
+    {
+     "page": 9,
+     "quote": "Data may be buffered for up to",
+     "kind": "result",
+     "note": "The latency budget follows from this line. A record can wait up to 200 ms for the buffer to fill, then pays an S3 PUT of a few megabytes (tens of milliseconds at the median, hundreds at the tail) and an Oxia commit before it is acknowledged, and a consumer then needs a fetch to see it. That is how p99 publish latency lands just under a second in Figure 8. S3 Express One Zone (late 2023) cuts PUT latency to single-digit milliseconds but stores data in one zone, so a multi-zone design must write to several buckets and pay higher request prices, a route later diskless systems explored for lower-latency tiers."
     }
    ]
   },
   {
-   "title": "6-8 Evaluation and cost analysis",
+   "title": "7 Performance Evaluation",
    "page": 10,
-   "summary": "Throughput and latency tests on AWS with a cost-optimised WAL, a note on production use, and a two-hour cost comparison against Kafka with local disks and with tiered storage.",
+   "summary": "On AWS with the S3 WAL, six producer and six consumer client machines (m6i.8xlarge) drive twelve more nodes running brokers and Oxia through the OpenMessaging Benchmark. Throughput stays around 5 GB/s whatever the partition count or message size (1, 4 and 64 KB). At 1 GB/s with fan-outs of one, three and five consumers per producer, p99 publish latency stays under a second while p99.9 rises with fan-out; draining a backlog while ingesting up to 2 GB/s leaves latency stable apart from p99.9 spikes. Nodes run at 30-60% CPU with the network as the bottleneck. In production the authors report two years on StreamNative Cloud across hundreds of clusters, end-to-end latency under a second, and infrastructure spend about 5% of comparable Kafka.",
    "notes": [
     {
      "page": 10,
-     "quote": "regardless of partition count, validating",
-     "kind": "result",
-     "note": "Throughput stays near 5 GB/s across partition counts and message sizes. Storage is not the limit here, network is."
+     "quote": "consume throughput remained around 5 GB/s, regardless of partition count",
+     "kind": "critique",
+     "note": "Flat lines across partition counts and message sizes show a ceiling, not scalability. The broker and metadata node count stays at twelve throughout, so the experiment never tests the claim that matters most for a stateless design: that adding brokers adds throughput without rebalancing. The ceiling fits the stated network bottleneck, since each byte crosses a broker's network at least three times (from the producer, to S3, to the consumer). Absolute partition counts, Oxia's commit rate at the higher counts and a Kafka run on the same hardware are all absent."
     },
     {
      "page": 10,
-     "quote": "As shown in Figures 8, the P99 publish latency remained below 1 s",
+     "quote": "the P999 latency rose significantly with higher fan-out",
      "kind": "result",
-     "note": "This is the real price of the object-storage WAL. P99 publish latency is under a second, and P999 grows with fan-out. Not suitable for workloads needing tens of milliseconds."
+     "note": "In a design where writes go to S3 and reads come from buffers and caches, adding consumers should not slow producers. That p99.9 publish latency climbs with fan-out shows reads and writes competing for a shared resource, most likely the zonal owner's network interface, because producers and consumers of a partition meet at the same broker. The text gives no values and only a likely explanation. For capacity planning the lesson is that high fan-out topics need headroom on their owning brokers, much as Kafka leaders do."
     },
     {
      "page": 11,
-     "quote": "Ursa delivers a 92% cost reduction relative",
-     "kind": "result",
-     "note": "In Table 1 the total is $2.71 against $35.31 for Kafka on disks and $11.98 with tiered storage. The savings come from zero cross-zone traffic, no replicated disks and no connector nodes. S3 request charges are the new line item. Treat the benchmark as a vendor's own result for one workload."
+     "quote": "Field measurements match our benchmark results",
+     "kind": "critique",
+     "note": "The production figures cannot be checked and do not agree with each other: spend at about 5% of comparable Kafka implies a twentyfold saving, the abstract says up to tenfold, and the single customer example says tenfold. Comparably sized is undefined: same throughput, same retention, same latency target? Vendor production claims are useful as an existence proof that the design runs at several GB/s across three clouds, not as a cost estimate for anyone else's workload."
     }
    ]
   },
   {
-   "title": "9 Related work",
+   "title": "8 Data Streaming Cost Analysis",
+   "page": 11,
+   "summary": "A two-hour run of 200 clients writes ten billion records (180 GB after LZ4) into a six-partition topic on six m6a.large nodes, producing about 70,000 WAL objects and 2,597 Parquet files totalling 55 GB. Priced with seven-day Kafka retention and a month of lakehouse storage, the run costs $2.71 on Ursa, $35.31 on Kafka with local disks and $11.98 on Kafka with tiered storage. Ursa's servers cost twice Kafka's brokers, but it needs no connector nodes, pays nothing for cross-zone transfer against Kafka's $6, and stores only Parquet; its S3 request bill is $0.40.",
+   "notes": [
+    {
+     "page": 11,
+     "quote": "Ursa uses six m6a.large nodes (three brokers plus",
+     "kind": "critique",
+     "note": "Check what is in the bill. The workload is about 25 MB/s, tiny for Kafka, on two-vCPU machines, so the comparison mostly prices fixed overheads. Ursa's line lists three brokers and three compaction nodes but no Oxia nodes, although every produce needs a quorum commit there; Kafka's controllers are left out too. Six partitions is far below real deployments, where index entries and metadata commits per flush grow with partition count. At this scale a few dollars of omitted metadata servers would move the percentages noticeably."
+    },
+    {
+     "page": 11,
+     "quote": "three replicas of 200 GB for seven days",
+     "kind": "critique",
+     "note": "Storage is most of Kafka's $35.31, so the arithmetic deserves a look. Subtracting the $1.27 lakehouse copy leaves about $27 for 600 GB kept seven days, roughly $0.19 per GB-month, more than twice the gp3 list price; the paper does not say whether that reflects headroom, volume type or something else. The structural advantage, one copy in S3 at $0.023 per GB-month against three disk replicas, is real and large, but the exact ratio rests on assumptions the reader cannot see. Tiered storage closes most of that gap, leaving cross-zone network as Ursa's decisive line."
+    }
+   ]
+  },
+  {
+   "title": "9 Related Work and 10 Conclusion",
    "page": 12,
-   "summary": "Places Ursa against leader-based systems, zero-disk object-store streaming such as WarpStream, table-first systems such as Paimon, and connector pipelines.",
+   "summary": "Related work contrasts Ursa with leader-based replication in Kafka (ISR), Redpanda (Raft) and Pulsar; with zero-disk systems (WarpStream, Confluent Freight), criticised for proprietary formats, centralised metadata and object-storage-only latency; with table-first unification in Flink dynamic tables and Apache Paimon; with connector frameworks; and with micro-batch streaming ingestion into Delta or Iceberg. Future work: switching WAL modes automatically, generating change logs from table updates, offering the storage layer as a library, and exposing live WAL rows to query engines.",
    "notes": [
     {
      "page": 12,
-     "quote": "A second line of work eliminates local disks entirely.",
-     "kind": "context",
-     "note": "WarpStream-style systems also write to object storage but use proprietary formats. Ursa's argument is open table formats, user-owned metadata and a latency-optimised WAL option."
+     "quote": "maintains a proprietary format and centralized metadata service",
+     "kind": "critique",
+     "note": "This criticism applies to Ursa nearly as well. Ursa also depends on a centralised metadata service, and its offset index, the structure that makes Parquet files readable as a Kafka stream, lives in Oxia in a StreamNative-defined layout; only the cold Parquet files and the table metadata are open. A team leaving Ursa keeps its tables but not its streams. The fair distinction is that Ursa's cold data is an open table while WarpStream's was not, a difference that narrowed after Confluent bought WarpStream in 2024 and built Iceberg materialisation through Tableflow."
     },
     {
      "page": 12,
-     "quote": "Ursa, by contrast, is stream-first and Kafka-API compatible—producers and consumers interact through log",
-     "kind": "context",
-     "note": "Both Paimon and Ursa unify streams and tables, but from opposite ends: Paimon starts from tables with an LSM layout, Ursa starts from the Kafka log.",
-     "refs": [
-      "the-lsm-tree-1996"
-     ]
+     "quote": "(iv) exposing live WAL objects through a catalog extension",
+     "kind": "hindsight",
+     "note": "This item points at a step several systems were taking at the same time. Apache Paimon and Apache Fluss answer queries by merging a hot log with lake files in one read, so a SQL query sees data seconds old without waiting for compaction; Fluss was designed as streaming storage that tiers into Paimon or Iceberg. For Ursa to do the same, query engines must understand the WAL format and the offset index, which needs either a catalog extension the engines adopt or a new table-format feature, and neither existed as a standard when the paper appeared."
     }
    ]
   }
  ],
+ "evaluation": "Three kinds of evidence are offered, and none is a head-to-head performance comparison. The OpenMessaging Benchmark runs measure Ursa alone on twelve broker and Oxia nodes with the S3 WAL: about 5 GB/s regardless of partition count or message size, p99 publish latency under a second at 1 GB/s with fan-outs of one to five, and stable latency while draining a backlog at up to 2 GB/s of ingest. These show the design sustains several GB/s on modest hardware, with network as the bottleneck. They do not show scaling, since broker count never changes; percentiles appear mostly as plots without values; and the abstract's claim of matching Kafka has no Kafka run behind it. Only publish latency is measured; end-to-end latency appears only in the production claim.\n\nThe cost study is the quantitative core and the weakest experiment. It uses a 25 MB/s, six-partition workload on two-vCPU nodes, omits the metadata service from Ursa's server cost, prices Kafka's disks at an implied rate well above list price without explanation, and sets seven days of triple-replicated Kafka retention plus a lakehouse copy against one Parquet copy. The direction is right and the mechanism clear: Ursa wins on cross-zone transfer and on storing one copy in S3 instead of three on block volumes. But the 92% and 78% figures depend on scale, retention and pricing, and tiered storage already removes most of the storage gap, which leaves cross-zone traffic as the decisive saving.\n\nWhat is missing matters more than what is shown. The BookKeeper WAL, offered for latency-sensitive topics, is never evaluated. There are no failure experiments, although Section 4.2.5 makes strong claims about brown-outs, failover, duplicates and linearisability. Exactly-once appears in the abstract, but Kafka's transaction protocol is neither described nor tested. Compaction is not characterised: its lag, CPU cost, Parquet file sizes and the table's freshness under load are absent. Oxia's commit rate and latency, which bound every produce, are not reported. Read the paper as a credible architecture description with a vendor's existence proof, not as a measured comparison.",
+ "strengths": [
+  {
+   "point": "The right cut between durability and order",
+   "detail": "Putting bytes in object storage and positions in a quorum-replicated metadata service lets any broker write any partition, removes cross-zone replication and makes brokers disposable. The same separation recurs in shared-log research and in every diskless Kafka design, which suggests it is the natural architecture for logs on cloud storage."
+  },
+  {
+   "point": "Stream and table on one copy",
+   "detail": "Making the lakehouse table the log's own cold tier, with the offset index pointing at the same Parquet files the catalog references, removes a connector fleet and a full copy of the data for internal tables. It is the most concrete published design for stream-table duality from the log side."
+  },
+  {
+   "point": "A reusable cost decomposition",
+   "detail": "The five cost drivers of Section 2.2 are an accurate breakdown of what a Kafka deployment costs in a multi-zone cloud, and the design answers each by name. Engineers can apply the same decomposition to any streaming system."
+  },
+  {
+   "point": "Pragmatic Kafka compatibility",
+   "detail": "Zonal owners returned in the leader field, offsets stamped at read time, consumer groups in Oxia and offset-preserving migration through conditional metadata writes let unmodified Kafka clients connect. Adoption becomes a configuration change rather than a rewrite."
+  },
+  {
+   "point": "Candid about read amplification",
+   "detail": "The paper states plainly that interleaving partitions hurts catch-up reads, and builds compaction and a per-zone cache to answer it rather than hiding the cost of its write-path choice."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "No performance baseline",
+   "detail": "Every throughput and latency figure measures Ursa alone, so the claim of matching Kafka's performance is unsupported, and sub-second p99 publish latency is far above Kafka's. The trade is legitimate but should be stated with numbers side by side."
+  },
+  {
+   "point": "Cost study at toy scale",
+   "detail": "About 25 MB/s on six partitions, no metadata nodes in Ursa's bill, Kafka disks priced above list without explanation, and no sensitivity analysis. The percentages do not transfer to real deployments, where partition counts, retention and pricing all differ."
+  },
+  {
+   "point": "Exactly-once and failover claims unshown",
+   "detail": "Kafka transactions, idempotent producers across stateless brokers, atomicity of multi-partition commits and the no-duplicate failover claim are asserted without mechanism or test. These are exactly the places where object-storage logs tend to be wrong."
+  },
+  {
+   "point": "Low-latency mode never evaluated",
+   "detail": "The BookKeeper WAL is the answer for latency-sensitive topics, yet it brings back replicated disks and cross-zone traffic and is never measured, so low cost and low latency are never shown together."
+  },
+  {
+   "point": "Lakehouse freshness and file quality unmeasured",
+   "detail": "Tables see data only after compaction, schema rotation can produce small files, and dual commits to Oxia and the catalog can diverge. Compaction lag, file sizes and recovery from partial commits are not characterised."
+  },
+  {
+   "point": "The metadata service is the new bottleneck",
+   "detail": "Every produce waits on a quorum commit per partition per flush, and reads consult the index too. Its throughput, latency, zone placement and failure behaviour bound the whole system, and they get one paragraph and a citation to a blog post."
+  },
+  {
+   "point": "Unverifiable vendor data",
+   "detail": "The engine is commercial and the production numbers (5% of Kafka's spend, a tenfold customer saving) cannot be checked and disagree with each other. Public benchmark profiles help, but the system under test is closed."
+  }
+ ],
+ "hindsight": "The paper appeared at VLDB 2025, where StreamNative reports it won the best industry paper award, so hindsight here concerns direction rather than settled verdicts.\n\n**The direction was right.** By 2025 diskless Kafka had become mainstream. WarpStream proved the model commercially and was bought by Confluent in 2024, which also launched Freight clusters on the same principle. AutoMQ rebuilt Kafka's storage layer on S3 with a small block-volume WAL. Aiven proposed diskless topics for Apache Kafka itself in KIP-1150 (2025), and competing proposals followed, so the community argued about how, not whether, the open-source log should skip broker disks. Every one of these designs keeps a separate ordering service or metadata leader and writes multi-partition objects, as Ursa does, which suggests those choices are forced by object-store request pricing and latency rather than being one vendor's taste.\n\n**Stream-table convergence arrived too.** Confluent's Tableflow, Redpanda's Iceberg topics and Buf's Bufstream all materialise topics as Iceberg tables, while Apache Paimon and Apache Fluss approach the same goal from the table side with reads that merge hot logs and lake files. Ursa's position, that the table files are the log's cold tier rather than a derived copy, is the strongest version of the idea; most competitors keep the Kafka log and the table as separate copies, trading storage for independence and simpler failure handling.\n\n**What remains open.** The latency floor barely moved: every design still offers a disk-backed or single-zone low-latency tier for workloads that cannot accept hundreds of milliseconds, conceding that object storage alone does not serve all Kafka traffic. S3 Express One Zone (2023) and S3 conditional writes (2024) changed the building blocks, enabling faster single-zone WALs and lighter commit protocols that write order directly into object metadata. The correctness questions the paper skipped, transactions, idempotence across stateless brokers and crashes between object write and metadata commit, are what the KIP-1150 discussion and independent testing of diskless systems concentrate on, the same territory as the 2025 work on validating end-to-end processing guarantees. Finally, the claim that cross-zone traffic dominates cost depends on AWS's pricing; where traffic between zones is free, the economics shift toward storage and request costs, where tiered storage already captures much of the benefit.",
+ "future": "Keep the separation of durability from ordering, multi-partition WAL objects, zone-local routing and the idea that cold stream data is the lakehouse table. They follow from object-storage pricing and are unlikely to change.\n\nFix latency first. Use a single-zone low-latency object tier, written to two or three zones in parallel with a quorum acknowledgement, as the hot WAL: that keeps multi-zone durability while bringing produce latency toward tens of milliseconds. Choose the WAL per topic from a declared latency target instead of by hand, and keep metadata leaders for a zone's partitions in that zone where the store allows it.\n\nMake correctness explicit. Specify how idempotent-producer sequences, transactions, transaction markers and read_committed isolation map onto the WAL and the offset index; make multi-partition commits atomic; and publish failure-injection results. Treat the commits to Oxia and to the catalog as one protocol with a recorded intent, so the stream index and the table cannot diverge.\n\nMake the table first-class at read time. Expose uncompacted WAL rows to query engines through a standard catalog extension so SQL sees seconds-old data, and register one copy in customers' catalogs through Iceberg REST rather than writing a second. Report cost per topic (requests, storage, compaction CPU) so users see the trade they are making.\n\nOpen problems: a latency floor for object-storage logs below tens of milliseconds without paying cross-zone replication, cheap compaction at very high partition counts, and schema enforcement that rejects bad data early without costing producer availability.",
+ "refs": [
+  "kafka-2011",
+  "kora-a-cloud-native-event-streaming-platform-for-2023",
+  "delta-lake-2020",
+  "lakehouse-2021",
+  "lazylog-2024",
+  "consistency-and-completeness-rethinking-distribu-2021",
+  "how-reliable-are-streams-2025",
+  "brewer-s-conjecture-and-the-feasibility-of-cap-2002"
+ ],
  "terms": [
   {
-   "term": "Leaderless",
-   "meaning": "Any broker can serve any partition because ordering is fixed by the metadata store, not by a per-partition leader."
+   "term": "Leaderless broker",
+   "meaning": "A Kafka-protocol server that owns no partition data and does not order writes; any broker can accept produce or serve fetch for any partition."
   },
   {
-   "term": "WAL object (WO)",
-   "meaning": "A row-format object holding batched records from many streams, written to object storage or BookKeeper before acknowledgement."
+   "term": "Zonal owner",
+   "meaning": "The broker in a client's availability zone chosen by hashing topic, partition and zone; returned in Kafka's leader field so clients route to it, purely for locality."
   },
   {
-   "term": "Compacted object (CO)",
-   "meaning": "A Parquet file belonging to one stream, produced by compaction and shared with lakehouse tables."
+   "term": "WAL object",
+   "meaning": "An object in S3 (or an entry in BookKeeper) holding buffered batches from many partitions, sorted by stream id and written once per flush."
+  },
+  {
+   "term": "Compacted object",
+   "meaning": "A per-partition Parquet file produced by the compaction service and referenced by both the offset index and the lakehouse table."
   },
   {
    "term": "Offset index",
-   "meaning": "Ordered entries in the metadata service mapping offset ranges of a stream to WAL or Parquet objects."
+   "meaning": "Per-partition entries in Oxia mapping contiguous offset ranges to byte ranges in WAL or Parquet objects, keyed by stream id, exclusive end offset and cumulative size."
+  },
+  {
+   "term": "Oxia",
+   "meaning": "StreamNative's sharded, quorum-replicated metadata store; here it assigns offsets and stores offset indexes, consumer-group and transaction state and broker membership."
+  },
+  {
+   "term": "Cost-optimised and latency-optimised WAL",
+   "meaning": "S3-backed WAL with about 200 ms or 4 MB batches and sub-second latency, versus BookKeeper-backed WAL with batches as small as 5 ms or 512 KB and millisecond latency but replicated disks."
   },
   {
    "term": "Stream-Backed Table (SBT)",
-   "meaning": "A lakehouse table whose files are the same objects the stream index references, managed by Ursa and read-only to other engines."
+   "meaning": "A lakehouse table whose Parquet files are Ursa's own compacted stream data, so the stream and the table share one copy."
   },
   {
    "term": "Stream-Delivered-to-Table (SDT)",
-   "meaning": "A mode where compaction also writes catalog-specific Parquet files into an external lakehouse table."
+   "meaning": "Delivery into an external catalog such as Unity Catalog or Snowflake, which writes a second Parquet copy laid out for that catalog."
+  },
+  {
+   "term": "Cross-zone transfer",
+   "meaning": "Network traffic between availability zones, billed per GB in each direction on AWS; the main cost Ursa is designed to remove."
+  },
+  {
+   "term": "New CAP",
+   "meaning": "The paper's name for the trade-off among cost, availability across zones and tolerance for latency; an economic observation rather than an impossibility result."
+  },
+  {
+   "term": "Read amplification",
+   "meaning": "Bytes fetched beyond those needed; high for catch-up reads over multi-partition WAL objects, reduced by compaction into per-partition files and the per-zone cache."
+  },
+  {
+   "term": "Dead-letter topic",
+   "meaning": "A side topic that receives records the compaction worker cannot decode with their declared schema; their offsets remain in the main index without table rows."
+  },
+  {
+   "term": "Brown-out eviction",
+   "meaning": "Removing a live but degraded broker whose latency exceeds p99 plus three standard deviations for 30 seconds, remapping its partitions with no data copy."
   }
  ],
  "questions": [
-  "Why does Ursa acknowledge a produce request only after both the WAL write and the index commit, and what happens to a WAL object if the second step never occurs?",
-  "Where does ordering get decided in Ursa, and why does that allow several brokers to write the same partition concurrently?",
-  "What does an object-storage WAL give up compared with a BookKeeper WAL, and how does the paper frame that trade-off?",
-  "Why is compaction needed even though brokers can read WAL objects directly, and what does it add for lakehouse users?",
-  "Which line items in the cost table disappear, and which new one appears, when moving from Kafka to Ursa?"
+  {
+   "q": "Why can several Ursa brokers write the same partition at once without breaking Kafka's ordering?",
+   "a": "Because data and order are separated. Each broker writes its batches into its own WAL object without offsets, and only afterwards runs a metadata transaction that reads the partition's last index entry and appends a new range after it. The metadata store's shard leader serialises those commits, so ranges never overlap and commit order is partition order. Kafka's v2 batch format keeps the base offset outside the checksum, so offsets can be stamped on read. The leader has moved from the data path into the metadata path; it has not vanished."
+  },
+  {
+   "q": "Where does Ursa's cross-zone saving come from, and when would it be small?",
+   "a": "Producers and consumers talk only to brokers in their own zone, and durability across zones comes from S3, whose internal replication is not billed per byte to the customer, so only metadata crosses zones. The saving shrinks when topics need the BookKeeper WAL, which replicates across zones again, when clients do not declare their zone, on clouds that do not charge for traffic between zones, and when the Kafka baseline already uses follower fetching and tiered storage. At small throughput, fixed node costs dominate and percentages mislead."
+  },
+  {
+   "q": "What does the 200 ms buffer buy, and what does it cost?",
+   "a": "It turns many small writes into one object per broker per flush, bounding S3 PUT cost by broker count rather than partition count; per-partition objects every 200 ms would cost about $65 per partition per month in requests. Larger objects also mean fewer index entries and metadata commits. The cost is latency: records wait up to the flush interval, then an S3 PUT and a metadata commit before acknowledgement, which is why p99 publish latency approaches a second. Shrinking the buffer raises request cost roughly in proportion; it is the main knob between cost and latency."
+  },
+  {
+   "q": "What would you test before running Kafka Streams with exactly-once on Ursa?",
+   "a": "Producer idempotence across stateless brokers: a retry routed to a different broker after a timeout must be recognised as a duplicate. Transactions: coordinator state, transaction markers, aborted-transaction filtering and the last stable offset for read_committed consumers, with the WAL and offset index as the source of truth. Crashes between the object write and the metadata commit, and between commits for different partitions in one object. Fencing of zombie producers after zonal owners are remapped. The paper claims exactly-once but describes none of this, so I would run a failure-injection harness before trusting it."
+  },
+  {
+   "q": "Compare Ursa with Kora.",
+   "a": "Kora keeps Kafka's shape, leaders on local disks with cross-zone followers, and adds tiered storage, cells and automated balancing to run it as a multi-tenant service; it keeps millisecond latency and pays for replication traffic and disks. Ursa removes leaders and broker disks, writes to object storage and orders through a metadata service, cutting cross-zone traffic and storage at the price of hundreds of milliseconds and a hard dependency on that service. Kora suits general, latency-sensitive Kafka; Ursa suits ingestion and analytics feeds. Both are vendor papers light on head-to-head numbers."
+  },
+  {
+   "q": "Why does Ursa need a compaction service, and what does its cadence control?",
+   "a": "Multi-partition WAL objects make writes cheap but fragment catch-up reads, since a lagging consumer of one partition needs slices of every object written during its lag. Compaction rewrites data into per-partition Parquet, which restores sequential reads, shrank storage about threefold in the paper's test and produces the lakehouse table. Its cadence sets read amplification for lagging consumers, how long two copies of the data exist, and table freshness. Faster compaction helps all three but makes smaller files and more catalog commits, which hurt query planning and table commit throughput."
+  },
+  {
+   "q": "Is the 'new CAP theorem' a theorem?",
+   "a": "No. CAP is an impossibility result about consistency and availability during network partitions. Ursa's version is an economic observation: on AWS, bytes between zones are billed while S3's cross-zone replication is not, so cheap multi-zone durability means going through S3 and accepting its latency. The underlying tension is real, because synchronous durability across zones must cross zones somehow, but its exact shape depends on the provider's price list and on storage products such as single-zone low-latency object tiers."
+  },
+  {
+   "q": "Ursa claims one copy of the data. When is that not true?",
+   "a": "Between WAL write and compaction the data exists as WAL objects and then also as Parquet until the WAL objects are deleted. For external catalogs (SDT mode, such as Unity Catalog or Snowflake) a second Parquet copy is written in the catalog's layout. Kafka key compaction rewrites files again. So single-copy holds in steady state for Ursa-managed tables, which is still a big improvement over Kafka retention plus a connector-written lakehouse copy, but it is not universal."
+  }
  ],
  "related": [
   {
-   "id": "kora-a-cloud-native-event-streaming-platform-for-2023",
-   "why": "Takes the opposite route: keeps leaders and local disks and adds tiering, while Ursa removes them."
-  },
-  {
    "id": "kafka-2011",
-   "why": "The protocol Ursa stays compatible with and the leader-based design it abandons."
+   "why": "The protocol Ursa implements and the leader-based, disk-replicated design it replaces."
   },
   {
-   "id": "lakehouse-2021",
-   "why": "The architecture argument that motivates writing streams directly into open tables."
+   "id": "kora-a-cloud-native-event-streaming-platform-for-2023",
+   "why": "Confluent's cloud Kafka with tiered storage and cells, which keeps leaders and cross-zone replication; the design Ursa positions itself against."
   },
   {
    "id": "delta-lake-2020",
-   "why": "One of the table formats whose transaction log Ursa commits compacted Parquet files into."
+   "why": "One of the transactional table formats into which Ursa commits its compacted Parquet files, and the source of the add-file and remove-file model it reuses."
   },
   {
-   "id": "raft-2014",
-   "why": "The replication style used by the metadata store that carries the ordering responsibility."
+   "id": "lakehouse-2021",
+   "why": "The architecture Ursa targets: open tables on object storage as the shared store for analytics."
   },
   {
    "id": "lazylog-2024",
-   "why": "Another shared-log design that separates ordering from data storage to cut latency."
+   "why": "A shared-log design that also separates durable writes from ordering, binding positions even later than Ursa does."
+  },
+  {
+   "id": "analyzing-and-comparing-lakehouse-storage-system-2023",
+   "why": "Compares Delta, Iceberg and Hudi, useful for the commit and small-file behaviour that Ursa's compaction must live with."
+  },
+  {
+   "id": "consistency-and-completeness-rethinking-distribu-2021",
+   "why": "Kafka Streams' exactly-once protocol, which depends on the transaction semantics Ursa claims but does not describe."
+  },
+  {
+   "id": "how-reliable-are-streams-2025",
+   "why": "A processing-guarantee validation approach of the kind Ursa's exactly-once and failover claims need."
   }
  ]
 }
