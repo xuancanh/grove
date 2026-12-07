@@ -6,20 +6,40 @@
  */
 import { toPageRects, type Rect } from './store';
 
-export type GuideKind = 'key' | 'method' | 'result' | 'definition' | 'limitation' | 'context';
+export type GuideKind = 'key' | 'method' | 'result' | 'definition' | 'limitation' | 'context' | 'critique' | 'hindsight';
 
 export interface GuideNote { page: number; quote: string; kind: GuideKind; note: string; refs?: string[] }
 export interface GuideSection { title: string; page: number; summary: string; notes: GuideNote[] }
+/** A question with a model answer (version 2), or a bare question (version 1 guides). */
+export type GuideQuestion = string | { q: string; a: string };
+export interface GuidePoint { point: string; detail: string }
 export interface Guide {
   id: string;
+  /** 2: the critical guides, with context, evaluation, strengths, weaknesses, hindsight and future. */
+  version?: number;
   tldr: string;
   why: string;
   contributions: string[];
   sections: GuideSection[];
   terms: { term: string; meaning: string }[];
-  questions: string[];
+  questions: GuideQuestion[];
   related: { id: string; why: string }[];
+  /** Markdown: the problem as it stood, prior work and the authors' bet. */
+  context?: string;
+  /** Markdown: the evaluation read critically. */
+  evaluation?: string;
+  strengths?: GuidePoint[];
+  weaknesses?: GuidePoint[];
+  /** Markdown: what aged well, what did not, adoption and successors. */
+  hindsight?: string;
+  /** Markdown: what a redesign today would change, and open problems. */
+  future?: string;
+  /** Catalog papers the long-form parts mention. */
+  refs?: string[];
 }
+
+export const questionText = (q: GuideQuestion) => (typeof q === 'string' ? q : q.q);
+export const questionAnswer = (q: GuideQuestion) => (typeof q === 'string' ? '' : q.a);
 
 /** A note with its position in the guide, used as a stable key. */
 export interface GuideMark extends GuideNote { key: string; section: string }
@@ -31,6 +51,8 @@ export const GUIDE_KINDS: Record<GuideKind, { label: string; color: string; wash
   definition: { label: 'Definition', color: '#7D4FC9', wash: 'rgba(140, 90, 220, 0.15)' },
   limitation: { label: 'Limitation', color: '#C9392F', wash: 'rgba(220, 70, 60, 0.14)' },
   context: { label: 'Context', color: '#66737F', wash: 'rgba(110, 125, 140, 0.15)' },
+  critique: { label: 'Critique', color: '#B4466E', wash: 'rgba(200, 70, 120, 0.14)' },
+  hindsight: { label: 'Hindsight', color: '#1E8A8A', wash: 'rgba(30, 150, 150, 0.15)' },
 };
 
 const cache = new Map<string, Promise<Guide | null>>();

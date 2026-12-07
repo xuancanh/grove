@@ -1,14 +1,17 @@
 /**
  * The reading guide in the side panel: what the paper is about, a section-by-section walk with notes pinned to
  * passages (click one to jump to it), key terms, questions to check yourself, and the paper's links to the rest
- * of the catalog.
+ * of the catalog. Version 2 guides add a critical review: the context the paper came from, its evaluation read
+ * critically, strengths and weaknesses, hindsight, and what a redesign today would change. Those long parts fold
+ * away so the panel stays quick to scan.
  */
-import { useState, type CSSProperties } from 'react';
+import { useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import { I } from '../icons';
 import { linkBtn } from '../ui';
 import { citedByOf, paperById, type Paper } from '../../lib/papers/catalog';
-import { GUIDE_KINDS, type Guide, type GuideMark } from '../../lib/papers/guide';
+import { GUIDE_KINDS, questionAnswer, questionText, type Guide, type GuideMark, type GuidePoint } from '../../lib/papers/guide';
+import { Markdown } from './Markdown';
 
 export function GuidePanel({ paper, guide, marks, anchored, onJump, onAsk, onLookup }: {
   paper: Paper;
@@ -20,6 +23,40 @@ export function GuidePanel({ paper, guide, marks, anchored, onJump, onAsk, onLoo
   onLookup?: (term: string, x: number, y: number) => void;
 }) {
   const [open, setOpen] = useState<number | null>(0);
+  const [parts, setParts] = useState<Record<string, boolean>>({});
+  const [answers, setAnswers] = useState<Set<number>>(() => new Set());
+  const refs = useRef<Record<string, HTMLElement | null>>({});
+  const deep = !!guide && guide.version === 2;
+  const toggle = (k: string) => setParts((p) => ({ ...p, [k]: !p[k] }));
+  // The parts of a version 2 guide, in reading order; the chips jump to them and open them.
+  const nav = !guide || !deep ? [] : [
+    { k: 'context', label: 'Context', on: !!guide.context },
+    { k: 'sections', label: 'Sections', on: true },
+    { k: 'evaluation', label: 'Evaluation', on: !!guide.evaluation },
+    { k: 'verdict', label: 'Strengths and weaknesses', on: !!(guide.strengths?.length || guide.weaknesses?.length) },
+    { k: 'hindsight', label: 'Hindsight', on: !!guide.hindsight },
+    { k: 'future', label: 'Today', on: !!guide.future },
+    { k: 'questions', label: 'Questions', on: guide.questions.length > 0 },
+  ].filter((n) => n.on);
+  const jump = (k: string) => {
+    setParts((p) => ({ ...p, [k]: true }));
+    requestAnimationFrame(() => refs.current[k]?.scrollIntoView({ behavior: 'smooth', block: 'start' }));
+  };
+  const fold = (k: string, title: string, preview: string | undefined, body: ReactNode) => (
+    <section ref={(el) => { refs.current[k] = el; }} style={{ scrollMarginTop: 8 }}>
+      <button type="button" onClick={() => toggle(k)} aria-expanded={!!parts[k]} className="pr-row"
+        style={{ ...rowBtn, alignItems: 'flex-start', padding: '8px 6px', borderRadius: 8, textAlign: 'left' }}>
+        <span style={{ transform: parts[k] ? 'rotate(90deg)' : 'none', transition: 'transform .15s', display: 'inline-flex', color: 'var(--ink-3)', paddingTop: 1 }}><I.chevron size={13} /></span>
+        <span style={{ flex: 1, minWidth: 0 }}>
+          <span style={{ ...label, display: 'block', marginBottom: parts[k] || !preview ? 0 : 3 }}>{title}</span>
+          {!parts[k] && preview && <span style={{ display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden', fontSize: 13, lineHeight: 1.45, color: 'var(--ink-2)', fontWeight: 400 }}>{preview}</span>}
+        </span>
+      </button>
+      {parts[k] && <div style={{ padding: '2px 6px 4px 25px' }}>{body}</div>}
+    </section>
+  );
+  const prose = (text: string) => <div style={{ ...body, userSelect: 'text' }}><Markdown text={text} /></div>;
+  const firstSentence = (text?: string) => text?.replace(/[*`_]/g, '').replace(/\s+/g, ' ').trim().split(/(?<=[.!?])\s/)[0];
   return (
     <div style={{ padding: '12px 14px 24px', display: 'flex', flexDirection: 'column', gap: 16 }}>
       {guide === undefined && (
@@ -42,7 +79,20 @@ export function GuidePanel({ paper, guide, marks, anchored, onJump, onAsk, onLoo
             <ul style={{ ...body, paddingLeft: 18, margin: 0 }}>{guide.contributions.map((c, i) => <li key={i} style={{ marginBottom: 4 }}>{c}</li>)}</ul>
           </section>
 
-          <section>
+          {nav.length > 0 && (
+            <nav aria-label="Parts of the guide" className="grove-chrome" style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: -4 }}>
+              {nav.map((n) => (
+                <button key={n.k} type="button" className="press" onClick={() => jump(n.k)}
+                  style={{ height: 30, padding: '0 11px', borderRadius: 15, border: '1px solid var(--line-2)', background: 'var(--surface)', color: 'var(--ink-2)', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}>
+                  {n.label}
+                </button>
+              ))}
+            </nav>
+          )}
+
+          {deep && guide.context && fold('context', 'The context', firstSentence(guide.context), prose(guide.context))}
+
+          <section ref={(el) => { refs.current.sections = el; }} style={{ scrollMarginTop: 8 }}>
             <div style={label}>Section by section</div>
             <div className="grove-chrome" style={{ display: 'flex', gap: '4px 12px', flexWrap: 'wrap', fontSize: 11.5, color: 'var(--ink-3)', margin: '0 0 8px' }}>
               {Object.entries(GUIDE_KINDS).map(([k, v]) => (
@@ -82,6 +132,19 @@ export function GuidePanel({ paper, guide, marks, anchored, onJump, onAsk, onLoo
             })}
           </section>
 
+          {deep && guide.evaluation && fold('evaluation', 'The evaluation, read critically', firstSentence(guide.evaluation), prose(guide.evaluation))}
+          {deep && (guide.strengths?.length || guide.weaknesses?.length) ? fold('verdict', 'Strengths and weaknesses',
+            `${guide.strengths?.length ?? 0} strengths, ${guide.weaknesses?.length ?? 0} weaknesses: ${[...(guide.strengths ?? []), ...(guide.weaknesses ?? [])].slice(0, 3).map((x) => x.point).join(', ')}…`,
+            <>
+              {guide.strengths?.length ? <Points title="Strengths" tone="var(--tag-idea)" items={guide.strengths} /> : null}
+              {guide.weaknesses?.length ? <Points title="Weaknesses" tone="var(--tag-beautiful)" items={guide.weaknesses} /> : null}
+            </>) : null}
+          {deep && guide.hindsight && fold('hindsight', 'In hindsight', firstSentence(guide.hindsight), prose(guide.hindsight))}
+          {deep && guide.future && fold('future', 'If it were designed today', firstSentence(guide.future), <>
+            {prose(guide.future)}
+            {guide.refs?.length ? <><div style={{ fontSize: 12, color: 'var(--ink-3)', margin: '6px 0 0' }}>Papers mentioned in this guide</div><Refs ids={guide.refs} /></> : null}
+          </>)}
+
           {guide.terms.length > 0 && (
             <section>
               <div style={label}>Key terms</div>
@@ -103,20 +166,32 @@ export function GuidePanel({ paper, guide, marks, anchored, onJump, onAsk, onLoo
             </section>
           )}
 
-          <section>
-            <div style={label}>Check yourself</div>
-            {guide.questions.map((q, i) => (
-              <div key={i} style={{ display: 'flex', gap: 8, alignItems: 'flex-start', marginBottom: 8 }}>
-                <span style={{ fontSize: 12, color: 'var(--ink-3)', fontFamily: 'var(--mono)', paddingTop: 2 }}>{i + 1}</span>
-                <div style={{ flex: 1 }}>
-                  <div style={{ fontSize: 13.5, lineHeight: 1.45 }}>{q}</div>
-                  <button style={{ ...linkBtn, fontSize: 12, padding: '4px 0', marginTop: 0 }}
-                    onClick={() => onAsk(`Quiz me on this question from the reading guide. Ask for my answer first, then tell me what I got right and what I missed, citing pages.\n\nQuestion: ${q}`)}>
-                    <I.ask size={13} />Practise with AI
-                  </button>
+          <section ref={(el) => { refs.current.questions = el; }} style={{ scrollMarginTop: 8 }}>
+            <div style={label}>{deep ? 'Questions an interviewer might ask' : 'Check yourself'}</div>
+            {guide.questions.map((item, i) => {
+              const q = questionText(item), a = questionAnswer(item), shown = answers.has(i);
+              return (
+                <div key={i} style={{ display: 'flex', gap: 8, alignItems: 'flex-start', marginBottom: 10 }}>
+                  <span style={{ fontSize: 12, color: 'var(--ink-3)', fontFamily: 'var(--mono)', paddingTop: 2 }}>{i + 1}</span>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{ fontSize: 13.5, lineHeight: 1.45, fontWeight: deep ? 600 : 400 }}>{q}</div>
+                    {a && shown && <div style={{ ...body, marginTop: 5, padding: '8px 10px', borderRadius: 9, background: 'var(--surface-2)', userSelect: 'text' }}><Markdown text={a} /></div>}
+                    <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap' }}>
+                      {a && (
+                        <button style={{ ...linkBtn, fontSize: 12, padding: '4px 0', marginTop: 0 }} aria-expanded={shown}
+                          onClick={() => setAnswers((s) => { const n = new Set(s); if (n.has(i)) n.delete(i); else n.add(i); return n; })}>
+                          <I.chevron size={12} style={{ transform: shown ? 'rotate(90deg)' : 'none' }} />{shown ? 'Hide the answer' : 'Show an answer'}
+                        </button>
+                      )}
+                      <button style={{ ...linkBtn, fontSize: 12, padding: '4px 0', marginTop: 0 }}
+                        onClick={() => onAsk(`Quiz me on this question from the reading guide. Ask for my answer first, then tell me what I got right and what I missed, citing pages.\n\nQuestion: ${q}`)}>
+                        <I.ask size={13} />Practise with AI
+                      </button>
+                    </div>
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </section>
         </>
       )}
@@ -176,6 +251,20 @@ export function Refs({ ids }: { ids: string[] }) {
           </Link>
         ) : null;
       })}
+    </div>
+  );
+}
+
+function Points({ title, tone, items }: { title: string; tone: string; items: GuidePoint[] }) {
+  return (
+    <div style={{ marginBottom: 10 }}>
+      <div style={{ fontSize: 12, fontWeight: 700, color: tone, margin: '2px 0 6px' }}>{title}</div>
+      {items.map((x, i) => (
+        <div key={i} style={{ marginBottom: 8 }}>
+          <div style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--ink)', lineHeight: 1.4 }}>{x.point}</div>
+          <div style={{ ...body, userSelect: 'text' }}>{x.detail}</div>
+        </div>
+      ))}
     </div>
   );
 }
