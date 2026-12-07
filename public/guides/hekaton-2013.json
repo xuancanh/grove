@@ -1,260 +1,452 @@
 {
  "id": "hekaton-2013",
- "tldr": "Hekaton is SQL Server's memory-optimised OLTP engine, built into the existing product rather than as a separate database. It gets 10x to 30x less CPU per request from latch-free indexes, optimistic multi-version concurrency control and T-SQL stored procedures compiled to machine code.",
- "why": "SQL Server assumed memory was scarce and data lived on disk pages behind a buffer pool, so even an in-memory lookup cost thousands of instructions and scaling stalled on latches. Microsoft's analysis showed that tuning could give 3x to 4x at best. A 10x to 100x gain needed an engine that executes far fewer instructions, and one that customers could adopt table by table.",
+ "version": 2,
+ "tldr": "Hekaton is a second OLTP engine inside SQL Server for tables declared memory-optimised: rows live only in memory, indexes are latch-free hash tables and Bw-trees, concurrency control is optimistic and multi-versioned with begin/end timestamps on every version, the log is redo-only, and T-SQL procedures that touch only these tables are compiled to C and then to machine code. The organising idea is that a 10 to 100x gain can only come from executing far fewer instructions per transaction, not from better scaling or CPI. Verdict: the right principles, shipped and still in the product, but the paper's numbers mostly measure compilation against an interpreter and say little about aborts, recovery or memory pressure.",
+ "why": "Hekaton is the reference design for an in-memory engine bolted into a disk-based commercial database, and its pieces (timestamp-interval MVCC, commit dependencies, redo-only logging with log-structured checkpoints, cooperative version GC, compiled procedures) recur in nearly every later main-memory system. In interviews it is the natural companion to Silo: same year, same goal, opposite answers on shared timestamps and on how much of the system to rebuild.",
+ "context": "By 2012 a commodity server held 32 cores and a terabyte of DRAM for about $50K, and most OLTP databases fit in that. Yet SQL Server, like DB2 and Oracle, was built on the assumption that data lives on disk pages. Even with every page cached, a transaction pays for the buffer pool (page lookups, pins, latches), the lock manager, per-operation WAL records and an interpreter that walks a plan tree with run-time type checks. Harizopoulos et al. (\"OLTP through the looking glass\", SIGMOD 2008) had shown that in Shore only a small fraction of instructions did useful work; the rest was buffer management, latching, locking and logging in roughly equal parts. On many cores the shared structures underneath (lock table, latches on hot B-tree pages, the log tail) also capped scaling.\n\nThe research answer at the time was to start over. **H-Store** (2008) and its commercial form VoltDB, and initially **HyPer** (2011), partitioned the database by core and ran transactions serially within a partition, removing concurrency control altogether for single-partition work. DORA (2010) assigned data to threads instead of threads to data. Main-memory commercial products (TimesTen, solidDB, the newly launched SAP HANA) were separate systems with their own tooling. Microsoft's constraint was different: it had an installed base that would not migrate to a new DBMS, and it needed something a customer could adopt one table and one procedure at a time, inside the same transactions, backups, catalog and AlwaysOn replication.\n\nThe team's own analysis (in the appendix) set the target. SQL Server already ran OLTP at a CPI around 1.6 and scaled at a factor of 1.89 per doubling of cores on TPC-E; perfect CPI and perfect scaling together would buy only about 3x. So the bet was on instruction count: drop the buffer pool, drop locks and latches, drop the interpreter, and design every structure for memory-resident data. Concurrency control came from Larson et al.'s PVLDB 2011 paper (an optimistic MVCC scheme with timestamp intervals), and the range index from the Bw-tree (Levandoski, Lomet and Sengupta, ICDE 2013), both from Microsoft Research. Unlike the partitioned systems, Hekaton keeps a shared-everything design where any thread can touch any row; the authors built and rejected a partitioned prototype because customer workloads did not partition cleanly. The paper is the overview of the engine as it would ship in SQL Server 2014, with deeper treatments of each part published separately.",
  "contributions": [
-  "A principled argument that big OLTP gains must come from fewer instructions, not better scaling or CPI alone",
-  "Multi-version storage with begin and end timestamps, hash indexes and Bw-tree range indexes, all latch-free, with no partitioning",
-  "Optimistic MVCC with read validation, scan re-checks for phantoms and commit dependencies instead of blocking",
-  "Compilation of T-SQL procedures and table schemas into C and then native DLLs, using one function per plan with gotos",
-  "Log-and-checkpoint durability built on data and delta files, with no index logging and parallel recovery",
-  "Cooperative, non-blocking garbage collection driven by an oldest-active-transaction watermark"
+  "An argument, quantified in an appendix, that order-of-magnitude OLTP gains require cutting instructions per transaction by 90 to 99%, since CPI and scalability together offer about 3x.",
+  "A storage layer with no pages: version records carrying begin/end timestamps and one link field per index, reached only through latch-free hash indexes and Bw-tree range indexes that are never logged and are rebuilt on recovery.",
+  "Integration of optimistic, timestamp-interval MVCC into a product, with commit dependencies and read barriers so that readers never block on transactions in their validation phase.",
+  "A compiler that turns table definitions and T-SQL procedures into C (via a mixed abstract tree and a pure imperative tree), collapsing each query plan into one function connected by gotos.",
+  "Redo-only, commit-time logging and a continuous checkpoint made of append-only data and delta file pairs that are merged as they decay and loaded in parallel on recovery.",
+  "Cooperative, self-throttling garbage collection in which worker threads unlink obsolete versions they meet and take a share of background GC work after each commit."
  ],
  "sections": [
   {
-   "title": "1 Introduction and 2 Design considerations",
+   "title": "1 Introduction",
    "page": 1,
-   "summary": "Memory is cheap enough that most OLTP databases fit in RAM, so Hekaton is a new engine inside SQL Server for chosen tables. The design rests on three principles and one rejection: no partitioning.",
+   "summary": "States the hardware premise (cheap DRAM, many cores, OLTP databases that fit in a terabyte) and the product premise: Hekaton is not a separate DBMS but a table option inside SQL Server. A user declares tables memory-optimised, keeps using T-SQL, can mix Hekaton and regular tables in one transaction, and can convert gradually. It also commits to two technical positions that the rest of the paper defends: no partitioning, and no latches or locks anywhere on the hot path.",
    "notes": [
     {
      "page": 1,
-     "quote": "Most importantly, the Hekaton engine is integrated into SQL",
-     "kind": "key",
-     "note": "Integration is a product decision as much as a technical one. Users flag a table as memory optimised, keep T-SQL, tools and backups, and can migrate one table or procedure at a time. A separate in-memory DBMS would have meant a second system to run."
-    },
-    {
-     "page": 2,
-     "quote": "The only real hope is to reduce the number of instructions execut",
-     "kind": "key",
-     "note": "Throughput is scalability times CPI times instructions per request. Better scaling and CPI give 3x to 4x at most, so a 10x gain means 90% fewer instructions. This arithmetic is why the engine is rebuilt rather than tuned."
-    },
-    {
-     "page": 2,
-     "quote": "All Hekaton’s internal data structures, for example, memory allocators, hash and range indexes",
-     "kind": "method",
-     "note": "Latch-free structures plus optimistic multi-versioning mean no thread ever waits on another. Contended spots in a classic engine, such as the lock manager, log tail and last B-tree page, are removed rather than tuned.",
+     "quote": "years memory prices have dropped by a factor of 10 every 5",
+     "kind": "hindsight",
+     "note": "The design rests on this trend continuing, and it did not. DRAM cost per gigabyte fell steeply until about 2012 and then flattened for most of the following decade, while databases kept growing. Requiring every memory-optimised table to be fully resident therefore aged worse than the rest of the design. Microsoft's own follow-up on moving cold rows out of memory (Project Siberia, PVLDB 2014) never shipped, and the research mainstream turned back to buffer managers that are nearly as fast as in-memory engines when data is hot but can spill to NVMe, as in LeanStore (2018) and vmcache (2023).",
      "refs": [
-      "the-bw-tree-2013"
-     ]
-    },
-    {
-     "page": 2,
-     "quote": "Partitioning works great but only if the workload is also",
-     "kind": "context",
-     "note": "The team built a partitioned prototype and rejected it. A query on a non-partitioning column has to message every partition, and that overhead exceeds the cost of one hash lookup in a shared table. Silo reaches the same conclusion with measurements.",
-     "refs": [
-      "silo-2013"
+      "leanstore-2018",
+      "vmcache-and-exmap-2023"
      ]
     }
    ]
   },
   {
-   "title": "3 Architecture and 4 Storage and indexing",
+   "title": "2 Design considerations",
+   "page": 2,
+   "summary": "Argues that throughput can rise only through better scaling, lower CPI or fewer instructions, and that only the last can deliver 10x or more. From that follow three principles: indexes designed for memory and not logged; no latches, spinlocks or lock table; and compilation of requests into specialised machine code. It then defends a shared-everything design against the partition-per-core approach of H-Store, VoltDB, HyPer and DORA, using the example of a query on a non-partitioning column that must fan out to every partition.",
+   "notes": [
+    {
+     "page": 2,
+     "quote": "The only real hope is to reduce the number of instructions",
+     "kind": "key",
+     "note": "This is the thesis of the whole engine, and it explains choices that look excessive in isolation. Each removed layer (buffer pool page lookups and pins, lock manager calls, per-record log records, interpreter dispatch and type checks) is a constant factor in instructions, and only by removing all of them at once does the product reach 90% fewer. It also explains why the paper's experiments report CPU cycles per call rather than latency: cycles are the quantity the design was built to minimise. The limit of the argument is that it treats the three factors as independent, which the appendix note takes up."
+    },
+    {
+     "page": 2,
+     "quote": "There are no latches or spinlocks on any",
+     "kind": "critique",
+     "note": "True for latches, but not the same as having no shared hot spot. Every committing transaction increments one global timestamp counter, every reader that meets a transaction ID in a version header consults the shared transaction map, and all commits funnel into SQL Server's single log. At 12 cores (the largest machine in the paper) these are invisible. Yu et al.'s simulation of 1,000 cores (\"Staring into the Abyss\", VLDB 2014) found timestamp allocation to be a first-order bottleneck for timestamp-based protocols, which is why Silo (SOSP 2013) used coarse epochs and TicToc (2016) derived timestamps from the data instead.",
+     "refs": [
+      "silo-2013"
+     ]
+    },
+    {
+     "page": 2,
+     "quote": "Partitioning works great but only if the workload is also",
+     "kind": "key",
+     "note": "The most consequential architectural decision in the paper, and history sided with it for single-node engines. Partition-per-core designs make single-partition transactions nearly free but make everything else (secondary-index lookups, multi-partition updates, skewed partitions) slow, and real customer schemas are full of those. After 2013 most in-memory engines (Silo, HyPer after it moved to MVCC in 2015, MemSQL's rowstore, Oracle's in-memory work) were shared-everything with optimistic or multi-version control. The paper's evidence is weaker than its conclusion, though: the prototype it says it built and studied is not described or measured.",
+     "refs": [
+      "calvin-2012"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "3 High-level architecture and 4 Storage and indexing",
    "page": 3,
-   "summary": "Hekaton has a storage engine, a compiler and a small runtime, and reuses the SQL Server catalog, optimiser, transaction log and AlwaysOn. Records are immutable versions linked into hash and Bw-tree indexes, and every update makes a new version.",
+   "summary": "Hekaton consists of a storage engine, a compiler and a small runtime, and reuses SQL Server's catalog, optimiser, transaction coordination, AlwaysOn and log. Records are versions with a header holding Begin and End timestamps (or a transaction ID while a writer is active) and one link pointer per index; each index chains versions through its own link field. A read at logical time RT sees the one version whose valid interval contains RT. An update writes the transaction ID into the old version's End field and the new version's Begin field, links the new version into every index, and after commit replaces both IDs with the commit timestamp.",
    "notes": [
     {
      "page": 3,
-     "quote": "Hekaton supports two types of indexes: hash indexes which are implemented using",
-     "kind": "definition",
-     "note": "Hash indexes serve point lookups on lock-free hash tables. Range indexes are Bw-trees, a lock-free B-tree variant. Records are only reached through an index, and each index uses one link field in the version record."
+     "quote": "two types of indexes: hash indexes which are implemented using",
+     "kind": "limitation",
+     "note": "The hash index is a fixed array of buckets whose count is set when the table is created, and the paper never mentions this. Too few buckets and every lookup walks a long chain that also holds old versions of every key in the bucket, so a long-running reader that delays GC lengthens chains for everyone. Too many and memory is wasted and full scans slow down. In SQL Server 2014 changing the count meant dropping and recreating the table; 2016 allowed an offline rebuild through ALTER TABLE. Choosing BUCKET_COUNT became one of the main tuning chores of the feature, a cost that a B-tree-only design would not have."
     },
     {
      "page": 3,
-     "quote": "A version’s valid time is defined by timestamps stored in",
-     "kind": "definition",
-     "note": "Each version has Begin and End timestamps. A reader at time T sees only the version whose range covers T, and valid ranges for one record never overlap, so at most one version is visible."
+     "quote": "Each index requires a link field in the record.",
+     "kind": "critique",
+     "note": "Indexes point directly at version records, and each version sits on one chain per index. The consequence is that every update, even one that changes no indexed column, creates a version that must be linked into every index on the table, and every GC removal must unlink it from every index. Write cost therefore grows with the number of indexes, which is why the 2014 release capped tables at eight. The 2017 MVCC evaluation by Wu et al. measured exactly this trade-off and found that logical pointers (indexes pointing to a stable row identifier) are cheaper for update-heavy tables with several secondary indexes.",
+     "refs": [
+      "an-empirical-evaluation-of-in-memory-mvcc-2017"
+     ]
     },
     {
      "page": 4,
-     "quote": "Note that transaction 75 has stored its transaction Id in the Begin",
-     "kind": "method",
-     "note": "While a transaction is in flight it writes its own ID into the Begin of new versions and the End of old ones. An ID in End acts as a write lock on the old version, and an ID in Begin tells readers the new version is not yet committed. At commit the timestamps are overwritten."
+     "quote": "stored in the End field prevents other transactions from updating",
+     "kind": "key",
+     "note": "This is Hekaton's write-write conflict rule: first writer wins, detected eagerly. A second transaction that tries to update a version whose End field already holds a live transaction ID does not wait, it aborts at once. That keeps the engine free of lock waits and deadlocks, but it moves the cost to the application: a hot row (a counter, an inventory record) produces a stream of aborts that the client must retry, and SQL Server surfaces these as update-conflict errors that every caller of a memory-optimised table has to handle. A lock-based engine would queue those writers instead. The paper's experiments use a workload with no hot rows, so the abort rate is never reported."
     }
    ]
   },
   {
    "title": "5 Programmability and query processing",
    "page": 4,
-   "summary": "Stored procedures and table definitions are turned into C by way of two tree forms, then compiled into DLLs. Compilation trades ad hoc flexibility for far fewer instructions per query, and imposes some restrictions. An interop layer lets normal queries touch Hekaton tables.",
+   "summary": "The compiler reuses SQL Server's parser, name resolution and optimiser, converts the resulting plan and procedural logic into a mixed abstract tree, lowers it to a pure imperative tree, emits C, and builds a DLL with the Visual C++ compiler. Tables are compiled too, because the storage engine treats records as opaque and needs generated callbacks for hashing, comparison and log serialisation. Query plans become a single function whose operators are joined by labels and gotos, which removes call overhead and lets the generated code skip operators with no work to do. Compiled procedures carry restrictions (fixed options, a fixed security context, schema binding, one atomic transaction), and an interop layer lets ordinary interpreted T-SQL reach Hekaton tables for everything else.",
    "notes": [
     {
      "page": 4,
-     "quote": "The reason is that the Hekaton storage engine treats records",
-     "kind": "method",
-     "note": "Even table creation generates code, because the engine does not know the record layout. Compiled callbacks for hashing, comparing and logging a record make index operations cheap."
+     "quote": "Our primary goal is to support efficient execution of compile",
+     "kind": "limitation",
+     "note": "Compile-once-execute-many is the right model for stored-procedure OLTP, but the cost of compiling is never measured. Going through C and a full optimising C compiler takes seconds per procedure, where HyPer's LLVM path (Neumann, VLDB 2011) takes milliseconds. That latency shows up in deployment, in recovery (the DLLs for tables must be regenerated when a database comes online) and above all in schema change. Applications that issue ad hoc SQL, which is most of them, get none of this benefit and go through interop instead.",
+     "refs": [
+      "efficiently-compiling-efficient-query-plans-for-2011"
+     ]
+    },
+    {
+     "page": 4,
+     "quote": "It may not be obvious why table creation requires code genera",
+     "kind": "hindsight",
+     "note": "Compiling the table layout into callbacks makes index operations fast, but it fixes the schema into machine code. In SQL Server 2014 memory-optimised tables could not be altered at all and natively compiled procedures could not be modified, only dropped and recreated. SQL Server 2016 added ALTER TABLE, implemented by building a new copy of the table with the new layout, which runs offline and needs memory for both copies at once. Schema agility was the price of specialisation, and it was one of the reasons adoption stayed narrow."
     },
     {
      "page": 5,
-     "quote": "Instead, we collapse an entire query plan into a single function using labels and gotos",
-     "kind": "key",
-     "note": "Operators do not call each other. Control jumps directly between labels in one function, so intermediate operators that do no work are skipped entirely. The authors found this gave the fewest instructions and smallest binary, even against inlining."
+     "quote": "an entire query plan into a single function using labels and gotos",
+     "kind": "context",
+     "note": "Hekaton and HyPer arrived at the same conclusion from different directions: the Volcano iterator's virtual call per tuple is pure overhead once data is in memory. HyPer reorganised plans around pipelines and generated LLVM IR in a push model; Hekaton kept the iterator interface conceptually but compiled its entry points into labels in one C function. For OLTP, where plans touch a handful of rows, the gain comes less from tight loops and more from removing run-time checks, permission checks and type dispatch. For analytics the picture is more mixed: Kersten et al. (VLDB 2018) show vectorised interpretation can match compiled code on many queries.",
+     "refs": [
+      "efficiently-compiling-efficient-query-plans-for-2011",
+      "everything-you-always-wanted-to-know-about-compi-2018"
+     ]
     },
     {
      "page": 6,
-     "quote": "Fourth, compiled stored procedures must execute in the context of a single transaction",
+     "quote": "Queries currently can include inner joins, sort and",
      "kind": "limitation",
-     "note": "Procedures must also be schema bound, run under a fixed security context and take options at compile time. Each limit removes a runtime check, but together they restrict what compiled code can do. Interop covers the rest."
+     "note": "The first release's compiled surface was small: no outer joins, no OR in predicates, no subqueries, no access to regular tables, and many data types and constraints missing from memory-optimised tables (foreign keys, check constraints, large objects). Porting a real procedure usually meant rewriting it. Most of these gaps closed in SQL Server 2016, but the lesson stands: a compiled path that covers only part of the language turns every unsupported feature into a migration project, which is why later systems (HyPer, Umbra) compile everything or fall back automatically."
     }
    ]
   },
   {
    "title": "6 Transaction management",
    "page": 6,
-   "summary": "Hekaton gives snapshot, repeatable read and serializable isolation with optimistic MVCC. A serializable transaction validates at commit that nothing it read changed and that no phantom appeared. Transactions that depend on one in validation take a commit dependency rather than wait.",
+   "summary": "Serializability is defined operationally: a transaction is serializable if its reads, repeated at its end timestamp, would return the same data. That gives two checks at commit: read stability (versions read are still current) and phantom avoidance (rescanning finds no new versions). Repeatable read needs only the first, snapshot and read committed need neither. Readers use the transaction's start time as their logical read time. A transaction that reads data from another transaction still in validation takes a commit dependency instead of blocking, and its results are held back by a read barrier until the dependency clears. Commit means the log record is durable; afterwards, a post-processing pass writes the commit timestamp into every touched version.",
    "notes": [
     {
      "page": 6,
-     "quote": "However, a transaction is serializable if we can",
+     "quote": "guarantee that it would see exactly the same data if all its reads",
      "kind": "key",
-     "note": "Snapshot isolation reads at the start and writes at the end. If every read would give the same result when repeated at commit time, the transaction behaves as if it ran at one instant. That gives the two checks: read stability and phantom avoidance."
+     "note": "This sentence is the protocol. Snapshot isolation reads at the start and writes at the end, which is what allows write skew; Hekaton closes the gap by checking at the end timestamp that the start-time view is unchanged, which makes the transaction equivalent to one that ran entirely at its commit point. It is classic backward-validation OCC (Kung and Robinson, 1981) applied to versions. Compare SSI (Cahill et al., SIGMOD 2008), which keeps snapshot reads and instead tracks read-write antidependencies to abort only dangerous patterns. In practice most Hekaton workloads ran at SNAPSHOT, as the paper's own Figure 4 does, so the serializable path is the one least exercised.",
+     "refs": [
+      "serializable-isolation-for-snapshot-databases-2008",
+      "a-critique-of-ansi-sql-isolation-levels-1995"
+     ]
     },
     {
      "page": 7,
-     "quote": "To check for phantoms, it repeats all its index scans looking for versions",
-     "kind": "method",
-     "note": "A scan set records how to repeat each scan. Validation costs extra work, but the versions are likely still in L1 or L2 cache. Lower isolation levels skip some or all of it."
+     "quote": "While validation may sound expensive",
+     "kind": "critique",
+     "note": "The argument that validation is cheap because the versions are still in L1 or L2 cache holds for a transaction that touched a few dozen rows, and the paper offers nothing beyond it. Phantom detection repeats every index scan, so a transaction that scanned ten thousand rows pays for that scan twice, and the second pass can fail and throw away all the work. No experiment reports validation cost, abort rates, or behaviour of long or scan-heavy serializable transactions. Silo faced the same problem and validated per-record TIDs plus B-tree node versions, which avoids rescanning ranges.",
+     "refs": [
+      "silo-2013"
+     ]
     },
     {
      "page": 7,
-     "quote": "To preserve the non-blocking nature of Hekaton, we have T1 take a commit de",
-     "kind": "method",
-     "note": "A transaction that reads uncommitted data from one in validation proceeds speculatively and may commit only if that transaction commits. The cost is cascading aborts, and read barriers hold back results so clients never see uncommitted values."
-    },
-    {
-     "page": 7,
-     "quote": "A transaction T is committed as soon as its changes to the data",
-     "kind": "definition",
-     "note": "The commit point is the log write. After that the transaction goes back through its write set and replaces its ID with its end timestamp in each version."
+     "quote": "proceed and take a commit dependency on T2",
+     "kind": "key",
+     "note": "Why this exists: between acquiring its end timestamp and hardening its log record, a transaction's new versions carry only its ID, and that window includes a log I/O, so it can last milliseconds. A reader that waited would reintroduce blocking on I/O, the thing the design removes. Taking a speculative dependency lets the reader run on, at the price of possible cascading aborts and a read barrier so no client sees uncommitted data. Cascades are rare because the writer has already passed validation and fails only on log or system errors. The shipped product also caps how many dependencies one transaction may hold, a limit the paper does not mention."
     }
    ]
   },
   {
-   "title": "7 Durability and 8 Garbage collection",
+   "title": "7 Transaction durability",
    "page": 7,
-   "summary": "Durability uses one log record per transaction and continuous streaming checkpoints made of data and delta files. Indexes are never logged and are rebuilt on recovery. Old versions are removed once no active transaction can see them, with all worker threads helping.",
+   "summary": "Durability uses a log and a continuous checkpoint, both written sequentially. Each transaction writes one log record at commit with its new versions and the keys of deleted versions, with no undo information and nothing about indexes. Checkpoints convert sections of the log into append-only data files (versions inserted in a timestamp range) paired with delta files (IDs of versions later deleted), listed in an inventory; adjacent pairs are merged when their live fraction drops. Recovery loads file pairs in parallel, filtering deleted rows with the delta file and inserting with one thread per core, then replays the log tail.",
    "notes": [
     {
      "page": 8,
-     "quote": "Generating a log record only at transaction commit time is possible because",
-     "kind": "method",
-     "note": "Dirty data never reaches disk, so there is no write-ahead logging and no undo. One redo-only record per transaction means fewer, larger writes and group commit. The paper reports 57% less log output in one test."
+     "quote": "Hekaton does not use write-ahead logging (WAL) to",
+     "kind": "key",
+     "note": "This is where memory residency pays off in recovery. ARIES needs undo because it allows steal: a buffer manager may write uncommitted pages to disk to make room. Hekaton never writes dirty data anywhere, so after a crash there is nothing to undo, and since it never evicts there is no reason to log before commit either. One record per transaction at commit also takes pressure off the log tail. The flip side is that no-steal is only possible because nothing is ever evicted; the moment a design lets cold data leave memory, it has to reintroduce some form of undo or versioned writeback.",
+     "refs": [
+      "aries-1992"
+     ]
     },
     {
      "page": 8,
-     "quote": "A delta file stores information about which versions contained in",
-     "kind": "definition",
-     "note": "Data files hold inserted versions for a timestamp range. A paired delta file lists which of them were later deleted. Recovery loads each pair independently and in parallel, filtering deleted rows."
+     "quote": "with SQL Server leverages only a single log stream per database",
+     "kind": "hindsight",
+     "note": "The engine was designed for many log streams, which works because serialisation order comes from end timestamps rather than log position, but the shipped integration wrote everything into SQL Server's one log, shared with disk-based tables. The paper says this was sufficient because Hekaton logs less; at 12 cores it probably was. Parallel logging became its own research line (SiloR, OSDI 2014; Taurus, VLDB 2020), and on Azure the log was later pulled out into a separate service in Socrates (SIGMOD 2019), which is where Microsoft actually attacked the log bottleneck.",
+     "refs": [
+      "socrates-2019",
+      "silo-2013"
+     ]
     },
     {
      "page": 8,
      "quote": "The solution to this problem is to merge temporally adjacent data",
-     "kind": "method",
-     "note": "As deletes accumulate, data files hold less live data and recovery gets slower. Merging adjacent files that fall below an active-content threshold keeps recovery time bounded."
+     "kind": "context",
+     "note": "Read the checkpoint as an LSM-tree keyed by commit timestamp. Data files are immutable runs, delta files are tombstones, and merging pairs whose live fraction has dropped is compaction, with the same space amplification trade-off. Under an update-heavy workload, many data files are mostly dead, so the on-disk footprint of durable memory-optimised tables ran to several times their size in memory, and Microsoft's sizing guidance later told customers to provision disk accordingly. SQL Server 2016 reworked checkpoint processing to run with multiple threads and larger files.",
+     "refs": [
+      "the-lsm-tree-1996"
+     ]
     },
     {
      "page": 9,
-     "quote": "Any version whose end timestamp is less than the current oldest active",
-     "kind": "key",
-     "note": "Garbage means invisible to every active transaction, not unreachable. A background thread computes the oldest active transaction's begin time and anything that ended before it can go."
+     "quote": "thread per core to handle parallel insertion of the data produced by",
+     "kind": "limitation",
+     "note": "Recovery is parallel, but it has to reload every row and rebuild every index from scratch, because indexes are never persisted. Restart time therefore scales with the size of the in-memory data, not with the amount of recent activity as in ARIES, and the database is not usable until loading completes. The paper reports no recovery times at all. For a few hundred gigabytes this means minutes of downtime on restart, which is why production deployments relied on AlwaysOn secondaries that already hold the tables in memory rather than on crash recovery."
+    }
+   ]
+  },
+  {
+   "title": "8 Garbage collection",
+   "page": 9,
+   "summary": "A version is garbage once no active or future transaction can see it: when it was deleted by a committed transaction older than the oldest active transaction, or created by a transaction that rolled back. A GC thread computes the oldest-transaction watermark. Worker threads unlink garbage versions they meet during scans, which keeps hot index regions clean; a background process sweeps cold regions and versions still linked from other indexes. Later versions spread background GC work across all worker threads, each taking a little after acknowledging a commit, which also throttles the rate at which garbage is produced.",
+   "notes": [
+    {
+     "page": 9,
+     "quote": "sion whose end timestamp is less than the current oldest active",
+     "kind": "limitation",
+     "note": "A single global watermark means one long-running transaction pins every version created after it began, across every table. In a disk engine that costs disk space; in an engine that must keep everything in memory, it can exhaust the memory budget and make inserts fail. It also lengthens hash chains, slowing every lookup. Later in-memory MVCC work made GC precise: HANA collects versions between active snapshots, and Steam (Böttcher et al., VLDB 2019) prunes the middle of version chains so that one old reader no longer keeps everything alive.",
+     "refs": [
+      "an-empirical-evaluation-of-in-memory-mvcc-2017"
+     ]
     },
     {
      "page": 10,
-     "quote": "it allows the system to self-throttle",
+     "quote": "user thread from accepting more transactional work until a bit of",
      "kind": "method",
-     "note": "A single GC thread could not keep up on update-heavy loads, so workers each do a little GC work after committing. A worker cannot take new work until it has retired some garbage, so garbage cannot be produced faster than it is cleaned."
+     "note": "A small but well-judged piece of engineering. The first design used dedicated GC threads, and the paper admits they could not keep up with update-heavy loads. Making each worker pay a slice of GC before taking new work ties collection to the rate of garbage creation, so the system slows itself slightly instead of letting versions pile up until memory runs out. It is the same idea as LSM write stalls or allocation-rate pacing in concurrent language GCs: backpressure at the source is cheaper than a collector that falls behind."
     }
    ]
   },
   {
    "title": "9 Experimental results",
    "page": 10,
-   "summary": "Compiled Hekaton procedures use roughly 5% of the CPU cycles of the regular engine on lookups and updates. Under a contended order-entry workload the regular engine plateaus while Hekaton keeps scaling.",
+   "summary": "Two experiments. On a four-core workstation with 1M-row tables fully in memory, a natively compiled procedure on a Hekaton hash index is compared with an interpreted procedure on a regular B-tree table: lookups use 10.8x to 20x fewer cycles, updates 20x to 31x fewer, with 57% less log. On a 12-core, two-socket server, an order-entry workload where 60 streams insert 100 order lines per transaction scales from 2,312 transactions per second on regular SQL Server to 7,709 through interop and 36,375 with compiled procedures; a contention-free rewrite of the regular engine reaches 5,834.",
    "notes": [
     {
      "page": 10,
-     "quote": "The speedup is 20X when doing 10 or more lookups per call",
+     "quote": "The speedup is 20X when doing 10 or more lookups per call.",
      "kind": "result",
-     "note": "Table 1 shows 10.8x for one lookup, diluted by fixed call and transaction overhead, rising to about 20x for larger calls. That is about 2.7 million lookups a second on one core."
-    },
-    {
-     "page": 10,
-     "quote": "The speedup is even higher than for lookups, reaching around",
-     "kind": "result",
-     "note": "Updates reach about 30x. Part of this is the shorter code path and part is less logging and no latching or lock management."
+     "note": "Read Table 1 as a fixed cost plus a per-row cost. The interpreted path spends about 0.73M cycles on a single-lookup call, roughly 275 microseconds of CPU at 2.67 GHz, which is the per-call overhead the design set out to remove; the compiled path spends 40K. At scale, compiled lookups cost about 1,000 cycles each. But each comparison changes three things at once (storage engine, index type, interpreter versus compiled code), so the table cannot say which part matters. The update experiment also ran with write caching on the log disk, so neither table says anything about commit latency."
     },
     {
      "page": 11,
-     "quote": "Going from 2 core to 12 cores throughput increases from 984 to 2,312",
+     "quote": "Converting the table to a Hekaton table and accessing it through",
      "kind": "result",
-     "note": "Regular SQL Server scales only 2.3x across 6x the cores, with CPU use stuck near 40% because of latch contention. Hekaton scales 5.1x, and compiled procedures reach 36,375 transactions a second, 15.7x the regular engine."
+     "note": "Figure 7 is more informative than its headline. Interop runs the regular interpreter against Hekaton storage, so it isolates the storage engine: 7,709 transactions per second against 5,834 for a contention-free regular engine, about 1.3x. Compiling the procedure then gives 36,375, another 4.7x. So most of the 15.7x comes from removing interpretation, and the latch-free, lock-free storage layer mainly buys scalability under contention rather than raw efficiency. That matters for customers who cannot move logic into compiled procedures."
     },
     {
      "page": 11,
-     "quote": "We were wondering what the performance of the regular SQL Server engine",
-     "kind": "result",
-     "note": "A control experiment removes contention from regular SQL Server by partitioning. Peak throughput rises to 5,834, still below Hekaton's interop path at 7,709. Contention is not the whole story: the per-request instruction count matters too."
+     "quote": "We were wondering what the performance of the regular SQL",
+     "kind": "critique",
+     "note": "The fair baseline appears almost as an afterthought, and the way it was built is telling: the authors partitioned the database and rewrote the procedure so transactions would not interfere, exactly the approach Section 2 rejects as impractical for customers. The 15.7x headline is measured against a regular engine stuck at 40% CPU on latch contention, a workload chosen to show that pathology. There is also no comparison with any other in-memory engine (VoltDB, HyPer, TimesTen), no TPC-C or TPC-E, no abort rate, and nothing beyond 12 cores."
+    }
+   ]
+  },
+  {
+   "title": "12 Appendix",
+   "page": 12,
+   "summary": "Models system throughput as instructions retired times CPI times a scalability factor raised to the log of the core count. With SQL Server's CPI near 1.6 and a scalability factor of 1.89 per doubling on TPC-E up to 256 cores, halving CPI and perfect scaling would together give about 3.1x, so only cutting instructions can deliver 10 to 100x.",
+   "notes": [
+    {
+     "page": 12,
+     "quote": "With a CPI of less than 1.6 achieved on some common OLTP",
+     "kind": "critique",
+     "note": "The model treats instructions, CPI and scaling as independent, and they are not. Strip away interpreter and buffer-pool code and what remains is mostly pointer chasing through hash chains and version headers, which tends to raise CPI because a larger share of the remaining instructions stall on cache misses. The scalability factor is also workload-specific: the paper's own Figure 7 shows regular SQL Server going from 984 to 2,312 transactions per second between 2 and 12 cores, a factor of about 1.4 per doubling, far below the 1.89 measured on TPC-E. The conclusion that instruction count matters most survives, but the 3x ceiling is softer than presented."
     }
    ]
   }
  ],
+ "evaluation": "The evaluation is short and built to support two claims: Hekaton uses far fewer CPU cycles per request, and it keeps scaling where the regular engine stops. The first set of experiments runs on a four-core Xeon W3520 workstation with 6 GB of memory and two 1M-row tables, one memory-optimised with a hash index, one regular with a B-tree, both fully cached. Lookups get 10.8x to 20.4x cheaper and updates 20.2x to 31.4x, with 2.7M lookups and 1.9M updates per second per core. The second runs an order-entry workload on a 12-core, two-socket Xeon X5650 with SSD logs and shows Figure 7: 2,312 transactions per second for regular SQL Server, 7,709 through interop and 36,375 compiled, with Hekaton scaling 5.1x from 2 to 12 cores.\n\nHow to read it. Every CPU comparison changes the storage engine, the index type and the execution model at the same time, so the tables measure the whole package against an interpreter. Figure 7's interop line is the only clean separation, and it says the storage engine alone is worth about 1.3x over a contention-free regular engine while compilation is worth about 4.7x. The 15.7x headline is against a baseline crippled by latch contention at 40% CPU, on a workload picked because customers hit that problem; it is a fair illustration of the pathology, not a general speedup. The contention-free baseline was produced by partitioning and rewriting the application, the very approach the design section rejects.\n\nWhat is missing. No abort rates, though optimistic control with first-writer-wins is exactly where they matter. No latency or tail latency; update experiments even enabled write caching on the log disk. No validation cost for serializable transactions or long scans. No recovery time, checkpoint overhead or disk footprint, though recovery rebuilds every index. No memory overhead per row (version headers, one pointer per index, hash bucket arrays). No comparison with another in-memory engine or with a standard benchmark, and nothing above 12 cores, so the claim of having no scalability bottlenecks is untested where a global timestamp counter or the single log would start to show. The claims that do follow: compiled, memory-optimised OLTP uses an order of magnitude fewer cycles than SQL Server's interpreted path, and removing latches removes the scaling collapse in this workload.",
+ "strengths": [
+  {
+   "point": "Diagnosis drives the design",
+   "detail": "The appendix's instruction-count argument is simple and mostly right, and it justifies removing every layer at once rather than tuning one. The experiments are aligned with it (cycles per call), so the reader can check the central claim directly."
+  },
+  {
+   "point": "Integration as a product strategy",
+   "detail": "Making memory-optimised a table option inside SQL Server, with shared catalog, optimiser, transactions, log and AlwaysOn, let customers adopt it one table at a time. That avoided the fate of many separate in-memory products and is the main reason the engine is still shipping a decade later."
+  },
+  {
+   "point": "A coherent non-blocking transaction design",
+   "detail": "Timestamp intervals on versions, first-writer-wins conflicts, commit dependencies with read barriers and redo-only logging fit together so that no thread ever waits on a lock or latch on the normal path. Each piece covers a gap left by another, for example commit dependencies cover the log-write window that would otherwise make readers block."
+  },
+  {
+   "point": "Recovery and GC built for parallelism",
+   "detail": "Checkpoints as append-only data/delta pairs make recovery embarrassingly parallel at file-pair granularity, and cooperative, self-throttling GC avoids both pause times and runaway version growth. Both are sound patterns that later systems repeated."
+  },
+  {
+   "point": "The shared-everything call",
+   "detail": "Rejecting per-core partitioning was a bet against the research fashion of 2008 to 2012 (H-Store, VoltDB, DORA), and later engines largely confirmed it. Fan-out to every partition for non-aligned queries is a real cost the paper explains clearly."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Everything must fit in memory",
+   "detail": "There is no buffer pool and no eviction, so a table's whole working set and its version history must fit in DRAM, and running out of memory causes failures rather than slowdowns. DRAM prices stopped falling soon after, and Project Siberia's cold-data work never shipped. LeanStore and vmcache later showed that a well-built buffer manager loses little when data is hot."
+  },
+  {
+   "point": "Optimism without contention data",
+   "detail": "First-writer-wins aborts the second writer immediately and serializable validation repeats reads and scans, so hot rows and long transactions mean wasted work and client retries. The paper reports no abort rate and its workloads avoid hot rows. Applications had to add retry logic for update conflicts."
+  },
+  {
+   "point": "Compilation narrows the audience",
+   "detail": "The large gains need logic in natively compiled procedures with a restricted language surface, schema binding and a seconds-long C compile. Ad hoc SQL goes through interop, which the paper's own Figure 7 shows is about 1.3x better than a contention-free regular engine, not 15x."
+  },
+  {
+   "point": "Index design costs on writes",
+   "detail": "Direct version pointers mean every update links a new version into every index, and fixed-size hash tables need a bucket count chosen up front. The Bw-tree range index was later shown by Wang et al. (SIGMOD 2018) to trail simpler concurrent B+-trees and ART on modern CPUs."
+  },
+  {
+   "point": "Shared hot spots remain",
+   "detail": "A global timestamp counter, the transaction map and SQL Server's single log stream are shared by every transaction. They do not show at 12 cores but are the known limits at higher core counts, which Silo's epochs and later parallel logging addressed."
+  },
+  {
+   "point": "Recovery and operations unmeasured",
+   "detail": "Rebuilding every index on restart makes recovery time proportional to data size, checkpoints can take several times the table's memory size on disk, and the GC watermark lets one long transaction hold memory hostage. None of this is measured, though each shaped real deployments."
+  }
+ ],
+ "hindsight": "Hekaton shipped as In-Memory OLTP in SQL Server 2014 and is still in SQL Server and in Azure SQL's premium tiers. The first release was hemmed in by restrictions: no ALTER TABLE, no foreign keys or check constraints, a short list of data types, eight indexes per table, no outer joins or OR in compiled procedures, and a recommended ceiling on durable in-memory data. SQL Server 2016 removed most of these, added natively compiled functions, allowed a columnstore index on a memory-optimised table for operational analytics, and parallelised checkpointing. Even so, adoption settled on a narrower set of uses than the paper implied: session-state stores, high-rate ingest and staging tables, non-durable tables and memory-optimised table variables as a faster tempdb, and a few hot tables in otherwise ordinary databases. Converting a whole application rarely made sense given memory limits, retry logic and schema rigidity.\n\nThe principles aged well. Timestamp-interval MVCC with in-place headers, latch-free structures, redo-only logging for memory-resident data and compiled transactions are now standard vocabulary. HyPer moved from partitioned serial execution to MVCC in 2015 (Neumann, Mühlbauer and Kemper), with precise validation instead of rescanning; Silo, published the same year, removed the shared timestamp counter with epochs and became the template for many-core OCC research (TicToc, Cicada, and the 2017 MVCC evaluation that compared Hekaton-style choices against alternatives). That evaluation found Hekaton's specific choices, append-only version chains with physical index pointers and tuple-level GC, not uniformly best, and that version storage and GC matter more than the protocol.\n\nThe Bw-tree is the piece that aged worst. Wang et al.'s \"Building a Bw-Tree Takes More Than Just Buzz Words\" (SIGMOD 2018) built an optimised open-source version and found it slower than a B+-tree with optimistic lock coupling, Masstree and ART, largely because of mapping-table indirection and delta-chain traversal. Lock-free was not the same as fast.\n\nThe memory-only assumption aged badly. DRAM cost per gigabyte stopped falling, data kept growing, and NVMe SSDs made a fast buffer manager attractive again. LeanStore (2018), Umbra (2020) and vmcache (2023) show that a design with pointer swizzling or virtual-memory tricks gets close to in-memory speed when data is hot and degrades gracefully when it is not, which Hekaton cannot. Finally, the log: Microsoft's own next big transaction-engine redesign, Socrates (2019), separated the log into its own service, showing that the bottleneck the paper waved away as sufficient for now was the one that mattered at cloud scale.",
+ "future": "Keep the transaction design: timestamp intervals in version headers, eager first-writer-wins detection, commit dependencies over blocking, and redo-only commit-time logging for state that never leaves memory unlogged. Keep compiled transactions, but compile through LLVM or an adaptive scheme like Umbra's, so a plan starts interpreted and is compiled in milliseconds only when hot, and cover the whole language with automatic fallback.\n\nChange the storage assumptions. Put a buffer manager back underneath, in the LeanStore or vmcache style, so hot data runs at in-memory speed and cold data spills to NVMe; then the engine needs versioned writeback and some undo, but it stops failing when memory runs out. Replace the fixed hash table and the Bw-tree with a resizable hash index and a B+-tree with optimistic lock coupling or ART. Use indirection (logical row IDs) for secondary indexes, so updates to non-key columns do not touch every index, and delta-based version storage with precise GC in the Steam style, so one long reader cannot pin all history.\n\nRemove the remaining shared points: epoch-based or decentralised timestamps in place of a global counter, and parallel log streams, which the design already permits. In a cloud deployment, write the log to a separate durable service and checkpoints to object storage, as Socrates does, and let replicas serve reads from their own in-memory copy.\n\nOpen problems remain: optimistic control on hot rows still needs a fallback (batching, reordering or pessimistic mode for contended keys), and restart time for multi-terabyte in-memory state still depends on how fast you can rebuild indexes.",
+ "refs": [
+  "silo-2013",
+  "an-empirical-evaluation-of-in-memory-mvcc-2017",
+  "the-bw-tree-2013",
+  "efficiently-compiling-efficient-query-plans-for-2011",
+  "aries-1992",
+  "leanstore-2018",
+  "vmcache-and-exmap-2023",
+  "socrates-2019",
+  "the-adaptive-radix-tree-2013",
+  "cache-craftiness-for-fast-multicore-key-value-st-2012",
+  "serializable-isolation-for-snapshot-databases-2008",
+  "calvin-2012",
+  "the-lsm-tree-1996"
+ ],
  "terms": [
   {
-   "term": "Latch-free",
-   "meaning": "A data structure that threads update with atomic instructions and without latches or spinlocks, so no thread blocks another."
+   "term": "Memory-optimised table",
+   "meaning": "A table declared with the memory_optimized option, stored entirely in memory and managed by Hekaton rather than the regular page-based engine; durable by default, optionally schema-only (non-durable)."
   },
   {
    "term": "Valid time",
-   "meaning": "The Begin to End timestamp range during which a record version is visible to readers."
+   "meaning": "The interval between a version's Begin and End timestamps, the commit times of the transactions that created and replaced it; a reader sees the version whose interval contains its logical read time."
+  },
+  {
+   "term": "Logical read time",
+   "meaning": "The timestamp as of which a transaction reads. The design allows any value between its start and now, but Hekaton always uses the start time."
+  },
+  {
+   "term": "End timestamp",
+   "meaning": "The timestamp a transaction acquires when it begins commit processing; it fixes the transaction's position in the serialisation order and is the point at which reads are validated."
+  },
+  {
+   "term": "Read stability",
+   "meaning": "The serializable check that every version a transaction read is still the visible version at its end timestamp, so nothing in its view has been updated or deleted."
+  },
+  {
+   "term": "Phantom avoidance",
+   "meaning": "The serializable check, done by repeating each index scan at commit, that no new versions satisfying the scan's predicate have become visible."
   },
   {
    "term": "Commit dependency",
-   "meaning": "A promise by a transaction that read or skipped uncommitted data to commit only if the other transaction commits."
+   "meaning": "A speculative dependency a transaction takes when it reads data from a transaction that is validating but not yet durable; it may commit only if that transaction commits."
   },
   {
    "term": "Read barrier",
-   "meaning": "Holding a transaction's results back from the client until all its commit dependencies have cleared."
+   "meaning": "Holding a transaction's result set back from the client until all its commit dependencies have cleared, so no client sees data that might be rolled back."
   },
   {
    "term": "Interop",
-   "meaning": "Operators that let the normal SQL Server engine and interpreted procedures read and write memory-optimised tables."
+   "meaning": "The path by which ordinary interpreted T-SQL plans read and write Hekaton tables, giving full language coverage at much lower speed than compiled procedures."
+  },
+  {
+   "term": "Natively compiled stored procedure",
+   "meaning": "A T-SQL procedure touching only Hekaton tables that is translated to C and compiled into a DLL; it must be schema-bound, atomic and run with fixed options and security context."
   },
   {
    "term": "Data and delta files",
-   "meaning": "Checkpoint files: data files store inserted versions for a timestamp range and paired delta files list which were later deleted."
+   "meaning": "The checkpoint format: a data file holds all versions inserted in a timestamp range, its paired delta file lists IDs of those versions later deleted; pairs are merged as they decay."
+  },
+  {
+   "term": "Cooperative garbage collection",
+   "meaning": "Version cleanup in which worker threads unlink obsolete versions they encounter during scans and take a share of background GC work after each commit, instead of relying on dedicated collector threads."
+  },
+  {
+   "term": "Oldest-transaction watermark",
+   "meaning": "The begin timestamp of the oldest active transaction; versions whose end timestamp is below it are invisible to everyone and may be collected."
   }
  ],
  "questions": [
-  "Why does the paper argue that reducing instructions per request, not scalability, is the main path to 10x to 100x?",
-  "Why did the Hekaton team reject partitioning, and what workload would still favour it?",
-  "How does a transaction ID in a version's Begin or End field help concurrency control before commit?",
-  "What does a commit dependency cost compared with blocking, and what is the read barrier for?",
-  "Why can Hekaton skip write-ahead logging and undo, and how does recovery rebuild indexes?"
+  {
+   "q": "Why can Hekaton's log be redo-only when ARIES needs undo?",
+   "a": "ARIES allows steal: the buffer manager may flush pages containing uncommitted changes, so after a crash those changes must be undone. Hekaton never writes uncommitted data to durable storage, and it never evicts anything, so the log holds only committed transactions' new versions and deleted keys, written once at commit. Indexes are not logged because they are rebuilt from checkpoint and log on recovery. The cost is that this works only while all data stays in memory; any design that spills cold data must bring back undo or versioned writeback, and recovery time grows with total data size rather than with recent activity."
+  },
+  {
+   "q": "What is a commit dependency, and what problem would you have without it?",
+   "a": "A transaction's new versions carry its transaction ID until post-processing stamps the commit timestamp, and the window between getting an end timestamp and hardening the log includes an I/O. A reader that meets such a version must either wait for the outcome or speculate. Waiting would make reads block on log I/O, which the non-blocking design forbids, so the reader records a dependency, keeps running, and may commit only if the writer commits. The costs are possible cascading aborts (rare, since the writer already passed validation) and a read barrier that holds results back from the client until dependencies clear."
+  },
+  {
+   "q": "Hekaton reports 15.7x higher throughput than regular SQL Server. How much of that is the storage engine?",
+   "a": "Less than the headline suggests. In Figure 7 the interop configuration runs the regular interpreter against Hekaton tables and reaches 7,709 transactions per second, against 5,834 for a regular engine with contention removed by partitioning and rewriting the procedure, so the storage layer alone is worth about 1.3x in efficiency. Compiled procedures then give 36,375, another 4.7x. The 15.7x is measured against a contended baseline stuck at 40% CPU. So most of the efficiency comes from compilation, while the latch-free storage layer is what removes the contention collapse."
+  },
+  {
+   "q": "Compare Hekaton and Silo, both 2013 in-memory OLTP engines with optimistic concurrency control.",
+   "a": "Both drop locks and validate at commit, but they differ on shared state and versions. Hekaton is multi-versioned with a global timestamp counter, so snapshot reads never abort and lower isolation levels are free, but every commit increments one shared counter and serializable validation rescans ranges. Silo is single-versioned with per-record TIDs and coarse epochs, so readers write no shared memory and there is no global counter, and it detects phantoms by validating B-tree node versions; read-only snapshot queries use periodic epoch snapshots. Hekaton also had to live inside a product (T-SQL, compiled procedures, AlwaysOn), while Silo was a research engine with one-shot stored procedures. Silo scaled to 32 cores in its paper; Hekaton's evaluation stops at 12."
+  },
+  {
+   "q": "Why did Hekaton reject partitioning, and was that right?",
+   "a": "Partition-per-core engines like H-Store and VoltDB run single-partition transactions serially with no concurrency control, which is very fast, but any query on a non-partitioning column must fan out a request to every partition and wait, and multi-partition transactions need coordination. The authors built a partitioned prototype and judged it too fragile for SQL Server's range of customer workloads. Later practice largely agreed: shared-everything engines with optimistic or multi-version control (Silo, HyPer's MVCC, most commercial in-memory rowstores) became the norm. The paper's own evidence is thin, though, since the prototype is never measured, and its contention-free baseline in Figure 7 was obtained by partitioning."
+  },
+  {
+   "q": "What breaks in Hekaton under a workload with one very hot row and a few long-running reports?",
+   "a": "The hot row produces a stream of write-write conflicts: under first-writer-wins the second writer aborts immediately, so throughput on that row becomes a retry loop in the application rather than a lock queue. The long-running reports hold back the oldest-transaction watermark, so every version created since they started stays in memory, hash chains lengthen, and memory pressure can make inserts fail because there is no buffer pool to spill to. If the reports run at serializable they also repeat all their scans at commit and are likely to fail validation. Remedies are running reports at snapshot, splitting the hot row (sharded counters), or moving the report to an AlwaysOn readable secondary."
+  },
+  {
+   "q": "Why does table creation in Hekaton involve compiling C code, and what does that cost?",
+   "a": "The storage engine treats records as opaque byte strings, so the compiler generates per-table callbacks for hashing keys, comparing records and serialising rows into the log. That removes type dispatch from every index operation. The cost is that the schema is baked into a DLL: the first release could not alter memory-optimised tables at all, and later ALTER TABLE works by building a new copy of the table, offline and needing memory for both. Compilation through a full C compiler also takes seconds, adding to deployment and database start-up time."
+  },
+  {
+   "q": "The appendix argues CPI and scalability improvements can give at most about 3x. Do you accept it?",
+   "a": "The direction is right: instruction count was the dominant cost and a 10x gain needed a new engine. But the model multiplies three supposedly independent factors. Removing interpreter and buffer-pool instructions leaves mostly pointer chasing, which tends to raise CPI, so instruction savings do not translate one for one. The scaling factor of 1.89 per doubling comes from TPC-E, while the paper's own Figure 7 shows about 1.4 per doubling for regular SQL Server under latch contention, so for contended workloads scaling had far more headroom than the appendix allows, which Hekaton's 5.1x scaling from 2 to 12 cores partly reflects."
+  }
  ],
  "related": [
   {
    "id": "silo-2013",
-   "why": "A contemporary multicore in-memory engine that also avoids central counters, using single-version OCC and epochs."
-  },
-  {
-   "id": "the-bw-tree-2013",
-   "why": "The lock-free B-tree that Hekaton uses for range indexes."
+   "why": "Same-year in-memory OLTP engine that answers the same problem with single-version OCC and epochs, avoiding Hekaton's global timestamp counter."
   },
   {
    "id": "an-empirical-evaluation-of-in-memory-mvcc-2017",
-   "why": "Benchmarks Hekaton-style MVCC against other in-memory concurrency control designs."
+   "why": "Implements Hekaton-style MVCC choices alongside alternatives and finds version storage, GC and index pointers matter more than the protocol."
+  },
+  {
+   "id": "the-bw-tree-2013",
+   "why": "The latch-free range index Hekaton ships, whose performance was later questioned against simpler concurrent B+-trees."
   },
   {
    "id": "efficiently-compiling-efficient-query-plans-for-2011",
-   "why": "Data-centric query compilation to machine code, a close cousin of Hekaton's compiled procedures."
+   "why": "HyPer's LLVM-based query compilation, the main alternative to Hekaton's compile-to-C approach and much faster to compile."
   },
   {
-   "id": "a-critique-of-ansi-sql-isolation-levels-1995",
-   "why": "Background on snapshot isolation and why it falls short of serializability."
+   "id": "aries-1992",
+   "why": "The steal/no-force recovery design whose undo machinery Hekaton avoids by never writing dirty data."
+  },
+  {
+   "id": "leanstore-2018",
+   "why": "Shows a buffer-managed engine can approach in-memory speed while handling data larger than memory, the gap Hekaton leaves open."
+  },
+  {
+   "id": "socrates-2019",
+   "why": "Microsoft's later SQL Server redesign for the cloud, which separates the log into its own service, attacking the log bottleneck Hekaton kept."
   },
   {
    "id": "calvin-2012",
-   "why": "Another route to removing lock-manager contention, by deterministic ordering."
+   "why": "A deterministic, partitioned transaction design from the same era that takes the partitioning path Hekaton rejected."
   }
  ]
 }

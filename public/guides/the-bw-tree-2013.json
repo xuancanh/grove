@@ -1,297 +1,472 @@
 {
  "id": "the-bw-tree-2013",
- "tldr": "The Bw-tree is a latch-free, log-structured B-tree for multi-core CPUs and flash storage. A mapping table turns page ids into addresses, so every change is a small delta record prepended to a page and installed with one compare-and-swap, and nothing is ever updated in place.",
- "why": "B-trees were designed for disks and single cores. On many-core machines latches block threads and in-place updates keep invalidating other cores' cache lines, while flash punishes random writes. The paper argues that avoiding both latches and update-in-place, and writing deltas to a log-structured store, gives much higher throughput. It became the index behind Hekaton's range index, Azure Cosmos DB and other systems.",
+ "version": 2,
+ "tldr": "The Bw-tree is a B+-tree in which no page is ever modified in place: every change is a small delta record prepended to the page and published by one compare-and-swap on a mapping table that translates logical page ids to physical addresses. That indirection lets updates, splits, merges and flushes all proceed without latches, and lets the storage layer write only the deltas to a log-structured store on flash. The paper reports 5.8 to 18.7 times BerkeleyDB and about 4 times a latch-free skip list, in memory, on a four-core machine. Verdict: the indirection and delta ideas were sound and shipped in SQL Server and Cosmos DB, but the speed claims rested on weak baselines, and well-engineered optimistic-latching B+-trees later proved faster and simpler.",
+ "why": "The Bw-tree is the reference design for latch-free indexing and for treating a page as a logical object that can move, grow and be written incrementally. Every interview about scaling a B-tree on many cores or on flash ends up comparing it with optimistic lock coupling (LeanStore, Masstree), so you need to know both what it got right and why its performance story did not survive independent re-implementation.",
+ "context": "By 2012 two hardware shifts had broken assumptions that B-tree implementations had carried since the 1970s. Single-core speed had stopped rising, so throughput had to come from many cores sharing one index, and every operation on a B-tree passes through the root and the upper levels. Even a reader-writer latch on those nodes is a write to a shared cache line, so a read-mostly workload still bounces lines between cores, and a writer holding an exclusive latch blocks everyone below it. At the same time flash replaced disk for OLTP: random reads became cheap, but random writes were still several times slower than sequential ones because of erase-before-write, even behind the drive's flash translation layer.\n\nThe existing answers each fixed one half. **Lehman and Yao's B-link tree** (1981) added side links so a split could be done in two steps without holding locks on parent and child together, and Lomet and Salzberg's **Pi-tree** work (1992) generalised that into atomic actions that a later thread can finish, but both still latched pages. **Skip lists** (Pugh, 1990) could be made lock-free with CAS and were used by MemSQL, but they chase a pointer per comparison and waste cache. **Partitioned designs** such as PLP and PALM (both 2011) avoided latches by giving each thread its own key range, at the cost of routing and skew problems. On the storage side, **in-page logging** (2007) and BFTL (2007) wrote small changes near a page instead of rewriting it on flash, and log-structured file systems went back to Rosenblum and Ousterhout (1992). Nothing combined lock-free concurrency, cache-friendly reads and log-structured persistence in one ordered index.\n\nThe authors were Microsoft Research's Deuteronomy group, which wanted a data component that could sit under a separate transaction component (Lomet's unbundling argument, CIDR 2009), and the paper appeared alongside Hekaton, SQL Server's in-memory engine, which needed a range index. Their bet was that one mechanism, a mapping table from logical page id to current physical state, could solve both problems at once. If parents point to page ids rather than addresses, a page can be replaced wholesale by one CAS, so updates need no latch; and a page can live in pieces scattered across memory and flash, so a flush can write only what changed. The cost is an extra indirection on every node visit and a read path that walks delta chains, and the paper bets that this cost is smaller than the latch and cache-invalidation costs it removes.\n\nThe paper covers the in-memory half. The log-structured store appeared separately as LLAMA (VLDB 2013), and the transactional use as Deuteronomy (CIDR 2015).",
  "contributions": [
-  "A mapping table that virtualises the location and size of pages, so a page can move or change without updating any parent pointer.",
-  "Delta updating: changes are records prepended to a page and installed with a single CAS, giving latch-free access and good CPU cache behaviour.",
-  "Latch-free page splits and merges built as sequences of atomic steps on a B-link structure, where any thread that sees a half-done change helps finish it.",
-  "A log-structured store that writes only the new deltas when flushing a page, with a write-ahead log design that never blocks a flush.",
-  "Measurements showing up to 18.7x the throughput of BerkeleyDB and 3.7x to 4.4x that of a latch-free skip list in memory."
+  "A mapping table that turns page ids into either a memory pointer or a flash offset, so the location and size of a page can change without updating any parent or sibling link.",
+  "Delta updating: every page change, data or structural, is a record prepended to the current page state and published with a single CAS on the mapping-table slot, so nothing is updated in place and no latches are taken.",
+  "Latch-free splits and merges built as sequences of CAS-installed deltas on a B-link structure, with the rule that a thread meeting an unfinished structure change must complete it first.",
+  "Incremental flushing that writes only deltas changed since the last flush, and a WAL scheme that never blocks a flush because deltas newer than the stable log are simply left out.",
+  "An implementation in about 10,000 lines of C++ measured on Xbox LIVE, deduplication and synthetic workloads against BerkeleyDB and a latch-free skip list."
  ],
  "sections": [
   {
    "title": "I. Introduction",
    "page": 1,
-   "summary": "The paper frames the Bw-tree as an atomic record store (ARS): a key-indexed record store with recoverable updates. Two hardware trends drive the design: multi-core CPUs, which punish latches and cache invalidation, and flash, which has fast random reads but slow random writes.",
+   "summary": "The introduction frames the target as an atomic record store: keyed reads, writes and range scans with recoverable updates, either standalone or under a separate transactional component. It then argues from hardware. Many cores make blocking latches the scaling limit and make in-place writes expensive because they invalidate other cores' cache lines; flash makes random writes slow relative to sequential ones even behind an FTL. Each hardware point is matched to one design choice: latch freedom, delta updates, and log structuring done by the engine itself.",
    "notes": [
     {
      "page": 1,
-     "quote": "latches are more likely to block, limiting scalability",
+     "quote": "level of concurrency increases, latches are more likely",
      "kind": "context",
-     "note": "As concurrency rises, a latch held by a descheduled or waiting thread stalls others. The Bw-tree wants threads that never yield or redirect in the face of conflicts."
+     "note": "The cited evidence, Ailamaki et al. 1999, is about where time goes in a DBMS on one processor, not about latch contention on many cores, so the claim is asserted more than measured. The real problem is subtler than blocking: even an uncontended shared latch on the root is a write to a shared cache line, so every reader on every core invalidates it for the others. That coherence traffic, not waiting, is what kills read scaling. Optimistic version-based latching (Masstree 2012, later OLC) attacks exactly that by letting readers not write at all, which is why it later competed so well with the latch-free approach."
     },
     {
      "page": 1,
-     "quote": "Updating memory in place results in cache invalidations",
-     "kind": "key",
-     "note": "A write to a cache line forces other cores to reload it. Inserting into a sorted page array moves half its elements and invalidates many lines. Prepending a delta leaves the base page untouched, so cached lines stay valid."
-    },
-    {
-     "page": 2,
-     "quote": "The Bw-tree performs log structuring itself at its storage layer.",
-     "kind": "method",
-     "note": "Flash SSDs hide erase cycles behind a translation layer, yet the paper notes sequential writes were still 3x faster than random on high-end drives. Writing large sequential buffers avoids that dependence."
-    },
-    {
-     "page": 2,
-     "quote": "latch free techniques and state changes that avoid update-in-place are the keys to high performance",
-     "kind": "key",
-     "note": "The stated lesson. It is a design recipe rather than a B-tree trick, and applies to hashing and other access methods too."
+     "quote": "CPU cache hit ratios. Updating memory in place results",
+     "kind": "critique",
+     "note": "The cache argument has two parts and only one is strong. Inserting into a sorted array shifts half the entries and dirties many lines, which a prepended delta avoids. But a delta install still writes the mapping-table slot, which every reader of that page loads, so the hot line just moves from the page to the slot. And deltas are fresh allocations scattered in memory, so readers trade a few invalidations for pointer chasing through the chain. The paper never measures coherence misses under concurrent updates; its cache experiment in section VI-E is single-threaded and read-only."
     }
    ]
   },
   {
-   "title": "II. Architecture",
+   "title": "I.C Contributions and II. Bw-tree architecture",
    "page": 2,
-   "summary": "Three layers: the Bw-tree layer with tree logic, a cache layer that owns the mapping table and moves pages between memory and flash, and a log-structured storage layer. The mapping table, delta updates, structure modification operations and the log-structured store are previewed here.",
+   "summary": "The contributions list ties everything to the mapping table, which virtualises both where a page is and how big it is. The architecture keeps the classic three layers (access method over cache manager over storage manager) so the tree can slot into an existing kernel or act as a Deuteronomy data component. The departures are inside each layer: no latches, delta updates instead of in-place writes, threads that block only on a cache miss to flash, and a log-structured store that writes large variable-size buffers without padding to a page boundary.",
+   "notes": [
+    {
+     "page": 2,
+     "quote": "virtualizes both the location and the size of pages. This",
+     "kind": "key",
+     "note": "This sentence is the whole paper. Because parents hold page ids, replacing a page is one 8-byte CAS on its slot, so the classic problem of latch-free B-trees, that a change to one node must be reflected in a pointer held by another, disappears for ordinary updates. Virtualising size is the second gift: a page can exist as a base node plus deltas in memory, or as fragments spread across the log on flash. The price is a dependent memory load on every node visit, and later measurements found that this extra hop, multiplied by tree height, is a noticeable part of why the design loses to pointer-based trees in memory."
+    },
+    {
+     "page": 2,
+     "quote": "Further, we believe that log structuring is the way to provide",
+     "kind": "hindsight",
+     "note": "The authors extend log structuring to disks too. That half aged well: LSM-based engines took most new write-heavy storage after 2012, and RocksDB's growth showed sequential, batched writes winning on flash. What did not follow was the specific pairing of log structuring with a B-tree page abstraction. Most systems that wanted log-structured writes adopted LSM-trees, which give up in-place pages entirely, while those that kept B-trees (InnoDB, WiredTiger, LeanStore) mostly kept in-place page writes and relied on the SSD's FTL. LLAMA remained Microsoft-internal.",
+     "refs": [
+      "the-lsm-tree-1996",
+      "optimizing-space-amplification-in-rocksdb-2021"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "II.B-F Mapping table, delta updating, SMOs, LSS and transactional logs",
+   "page": 3,
+   "summary": "This overview introduces each mechanism before the detailed sections. The mapping table maps page id to a memory pointer or flash offset, and all tree links are page ids, so a page may change location on every update. Delta records are installed with CAS; consolidation occasionally rebuilds a page and the old state is reclaimed through epochs. Splits and merges are broken into CAS-sized steps using B-link side pointers, and any thread that sees a partial step finishes it. The LSS flushes only deltas since the previous flush, trading discontiguous reads for fewer writes and less cleaning, and WAL is enforced by leaving unstable deltas out of the flush rather than by blocking it.",
    "notes": [
     {
      "page": 3,
-     "quote": "The mapping table severs the connection between physical location and inter-node links.",
-     "kind": "key",
-     "note": "All tree pointers are logical page ids (PIDs). A page can get a new address on every update or flush without changing its parent, so only one table entry changes. This is what makes both CAS-based updates and log structuring possible."
+     "quote": "We permit page size to be elastic, meaning that we can split",
+     "kind": "critique",
+     "note": "Elastic pages sound free but move cost elsewhere. A page that is allowed to grow beyond its target size keeps a longer delta chain or a larger base node, and every read pays for the extra work. The split threshold and the consolidation threshold are separate knobs, and the paper does not say how they interact under skew, where a hot page may be both large and constantly updated. Bf-Tree (2024) revisited the idea of variable-size pages from the same lab and made mini-pages a cache unit, which is a more disciplined version of elasticity.",
+     "refs": [
+      "bf-tree-2024"
+     ]
     },
     {
      "page": 3,
-     "quote": "We install the (new) memory address of the delta record into the page’s physical address slot",
+     "quote": "We use a form of epoch to accomplish safe garbage",
      "kind": "method",
-     "note": "A delta points to the old page state, and a CAS swaps the table slot from old to new. If another thread already changed the slot, the CAS fails and the updater retries. This is the only way to change a page."
-    },
-    {
-     "page": 3,
-     "quote": "we cannot install a page split with a single CAS.",
-     "kind": "limitation",
-     "note": "A split touches the old page, the new sibling and the parent, three places. The solution is to split it into atomic steps, each leaving the tree valid, using B-link side pointers."
+     "note": "Without latches, a reader may hold a pointer into a page state that a consolidating thread has just replaced, so memory cannot be freed when it is unlinked. Epoch-based reclamation defers the free until every thread that might have seen the old state has finished its operation. It is cheap per operation but has two costs the paper does not quantify: one long-running reader holds back reclamation for everyone, and the epoch counter is itself a shared cache line. The 2018 OpenBw-Tree study found the centralised epoch a bottleneck and switched to per-thread epochs. FASTER (2018) later packaged the same idea as a reusable library."
     },
     {
      "page": 3,
      "quote": "When flushing a page, the LSS need only flush the deltas",
-     "kind": "method",
-     "note": "Incremental flushing writes only what changed since the last flush. This packs more pages per buffer and reduces cleaner work and write amplification, at the cost of reading a page back from several fragments, which flash random reads tolerate."
-    }
-   ]
-  },
-  {
-   "title": "III. In-memory latch-free pages",
-   "page": 4,
-   "summary": "A Bw-tree page is a base page (a normal B+-tree node with low key, high key and side link) plus a chain of deltas. Reads walk the chain, then binary search the base. Long chains slow search, so a thread that notices one consolidates it into a fresh base page, again with CAS. Old memory is freed by an epoch scheme.",
-   "notes": [
-    {
-     "page": 4,
-     "quote": "Pages are elastic, meaning there is no hard limit on how large a page may grow.",
-     "kind": "definition",
-     "note": "Pages are logical and variable-sized, so a split is a policy decision when a page gets big, not a forced response to a fixed block size."
-    },
-    {
-     "page": 4,
-     "quote": "The search stops at the first occurrence of the search key in the chain.",
-     "kind": "method",
-     "note": "Newest delta first: an insert or update delta returns the record, a delete delta means not found, and only a miss in the chain reaches the base page binary search."
-    },
-    {
-     "page": 5,
-     "quote": "If this CAS fails, the thread abandons the operation by deallocating the new page.",
-     "kind": "method",
-     "note": "A failed consolidation is simply dropped, since some later thread will do it. Consolidation also trades chain length for the cost of building a new page, and Figure 5 tunes the threshold."
-    },
-    {
-     "page": 5,
-     "quote": "once all threads enrolled in epoch E have completed and exited the epoch",
-     "kind": "method",
-     "note": "A latch-free reader may still be traversing an old page state, so memory (and PIDs) are recycled only after all threads that could have seen it have left the epoch. This is a standard safe-reclamation technique."
-    }
-   ]
-  },
-  {
-   "title": "IV. Structure modification operations",
-   "page": 5,
-   "summary": "A split first installs a split delta on the old page (half split), which already makes the tree correct through the side link, then posts an index entry delta on the parent. A merge marks the right node removed, posts a merge delta on the left sibling, and deletes the parent's index term. Any thread that meets an unfinished SMO completes it first.",
-   "notes": [
-    {
-     "page": 6,
-     "quote": "At this point, the index is valid, even without the presence of an index term for Q in the parent node",
      "kind": "key",
-     "note": "After the split delta lands, searches for keys above the separator follow the side link to the new sibling. The parent update is an optimisation of the path, not a correctness requirement."
+     "note": "This is the storage half of the mapping-table bet. Writing only what changed since the last flush means a flush buffer holds many more pages' worth of updates and the log cleaner has less live data to copy, so write amplification falls. The cost appears on the next read from flash: a page may be scattered across several log locations and need several random reads. That is acceptable on flash with high random-read rates but would be ruinous on disk, which quietly contradicts the claim on the previous page that log structuring suits disks as well."
+    },
+    {
+     "page": 3,
+     "quote": "ally, however, we do not block page flushes to enforce WAL.",
+     "kind": "key",
+     "note": "In an ARIES-style engine a page carries one page LSN, and a dirty page cannot be written until the log is stable up to that LSN; a hot page may be unflushable for a long time. Because each Bw-tree delta carries its own LSN, the flusher can write the stable prefix and omit the rest, so checkpointing never waits on a hot page. This is a real benefit of per-record versioning, and it is one of the few places where the paper's design gives something a conventional B-tree structurally cannot.",
+     "refs": [
+      "aries-1992"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "III.A Elastic virtual pages and delta updates",
+   "page": 4,
+   "summary": "Pages hold the usual B+-tree contents plus low key, high key and a right-sibling link, but they are logical: identified by page id, with no fixed address or size. An update builds a delta pointing at the current state and CASes its address into the slot; a failed CAS means someone else won and the update retries. Leaf deltas are insert, modify or delete, each tagged with an LSN supplied by the caller. A search walks the chain newest first and stops at the first delta for its key, falling back to binary search on the base page.",
+   "notes": [
+    {
+     "page": 4,
+     "quote": "The search stops at the first occurrence of",
+     "kind": "critique",
+     "note": "Newest-first search is cheap for a hit near the head, but a miss, or an insert that must check the key does not already exist, walks the entire chain and then the base page. Each delta is a separate allocation, so each step is a likely cache miss, and the chain defeats the hardware prefetcher that a contiguous node would use. That is why chain length, not CAS contention, became the dominant cost in later measurements, and why the OpenBw-Tree paid to preallocate deltas inside the base node's memory block."
+    }
+   ]
+  },
+  {
+   "title": "III.B-D Consolidation, range scans and garbage collection",
+   "page": 5,
+   "summary": "When a thread notices a chain longer than a threshold it builds a new base page with the latest version of each record and tries to CAS it in; if that fails it simply discards its work, because someone else will consolidate later. Range scans copy a page's records into a vector and, before returning each record, check whether the page has changed beyond the cursor; each next-record call is atomic but the scan is not. Old states and freed page ids are reclaimed when every thread enrolled in the epoch in which they were unlinked has exited.",
+   "notes": [
+    {
+     "page": 5,
+     "quote": "The thread does not retry, as a subsequent thread",
+     "kind": "critique",
+     "note": "Abandoning a failed consolidation is safe but can starve. Consolidating means copying a whole page, which takes far longer than installing a small delta, so on a page under a steady stream of updates the consolidator's CAS keeps losing and the chain keeps growing. Table I shows this happening: on the synthetic workload 7.35% of consolidations and 8.88% of splits failed. The paper treats the rates as manageable but gives no distribution of chain lengths under load, which is what readers on a hot page actually experience."
+    },
+    {
+     "page": 5,
+     "quote": "entire scan is not atomic. Transactional locking will prevent",
+     "kind": "limitation",
+     "note": "Scans see a sequence of per-record snapshots, so a scan can return a set of records that never coexisted. The paper pushes the fix to whatever transactional layer sits above, which is coherent for Deuteronomy but means the index alone cannot answer a consistent range query. Phantom protection for serialisable transactions also needs the layer above to lock or validate ranges, which latch-free leaves cannot help with. Hekaton solved this with multiversioning above the index, where each record carries begin and end timestamps.",
+     "refs": [
+      "hekaton-2013"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "IV.A Node split",
+   "page": 6,
+   "summary": "A split is two atomic half-splits in the B-link style. The splitting thread builds a new right sibling Q holding the upper half of P's records, installs Q in the mapping table without CAS because no one else can see it yet, then prepends a split delta to P carrying the separator and a side link to Q. At that point the tree is already valid: searches for keys above the separator follow the side link. A second CAS prepends an index-entry delta to the parent with both separators, so searches can go straight to Q. If the remembered parent was merged away meanwhile, the epoch guarantees its id is not reused and the thread re-traverses.",
+   "notes": [
+    {
+     "page": 6,
+     "quote": "At this point, the index is valid, even",
+     "kind": "key",
+     "note": "This is why B-link side pointers are essential to the design. Between the two half-splits, the parent does not know about Q, yet any search that lands on P sees the split delta and moves right. Without the side link a split would have to update child and parent at the same instant, which no single CAS can do. The same property means a crash between the two steps leaves a valid tree, which is why the paper can log a split as a system transaction rather than as one big atomic action."
     },
     {
      "page": 6,
-     "quote": "Merges are decidedly more complicated than splits, and we need more atomic actions to accomplish them.",
-     "kind": "method",
-     "note": "Three steps: a remove-node delta on the right node stops use, a merge delta on the left sibling points to its contents (turning the chain into a tree), then an index-term delete on the parent. The right node's PID is retired through the epoch mechanism."
+     "quote": "do the posting immediately. Occasionally the parent may have",
+     "kind": "critique",
+     "note": "This paragraph hides most of the hard cases. The parent may have been merged, may itself be mid-split so that the right place for the new index term is now its sibling, or may be under a remove-node delta. Each case needs a re-traversal and a different action, and the paper gives a sentence to what an implementation needs pages of logic for. The 2018 re-implementation reported that getting these interleavings right was the bulk of the engineering, and the original authors' own later persistent-memory index, BzTree (2018), used multi-word CAS precisely to avoid such multi-step protocols."
+    },
+    {
+     "page": 6,
+     "quote": "Merges are decidedly more complicated than splits,",
+     "kind": "critique",
+     "note": "Merges need three CAS steps: a remove-node delta on R, a merge delta on its left sibling L that points physically at R's old state, and an index-term delete on the parent. During that window searches may have to go left from R, L's state becomes a tree of chains rather than a list, and a merge of L itself may be in progress. The paper gives no correctness argument, model checking or tests for these interleavings. Many production latch-based B-trees simply never merge, and the paper's experiments do not appear to exercise merges at all, since every workload grows the tree."
+    }
+   ]
+  },
+  {
+   "title": "IV.B-C Node merge and serialising structure modifications",
+   "page": 7,
+   "summary": "After the merge steps, the parent's delete delta records L's new key range so searches through the parent's chain find the right child quickly, and R's page id is retired through the epoch mechanism. Section IV-C then states the correctness model: record-level conflicts are someone else's problem, but inside the tree, data updates and structure changes must form a serial schedule. A partially complete SMO is treated like uncommitted state; any thread that runs into one must complete it before posting its own update or SMO, which can recursively complete a stack of earlier SMOs.",
+   "notes": [
+    {
+     "page": 7,
+     "quote": "Our Bw-tree implementation assumes that conflicting data",
+     "kind": "limitation",
+     "note": "The tree does not stop two clients from updating the same key concurrently; it serialises their deltas in CAS order and leaves conflict control to a lock manager or a Deuteronomy transaction component. That keeps the index simple but means the paper's throughput numbers are for an index with no record-level concurrency control at all, while the BerkeleyDB baseline at least serialised writers. In a full engine, record locking or MVCC validation adds its own shared writes, and the clean latch-free picture becomes one component of a system that is not latch-free end to end."
     },
     {
      "page": 7,
-     "quote": "if a thread stumbles upon an incomplete SMO, it is like seeing uncommitted",
+     "quote": "bles upon an incomplete SMO, it is like seeing uncommitted",
      "kind": "key",
-     "note": "A thread that sees a partial SMO treats it like uncommitted state: it must finish the SMO before posting its own update. That is how the tree stays correct without latches, and it can lead to a stack of SMOs, which is rare."
+     "note": "Helping is the standard trick of lock-free algorithms, here framed in database terms: a structure change is a system transaction, and running into one half done is a dependency on uncommitted work, so you commit it for its owner. It guarantees nobody waits on a slow or descheduled thread. The cost is that any thread may be drafted into expensive structural work at an unpredictable time, which shows up as tail latency on ordinary reads and writes. The paper reports only mean throughput, so this effect is invisible in its results."
+    },
+    {
+     "page": 7,
+     "quote": "This can lead to the processing of a “stack” of SMOs, but given",
+     "kind": "critique",
+     "note": "The rarity argument is plausible for random keys but weak for the workloads where B-trees struggle. Sequential inserts, such as time-ordered or auto-increment keys, split the rightmost leaf repeatedly and cascade splits up the right spine, so threads collide with each other's half-finished SMOs constantly. None of the three workloads is sequential: Xbox keys are strings, dedup keys are SHA-1 hashes and the synthetic keys are uniform random. A sequential-insert benchmark is the obvious missing test."
     }
    ]
   },
   {
-   "title": "V. Cache management",
-   "page": 7,
-   "summary": "The cache layer reads pages from the log-structured store on demand, flushes updates to stable storage and evicts clean pages. Flush delta records track what has been persisted. LSNs and the End of Stable Log mark which updates may be flushed so the write-ahead log protocol holds without blocking.",
+   "title": "V. Cache management and V.A Write-ahead log protocol and LSNs",
+   "page": 8,
+   "summary": "The cache layer hands out page references by id, reading from the LSS and CASing in a memory pointer on a miss. Flushes are recorded with a flush delta that stores the flash offset and the highest LSN written, so the next flush writes only newer deltas. The transactional contract follows Deuteronomy: the transaction component advertises the end of its stable log, and the data component never makes durable any delta above it; to let the log be truncated, the data component flushes everything below the proposed redo start point. Consolidation is restricted to stable deltas so that unstable ones can always be omitted. SMOs are wrapped in system transactions, and only the thread that wins the CAS commits its system transaction.",
    "notes": [
     {
      "page": 8,
-     "quote": "records on a page that have LSNs larger than the ESL are not included in a page when flushed to the LSS.",
-     "kind": "key",
-     "note": "Because recent updates are separate deltas, the cache can leave out any not yet in the stable transaction log. A conventional page with a single page LSN cannot do this, so it must block or wait. Consolidation is restricted to deltas at or below the ESL for the same reason.",
-     "refs": [
-      "aurora-2018"
-     ]
-    },
-    {
-     "page": 8,
-     "quote": "we do not commit the SMO system transaction with its updated pages until we know that its thread has “won”",
-     "kind": "method",
-     "note": "Two threads can race to split the same page. Each writes its SMO inside a system transaction, but only the thread whose CAS wins commits it, so recovery sees at most one."
-    },
-    {
-     "page": 8,
-     "quote": "Incremental flushing of pages means that the LSS consumes much less storage for a page",
-     "kind": "method",
-     "note": "A 1 MB double-buffered flush batches many pages' deltas into one write. Less data per flush means less cleaning and less flash wear."
+     "quote": "solidation (Section III-B) to include only update deltas that",
+     "kind": "critique",
+     "note": "This rule couples read performance to log latency. A delta newer than the stable log cannot be folded into a consolidated base page, so on a hot page with a slow or batched log, consolidation can only absorb the stable prefix and the unstable tail stays as a chain that every reader walks. Group commit with large batches makes the tail longer exactly when throughput is highest. The paper does not measure chain length with a real log attached, so the interaction between durability policy and read cost is unknown."
     }
    ]
   },
   {
-   "title": "VI. Performance evaluation",
+   "title": "VI.A-B Implementation, setup and Bw-tree tuning",
    "page": 9,
-   "summary": "In-memory experiments on an 8-thread Xeon with Xbox LIVE, deduplication and synthetic workloads. The Bw-tree is compared with BerkeleyDB in B-tree mode and a latch-free skip list. Delta chain length, CAS failure rates and CPU cache hits are also measured.",
+   "summary": "The implementation is a standalone record store of about 10,000 lines of C++ using the Windows interlocked CAS. Baselines are BerkeleyDB in non-transactional B-tree mode with page latches and a single writer, and the authors' own latch-free skip list. The machine is a four-core Xeon W3550 with hyperthreading and 24 GB of RAM, with eight worker threads. Workloads are an Xbox LIVE get-set trace (94-byte keys, 1,200-byte values, 7.5 reads per write), a deduplication trace (20-byte SHA-1 keys, 2.2 reads per write) and a synthetic uniform workload with 8-byte keys and values. Figure 5 sweeps the consolidation threshold, and Table I reports CAS failure rates.",
    "notes": [
     {
-     "page": 10,
-     "quote": "The record update failure rate (e.g., inserts, updates, deletes) is extremely low",
-     "kind": "result",
-     "note": "Under 0.02% of record updates lose the CAS race. Splits and consolidations fail more often (1 to 9%) because they compete with very fast small updates. Latch-free does not mean conflict-free, but the cost is small."
-    },
-    {
-     "page": 10,
-     "quote": "representing a speedup of 18.7x.",
-     "kind": "result",
-     "note": "On the Xbox workload: 10.4M ops/s against 555K for BerkeleyDB. The deduplication workload gives 8.6x and the synthetic one 5.8x. The authors attribute it to 99% versus about 60% CPU utilisation (no blocking) and fewer cache invalidations."
-    },
-    {
-     "page": 10,
-     "quote": "The Bw-tree outperforms the skip list by a factor of 3.7x.",
-     "kind": "result",
-     "note": "A read-only test gives 4.4x, so the gain is mostly search efficiency, not updates. Skip lists chase a pointer before every comparison, while the Bw-tree binary searches a contiguous base page."
-    },
-    {
-     "page": 10,
-     "quote": "Almost 90% of its memory reads come from either the L1 or L2 cache",
-     "kind": "result",
-     "note": "Against 75% for the skip list. Internal nodes are 1% or less of the Bw-tree's memory but about 50% of the skip list's nodes, so far more of the search path fits in cache."
+     "page": 9,
+     "quote": "contains four cores that we hyperthread to eight logical cores",
+     "kind": "critique",
+     "note": "A paper whose motivation is many-core scaling is measured on four physical cores on one socket. On that machine every core shares one L3 and coherence traffic is cheap compared with a two- or four-socket server, where the mapping-table and epoch cache lines would cross the interconnect. There is also no scaling curve with thread count, so the reader cannot tell whether the design scales or merely starts from a better constant. Later evaluations of the same design on 20 or more cores found the shared structures mattered much more."
     },
     {
      "page": 9,
-     "quote": "our experiments explicitly focus on in-memory system performance.",
-     "kind": "limitation",
-     "note": "The log-structured store and flash I/O are not evaluated here, and the paper cautions that results exclude immediate durability. Treat the numbers as an index-structure result, not a full-storage-engine result."
+     "quote": "supports a single writer and multiple readers using page-level",
+     "kind": "critique",
+     "note": "BerkeleyDB in this mode allows one writer at a time for the whole database, so with eight threads and one write in every three to eight operations its throughput is capped by writer serialisation, not by B-tree design. It is also a general-purpose embedded store with a buffer pool, page hashing and API overheads that a purpose-built in-memory index does not have. The 18.7 times result therefore compares a modern in-memory index with a disk-era engine running in memory, which is a different question from whether latch freedom beats a well-latched B+-tree."
+    },
+    {
+     "page": 9,
+     "quote": "For the Xbox workload, search deteriorates for",
+     "kind": "result",
+     "note": "Figure 5 is the most useful tuning result in the paper. Short thresholds consolidate too often and waste time copying pages; long ones make readers walk chains. The best threshold depends on record size: about four deltas for Xbox's large records and about eight for 8-byte keys. So the right setting is workload-dependent and there is no adaptive policy, which an operator of a general-purpose engine would have to tune. The figure also shows throughput dropping sharply at 32, so a page that cannot consolidate because of the ESL rule on the previous page lands in the bad region."
     }
    ]
   },
   {
-   "title": "VII-VIII. Related work and discussion",
+   "title": "VI.C-E Comparisons with BerkeleyDB and a latch-free skip list, and cache performance",
+   "page": 10,
+   "summary": "The Bw-tree reaches 10.4 million operations per second on Xbox against 555 thousand for BerkeleyDB, 8.6 times on deduplication and 5.8 times on the synthetic workload. The authors attribute the gap to latch freedom (99% CPU utilisation against 60%) and to fewer cache invalidations. Against their latch-free skip list the Bw-tree is 3.7 times faster on the synthetic mix and 4.4 times on read-only lookups, and VTune shows about 90% of its loads served from L1 or L2 against 75% for the skip list, because tree search is mostly binary search in contiguous base pages.",
+   "notes": [
+    {
+     "page": 10,
+     "quote": "single-threaded in order to collect accurate statistics.",
+     "kind": "critique",
+     "note": "The cache experiment cannot support the paper's main cache claim. Section I argues that delta updates avoid invalidating other cores' cached lines, but this measurement runs one thread on a read-only workload, where there are no invalidations at all. What it does show is that a B+-tree with contiguous nodes beats a pointer-per-element skip list on locality, which is well known and holds for any B+-tree. The skip list is also the authors' own implementation with a maximum height of 32 and promotion probability one half, not a tuned one."
+    },
+    {
+     "page": 10,
+     "quote": "The Bw-tree outperforms the skip",
+     "kind": "hindsight",
+     "note": "The skip list comparison held up: in the 2018 re-evaluation by Wang, Pavlo and colleagues, an optimised open-source Bw-tree still beat a lock-free skip list. But the same study found it slower than Masstree, ART and a B+-tree with optimistic lock coupling on most workloads, attributing the gap to mapping-table indirection, delta-chain walks and per-delta allocation. The right baseline in 2013 was Masstree (EuroSys 2012), which already offered latch-free reads; its absence is the evaluation's biggest gap.",
+     "refs": [
+      "cache-craftiness-for-fast-multicore-key-value-st-2012",
+      "the-adaptive-radix-tree-2013",
+      "skip-lists-a-probabilistic-alternative-to-balanc-1990"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "VII. Related work and VIII. Discussion",
    "page": 11,
-   "summary": "The authors place the Bw-tree against B-trees, skip lists, partitioning, in-page logging on flash and log-structured systems such as Hyder and BFTL. They stress that the log-structured store is still a main design piece, and that the techniques should extend to other access methods.",
+   "summary": "Related work places elastic pages as a descendant of SkimpyStash's hash-bucket record lists, contrasts deltas with in-page logging (deltas are new record versions, not recovery log records), and distinguishes the design from Hyder, which propagates every change to the root, and from BFTL, which had a node translation table and deltas on flash but no concurrency or cache management. The discussion admits that the tree caches updates until it is convenient to persist them, so it should not be compared naively with stores that make each update durable immediately, and lists the latch-free flush buffer and system-transaction SMOs as LSS work to come.",
    "notes": [
     {
      "page": 11,
-     "quote": "Until our work, it was not clear that B-trees could be made lock or latch-free.",
+     "quote": "Until our work, it was not clear that B-trees could be made",
      "kind": "context",
-     "note": "Skip lists were the usual latch-free ordered structure. Partitioning keys by thread is another way to avoid latches, but the Bw-tree uses CAS for all changes, including management changes like flushes.",
-     "refs": [
-      "skip-lists-a-probabilistic-alternative-to-balanc-1990",
-      "organization-and-maintenance-of-large-ordered-in-1979"
-     ]
+     "note": "This overstates novelty. Braginsky and Petrank published a lock-free B+-tree at SPAA 2012, and lock-free search trees were an active topic in the concurrency literature. What the Bw-tree did first was a latch-free B+-tree integrated with a cache manager, log-structured storage and a WAL protocol, which is a systems contribution rather than an algorithmic first. The mapping-table idea itself is close to BFTL's node translation table, which the paper credits two paragraphs later."
     },
     {
      "page": 11,
-     "quote": "We view them not as log records, but as the new versions of the records.",
-     "kind": "context",
-     "note": "Unlike in-page logging on flash, a delta is part of the page state and the basis of latch-freedom. Transaction log records live in a separate component."
-    },
+     "quote": "needs to be careful in comparing Bw-tree performance with",
+     "kind": "critique",
+     "note": "This admission matters more than its placement suggests. The Bw-tree in the experiments never waits for durability: there is no log, no flush and no fsync on the update path. BerkeleyDB was also run non-transactionally, so the comparison between those two is fair, but any comparison with a durable key-value store would not be. Readers who quote 10 million operations per second as a storage engine number are quoting an in-memory index number."
+    }
+   ]
+  },
+  {
+   "title": "VIII.B-D Log structured store, in-page search and conclusion",
+   "page": 12,
+   "summary": "The last section previews LSS work: a latch-free flush buffer, SMOs captured as system transactions so recovery sees them atomically, and the difficulty of keeping main-memory and stored state consistent without latches. It notes the results were obtained without cache-sensitive in-node search, and concludes that elastic pages, delta updates, shared read-only state, latch freedom and log structuring together remove blocking, improve cache behaviour and reduce I/O, and should apply to hashing and multi-attribute methods too.",
+   "notes": [
     {
      "page": 12,
-     "quote": "We must keep main memory state consistent with the state being written to LSS",
-     "kind": "limitation",
-     "note": "Latch-free storage management is hard, and the LSS details are deferred to another paper. Later work (Bw-tree in Hekaton, Bf-tree) shows the practical difficulties.",
-     "refs": [
-      "hekaton-2013",
-      "bf-tree-2024"
-     ]
+     "quote": "We manage our flush buffer in a latch-free way.",
+     "kind": "hindsight",
+     "note": "The flush buffer and the rest of the cache and storage layer became LLAMA (VLDB 2013), which turned the mapping table into a general page abstraction that other access methods could use. Microsoft shipped the combination in the Azure DocumentDB index (later Cosmos DB), while SQL Server's Hekaton used only the in-memory Bw-tree for its range indexes, with no LSS beneath it. Outside Microsoft, the storage half was rarely copied: most engines that wanted latch-free indexing used in-memory structures, and those that wanted log-structured writes used LSMs."
     }
    ]
   }
  ],
+ "evaluation": "The evaluation measures only in-memory throughput. Everything fits in RAM, BerkeleyDB's buffer pool is sized to avoid I/O, there is no log and no flushing, so the LSS, the WAL protocol and the incremental flush, half the paper's design, go untested. The hardware is one four-core Xeon W3550 with hyperthreading, eight worker threads, and 8 KB pages for both trees.\n\nThe numbers to keep are 10.4M operations per second on Xbox (18.7 times BerkeleyDB), 8.6 times on deduplication and 5.8 times on the synthetic workload; 3.7 times a latch-free skip list on the synthetic mix and 4.4 times on read-only lookups; CAS failure rates below 0.02% for record updates but up to 8.88% for splits and 7.35% for consolidations on small records; and a best consolidation threshold of about four deltas for large records and eight for small ones. The 99% against 60% CPU utilisation explains much of the BerkeleyDB gap.\n\nWhat the evidence supports: on a small single-socket machine, a CAS-based delta-updating B+-tree in memory is far faster than a disk-era B-tree engine run in memory with one writer, and its contiguous base pages make it more cache-friendly than a pointer-per-element skip list.\n\nWhat is missing:\n- **A strong baseline.** Masstree (2012) and carefully latched in-memory B+-trees existed. BerkeleyDB's single-writer mode caps its throughput by design, so the gap mixes latch freedom with engine overheads.\n- **Scaling.** No curve over thread count, no multi-socket machine, nothing beyond eight hardware threads.\n- **Hard workloads.** No sequential inserts, no deletes heavy enough to trigger merges, no high-skew hot pages. Table I hints that the synthetic workload's small records already stress splits.\n- **Latency.** Means only. Helping and CAS retries should show up in tails.\n- **Memory.** No figures for mapping-table size, delta allocation overhead or epoch backlog.\n- **Storage.** No flash experiment, despite the title and the LSS design.\n\nThe claims about raw speed follow for the configuration tested. The broader claim, that latch freedom and avoiding update-in-place are the keys to performance on modern processors, does not follow, because the experiments never isolate those two factors from the choice of baseline, and later work isolating them reached a different answer.",
+ "strengths": [
+  {
+   "point": "One mechanism serves two layers",
+   "detail": "The mapping table makes latch-free updates possible in memory and incremental, log-structured writes possible on flash, because both need a page whose physical identity can change without telling its parent. Few designs get two independent benefits from one indirection, and LLAMA generalised it into a page abstraction other access methods could share."
+  },
+  {
+   "point": "Structure changes decomposed into valid states",
+   "detail": "Building splits from B-link half-splits means every intermediate state is a valid tree, so no thread ever waits and a crash between steps is recoverable. Treating a partial SMO as uncommitted state that the next thread must commit is a clean way to explain helping to database engineers."
+  },
+  {
+   "point": "WAL without blocking flushes",
+   "detail": "Per-delta LSNs let the flusher write the stable prefix of a hot page and omit the rest, which a single page LSN cannot do. That decouples checkpointing from update rate and is a real structural advantage over in-place B-trees."
+  },
+  {
+   "point": "Concrete, production-derived workloads",
+   "detail": "Two of the three workloads are real Microsoft traces (Xbox LIVE and enterprise deduplication) with stated key and value sizes and read-write ratios. Figure 5 and Table I report how the design's own knobs and failure modes behave, which many index papers omit."
+  },
+  {
+   "point": "It shipped",
+   "detail": "The in-memory tree became the range index in SQL Server's Hekaton engine and, with LLAMA beneath it, the index store of Azure DocumentDB and Cosmos DB. Few research indexes reach two production database products."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Weak baselines",
+   "detail": "BerkeleyDB in single-writer non-transactional mode and the authors' own skip list are not the competitors a reader cares about. Masstree was published a year earlier and offered latch-free reads with a tuned B+-tree-like layout. Without it the evaluation cannot show that latch freedom, rather than a leaner implementation, is what wins."
+  },
+  {
+   "point": "Indirection and chain walks on every access",
+   "detail": "Each node visit costs a mapping-table load before the node itself, and each read on an updated page walks scattered delta allocations. The 2018 OpenBw-Tree study measured these as the main reasons the design trails ART, Masstree and OLC B+-trees, even after extensive optimisation."
+  },
+  {
+   "point": "Underspecified, hard-to-implement SMO protocol",
+   "detail": "Merges, concurrent SMOs on neighbours, and parent changes during a split are covered in a few paragraphs without a correctness argument. Independent implementers found these interleavings the hardest part, and the same group's later BzTree used multi-word CAS to avoid them."
+  },
+  {
+   "point": "Scaling claims tested on four cores",
+   "detail": "The motivation is many-core hardware but the experiments use four physical cores on one socket with no thread-count sweep. The shared mapping-table slots and epoch counter would matter far more across sockets."
+  },
+  {
+   "point": "Storage half not evaluated",
+   "detail": "The LSS, incremental flushing and the WAL protocol are described but never measured. Read amplification from scattered page fragments, cleaner cost and recovery time are all unknown from this paper."
+  },
+  {
+   "point": "Durability policy affects read cost",
+   "detail": "Because only deltas below the end of the stable log can be consolidated, slow or heavily batched logging leaves long unconsolidatable chains on hot pages. The paper does not notice or measure this coupling."
+  },
+  {
+   "point": "Tail latency invisible",
+   "detail": "Helping means any read or write can be drafted into finishing a split or a stack of SMOs, and CAS losers repeat work. Mean throughput hides both; a latency distribution would have shown whether latch freedom bought predictability or only throughput."
+  }
+ ],
+ "hindsight": "**Adoption.** The Bw-tree had real production use. SQL Server 2014's in-memory OLTP engine (Hekaton) shipped it as the range index for memory-optimised tables, without the storage layer, since Hekaton rebuilds indexes from checkpoints on recovery. Azure DocumentDB, later Cosmos DB, used the Bw-tree over LLAMA for its automatic indexing (VLDB 2015). Deuteronomy (CIDR 2015) put the Bw-tree under a separate transaction component and reported over a million transactions per second. Outside Microsoft, CMU's Peloton research system adopted it as its default index, and the Rust embedded store sled was built on Bw-tree and LLAMA ideas in its early versions.\n\n**The performance story was revised.** Wang, Pavlo, Leis and colleagues (SIGMOD 2018, \"Building a Bw-Tree Takes More Than Just Buzz Words\") built an open-source Bw-tree, documented the many details the paper omits (delta preallocation, decentralised epochs, faster consolidation, non-unique keys), and still found it slower than a B+-tree with optimistic lock coupling, Masstree and ART on most workloads, while beating a skip list. Optimistic lock coupling (Leis et al., DaMoN 2016) gives readers a version counter to check instead of a latch to take, so reads write nothing shared, and writers lock only the nodes they change. It delivers most of the scaling benefit with update-in-place nodes and no indirection, and it is what LeanStore (2018), Umbra and many later engines chose. Peloton's successor NoisePage moved away from the Bw-tree to a B+-tree.\n\n**The ideas survived in other forms.** The same Microsoft group dropped the mapping table for persistent memory: BzTree (VLDB 2018) used a persistent multi-word CAS to change several words at once, which removes the multi-step SMO protocol. Bf-Tree (VLDB 2024), also from Microsoft Research, keeps the goal of buffering small writes per page but replaces delta chains with variable-size mini-pages that cache hot records, an acknowledgement that chain walks were the wrong representation. Epoch-based reclamation spread widely, for example in FASTER (2018). Per-record LSNs and non-blocking flushes appear in later log-structured designs.\n\n**What the paper did not anticipate.** Memory latency and dependent loads, not latch blocking, became the dominant cost of in-memory indexes, so designs that minimise pointer hops (ART, OLC B+-trees with large nodes) won. Engineering effort turned out to matter as much as asymptotic properties: a latch-free structure with complex helping protocols is hard to optimise, debug and extend with features such as non-unique keys or prefix compression. And for write-heavy persistent storage, LSM-trees took the role the LSS was meant to play.",
+ "future": "**Keep** the mapping table where it earns its cost: in a storage layer that relocates pages (log-structured flash, tiered storage, or a disaggregated page server), indirection by page id is still the cleanest way to move a page without rewriting parents. Keep per-record LSNs that let a flush omit unstable updates; that decouples checkpointing from hot pages. Keep the discipline of building structure changes from steps that each leave a valid tree.\n\n**Change** the in-memory concurrency to optimistic lock coupling with version counters, which gives non-writing readers without delta chains or helping. Use direct pointers or swizzled pointers for resident pages (as LeanStore and vmcache do) and pay the indirection only for pages that may be on storage. If you want to buffer small writes, bound them per page in a compact structure, as Bf-Tree's mini-pages do, rather than in an unbounded linked chain, and make consolidation adaptive to read pressure instead of a fixed threshold.\n\n**Evaluate** against Masstree, ART and an OLC B+-tree under the same allocator, on a multi-socket machine with a thread sweep, with sequential, skewed and delete-heavy workloads, and report tail latency and memory overhead. Measure the storage layer end to end on NVMe, with recovery time.\n\n**Open problems.** Whether any lock-free index can beat optimistic latching once both are well engineered remains unsettled; the answer depends on oversubscription, where latch-free designs keep the advantage that a preempted thread cannot block others. Compact, cache-friendly representations of recent writes inside a page, and a principled policy for when to merge them, are still being worked out.",
+ "refs": [
+  "hekaton-2013",
+  "leanstore-2018",
+  "cache-craftiness-for-fast-multicore-key-value-st-2012",
+  "the-adaptive-radix-tree-2013",
+  "skip-lists-a-probabilistic-alternative-to-balanc-1990",
+  "bf-tree-2024",
+  "aries-1992",
+  "the-lsm-tree-1996",
+  "the-design-and-implementation-of-a-log-structure-1992",
+  "vmcache-and-exmap-2023",
+  "organization-and-maintenance-of-large-ordered-in-1979"
+ ],
  "terms": [
   {
+   "term": "Atomic record store (ARS)",
+   "meaning": "A component that reads and writes individual keyed records with recoverable updates and supports key-range scans, without providing transactions itself. The Bw-tree plus LSS is one; Deuteronomy calls it the data component."
+  },
+  {
    "term": "Mapping table",
-   "meaning": "A table from logical page id (PID) to the page's current memory pointer or flash offset. All tree links are PIDs, so a page can move without updating its parent."
+   "meaning": "An array indexed by page id whose slot holds the page's current physical address, a memory pointer or a flash offset. All tree links are page ids, so changing a page means changing one slot."
+  },
+  {
+   "term": "PID",
+   "meaning": "Logical page identifier, the index into the mapping table. PIDs are reclaimed through epochs so a thread holding an old PID never sees it reused for another page."
   },
   {
    "term": "Delta record",
-   "meaning": "A small record describing one change to a page (insert, modify, delete, split, merge, flush), prepended to the page's existing state."
+   "meaning": "A small record describing one change to a page (insert, modify, delete, split, index entry, merge, flush) that points to the page's previous state. Its address becomes the page's new address once installed."
   },
   {
-   "term": "CAS",
-   "meaning": "Compare-and-swap: an atomic instruction that replaces a memory word only if it still holds an expected old value. It is the Bw-tree's only way to change state."
+   "term": "Delta chain",
+   "meaning": "The linked list of deltas in front of a base page. Readers walk it newest first; its length is bounded by consolidation."
   },
   {
-   "term": "Delta chain / consolidation",
-   "meaning": "The list of deltas ahead of a base page, and the operation that merges them into a new base page when the chain gets long."
+   "term": "Consolidation",
+   "meaning": "Building a new base page that applies all deltas, installed with CAS. A failed consolidation is discarded rather than retried."
+  },
+  {
+   "term": "Elastic page",
+   "meaning": "A page with no fixed size or contiguous layout: it may be larger than the nominal page size and may be split across memory or log locations."
+  },
+  {
+   "term": "Half split",
+   "meaning": "One of the two atomic steps of a B-link split: first install the new sibling via a split delta on the old page, then post the index entry to the parent. The tree is valid after either step."
+  },
+  {
+   "term": "Side link",
+   "meaning": "A B-link tree's pointer from a node to its right sibling, here a PID, which lets a search recover when a key has moved right because of a split the parent does not yet reflect."
   },
   {
    "term": "SMO",
-   "meaning": "Structure modification operation: a page split or merge, done as a sequence of atomic CAS steps."
+   "meaning": "Structure modification operation: a split or merge that changes more than one node. Here it is executed as several CAS steps and treated as a system transaction."
   },
   {
-   "term": "LSS",
-   "meaning": "Log-structured store: the storage layer that writes page changes sequentially to flash and cleans old regions."
+   "term": "Epoch-based reclamation",
+   "meaning": "Deferring the free of unlinked memory or PIDs until every thread that entered an epoch before the unlink has left it, so no thread dereferences freed memory."
   },
   {
    "term": "ESL",
-   "meaning": "End of Stable Log: the LSN below which all operations are known to be in the stable transactional log, bounding what may be flushed."
+   "meaning": "End of Stable Log: the LSN below which the transaction component's log is durable. The data component never persists a delta above it."
+  },
+  {
+   "term": "RSSP",
+   "meaning": "Redo Scan Start Point: the log position from which redo would start. Advancing it requires the data component to make all earlier updates stable, after which the log before it can be truncated."
+  },
+  {
+   "term": "LSS / LLAMA",
+   "meaning": "The log-structured store under the Bw-tree, which writes pages and deltas into large sequential buffers on flash and cleans old log segments. Described fully in the LLAMA paper (VLDB 2013)."
+  },
+  {
+   "term": "Optimistic lock coupling (OLC)",
+   "meaning": "The main later alternative: readers record a node's version, read without writing shared memory, and restart if the version changed; writers lock only the nodes they modify. Not in this paper, but the standard comparison point."
   }
  ],
  "questions": [
-  "Why does the mapping table make both latch-free updates and log-structured storage possible?",
-  "How does prepending a delta record improve CPU cache behaviour compared with inserting into a page in place?",
-  "Why can't a page split be installed with a single CAS, and how do half splits and the B-link side pointer solve it?",
-  "What must a thread do when it meets an unfinished structure modification, and why is that necessary for correctness?",
-  "Where does the Bw-tree's advantage over BerkeleyDB and over a skip list come from, according to the measurements?"
+  {
+   "q": "Why does the Bw-tree need a mapping table, and what does it cost?",
+   "a": "Without indirection, replacing a node means updating the pointer held by its parent, and doing that atomically with the node change needs a latch or a multi-word atomic. With parents holding page ids, a single CAS on the page's slot replaces the node, and the storage layer can move the page or keep it in fragments without telling anyone. The cost is an extra dependent memory load per node visit and a shared slot that every reader of that page loads and every writer CASes. In memory that extra hop is a measurable share of why the design trails pointer-based trees."
+  },
+  {
+   "q": "Walk through a page split. What happens if a thread crashes or is descheduled halfway?",
+   "a": "The splitter builds the new right sibling Q privately, installs it in a fresh mapping-table slot, then CASes a split delta onto P carrying the separator and a side link to Q. The tree is valid now because searches past the separator follow the side link. Then it CASes an index-entry delta onto the parent. If the thread stalls between steps, the next thread that crosses the side link must post the parent entry itself before continuing, so no one waits. On a crash, SMOs are logged as system transactions, and the B-link structure means a half-split state is still a correct tree."
+  },
+  {
+   "q": "The paper says the Bw-tree is cache-friendly because it avoids updating in place. Is the evidence convincing?",
+   "a": "Only partly. The cache experiment is single-threaded and read-only, so it cannot show reduced invalidations; it shows that contiguous B+-tree nodes beat a pointer-per-element skip list, which any B+-tree would. Delta installs still write the mapping-table slot, so the shared written line moves rather than disappears, and delta chains add scattered allocations that cost misses on reads. A fair test would count coherence misses with concurrent writers against an OLC B+-tree."
+  },
+  {
+   "q": "How would you compare the Bw-tree with optimistic lock coupling for an in-memory index today?",
+   "a": "OLC lets readers validate a version number instead of taking a latch, so reads write nothing shared, while writers lock only the few nodes they modify and update in place. That removes the Bw-tree's indirection and chain walks while keeping read scalability. The Bw-tree's remaining advantage is that a preempted thread can never block others, which matters under heavy oversubscription. Independent measurements in 2018 found OLC B+-trees, Masstree and ART faster on most workloads, so OLC is the default and the Bw-tree is the choice when its storage-side benefits are needed."
+  },
+  {
+   "q": "How does the Bw-tree enforce write-ahead logging without blocking page flushes, and what is the hidden cost?",
+   "a": "Each delta carries the LSN of its operation, and the flusher writes only deltas with LSNs between the last flushed LSN and the end of the stable log, so unstable updates are simply left out. A conventional page with one page LSN would have to wait until the log covered its newest change. The hidden cost is that consolidation is restricted to stable deltas, so with a slow or heavily batched log, hot pages keep long chains that every reader must walk. Read latency becomes a function of log latency, which the paper does not measure."
+  },
+  {
+   "q": "What is the weakest part of the evaluation and what experiment would you add?",
+   "a": "The baselines: BerkeleyDB in single-writer non-transactional mode is limited by writer serialisation and runs at 60% CPU, and the skip list is the authors' own. I would add Masstree and an OLC B+-tree with the same allocator, sweep threads up to a two-socket machine, and include sequential inserts and a delete-heavy phase to trigger merges. I would report p99 latency and memory overhead, and run the LSS on flash to measure read amplification from scattered page fragments."
+  },
+  {
+   "q": "Why are merges harder than splits in a latch-free B-link tree?",
+   "a": "A split only adds a node and a pointer, and the side link keeps searches correct in the gap. A merge removes a node that concurrent threads may already be inside or about to reach through a stale parent pointer, so it needs a remove delta to redirect them left, a merge delta on the left sibling that adopts the removed node's state, and a parent update, plus epoch protection so the removed PID is not reused. Concurrent merges of neighbours must be ordered by helping. Many production B-trees avoid merges entirely and tolerate underfull pages."
+  },
+  {
+   "q": "Does latch-free mean contention-free? What happens on a hot page?",
+   "a": "No. Every update to a page CASes the same mapping-table slot, so on a hot page updaters collide on one cache line, losers rebuild their delta and retry, and consolidations and splits, which take longer to prepare, lose repeatedly, as Table I's 7 to 9% failure rates on small records show. Latch freedom converts waiting into wasted work and moves the contention point; it guarantees progress for the system, not for an individual expensive operation."
+  }
  ],
  "related": [
   {
-   "id": "organization-and-maintenance-of-large-ordered-in-1979",
-   "why": "The original B-tree, whose B+-tree variant the Bw-tree adapts."
-  },
-  {
-   "id": "skip-lists-a-probabilistic-alternative-to-balanc-1990",
-   "why": "The latch-free ordered structure the Bw-tree is compared against."
+   "id": "hekaton-2013",
+   "why": "SQL Server's in-memory engine, published the same year, which used the Bw-tree as its range index with MVCC above it."
   },
   {
    "id": "cache-craftiness-for-fast-multicore-key-value-st-2012",
-   "why": "Masstree, another multicore-aware ordered index that attacks cache misses and contention differently."
+   "why": "Masstree, the missing baseline: an in-memory tree with optimistic version-checked reads that independent work later found faster than the Bw-tree."
   },
   {
-   "id": "hekaton-2013",
-   "why": "SQL Server's in-memory engine that uses the Bw-tree as its range index."
+   "id": "leanstore-2018",
+   "why": "Chose optimistic latching and pointer swizzling instead of latch freedom and a mapping table, and became the influential design for buffer-managed B-trees."
   },
   {
-   "id": "the-lsm-tree-1996",
-   "why": "The other main log-structured way to avoid random writes, trading read cost for write cost."
+   "id": "the-adaptive-radix-tree-2013",
+   "why": "Same-year in-memory index whose authors later introduced optimistic lock coupling and outperformed the Bw-tree in the 2018 comparison."
   },
   {
    "id": "bf-tree-2024",
-   "why": "A later larger-than-memory range index that responds to the limits of Bw-tree style designs."
+   "why": "Microsoft Research successor that keeps per-page write buffering but replaces delta chains with variable-size mini-pages."
   },
   {
-   "id": "aurora-2018",
-   "why": "Another design where the log is the main storage interface and pages are rebuilt from deltas."
+   "id": "skip-lists-a-probabilistic-alternative-to-balanc-1990",
+   "why": "The latch-free ordered structure the paper compares against and beats on cache locality."
+  },
+  {
+   "id": "the-design-and-implementation-of-a-log-structure-1992",
+   "why": "Origin of the log-structured storage and cleaning that the LSS applies to B-tree pages and deltas."
+  },
+  {
+   "id": "aries-1992",
+   "why": "The page-LSN WAL protocol that the Bw-tree's per-delta LSNs relax to avoid blocking flushes."
   }
  ]
 }

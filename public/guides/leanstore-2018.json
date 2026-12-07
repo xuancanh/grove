@@ -1,243 +1,467 @@
 {
  "id": "leanstore-2018",
- "tldr": "LeanStore is a buffer manager and storage engine that runs almost as fast as a pure in-memory B-tree when data fits in RAM and still handles data far larger than RAM on fast SSDs. It gets there by removing the work a classic buffer pool does on every page access: no hash-table lookup, no per-access replacement bookkeeping and no latches on the read path.",
- "why": "Disk-based engines use a buffer manager that costs a hash lookup and several latches per page, so they run at a fraction of in-memory speed. In-memory databases dropped the buffer manager and then had no good answer when data outgrew RAM. With NVMe SSDs and large DRAM, the authors argued that a buffer manager is attractive again if its overhead can be removed. The paper's three ideas (swizzled pointers, a cooling stage and optimistic latches with epochs) influenced later engines such as vmcache and Umbra.",
+ "version": 2,
+ "tldr": "LeanStore is a page-based storage manager that runs within a few percent of a pure in-memory B-tree when data fits in RAM and degrades smoothly onto NVMe flash when it does not. It removes the three per-access costs of a classic buffer pool: the page-table hash lookup (replaced by pointer swizzling), replacement bookkeeping (replaced by a random-sample cooling stage that only tracks pages about to be evicted) and shared-memory writes for latching and pinning (replaced by optimistic version latches and epochs). Verdict: the right diagnosis and a design that founded a research line (Umbra, CedarDB, later LeanStore versions), but the paper measures a storage manager with no transactions, logging or recovery, and its I/O path was later shown to use a fraction of what flash can do.",
+ "why": "It is the standard answer to whether a disk-based engine can be as fast as an in-memory one, and the reference point for every later buffer-manager paper from TU Munich and elsewhere (vmcache, the NVMe I/O study, Bf-Tree). For interviews it packs three reusable ideas into twelve pages: translation without a hash table, eviction that costs nothing on the hit path, and synchronisation that never writes shared cache lines on reads.",
+ "context": "By 2017 the database world had split in two. Disk-based engines such as InnoDB, BerkeleyDB, Shore-MT and WiredTiger kept every structure on fixed-size pages behind a buffer manager. Each page access went through a hash table from page id to frame, took one or more latches, pinned the frame and updated replacement state such as an LRU list or a clock bit. Harizopoulos and colleagues had shown in 2008 (OLTP Through the Looking Glass) that on memory-resident OLTP this machinery, together with locking and logging, consumed most of the instructions, and that the useful work was a small fraction. Main-memory systems (H-Store, **Hekaton**, HANA, HyPer, **Silo**) responded by dropping the buffer manager altogether and following raw pointers, which made them an order of magnitude faster when everything fit.\n\nThe cost of that choice arrived when data outgrew RAM. Each in-memory system bolted on a cold-data mechanism after the fact. Anti-Caching (H-Store, 2013) tracked tuples in an LRU list and evicted cold tuples, but indexes, often half of an OLTP database's memory, had to stay resident. Siberia (Hekaton, 2013 to 2014) classified tuples offline from an access log and migrated them to a separate cold store with its own Bloom and range filters, at the price of two storage managers and several tuning knobs. HANA could page whole columns, later blocks of columns, but not indexes or the delta store. Relying on the operating system's swapping or mmap gave free translation through the TLB but surrendered control of eviction, which breaks write-ahead logging and, on Linux, performed badly. Graefe and colleagues (VLDB 2014) had already added pointer swizzling to Shore-MT, which cut translation cost but kept page latches and mandatory pinning, so it still did not scale across cores.\n\nThe hardware argument had also shifted. PCIe NVMe drives delivered gigabytes per second and hundreds of thousands of random IOPS at roughly a tenth of DRAM's price per byte, so the five-minute rule pointed back towards keeping colder data on flash. Leis, Haubenschild, Kemper and Neumann, the group behind HyPer and the **Adaptive Radix Tree**, bet that a buffer manager could be rebuilt so the hit path costs one predictable branch and no shared-memory writes. If that held, one engine would give in-memory speed for the working set and transparent paging for everything else, including indexes, with a single global replacement policy. The paper is deliberately narrow: a storage manager and a B+-tree, about 4,000 lines of C++, evaluated on TPC-C and micro benchmarks, with transactions and recovery left for later work.",
  "contributions": [
-  "Pointer swizzling in the buffer pool: references to in-memory pages are raw pointers, so a hot access costs one bit test.",
-  "A replacement strategy that finds cold pages by randomly unswizzling pages into a FIFO cooling stage, with no tracking on hot accesses.",
-  "Scalable synchronisation by optimistic versioned latches and epoch-based reclamation instead of pinning.",
-  "An interface of swip iteration callbacks that lets B-trees and other structures sit on the buffer manager without changing it.",
-  "A TPC-C evaluation showing near in-memory speed, scaling to 60 cores and smooth degradation on SSD, and a comparison against OS swapping."
+  "A buffer manager in which in-memory pages are reached through tagged 8-byte references (swips) that hold either a pointer or a page id, so a hot access costs one bit test instead of a hash lookup.",
+  "A replacement scheme that samples random pages, unswizzles them into a FIFO cooling stage and evicts from its tail, so hot pages carry no per-access bookkeeping and replacement work scales with the eviction rate.",
+  "A synchronisation framework of optimistic version latches plus epoch-based reclamation that lets lookups on swizzled pages run without any latch acquisition or pin, including restart on page faults.",
+  "Structural rules that make decentralised translation safe: one owning swip per page, parent pointers in frames, child-before-parent unswizzling enforced through per-structure iteration callbacks.",
+  "An evaluation showing in-memory TPC-C within 3% of an in-memory B-tree on one thread, 56.9x speedup on 60 cores, and stable throughput when TPC-C grows past a 20 GB pool on a PCIe SSD."
  ],
  "sections": [
   {
-   "title": "I. Introduction and II. Related work",
+   "title": "Abstract and I. Introduction",
    "page": 1,
-   "summary": "Explains why classic buffer managers are slow for memory-resident data, why in-memory systems cannot handle larger data well, and reviews the alternatives: Anti-Caching, Siberia, OS swapping, Bw-tree and FOEDUS.",
+   "summary": "The introduction frames a dichotomy: buffer managers minimise I/O but tax every access, while in-memory systems avoid the tax but cannot manage data larger than RAM. Figure 1 is the motivating number: single-threaded in-memory TPC-C at 100 warehouses, where BerkeleyDB and WiredTiger reach 10K and 16K transactions per second against 69K for an in-memory B-tree and 67K for LeanStore. The economic argument is that PCIe SSDs are about ten times slower than DRAM in bandwidth and about ten times cheaper, so buffer managers deserve another look. The claim to test is that a buffer manager can be built whose hit path is a single well-predicted branch and that scales on many cores.",
    "notes": [
     {
      "page": 1,
-     "quote": "each page access requires a hash table",
+     "quote": "each page access requires a hash table lookup in order to translate",
      "kind": "key",
-     "note": "In a canonical buffer pool every page reference is a logical page id, so each access goes through a hash table and several latches. That is why BerkeleyDB and WiredTiger reach only a fraction of in-memory B-tree speed in Figure 1."
+     "note": "This is the paper's diagnosis, and it is narrower than it sounds. The hash lookup itself is a few cache misses; the larger costs are the latches that protect the table and the frame, the pin count incremented on every access, and the replacement state updated on every hit. All of these are writes to shared cache lines, which is what destroys multi-core scaling. The rest of the design removes each of these writes in turn, so read the paper as an exercise in making the read path write nothing shared, not only as a translation trick."
     },
     {
      "page": 1,
-     "quote": "Either the indexes,",
-     "kind": "context",
-     "note": "Anti-Caching and Siberia treat tuples as hot or cold, but indexes must stay in RAM or need a separate mechanism. Indexes can be about half of memory in OLTP systems, so these approaches only help workloads that nearly fit."
+     "quote": "BerkeleyDB or WiredTiger therefore only achieve a fraction",
+     "kind": "critique",
+     "note": "Figure 1 attributes a four to seven times gap to buffer management, but these engines differ from LeanStore in far more than that. WiredTiger keeps in-memory updates in per-page skiplists and update chains that must be reconciled into pages, runs eviction server threads and uses hazard pointers; BerkeleyDB carries a lock subsystem and an old latch design even with transactions off. The ablation in Figure 7, where the same B-tree runs with and without each LeanStore feature, is the honest measurement of buffer-manager overhead. Figure 1 is a headline, not evidence for the mechanism."
     },
     {
-     "page": 2,
-     "quote": "The disadvantage is that the database system loses control over page eviction",
-     "kind": "limitation",
-     "note": "OS swapping has no hot-path overhead because the MMU does the translation, but the OS decides when to write pages out. That rules out the write ordering that ARIES-style recovery needs, which later work such as the mmap critique returns to.",
+     "page": 1,
+     "quote": "they are also cheaper than DRAM by a similar factor",
+     "kind": "hindsight",
+     "note": "The economic premise strengthened after 2018. DRAM prices per gigabyte barely moved for years while flash kept falling, and servers now carry eight or more NVMe drives with aggregate tens of gigabytes per second. Haas and Leis (VLDB 2023) redid this arithmetic and argued that an array of SSDs can deliver over ten million random IOPS, which makes a fast buffer manager the cost-efficient default for most OLTP data. The same reasoning explains why cloud engines from Aurora to Neon cache on local NVMe rather than holding everything in RAM.",
      "refs": [
-      "are-you-sure-you-want-to-use-mmap-in-your-dbms-2022",
-      "aries-1992"
-     ]
-    },
-    {
-     "page": 2,
-     "quote": "updates are performed out-of-place by creating new versions of modified entries",
-     "kind": "context",
-     "note": "The Bw-tree gets latch-freedom and lower write amplification from deltas, but pays for building and walking delta chains. LeanStore keeps in-place updates for speed.",
-     "refs": [
-      "the-bw-tree-2013"
+      "what-modern-nvme-storage-can-do-2023"
      ]
     }
    ]
   },
   {
-   "title": "III. Building blocks",
+   "title": "II. Related Work",
+   "page": 2,
+   "summary": "The section sorts prior attempts into three families. Hot/cold tuple schemes for in-memory systems (Anti-Caching, Siberia, HyPer's hardware-assisted tracking, HANA's page-as-you-go columns) all leave indexes in memory or need a second storage manager. OS swapping and mmap give cheap translation through the MMU but take eviction control away from the database. Storage managers designed for new hardware (Bw-tree with LLAMA, FOEDUS, Graefe's swizzling Shore-MT) each solve part of the problem but pay for deltas, assume byte-addressable NVM, or keep latching and pinning. The argument is that cold-data support added to an in-memory system after the fact will not be as good as a buffer manager designed for it from the start.",
+   "notes": [
+    {
+     "page": 2,
+     "quote": "not being able to move indexes to",
+     "kind": "context",
+     "note": "This is the strongest argument for page-based buffering over tuple-level schemes. Zhang and colleagues (SIGMOD 2016) measured indexes at up to about half of memory in OLTP databases, so an approach that evicts only tuples caps the savings at roughly 2x. A page-based buffer manager treats index nodes and data pages under one replacement policy, so a rarely used secondary index simply drifts to flash. The trade-off is granularity: a page-level cache wastes memory on cold records that share a page with hot ones, which is the gap Bf-Tree (2024) later attacks with record-level mini-pages.",
+     "refs": [
+      "bf-tree-2024"
+     ]
+    },
+    {
+     "page": 2,
+     "quote": "the database system loses control over page eviction",
+     "kind": "hindsight",
+     "note": "Here in two sentences is the argument that Crotty, Leis and Pavlo expanded in 2022 into the mmap paper: the kernel may write a dirty page before its log record is durable, it knows nothing about scans, it hides I/O stalls inside page faults, and its page-table updates trigger TLB shootdowns that stop scaling on fast storage. The interesting twist came in 2023, when vmcache from the same group showed that the page table can be used for translation after all, provided the database, not the kernel, decides what to evict. LeanStore's swizzling and vmcache are two answers to the same goal.",
+     "refs": [
+      "are-you-sure-you-want-to-use-mmap-in-your-dbms-2022",
+      "vmcache-and-exmap-2023"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "III. Building Blocks",
    "page": 3,
-   "summary": "The three core ideas: swizzled pointers for translation, random speculative unswizzling for replacement, and optimistic latches with epochs for synchronisation.",
+   "summary": "Three ideas carry the design. Pointer swizzling stores a raw pointer in the parent's reference when a page is resident and a page id when it is not, distinguished by one tag bit, so translation disappears from the hot path. Replacement flips perspective: instead of tracking hot pages, the system speculatively unswizzles randomly chosen pages and gives them a grace period in a FIFO cooling stage, so hot accesses pay nothing. Synchronisation avoids writes to shared memory by combining swizzling (no hash-table latch), epochs (no pin counts) and optimistic latches (no reader latches). The section ends with the result that lookups on swizzled pages acquire no latches and updates usually take one leaf latch.",
    "notes": [
     {
      "page": 3,
-     "quote": "We use pointer tagging (one bit of the 8-byte reference) to distinguish between",
-     "kind": "method",
-     "note": "A reference is either a memory pointer (swizzled) or a page id (unswizzled), told apart by a bit. A hot access is therefore one well-predicted branch, with no table to consult."
+     "quote": "Optimistic locks, in contrast, do not physically acquire the lock",
+     "kind": "context",
+     "note": "This sentence explains why Graefe's swizzling Shore-MT (VLDB 2014) is not already LeanStore. Swizzling removed the hash lookup but left page latches and pinning, and an MCS or queue lock still writes the lock word, so the B-tree root's cache line bounces between cores on every traversal. LeanStore's own ablation confirms the point: with ten threads, adding swizzling to the baseline moves throughput only from 18K to 23K transactions per second. Translation was never the multi-core bottleneck; shared writes were."
     },
     {
      "page": 3,
-     "quote": "Instead of tracking frequently accessed pages in order to avoid evicting",
-     "kind": "key",
-     "note": "A change of perspective. LRU and Clock must update state on every access, which hurts hot pages like B-tree roots. LeanStore does nothing on a hot access and spends effort only to find cold ones."
+     "quote": "tagging (one bit of the 8-byte reference) to distinguish between",
+     "kind": "method",
+     "note": "The tag bit is what makes the hit path one branch, and the branch predictor learns it quickly because nearly all accesses in a warm pool are swizzled. The price is that page contents are no longer the on-disk image: a page holding raw pointers must never be written to storage, because those pointers mean nothing after a restart. Every structural rule that follows, single ownership, child-before-parent unswizzling and parent pointers in frames, exists to keep that invariant cheap to enforce without a central table."
     },
+    {
+     "page": 3,
+     "quote": "our replacement strategy identifies infrequently",
+     "kind": "key",
+     "note": "This inversion is the paper's best idea for interviews. LRU and CLOCK spend work on every hit to remember what is hot; LeanStore spends work only when it needs a free frame, sampling a candidate and watching whether anyone touches it during a grace period. Replacement cost therefore scales with the eviction rate, which is zero for an in-memory workload. It is a cousin of second chance and of the sampled eviction Redis uses, with the difference that the probation queue is explicit and reversal costs only a hash probe, not an I/O."
+    }
+   ]
+  },
+  {
+   "title": "III-B/C. Cooling stage and scalable synchronisation",
+   "page": 4,
+   "summary": "Page 4 completes the replacement story with the three page states (hot, cooling, cold) of Figure 3: loading swizzles a page, random sampling moves it to cooling, an access moves it back to hot and reaching the end of the FIFO evicts it. It then explains why latch-based buffer managers do not scale: latches serve both to prevent eviction and to implement data-structure protocols such as lock coupling, and hot latches (the B-tree root, the hash table) cause cache-line ping-pong. LeanStore separates the two roles: epochs prevent reuse of pages still being read, and optimistic latches implement the data-structure protocol.",
+   "notes": [
     {
      "page": 4,
      "quote": "We simply pick a random page in the pool.",
-     "kind": "method",
-     "note": "Random choice is safe because of the grace period: a page that was unswizzled by mistake is swizzled again on its next access with no I/O. Only pages that sit untouched through the FIFO queue get evicted."
-    },
-    {
-     "page": 4,
-     "quote": "As a general rule, programs that frequently write to memory locations accessed by multiple threads do not scale.",
-     "kind": "key",
-     "note": "The principle behind the whole design. Even a read lock writes to a shared cache line, causing cache-line ping-pong. LeanStore avoids shared writes on reads altogether."
+     "kind": "critique",
+     "note": "Random sampling works well when the hot set is small relative to the pool, because most samples land on cold pages. It works less well when the working set is close to the pool size: samples then often hit hot pages, which are unswizzled, re-swizzled through the cooling hash table and unswizzled again, which is the churn Figure 11 shows around Zipf 1.6. Random choice also has no notion of scan resistance or frequency, so the design relies on explicit scan hints. Compared with LRU-K or 2Q it gives up some hit rate, as the paper's own simulation on page 11 shows."
     }
    ]
   },
   {
-   "title": "IV. Implementation",
-   "page": 4,
-   "summary": "Describes the data structures: swips, the cooling stage, the in-flight I/O table, the data structure interface, optimistic latches and epochs, memory allocation and the B-tree.",
+   "title": "IV-A to IV-D. Data structures, swizzling details, cooling stage, I/O",
+   "page": 5,
+   "summary": "The classic buffer pool's single hash table is split into three specialised structures: translation lives in the swips themselves, replacement state lives in the cooling stage (a FIFO queue plus a hash table of cooling pages), and in-flight reads live in an I/O table of frames with per-page mutexes so two threads never load the same page twice. Because translation is decentralised, each page has exactly one owning swip, which makes the pool a forest of trees, and a page with swizzled children can never be unswizzled. Cooling is kept at about 10% of the pool and is maintained synchronously by worker threads, not by a background thread. A single global latch protects both the cooling stage and the I/O table, on the argument that it is only taken on the miss path.",
    "notes": [
     {
      "page": 5,
-     "quote": "a single owning swip",
-     "kind": "method",
-     "note": "Each page has exactly one incoming reference, so the pool is a forest of trees. This makes unswizzling a local update, because there is only one pointer to change. The cost is that structures with several pointers to one page, such as B+-tree leaf links, are not supported directly."
+     "quote": "each page has a single owning swip",
+     "kind": "limitation",
+     "note": "Single ownership is what makes unswizzling a local operation, but it constrains the data structures the buffer manager can host. A B+-tree cannot keep sibling links between leaves, so scans re-descend through fence keys; heap pages cannot be referenced directly from several indexes; graph-shaped or DAG-shaped structures need the untested fat-swip extension sketched on page 6. Leis and colleagues later cited exactly this invasiveness, plus parent pointers and iteration callbacks, as the reason to build vmcache (2023), which keeps translation in the page table and lets any structure use plain page ids.",
+     "refs": [
+      "vmcache-and-exmap-2023"
+     ]
     },
     {
      "page": 5,
-     "quote": "Another design decision is that we never unswizzle (and",
-     "kind": "method",
-     "note": "A parent cannot be unswizzled while a child is swizzled, because the child's pointer would be written to disk. If a parent is picked, a swizzled child is chosen instead, so inner pages are naturally evicted last."
+     "quote": "therefore never evict) a page that has swizzled children",
+     "kind": "key",
+     "note": "The rule exists for correctness, since a written-out inner page must not contain pointers, but it also yields a sensible policy: inner nodes stay resident as long as any descendant is hot, so a lookup rarely faults on the upper levels. The cost the paper does not discuss is checkpointing. A dirty inner node with swizzled children cannot be written as is; a checkpointer must copy it and translate pointers back to page ids. Haubenschild, Sauer, Neumann and Leis addressed logging and continuous checkpointing for this design in SIGMOD 2020, two years later."
+    },
+    {
+     "page": 5,
+     "quote": "Our implementation uses a single latch to protect the data",
+     "kind": "critique",
+     "note": "The defence is that the latch is taken only when I/O happens, and one SSD read costs far more than one latch. That holds for one PCIe drive doing a few hundred thousand IOPS with 20 threads. It does not hold for a server with eight NVMe drives doing millions of IOPS, where a global lock on every miss becomes the ceiling. The 2023 NVMe paper by Haas and Leis rebuilt this path with per-thread eviction and partitioned structures for exactly that reason, so the latch was right for its hardware and wrong for the hardware the paper itself advocates.",
+     "refs": [
+      "what-modern-nvme-storage-can-do-2023"
+     ]
     },
     {
      "page": 6,
-     "quote": "Like traditional buffer managers, we therefore manage and",
-     "kind": "method",
-     "note": "Pages being loaded sit in a hash table of I/O frames with a mutex. Threads wanting the same page wait on that mutex, so each page is loaded once. The single global latch around the cooling stage is released before the I/O call, since I/O dwarfs any latch cost."
-    },
-    {
-     "page": 7,
-     "quote": "Internally, these latches have an update counter that is incremented",
-     "kind": "method",
-     "note": "Readers take no latch. They record the version, read, and check the version again, restarting if it changed. Writers take a latch on only the modified leaf. This is Optimistic Lock Coupling for tree traversal."
-    },
-    {
-     "page": 7,
-     "quote": "The basic idea is to have one global epoch counter which",
-     "kind": "method",
-     "note": "Because readers do not pin pages, eviction must know that no thread can still be reading a page. Threads publish the epoch they entered, and a page may be reused only when the minimum thread epoch is newer than the one it was unswizzled in. Long scans must leave and re-enter epochs often, or eviction stalls."
+     "quote": "loads the page using a blocking system",
+     "kind": "hindsight",
+     "note": "A synchronous pread per worker thread means the number of outstanding I/Os can never exceed the number of threads, here 20. NVMe drives need queue depths in the hundreds per device to reach their rated IOPS, so this design leaves most of the device idle on a miss-heavy workload, which Figure 10's uniform case hints at. Later work replaced it with user-space tasks or coroutines that issue reads through io_uring or SPDK and switch to other work, and with prefetching driven by the query engine. The paper's I/O path is its weakest part in hindsight.",
+     "refs": [
+      "what-modern-nvme-storage-can-do-2023"
+     ]
     }
    ]
   },
   {
-   "title": "V. In-memory evaluation",
+   "title": "IV-E. Buffer-managed data structures",
+   "page": 6,
+   "summary": "To stay generic, the buffer manager does not understand page layouts. Every page type registers an iteration callback that enumerates the swips on a page, and pages carry a type marker so the manager can find the right callback. When a randomly chosen page has a swizzled child, the manager unswizzles a random swizzled child instead, which implicitly favours keeping inner nodes. Parent pointers in the buffer frames let it find the owning swip; they are not persisted. The section argues that hash indexes, heaps and columnar layouts can all be built on these rules.",
+   "notes": [
+    {
+     "page": 6,
+     "quote": "every buffer-managed data structure therefore",
+     "kind": "critique",
+     "note": "The paper calls this non-invasive, but the contract is substantial: an iteration callback, a type marker, single ownership, and parent pointers that each structure must keep correct through splits and merges. A B-tree split that moves half of an inner node's children must update the parent pointer in each moved child's frame if it is resident, which is extra work on the write path and an easy source of subtle bugs. The paper's claim that maintaining parent pointers is cheap is plausible for a B-tree but is not measured, and the only structure actually evaluated is the B+-tree."
+    }
+   ]
+  },
+  {
+   "title": "IV-F/G. Optimistic latches and epoch-based reclamation",
+   "page": 7,
+   "summary": "Per-page latches become optimistic latches: a version counter bumped by writers, read before and validated after by readers, who restart if it changed. Optimistic Lock Coupling (from the group's ART work) gives consistent tree traversals with no reader writes; writers latch only the page they modify, and structure modifications latch the affected inner nodes. Because readers neither latch nor pin, eviction must not reuse a frame that someone may still be reading, so each thread publishes the global epoch it entered, cooling pages are stamped with the epoch they were unswizzled in, and a frame is reused only when every thread has moved past that epoch. On a page fault the thread drops its latches, leaves its epoch, performs the I/O and restarts the operation by throwing an exception.",
+   "notes": [
+    {
+     "page": 7,
+     "quote": "Readers can proceed without acquiring",
+     "kind": "critique",
+     "note": "Optimistic reading has two costs the paper passes over. First, a reader may see a page mid-update, so every read path must tolerate garbage (bounds-check offsets, avoid following unvalidated pointers) before validation; that discipline is hard to retrofit into existing code. Second, under write contention on a hot page readers restart repeatedly and can starve. The group later added hybrid latches that fall back to shared mode after failed optimistic attempts (Böttcher and colleagues, DaMoN 2020), and Wang and colleagues (SIGMOD 2018) found an OLC B-tree beat the latch-free Bw-tree in practice.",
+     "refs": [
+      "the-bw-tree-2013"
+     ]
+    },
+    {
+     "page": 7,
+     "quote": "it might be disastrous to perform a large full table",
+     "kind": "limitation",
+     "note": "Epochs make the read path free but couple every thread to the slowest one: a thread that stays inside an epoch, because it runs a long operation, is descheduled or is stuck in a debugger, blocks reclamation of every cooling page, and since workers must find free frames to make progress, the whole engine can stall. The mitigation is discipline, chopping scans into short operations and never doing I/O inside an epoch. That works for a storage manager but is harder once long-running transactions and MVCC snapshots sit above it, which later LeanStore work had to handle separately."
+    },
+    {
+     "page": 7,
+     "quote": "we trigger a restart of the current data structure operation",
+     "kind": "method",
+     "note": "Restart by exception is a clever simplification: the faulting thread never holds latches across I/O, so no other thread waits behind a slow read, and the operation simply re-traverses from the root. It requires that every data-structure operation be restartable from scratch with no visible side effects before its commit point, which is natural for B-tree lookups and single-leaf updates but constrains anything larger. A thrown C++ exception costs on the order of a microsecond, negligible next to a flash read, which is why the trade is acceptable here."
+    }
+   ]
+  },
+  {
+   "title": "IV-H/I. NUMA, implementation details and optimisations",
    "page": 8,
-   "summary": "Compares LeanStore with an in-memory B-tree, BerkeleyDB, WiredTiger, Silo and FOEDUS on TPC-C and ablates each design choice.",
+   "summary": "The pool is one large allocation, optionally pre-faulted and partitioned by NUMA node, with all replacement state kept global so the policy stays global. The B+-tree has no leaf links; scans are broken into per-leaf lookups using fence keys, and writers traverse optimistically, latch only the leaf, and restart with latched inner nodes when a split is needed. Frames are interleaved with page contents for locality and to avoid cache-associativity conflicts. Deleted pages go to a thread-local, epoch-stamped cache for quick reuse, a background writer flushes dirty pages in the cooling queue, and scans can prefetch pages and mark leaves as cooling on load so a large scan does not flush the pool.",
+   "notes": [
+    {
+     "page": 8,
+     "quote": "the headers of all pages fall into the same associativity set",
+     "kind": "key",
+     "note": "A neat low-level point worth remembering. With 16 KB-aligned pages and the header at offset zero, every header address has the same low 14 bits, so all of them map to the same set of a typical 32 KB, 8-way L1 cache (and to a handful of sets in L2). Only eight headers can be cached at once no matter how few pages are hot, and every latch check misses. Interleaving the frame metadata with the page, or offsetting it, spreads headers across sets. It is the kind of effect that only shows up once the larger overheads are gone."
+    },
+    {
+     "page": 8,
+     "quote": "Our background writer cyclically",
+     "kind": "critique",
+     "note": "The writer cleans only pages in the cooling queue, so a hot page that is updated constantly is never written until it cools. That is good for write amplification but bad for recovery: without checkpoints of hot pages, the log must be kept back to the oldest unflushed change, and recovery time grows without bound. The paper has no logging at all, so the question does not arise in its experiments. A production engine needs a checkpointer that writes hot dirty pages too, and with swizzling that means writing translated copies of pages that contain pointers."
+    }
+   ]
+  },
+  {
+   "title": "V. In-Memory Evaluation",
+   "page": 9,
+   "summary": "On a 10-core Haswell with 64 GB and 16 KB pages, TPC-C with 100 warehouses runs fully in memory. The ablation in Figure 7 starts from a traditional design (hash translation, LRU, conventional latches) and enables swizzling, lean eviction and optimistic latches in turn. Figure 8 shows scaling to 20 hyperthreads, where BerkeleyDB peaks at 20K transactions per second and LeanStore tracks the in-memory B-tree. Cross-system numbers put LeanStore at 845K transactions per second between Silo (805K) and FOEDUS (1,109K), and Table I reports 56.9x speedup on a 60-core, four-socket machine after warehouse affinity, pre-faulting and NUMA placement.",
    "notes": [
     {
      "page": 9,
-     "quote": "the largest factors, which together result in around",
-     "kind": "result",
-     "note": "In the ablation with one thread, swizzling and lean eviction give around a 2x gain, while optimistic latches help little because there is no contention. With 10 threads, a hash table, a single LRU list or ordinary latches each prevent scaling. All three features are needed."
+     "quote": "both storage managers, we disabled transactions, logging,",
+     "kind": "critique",
+     "note": "Disabling transactions and logging in BerkeleyDB and WiredTiger levels the field against LeanStore, which has neither, but it also means no number in this paper measures a database. Logging alone typically costs OLTP engines a large share of their throughput once group commit, log buffer contention and flushing are included, and concurrency control adds more. The result to carry away is about the storage manager in isolation: how close a buffer-managed B-tree can get to a raw in-memory one. It says nothing yet about a full transactional engine on this design."
     },
     {
      "page": 9,
-     "quote": "at all. Its peak performance is 20 K transactions per second",
+     "quote": "swizzling and our replacement strategy (labeled as",
      "kind": "result",
-     "note": "BerkeleyDB peaks at about 20K txns/s with 5 threads, a speedup of only 2.4x. This shows how badly latch-heavy designs scale compared with LeanStore."
+     "note": "Read Figure 7 carefully. On one thread the steps go 30K, 48K, 62K, 67K: swizzling and lean eviction give about 2x, latches matter little. On ten threads they go 18K, 23K, 109K, 597K: the baseline scales negatively (ten threads slower than one), and the last step looks like a 5.5x win for optimistic latches. Because the features are added cumulatively in a fixed order, that attribution is partly an artefact; with a global hash table or LRU list still in place, optimistic latches alone would also be capped. The right reading is that every shared write on the hot path must go before any of them helps."
     },
     {
      "page": 9,
      "quote": "LeanStore’s performance lies in between with 845K txns/sec.",
-     "kind": "result",
-     "note": "Silo reaches 805K and FOEDUS 1,109K. FOEDUS wins through TPC-C-specific layouts such as arrays for fixed tables, while LeanStore uses a general B-tree, so it is competitive with systems built purely for memory."
+     "kind": "critique",
+     "note": "This comparison flatters LeanStore. Silo and FOEDUS run serialisable transactions with optimistic concurrency control and, in their published configurations, logging; LeanStore here runs the same TPC-C operations with no concurrency control at all. Being between them while doing strictly less work suggests that a full transactional LeanStore would land below Silo on in-memory TPC-C. That is still a strong result for a design that can also page to flash, but the sentence invites a reading the setup cannot support.",
+     "refs": [
+      "silo-2013"
+     ]
     },
     {
      "page": 10,
-     "quote": "The baseline speedup of 33.3",
+     "quote": "assigning each worker thread a local warehouse",
      "kind": "result",
-     "note": "On a 60-core NUMA machine the baseline speedup is 33.3x, rising to about 53x once threads use local warehouses, memory is pre-faulted and the pool is NUMA-partitioned. Many-socket scaling needs care beyond the buffer manager."
+     "note": "Table I's 56.9x on 60 cores depends on warehouse affinity, which turns TPC-C into a mostly partitioned workload where threads rarely touch the same pages; that step alone takes speedup from 33.3x to 50.4x. Without it the remaining contention, on district rows and the hot right edge of insert-heavy trees, costs a third of the machine. NUMA placement then cuts remote accesses from 75% to 14% but adds only 8%. The table shows the storage manager does not add contention of its own, not that the engine scales under contended workloads."
     }
    ]
   },
   {
-   "title": "VI. Out-of-memory evaluation",
+   "title": "VI. Out-of-Memory Evaluation",
    "page": 10,
-   "summary": "Tests LeanStore when data exceeds the pool: TPC-C growth beyond RAM, cold start times, skewed lookups, cooling stage size, replacement quality and scans.",
+   "summary": "With a 400 GB Intel P3700 NVMe drive, direct I/O and the raw block device, TPC-C starts in memory and grows from 10 GB to 50 GB against a 20 GB pool. LeanStore stays near in-memory throughput while writing about 500 MB per second, WiredTiger is more than 2x slower, BerkeleyDB is far behind, and the in-memory B-tree on Linux swap collapses. Cold-start ramp-up takes 8 seconds on the NVMe drive, 35 on a SATA SSD and about 15 minutes on a hard disk. A YCSB-C-like lookup benchmark on 5 GB with a 1 GB pool shows throughput tracking I/O under low skew; the cooling-stage size matters little between 5% and 20%; a trace simulation places LeanEvict's hit rate between FIFO and LRU; and concurrent scans keep the small table cached while the large one cycles through I/O.",
    "notes": [
     {
      "page": 10,
-     "quote": "performance drops severely and is highly unstable, which shows",
-     "kind": "result",
-     "note": "With a 20 GB pool, LeanStore stays near in-memory speed while writing about 500 MB/s to the SSD in the background. The same B-tree under OS swapping collapses and is erratic, showing why the authors reject mmap."
+     "quote": "we therefore access the SSD directly as a block",
+     "kind": "context",
+     "note": "The authors had to bypass the page cache with O_DIRECT and then bypass ext4 entirely because Linux 4.8's file and block layers did not scale under many concurrent random reads and writes. That experience foreshadows the group's later work: the 2023 NVMe study measured kernel overhead per I/O and moved to io_uring and SPDK, and exmap added a kernel module because stock page-table operations did not scale. Running on a raw device is fine for a research prototype but complicates deployment, backup and multi-tenant use.",
+     "refs": [
+      "what-modern-nvme-storage-can-do-2023"
+     ]
     },
     {
      "page": 10,
-     "quote": "The large performance gap between magnetic disks and main memory",
-     "kind": "context",
-     "note": "A 10 GB working set loads in about 8 seconds from PCIe SSD, 35 from SATA SSD, but around 15 minutes from a hard disk reading at 5 MB/s. The design assumes fast random I/O and is not for spinning disks."
+     "quote": "performance drops severely and is highly unstable",
+     "kind": "critique",
+     "note": "The swap baseline is a weak opponent: an in-memory B-tree on Linux swap with 4 KB pages, kernel readahead heuristics and no control over write-back, on a 2016 kernel whose swap path was not built for NVMe. It shows that naive swapping fails, which was already widely accepted, not that page-table translation is inherently slow. Figure 9 is also only a minute of runtime as data grows; it does not show steady state at 50 GB, tail latency, or what happens once write-back cannot keep up with TPC-C's insert rate."
     },
     {
      "page": 11,
-     "quote": "We can generally recommend a value of 10% for the cooling stage size",
+     "quote": "and the throughput is therefore close to the number of I/O",
      "kind": "result",
-     "note": "The only tuning parameter is the share of pages in the cooling stage. Throughput is steady from 1% to 50% except where the working set is close to pool size, where a too-big cooling stage causes needless swizzle cycles."
+     "note": "Figure 10's uniform case does 92K lookups per second with 76K reads per second. Each read fetches a 16 KB page to return a 128-byte value, about 128x read amplification in bytes, and only 20 reads can be outstanding because each thread blocks in pread. A P3700 can do several hundred thousand 4 KB random reads per second at high queue depth, so the device is far from saturated in operations. The figure proves that the replacement policy finds the working set under skew; it does not show that LeanStore uses flash efficiently when the working set does not fit."
     },
     {
      "page": 11,
-     "quote": "We thus argue that in the modern hardware landscape, simple",
-     "kind": "key",
-     "note": "In trace simulation, LeanStore's strategy hits between random or FIFO and LRU or 2Q, and all are close. LRU also costs time per access that hit rate hides, so the cheapest policy that is nearly as good wins."
+     "quote": "The page hit rates for a 5 GB data set, 1 GB",
+     "kind": "critique",
+     "note": "The paper calls the hit rates fairly close, which is true in percent hit but misleading in what matters, the miss rate. LeanEvict at 10% cooling misses 7.2% of accesses, LRU 6.9% and 2Q 6.2%, so 2Q issues about 14% fewer reads. In an I/O-bound regime that is roughly 14% more throughput, which is not negligible. The defensible claim is that the CPU saved on every hit outweighs the extra misses when the working set mostly fits, and loses when it does not. The simulation uses one Zipf factor and one trace, so the size of the gap on other patterns is unknown."
     },
     {
-     "page": 8,
-     "quote": "Another optimization for large scans",
-     "kind": "method",
-     "note": "Pages brought in by a scan are marked cooling instead of hot, so a large scan evicts only itself and does not wipe out the hot set."
+     "page": 12,
+     "quote": "read from SSD in each iteration of the scan, we see a cyclical",
+     "kind": "result",
+     "note": "This is a quiet win over LRU. A looping scan of a table slightly larger than the pool is LRU's worst case, sequential flooding, where every page is evicted just before it is needed again and the hit rate drops to zero. Random selection plus a FIFO probation stage keeps a large fraction of the table resident across iterations, so only part of each pass goes to the SSD and scan speed stays high in Figure 12. The paper does not compare against LRU here, so the point is implied by the mechanism rather than measured."
     }
    ]
   }
+ ],
+ "evaluation": "The evaluation answers one question well: how much does a well-built buffer manager cost compared with the same B-tree held directly in memory? Because the in-memory B-tree and LeanStore share page layout and synchronisation protocol, the 67K against 69K single-thread TPC-C result and the close tracking in Figure 8 isolate buffer-management overhead cleanly, and the Figure 7 ablation shows that the overhead is mostly about shared writes rather than translation. That is the paper's real contribution and the numbers support it.\n\nEverything else needs qualification. The hardware is a single 10-core Haswell with 64 GB and one Intel P3700, plus a 60-core Ivy Bridge for scaling. **Baselines** are BerkeleyDB 6.0 and WiredTiger 2.9 with transactions, logging, compression and compaction disabled, which still leaves them carrying lock managers, reconciliation and eviction threads that LeanStore lacks, so the 4x to 30x gaps overstate the cost of buffer management. The comparisons with Silo, FOEDUS and Graefe's Shore-MT mix systems that do run transactions with one that does not, and the Shore-MT number is lifted from another paper on other hardware.\n\n**Out-of-memory results** are thinner than the title suggests. Figure 9 covers one minute of TPC-C growth, not steady state at five times the pool size, and the only comparison for OS paging is Linux swap. The lookup experiment shows throughput pinned to about 76K reads per second under uniform access, which reflects 20 synchronous threads and 16 KB pages rather than the drive's limit. The replacement simulation reports hit rates where miss rates are the meaningful metric, and in miss terms 2Q does about 14% better.\n\n**Missing entirely**: logging, checkpointing and recovery; tail latency; write-heavy out-of-memory workloads where the background writer could fall behind; contended workloads without warehouse affinity; data structures other than the B+-tree; and any measurement of the cost of parent-pointer maintenance during splits. None of these invalidates the central claim, but the claim is about the storage manager's hit path, and readers should not extend it to a full engine on flash without the follow-up papers.",
+ "strengths": [
+  {
+   "point": "Clean measurement of the overhead",
+   "detail": "Sharing page layout and synchronisation between the in-memory B-tree and LeanStore makes the 3% single-thread gap a direct measure of buffer-management cost. Few systems papers isolate their mechanism this precisely."
+  },
+  {
+   "point": "Removes shared writes from the read path",
+   "detail": "Swizzling, sampled eviction, epochs and optimistic latches together mean a lookup on resident pages writes nothing shared. The 10-thread ablation (18K to 597K) shows this is what multi-core scaling requires, not just faster translation."
+  },
+  {
+   "point": "One replacement policy for all data",
+   "detail": "Unlike Anti-Caching, Siberia or HANA's paging, indexes and tables share a single page-based policy, so cold index nodes can leave memory. This is the property that makes the design general enough for HTAP engines such as Umbra."
+  },
+  {
+   "point": "Replacement cost proportional to eviction, not access",
+   "detail": "The cooling stage does no work when everything fits and only samples when frames are needed, while still tolerating mistakes through the probation queue. Figure 11 shows the single parameter is insensitive between 5% and 20%."
+  },
+  {
+   "point": "Small, explainable design",
+   "detail": "About 4,000 lines of C++ implement a design that can be described on a whiteboard in minutes. That simplicity is a large part of why it became the template for later engines and for teaching."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "No transactions, logging or recovery",
+   "detail": "The paper evaluates a storage manager, yet compares throughput against engines that run serialisable transactions. Logging and checkpointing interact with swizzling (pages with pointers cannot be written as is) and were only addressed in SIGMOD 2020 by Haubenschild and colleagues."
+  },
+  {
+   "point": "Synchronous I/O path",
+   "detail": "One blocking pread per thread caps outstanding reads at the thread count and leaves NVMe drives far from saturated. Haas and Leis (VLDB 2023) showed that reaching the hardware needs asynchronous I/O with many requests in flight, user-space task switching and per-worker eviction."
+  },
+  {
+   "point": "Global latch on the miss path",
+   "detail": "A single latch for the cooling stage and I/O table is cheap at one drive's IOPS but becomes the bottleneck at millions of IOPS per server. Later LeanStore versions partition this state."
+  },
+  {
+   "point": "Invasive structural constraints",
+   "detail": "Single owning swip, parent pointers, iteration callbacks and type markers constrain every data structure, ruling out leaf links and shared references. vmcache (2023) was motivated by removing exactly these constraints."
+  },
+  {
+   "point": "Hit-rate cost understated",
+   "detail": "In the paper's own simulation LeanEvict misses about 14% more often than 2Q at Zipf 1.0, which matters in I/O-bound regimes. The text reports hit rates and calls them close."
+  },
+  {
+   "point": "Fixed 16 KB pages",
+   "detail": "Large pages raise read amplification for point lookups on flash (16 KB read for a 128-byte record) and waste memory on cold records. Umbra moved to variable-size pages and the NVMe study argues for 4 KB, while Bf-Tree caches at record granularity."
+  }
+ ],
+ "hindsight": "LeanStore's central claim aged well. The idea that a buffer manager can cost almost nothing on hits, if its hit path performs no shared writes, is now the accepted view, and the paper became the root of a research line at TU Munich and later TU Munich and Erlangen. **Umbra** (CIDR 2020), Neumann's successor to HyPer, adopted swizzling and optimistic latching on a buffer pool with variable-size pages, carved out of virtual memory in size classes so that large objects do not need overflow chains. **CedarDB**, the commercial spin-off of Umbra, ships that design. Optimistic Lock Coupling, which LeanStore packaged with its buffer manager, is now the default recommendation for in-memory and buffer-managed B-trees, helped by Wang and colleagues' 2018 finding that an OLC B-tree beat the Bw-tree's latch-free design in practice.\n\nThe pieces the paper left out arrived in follow-ups. Haubenschild, Sauer, Neumann and Leis (SIGMOD 2020) added per-thread logging and continuous checkpointing suited to a swizzling buffer pool; Alhomssi and Leis worked on contention and space management in B-trees (CIDR 2021) and on scalable snapshot isolation (VLDB 2023); Böttcher and colleagues (DaMoN 2020) introduced hybrid latches that fall back to shared mode when optimistic readers keep failing. The group's own retrospective, The Evolution of LeanStore (2023), describes how much of the original engine was rewritten.\n\nTwo parts did not age well. First, the I/O path. **What Modern NVMe Storage Can Do** (Haas and Leis, VLDB 2023) showed that an engine built this way reaches only a fraction of an NVMe array's random-read capacity, and that closing the gap requires 4 KB pages, many outstanding asynchronous I/Os, user-space tasks instead of OS threads, and eviction done by every worker over partitioned structures. Second, swizzling itself turned out to be the most expensive idea to adopt. **vmcache** (Leis and colleagues, SIGMOD 2023) argued that single ownership, parent pointers and iteration callbacks make swizzling invasive, and showed that anonymous virtual memory plus database-controlled eviction gives similar hit-path cost with plain page ids, at the price of page-table manipulation (which their exmap kernel module makes scale).\n\nThe argument against OS paging, two sentences on page 2, grew into the 2022 mmap paper by Crotty, Leis and Pavlo, which is now the standard citation. The economic case for flash grew stronger as DRAM prices stalled, and **Bf-Tree** (2024) pushed the granularity question further by caching hot records in variable-size mini-pages instead of whole pages. Mainstream engines (InnoDB, PostgreSQL, WiredTiger) did not adopt swizzling; their buffer pools remain hash-based, which says more about the cost of rebuilding a mature engine than about the idea.",
+ "future": "Starting today I would keep the paper's core principle without change: the hit path must not write shared memory, and replacement work should scale with evictions, not accesses. Optimistic latches with a shared-mode fallback, epoch-based reclamation and a sampled, probationary eviction policy all remain good defaults.\n\nI would change translation first. With vmcache's approach, or with hardware support from CXL-attached memory and large-page TLBs, translation through virtual memory can be as cheap as swizzling without constraining data structures, which matters for engines hosting many index types. I would rebuild the I/O path around asynchronous submission (io_uring or SPDK), user-space tasks that switch on a miss, 4 KB pages for point-heavy data and larger pages or extents for scans, and per-worker eviction over partitioned free lists, so a server with eight drives can reach millions of reads per second.\n\nI would also design logging, checkpointing and MVCC together with the buffer pool from the start, since the hard interactions (writing pages that contain pointers, epochs held by long snapshots) sit at their boundaries. Open problems remain: replacement policies that keep near-zero hit cost while approaching 2Q or ARC hit rates, buffer pools that span DRAM, CXL memory, local NVMe and object storage with one policy, and record-level caching in the style of Bf-Tree without giving up page-based I/O.",
+ "refs": [
+  "hekaton-2013",
+  "silo-2013",
+  "the-adaptive-radix-tree-2013",
+  "the-bw-tree-2013",
+  "are-you-sure-you-want-to-use-mmap-in-your-dbms-2022",
+  "vmcache-and-exmap-2023",
+  "what-modern-nvme-storage-can-do-2023",
+  "bf-tree-2024",
+  "aries-1992",
+  "aurora-2018"
  ],
  "terms": [
   {
    "term": "Swip",
-   "meaning": "An 8-byte page reference that holds either an in-memory pointer (swizzled) or a page id (unswizzled), distinguished by a tag bit."
+   "meaning": "LeanStore's name for an 8-byte page reference that holds either a raw pointer to a resident page or a page id for a page on storage, distinguished by one tag bit."
   },
   {
    "term": "Pointer swizzling",
-   "meaning": "Replacing a page id with a memory pointer once the page is loaded, and back again when it leaves memory."
+   "meaning": "Replacing a stored page id with a direct memory pointer when the page is loaded, and reversing it (unswizzling) before eviction, so resident pages are reached without a translation table."
   },
   {
    "term": "Cooling stage",
-   "meaning": "A FIFO queue of unswizzled but still resident pages. A page here can be revived on access; one that reaches the end is evicted."
+   "meaning": "A FIFO queue plus hash table holding pages that have been speculatively unswizzled but not yet evicted; an access moves a page back to hot, reaching the queue's end evicts it."
+  },
+  {
+   "term": "Hot, cooling, cold",
+   "meaning": "The three page states: resident and swizzled, resident but unswizzled and on probation, and on storage only."
+  },
+  {
+   "term": "Speculative unswizzling",
+   "meaning": "Choosing a random resident page and unswizzling it as a candidate for eviction, on the bet that most pages in a large pool are cold."
+  },
+  {
+   "term": "Owning swip",
+   "meaning": "The single reference to a page that may be swizzled; requiring exactly one makes the buffer pool a forest and keeps unswizzling local."
   },
   {
    "term": "Optimistic latch",
-   "meaning": "A version-counter lock where readers take no lock and validate afterwards, restarting if a writer intervened."
+   "meaning": "A per-page version counter: writers lock and increment it, readers record it, read without writing shared memory and validate it afterwards, restarting on change."
+  },
+  {
+   "term": "Optimistic Lock Coupling",
+   "meaning": "A tree traversal protocol built on optimistic latches that validates each node's version before moving to the child, so lookups acquire no latches."
   },
   {
    "term": "Epoch-based reclamation",
-   "meaning": "A scheme that delays reusing memory until every thread that could hold a reference has moved on to a later epoch."
+   "meaning": "Threads publish the global epoch they are in; a cooling page stamped with an older epoch can be reused only once every thread has moved past it, replacing per-access pinning."
+  },
+  {
+   "term": "Iteration callback",
+   "meaning": "A function each buffer-managed structure registers to enumerate the swips on a page, letting the buffer manager enforce child-before-parent unswizzling without knowing page layouts."
+  },
+  {
+   "term": "Fence keys",
+   "meaning": "Copies of the separator keys bounding a B-tree node's key range, stored in the node, which let LeanStore break a range scan into per-leaf lookups without sibling links."
+  },
+  {
+   "term": "Scan hinting",
+   "meaning": "Loading pages touched by a scan straight into the cooling state so the scan cannot displace the hot working set."
   }
  ],
  "questions": [
-  "Why does LeanStore choose random pages to unswizzle, and what stops this from evicting hot pages?",
-  "What does the single-owner rule for swips buy, and what kind of data structure does it make awkward?",
-  "Why can readers skip pinning pages in LeanStore, and how do epochs make eviction safe?",
-  "In the ablation study, why do swizzling and eviction matter most with one thread while latches matter most with ten?",
-  "What goes wrong with OS swapping for a database on Linux, according to the paper's experiments and discussion?"
+  {
+   "q": "Where does a traditional buffer manager spend its time when all data is in memory, and which of those costs does LeanStore remove?",
+   "a": "On every access it hashes the page id into a translation table, takes latches on the table and the frame, increments a pin count and updates replacement state such as an LRU position. LeanStore removes the lookup with swizzled pointers, the replacement update with the cooling stage, the pin with epochs and reader latches with optimistic version checks. The ablation shows translation is the smallest of these on many cores: the large win comes from eliminating every write to shared cache lines, which is what makes the B-tree root a contention point."
+  },
+  {
+   "q": "Why must each page have exactly one owning swip, and what does that cost?",
+   "a": "If two references could point to the same page, one could be swizzled and the other not, and keeping them consistent without a central table would need global coordination. With one owner, unswizzling is a local change to one parent. The cost is that structures cannot have multiple references to a page: no B-link sibling pointers, no direct heap-page references from several indexes, no DAGs without fat swips. vmcache later avoided this by translating through the page table instead."
+  },
+  {
+   "q": "Compare LeanStore's cooling stage with LRU and CLOCK. When would you prefer each?",
+   "a": "LRU and CLOCK do work on every hit to record recency; the cooling stage does nothing on hits and only samples random pages when frames are needed, giving them a FIFO grace period to prove they are hot. That wins when the working set mostly fits and hits dominate, because CPU per access is what limits throughput. It loses when the workload is I/O-bound and hit rate dominates: in the paper's own trace 2Q misses about 14% less. For an engine that is usually in memory, the cooling stage; for a cache whose misses are expensive, a scan-resistant policy such as 2Q or ARC."
+  },
+  {
+   "q": "How does LeanStore stop a page from being evicted while an optimistic reader is still looking at it, given readers do not pin?",
+   "a": "Each thread publishes the global epoch it entered before touching the buffer pool and sets it to infinity when done. A page unswizzled into the cooling stage is stamped with the current global epoch, and when it reaches the end of the FIFO it can be reused only if the minimum epoch across all threads is newer. Because a page takes a while to traverse the queue, this rarely delays eviction. The risk is a thread that holds its epoch for long, which blocks all reclamation, so scans are chopped up and I/O is never done inside an epoch."
+  },
+  {
+   "q": "Is the claim that LeanStore matches Silo on in-memory TPC-C fair?",
+   "a": "No. Silo and FOEDUS run serialisable transactions with optimistic concurrency control, while LeanStore runs the same operations with no concurrency control or logging. That LeanStore lands between them while doing less work suggests a transactional version would fall below Silo. The fair claim, which the ablation does support, is that LeanStore's storage manager adds only a few percent over an identical B-tree held in memory."
+  },
+  {
+   "q": "Your LeanStore-style engine reaches only a fraction of the IOPS your NVMe drives can do on a miss-heavy workload. What would you change?",
+   "a": "The paper's I/O path issues one blocking pread per thread, so outstanding reads equal the thread count; drives need hundreds in flight. Switch to asynchronous submission through io_uring or SPDK with user-space tasks or coroutines that yield on a miss, so each core keeps many reads outstanding. Use 4 KB pages for point lookups to cut read amplification, replace the global cooling-stage latch with partitioned structures and per-worker eviction, and prefetch where the access pattern is known. This is essentially the 2023 NVMe paper's recipe."
+  },
+  {
+   "q": "What breaks if you add write-ahead logging and checkpoints to LeanStore naively?",
+   "a": "Pages with swizzled children contain raw pointers, so a checkpointer cannot write a dirty inner node as is; it must copy it and translate pointers back to page ids. The background writer only cleans cooling pages, so constantly updated hot pages are never flushed and the log cannot be truncated, making recovery time unbounded. Log writes from many threads into one buffer would also reintroduce a shared-write hot spot. Haubenschild and colleagues (SIGMOD 2020) addressed this with per-thread logs and continuous checkpointing."
+  },
+  {
+   "q": "Why not simply mmap the database file and let the kernel do translation and eviction?",
+   "a": "The kernel decides when to write dirty pages, which can violate write-ahead logging; it has no knowledge of scans or of which pages are about to be needed; I/O stalls hide inside page faults, so threads block unpredictably; and page-table changes cause TLB shootdowns that stop scaling with fast storage. LeanStore's swap experiment shows the practical outcome on Linux. vmcache later showed a middle path: use virtual memory for translation but keep eviction under the database's control."
+  },
+  {
+   "q": "When would optimistic latches perform worse than conventional reader-writer latches?",
+   "a": "When a page is written very often and read often at the same time, for example the right-most leaf of a tree receiving sequential inserts or a hot counter row. Readers keep failing validation and restarting, wasting work and possibly starving. Reader-writer latches would make readers wait once instead. The practical answer is a hybrid latch that tries optimistically a few times and then takes a shared lock, which the same group adopted after this paper."
+  }
  ],
  "related": [
   {
-   "id": "are-you-sure-you-want-to-use-mmap-in-your-dbms-2022",
-   "why": "Argues in depth against OS-managed paging, the alternative LeanStore rejects."
-  },
-  {
    "id": "vmcache-and-exmap-2023",
-   "why": "A successor from the same group that keeps LeanStore's low overhead but uses virtual memory for translation."
+   "why": "Same group's successor that keeps LeanStore's cheap hit path but replaces swizzling with database-controlled virtual-memory translation."
   },
   {
    "id": "what-modern-nvme-storage-can-do-2023",
-   "why": "Studies how to use fast NVMe devices fully, the hardware LeanStore targets."
+   "why": "Rebuilds LeanStore's I/O and eviction paths to reach NVMe array throughput, showing where the 2018 design falls short."
+  },
+  {
+   "id": "are-you-sure-you-want-to-use-mmap-in-your-dbms-2022",
+   "why": "Expands LeanStore's brief case against OS paging into the standard critique of mmap-based buffer pools."
   },
   {
    "id": "the-bw-tree-2013",
-   "why": "A competing latch-free storage engine design based on out-of-place deltas."
+   "why": "The competing latch-free, delta-based design for multi-core B-trees on flash that LeanStore positions itself against."
   },
   {
-   "id": "aries-1992",
-   "why": "The recovery method that needs write control, which is why the paper wants to manage eviction itself."
+   "id": "silo-2013",
+   "why": "In-memory OLTP engine used as the throughput reference, and an example of the buffer-free design LeanStore wants to match."
+  },
+  {
+   "id": "hekaton-2013",
+   "why": "Main-memory engine whose cold-data add-on, Siberia, is the main prior approach LeanStore argues is too complex."
   },
   {
    "id": "bf-tree-2024",
-   "why": "A modern buffer-managed range index that builds on these buffer pool ideas."
+   "why": "Later larger-than-memory index that replaces page-granular caching with record-level mini-pages, attacking the granularity LeanStore keeps."
+  },
+  {
+   "id": "the-adaptive-radix-tree-2013",
+   "why": "Same group's index whose optimistic lock coupling protocol LeanStore reuses for buffer-managed structures."
   }
  ]
 }

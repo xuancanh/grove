@@ -1,278 +1,447 @@
 {
  "id": "chardonnay-2023",
- "tldr": "Chardonnay is a sharded, on-disk, multi-version key-value store with strictly serializable transactions. A cheap epoch counter gives lock-free snapshot reads, and those reads let a transaction run once as a dry run to prefetch its data and compute lock order before it takes any locks.",
- "why": "On-disk distributed databases usually either pay for slow two-phase commit or give up semantics, programming model or scale. In a modern datacenter, 2PC can take around 150 microseconds, so the real contention bottleneck becomes reading cold data from SSD while holding locks. Chardonnay shows how to shrink that lock-holding window without Calvin's restrictions or Spanner's clock hardware.",
+ "version": 2,
+ "tldr": "Chardonnay is a range-sharded, multi-versioned, on-disk key-value store with strict two-phase locking and 2PC over Paxos, built for a single datacenter with kernel-bypass RPC and microsecond log devices. Its starting observation is that once 2PC costs about 150 microseconds, the time a transaction spends reading cold data from SSD while holding locks dominates contention. The enabling mechanism is a read-only global epoch counter that makes epoch boundaries consistent snapshots, which gives lock-free snapshot reads and lets every read-write transaction first run as a dry run that prefetches its data and learns its lock order. Verdict: a sharp diagnosis and a clean protocol, evaluated on an emulated RAM-disk log against a baseline that is the same system with features switched off.",
+ "why": "The paper reframes a standard interview question, whether 2PC is the bottleneck, with a measurement: make commit fast and the bottleneck moves to I/O under locks. Its tools (contention footprint, read-before-lock prefetching, ordered lock acquisition, a cluster-wide epoch as a serialisation point without clocks) apply well beyond this system, including to single-node engines and to anyone weighing clock-based designs such as Spanner against clock-free ones.",
+ "context": "Distributed SQL databases of the early 2020s (Spanner, CockroachDB, YugabyteDB, TiDB) gave general ACID transactions over sharded, disk-resident data using the System R* recipe: two-phase locking or a timestamp-based variant inside each shard and two-phase commit across shards. Cross-shard transactions were much slower than local ones, and under contention they collapsed, because every lock is held across at least two network round trips and two synchronous log writes. With millisecond commit latency, a write-hot record can sustain only a few hundred updates per second no matter how many machines you add.\n\nOther systems avoided 2PC by giving something up. Bigtable and Dynamo offered no multi-key transactions. COPS-style systems and Aurora multi-master weakened isolation or required partitionable workloads. **Calvin** (2012) and Aria (2020) replaced commit with deterministic, batched execution, but needed read and write sets in advance, one-shot transactions, and batching latency; dependent transactions needed OLLP reconnaissance queries. FoundationDB and Hyder routed all commits through a sequencer or a shared log. Meanwhile the in-memory line (FaRM 2015, FaSST 2016, DrTM, Zamanian et al.'s \"The end of a myth\" 2017) showed that distributed transactions can be fast when RDMA or fast RPC meets memory-resident data, but keeping everything in DRAM costs 10 to 50 times more per gigabyte than flash.\n\nEldeeb, Xie, Bernstein, Cidon and Yang (Columbia and Microsoft Research) bet that two hardware changes undo the old penalty inside one datacenter: kernel-bypass RPC libraries such as **eRPC** (2019) give single-digit-microsecond round trips without RDMA, and small, low-latency log devices (SLC NAND such as Z-NAND or XL-Flash, or 3D XPoint) persist a log record in microseconds. Since only the log needs that hardware, the bulk of the data can stay on cheap SSD. Their first experiment then shows what remains once commit is fast: on a RocksDB baseline with only 10% of data in memory, the time spent reading cold records under locks exceeds the 2PC time. Borrowing Calvin's term **contention footprint** and Silo's epochs, they design around that: decouple reads from locks with a cheap, strongly consistent snapshot, use that snapshot to prefetch data and plan lock order before the real execution, and keep the interactive, general programming model that deterministic systems gave up. The paper sits alongside NCC (also OSDI 2023), which attacks the cost of strict serializability from the opposite direction.",
  "contributions": [
-  "A measurement study showing that with fast 2PC the contention footprint is dominated by reading data from SSD under locks",
-  "An epoch service, a replicated counter only read at commit, plus leader leases defined in epochs, giving strictly serializable lock-free snapshot reads",
-  "Transparent dry-run prefetching that pins the read set, including scans and dependent queries, without user code changes",
-  "Deadlock avoidance by acquiring locks in key order, using chained RPCs to cut round trips, with Wound-Wait as a fallback",
-  "An evaluation showing high-contention throughput only about 15% below low-contention, and scaling to 200 nodes on TPC-C New-Order"
+  "A measurement on a RocksDB System R* baseline showing that, with fast RPC and a fast log, reading cold data under locks rather than 2PC dominates a transaction's contention footprint (Figure 1).",
+  "An epoch service: a Paxos-replicated counter advanced every 10 ms and only read by transactions, combined with leader leases expressed as epoch intervals, so epochs serve as a cluster-wide serialisation point without synchronised clocks.",
+  "A lock-free snapshot read protocol, justified by an epoch ordering property of strict 2PL, that is serializable as of an epoch boundary and becomes linearizable by waiting for one epoch advance.",
+  "Dry runs: the unmodified transaction function executes first against a snapshot, prefetching and pinning its read set (including key ranges) in a write-through buffer at the range leaders before any lock is taken.",
+  "Deadlock avoidance by acquiring the dry run's predicted locks in key order through a chained RPC across ranges, with Wound-Wait as a fallback for keys the dry run missed.",
+  "A 2PC path tuned for microsecond hardware: per-operation pipelined Paxos WAL entries and a per-transaction three-slot Paxos log driven by the client, so recording the decision costs one round trip."
  ],
  "sections": [
   {
-   "title": "1 Introduction, 2 Background and 3 Requirements",
+   "title": "1 Introduction",
    "page": 2,
-   "summary": "The paper argues the performance-versus-generality trade-off for on-disk distributed transactions is outdated. It defines strict serializability, recaps 2PC and says what fast and general must mean.",
+   "summary": "Frames the trade-off: on-disk distributed databases either pay for 2PC or give up semantics, programming model or scalability (Table 1 places Spanner, Calvin, FoundationDB, Hyder and Aurora multi-master). The authors argue that fast datacenter RPC and microsecond log devices remove 2PC's penalty, and that what remains is reading data from slow storage under locks. The core claim is that cheap RPC allows a global, read-only epoch counter, from which follow lock-free strictly serializable snapshots, transparent prefetching and deadlock-free lock ordering.",
    "notes": [
     {
      "page": 2,
-     "quote": "The high performance penalty of 2PC historically has been due to the high latency of RPCs",
-     "kind": "key",
-     "note": "The starting premise. With eRPC at single-digit microseconds and low-latency storage for the small log, the old reasons that 2PC was slow no longer hold inside a datacenter."
+     "quote": "flushing log entries to disk. Fortunately, neither is the",
+     "kind": "critique",
+     "note": "Everything rests on this sentence, and the paper never runs on the hardware it describes. eRPC needs accelerated networking and kernel bypass, which the authors had; a microsecond, durable log device they did not, so every experiment puts the WAL on a RAM disk and relies on Paxos replication for durability. That is defensible as an emulation, but it means the roughly 150 microsecond 2PC figure is a projection. On a typical cloud NVMe or network block device a synchronous log flush costs tens of microseconds to over a millisecond, and the 2PC share of the contention footprint grows back accordingly.",
+     "refs": [
+      "erpc-2019"
+     ]
     },
     {
      "page": 3,
-     "quote": "However, using a fast 2PC protocol reveals new bottlenecks",
+     "quote": "devices based on low-latency SLC NAND [10] or 3DX",
+     "kind": "hindsight",
+     "note": "Intel announced in mid-2022 that it was winding down Optane, the 3D XPoint product the paper cites for persistent logs, and Samsung's Z-NAND line has remained niche. Low-latency SLC devices such as Kioxia's XL-Flash still exist, but no major cloud exposed them as a log tier by the time of publication, which is why the testbed emulated one. The design's premise has therefore drifted from commodity to special order. The fallback many systems take instead is to treat replication in DRAM across failure domains as durable enough, which is in effect what the RAM-disk experiments measure."
+    }
+   ]
+  },
+  {
+   "title": "2 Background and 3 Requirements",
+   "page": 4,
+   "summary": "Defines strict serializability as serializability plus real-time order, recaps 2PC and its blocking problem, and explains why 2PC hurts: two round trips and two synchronous log writes per transaction, all inside the window where locks are held, so short OLTP transactions spend most of their lock time in the commit protocol. Optimistic schemes are no escape, since they abort more under contention. The requirements are hundreds of microseconds for short transactions whether local or distributed, long read-only queries that do not disturb writers, and good throughput at both low and high contention, all with strict serializability and an unrestricted API.",
+   "notes": [
+    {
+     "page": 4,
+     "quote": "puts a hard upper bound of less than 100 TPS on transac",
      "kind": "key",
-     "note": "Once commit is cheap, transactions still hold locks while reading cold keys from SSD, which can be orders of magnitude slower than the network. Contention now comes from I/O under locks."
-    },
-    {
-     "page": 4,
-     "quote": "Strict Serializability [43] (also known as External Consistency",
-     "kind": "definition",
-     "note": "Serializability plus linearizability: the serial order must also respect real time, so if A commits before B starts, A comes first."
-    },
-    {
-     "page": 4,
-     "quote": "which puts a hard upper bound of less than 100 TPS on transac",
-     "kind": "context",
-     "note": "At tens of milliseconds per commit, a write-hot record can only be updated about 100 times a second, since locks are held through commit. This is why commit latency and contention are tied together."
+     "note": "This is the arithmetic that drives the whole paper. A hot record can be updated at most once per contention footprint, so its throughput ceiling is the inverse of how long each transaction holds its lock: 10 ms gives 100 per second, 150 microseconds gives about 6,600. Adding servers does not help, because the record lives in one place. So the question for any design is what sits inside the footprint. Shrink 2PC and the next largest item, here an SSD read of a cold record taken while the hot lock is already held, sets the ceiling. That framing, from Calvin, is the most reusable idea in the paper.",
+     "refs": [
+      "calvin-2012"
+     ]
     }
    ]
   },
   {
    "title": "4 Measuring contention footprint",
    "page": 5,
-   "summary": "Using two System R*-style baselines on RocksDB, the authors measure the time from first lock to last release. Fast RPC and log storage shrink 2PC, but reads from SSD dominate when little data is in DRAM.",
+   "summary": "Two RocksDB-based System R* baselines run single-operation YCSB-A transactions on one shard: one with gRPC and an SSD log, one with eRPC and an emulated fast log, each with 100% or 10% of data cached. With slow RPC, 2PC dominates the footprint. With fast RPC it shrinks, and with 10% in memory read transactions are dominated by SSD reads. Writes are barely affected because they are buffered until Prepare. The conclusion: fast 2PC is achievable, and once it is, reading data is the contention bottleneck.",
    "notes": [
     {
      "page": 5,
-     "quote": "we define a transaction’s contention footprint as the total duration",
-     "kind": "definition",
-     "note": "Borrowed from Calvin. The metric is lock-held time, not total latency, because lock-held time on hot keys caps throughput."
-    },
-    {
-     "page": 5,
-     "quote": "once the latency of 2PC is reduced, the data contention bottleneck becomes reading the data",
-     "kind": "result",
-     "note": "In Figure 1, the Baseline-Fast read footprint grows sharply when only 10% of data is cached, while writes barely change because they are buffered until Prepare. The target for the rest of the paper is to get the read out of the footprint."
+     "quote": "the data contention bottleneck becomes reading the data",
+     "kind": "critique",
+     "note": "Figure 1 supports a narrower claim than this sentence. It uses one shard, one client with five threads, single-operation transactions, and uniformly random keys with 90% of the data uncached, which is the worst case for caching. In real skewed workloads the records that cause contention are hot and therefore cached; the harmful case is a transaction that takes a hot lock and then reads cold records, which the later microbenchmark constructs on purpose. Note also that read transactions here release their locks at Prepare, while Chardonnay's own protocol holds read locks until the commit is recorded. The direction of the finding is sound; its magnitude depends on access patterns the paper does not measure from real traces."
     }
    ]
   },
   {
    "title": "5 Architecture",
    "page": 6,
-   "summary": "Four parts: an epoch service, a range-sharded KV service with a lock table on each leader, a replicated transaction state store and a client library that acts as the 2PC coordinator. Leader leases are expressed in epoch intervals.",
+   "summary": "Four components. The epoch service is a Multi-Paxos counter advanced every 10 ms; clients read it from all replicas and accept a majority value, batching reads across transactions. The KV service shards keys into ranges, each with a Paxos-replicated WAL on fast storage, data on ordinary SSD and a leader holding a lease expressed as an interval of epochs. The transaction state store keeps each transaction's outcome in its own tiny Paxos log so a dead client cannot block participants. The client library runs transaction logic and coordinates 2PC: it reads the epoch in parallel with Prepare, checks the epoch lies within every participant's lease, records the decision and then releases locks. Single-range transactions skip 2PC but still read the epoch.",
    "notes": [
     {
      "page": 6,
-     "quote": "Reading the epoch serves as a global serialization point for all committing transactions",
+     "quote": "is only read, not incremented, by each transaction",
      "kind": "key",
-     "note": "Transactions only read the epoch, they never increment it, so there is no contended write. The counter advances on a timer and is independent of load."
+     "note": "This is what separates the epoch from a timestamp oracle. Percolator's oracle and TiDB's placement driver hand out a unique, increasing timestamp to every transaction, so the oracle sits on the write path of every commit and must batch to keep up. Chardonnay's counter changes only every 10 ms and is merely read, so it is a cached word that replicas can serve at millions of reads per second. The epoch provides only a coarse order between epochs; order within an epoch comes from strict 2PL, which is why the scheme needs locks rather than optimistic validation. It is Silo's epoch idea moved from cores to machines.",
+     "refs": [
+      "percolator-2010",
+      "tidb-2020",
+      "silo-2013"
+     ]
     },
     {
      "page": 6,
-     "quote": "We cannot rely on simply reading the value from the leader replica",
-     "kind": "method",
-     "note": "An old leader may not know it was replaced. Clients read all replicas and take the value a majority returns, retrying if none has one. That preserves the monotonic epoch invariant without sending reads through Paxos."
+     "quote": "read RPCs to all replicas and considers the current epoch",
+     "kind": "critique",
+     "note": "Reading from a majority without going through the Paxos log is safe because a value counts as current only once applied at a majority, so any later majority read must overlap it and cannot go backwards; when replicas disagree mid-advance the client simply retries. The cost is structural rather than per-read: every commit in the datacenter, local or distributed, now depends on one replicated service being reachable and responsive. That is the same availability coupling as Percolator's oracle or FoundationDB's sequencer, which the paper criticises in others. Appendix A.3 sketches publishers to scale reads, but an outage or long election of the epoch group still stops all commits."
     },
     {
      "page": 7,
-     "quote": "This guarantees that at any point in time there is at most one leader for any range",
-     "kind": "key",
-     "note": "Lease entries carry epoch intervals and a copy of the latest known lease, so intervals cannot overlap. Combined with the client check that its commit epoch falls inside each participant's interval, this is the leader disjointedness invariant that snapshot correctness depends on."
+     "quote": "the replica that is the lease holder, an epoch interval",
+     "kind": "method",
+     "note": "Expressing leases in epochs instead of wall-clock time removes any assumption about clock skew: a leader is valid for epochs in its interval, and the client checks at commit that the transaction's epoch falls inside every participant's interval. Together with non-overlapping leases this guarantees that only one leader per range can prepare transactions for a given epoch, which the snapshot read proof needs. The trade-off is that lease expiry now depends on the epoch service making progress, and setting the upper bound 100 epochs ahead means a failed leader's range is unwritable for up to about a second before a successor can take over."
     },
     {
      "page": 7,
-     "quote": "We use the well-known presumed abort optimization",
+     "quote": "partition, each transaction state is represented as its own",
      "kind": "method",
-     "note": "The transaction state store is the source of truth, kept as a tiny replicated log per transaction. If a client dies after Prepare, a range leader can try to write Abort, and a slow client then cannot commit. This fixes 2PC blocking."
+     "note": "A neat answer to 2PC's blocking problem. Rather than replicating a coordinator, each transaction gets a three-slot Paxos log (Started, Committed or Aborted, Done) with no designated leader, since the client is normally the only proposer. Appendix A.1 overlaps the accept phase of slot 0 with the prepare phase of slot 1, so writing the decision costs one round trip. If the client dies, a participant's leader tries to write Aborted into slot 1, and Paxos ensures that only one of the two decisions can win. This is close in spirit to Gray and Lamport's Paxos Commit and to Cornus (2022), which also make the decision record itself fault tolerant."
     },
     {
      "page": 8,
-     "quote": "Transactions in Chardonnay must wait until the transaction Commit is recorded",
-     "kind": "method",
-     "note": "Locks, even read locks of prepared transactions, are held until the commit record is durable and are logged at Prepare so they survive leader changes. Snapshot readers rely on this."
+     "quote": "successfully prepared transactions have to survive leader",
+     "kind": "critique",
+     "note": "A cost that is easy to miss. Strict 2PL usually lets read locks go at Prepare, but the snapshot protocol requires that no lock, read locks included, is released before the commit is recorded, and that these locks survive a leader change. So read sets, including range locks for scans, must be written to the Paxos WAL at Prepare. For read-heavy transactions this adds log volume and keeps readers blocking writers for the whole commit. The paper does not measure this overhead, and its Section 4 baseline used the cheaper rule."
     }
    ]
   },
   {
    "title": "6 Snapshots",
    "page": 8,
-   "summary": "Each version is keyed by the epoch read in parallel with Prepare plus a counter. A read-only query reads the current epoch, waits for write locks held at the leader, then reads the latest version below that epoch. No locks are taken.",
+   "summary": "Each write creates a version keyed by the commit epoch plus a counter. The epoch ordering property states that strict 2PL plus the monotonic epoch give an equivalent serial order in which lower-epoch transactions come first, so the start of an epoch is a consistent cut. A snapshot read takes the current epoch, checks it is below the leader's lease bound, waits once for current write-lock holders on its keys, and reads the newest version below the epoch, acquiring no locks. That snapshot is serializable but not linearizable; waiting for one epoch advance makes it so. Versions older than a window of 6,000 epochs are garbage collected, and versions superseded within the same epoch are dropped at once because no snapshot can see them.",
    "notes": [
     {
      "page": 8,
-     "quote": "Epoch Ordering Property",
-     "kind": "definition",
-     "note": "If transaction T1 has a lower epoch than T2, the equivalent serial order puts T1 first. Epoch boundaries are thus consistent cut points for snapshots, even though there is no global log."
-    },
-    {
-     "page": 8,
-     "quote": "any such transaction that could possibly commit writes",
+     "quote": "Epoch Ordering Property: There exists an equiva",
      "kind": "key",
-     "note": "The hard part is transactions still preparing. Any with a smaller epoch must already hold write locks on the one leader whose lease covers the current epoch, so a snapshot reader only has to wait for those locks to clear. Readers wait, but writers never pay."
+     "note": "Why it holds, in one line of reasoning: a transaction reads the epoch only after it has acquired every lock it will ever hold, and releases nothing until after that read. If a conflicting transaction with a higher epoch had come first, it would have released a lock that the lower-epoch one later acquired, so the lower-epoch transaction's epoch read would happen strictly after the higher one's and, by monotonicity, could not return a smaller value. The argument needs every lock, reads included, held to commit, which is exactly why read locks must be logged. It also explains why Chardonnay cannot simply swap in OCC: the order within an epoch comes from locks, not from the counter."
     },
     {
      "page": 8,
-     "quote": "If desired, ensuring linearizability is easy",
-     "kind": "method",
-     "note": "A read-only transaction can wait for one epoch tick and use the new epoch to also see transactions that committed in the same epoch before it started. That costs about 5 ms with 10 ms epochs."
+     "quote": "leader’s epoch interval, and waits for the current holders",
+     "kind": "key",
+     "note": "The design choice to compare with Spanner. Spanner makes writers wait out clock uncertainty while holding locks so that readers never need to; Chardonnay makes readers wait for in-flight writers so that writers never stretch their footprint. Since any transaction that could still commit below the reader's epoch must hold write locks at the current leader, waiting on those locks once is enough for completeness. The catch is that lock-free does not mean wait-free: a reader stuck behind a prepared transaction whose client has died waits for the transaction state store to resolve it, the classic 2PC blocking problem resurfacing on the read path. The Zipfian result (355 against 220 microseconds) shows the ordinary cost.",
+     "refs": [
+      "spanner-2012"
+     ]
+    },
+    {
+     "page": 8,
+     "quote": "epoch to advance once and then use the new epoch",
+     "kind": "hindsight",
+     "note": "Linearizable reads cost about 5 ms on average, up to an epoch, which is the price of refusing to trust clocks. That price looks steeper now. Clock synchronisation improved sharply around publication: Huygens-style software sync (NSDI 2018) and cloud time services that advertise microsecond-level accuracy (AWS from late 2023) make uncertainty intervals tens of microseconds. Later designs therefore went the other way: Aurora DSQL (2024) relies on synchronised clocks, and Tiga (SOSP 2025) and Nezha (2023) use them to order transactions and consensus. A shorter epoch would help too, but the paper notes it raises cache misses and retries on epoch reads.",
+     "refs": [
+      "tiga-2025",
+      "nezha-2023"
+     ]
     },
     {
      "page": 9,
-     "quote": "this optimization significantly reduces the number of versions maintained",
-     "kind": "method",
-     "note": "Reads only happen at epoch boundaries, so a new version in the same epoch replaces the previous one at once. Hot records therefore keep few versions."
+     "quote": "we configure the delta to be 6000, so that versions are",
+     "kind": "limitation",
+     "note": "Snapshot reads, and therefore dry runs, are only valid within about a minute of the lease's lower bound; a read that took longer finds its versions collected and must fail validation after doing all its work. That rules out the long-running analytical queries that Section 3 lists as a requirement, unless the window is widened, which keeps more versions in the LSM-tree and costs space and compaction. The paper gives no measurement of version overhead. The companion trick of discarding versions superseded within the same epoch is sensible, capping a hot key at about one retained version per 10 ms."
     }
    ]
   },
   {
-   "title": "7 Prefetching and 8 Deadlock avoidance",
+   "title": "7 Prefetching",
    "page": 9,
-   "summary": "Before locking, the client runs the transaction in a lock-free dry-run mode against a snapshot, pinning every key and range it touches in a write-through buffer. The known read and write sets let the client take locks in key order along a chain of ranges.",
+   "summary": "Since locks should not be held across disk reads, the client first executes the unmodified transaction function in dry-run mode at snapshot isolation (optionally strictly serializable). Each read returns the committed value and asks the range leader to pin the key or key range in a prefetch buffer, which is kept up to date by committed writes and extends to records inserted into a pinned range. Dry-run writes are discarded. The real execution under 2PL then reads from memory. If the read set changes in between, the result is still correct but some reads go to disk under locks. Pin requests that exceed memory can delay or skip the dry run, which doubles as admission control.",
    "notes": [
     {
      "page": 9,
-     "quote": "Instead, Chardonnay transparently uses the client’s code to first execute the query in a lock-free, dry run",
+     "quote": "code to first execute the query in a lock-free, dry run",
      "kind": "key",
-     "note": "Calvin needs the read set declared up front. Chardonnay discovers it by running the user's function once without side effects, so scans and dependent queries work with no code changes."
+     "note": "The central mechanism, and it works only because of Section 6. A dry run needs a consistent view that costs writers nothing, which is exactly what epoch snapshots provide; a dry run that took locks would recreate the contention it is meant to avoid. Once it has run, the system knows the likely read and write sets without the programmer declaring them, so the same pass both moves disk I/O outside the lock window and supplies the lock order for Section 8. A wrong guess costs a slower real run, not an abort, which is the key difference from Calvin's reconnaissance queries."
     },
     {
      "page": 9,
-     "quote": "This does not pose a correctness problem but may cause",
-     "kind": "limitation",
-     "note": "If a dependent query reads keys that changed since the dry run, those reads go to disk under locks. Prefetching is an optimisation, not part of correctness."
+     "quote": "footprint. Fortunately, prior work has shown this seldom",
+     "kind": "critique",
+     "note": "The evidence for read sets being stable is Calvin's argument about TPC-C, where the secondary index that Payment depends on is never modified. Real applications include patterns whose read sets change exactly when contention is high: picking the next job from a queue, reading the latest order, allocating from a pool of free slots. Under contention those are the transactions most likely to see a different key on the real run, and then Chardonnay falls back to reading from disk under locks and to Wound-Wait. The paper does not measure how often its own benchmarks mispredict, or what a misprediction costs.",
+     "refs": [
+      "calvin-2012"
+     ]
     },
+    {
+     "page": 9,
+     "quote": "transaction logic twice before committing",
+     "kind": "limitation",
+     "note": "Every read-write transaction pays for two executions, and the dry run's latency includes all its cold reads, issued one after another if the code is synchronous. The paper argues this latency sits outside the contention footprint, which is true, but end-to-end latency for the contention microbenchmark is never reported, and CPU cost shows only as a small low-contention penalty on a ten-record transaction. Transactions must also be side-effect free outside the database, and the function cannot reliably tell the two runs apart. The authors propose deciding per transaction type when to dry run, which is the obvious next step."
+    },
+    {
+     "page": 9,
+     "quote": "The API shown in Figure 3 is more suited to user",
+     "kind": "critique",
+     "note": "This is where the generality claim and the performance claim come apart. Interactive transactions, the ones a SQL console or an ORM issues statement by statement, use the Figure 3 API and cannot be dry-run, because the system never sees the whole transaction in advance. Prefetching and ordered locking need the transaction packaged as a function the client library can call twice, which is close to the stored-procedure model that deterministic systems require. Chardonnay accepts dependent reads and arbitrary code inside that function, a real advance over Calvin, but interactive SQL sessions get roughly baseline behaviour."
+    },
+    {
+     "page": 14,
+     "quote": "queries require changes to the client transaction code and",
+     "kind": "context",
+     "note": "Calvin's OLLP and Chardonnay's dry run solve the same problem differently. OLLP asks the programmer to write a separate reconnaissance query, runs it at low isolation where the code can see states the real execution never would, and aborts the transaction if the predicted read set turns out wrong. The dry run reuses the same function, runs at snapshot isolation so the code sees a consistent state, and turns a misprediction into extra latency rather than an abort. Fauna, a Calvin descendant, automated reconnaissance but at the cost of an extra consensus round inside the footprint.",
+     "refs": [
+      "calvin-2012"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "8 Deadlock avoidance",
+   "page": 10,
+   "summary": "Timeouts hold locks too long, Wait-Die and Wound-Wait abort transactions that are not deadlocked, and global wait-for-graph detection is expensive. Since the dry run predicts read and write sets, Chardonnay acquires all locks in ascending key order before executing. To avoid one round trip per lock, the client sends the request to the first range, which locks and reads its keys and forwards to the next, while the client waits on an RPC to the last range, which returns all reads. Unpredicted keys fall back to Wound-Wait. The scheme also batches reads, but serialises lock acquisition across ranges.",
+   "notes": [
     {
      "page": 10,
-     "quote": "Any committed write to a pinned record updates the value in the buffer",
-     "kind": "method",
-     "note": "The buffer is write-through, so pinned values stay current. Pinned key ranges also absorb inserts, which handles phantoms for scans and doubles as admission control when memory is short."
-    },
-    {
-     "page": 10,
-     "quote": "By making all transactions acquire their locks in the same order",
-     "kind": "method",
-     "note": "A global lock order removes deadlocks without a wait-for graph or the false aborts of Wound-Wait. Chained RPCs forward the request range to range, roughly halving round trips against asking each range separately."
-    },
-    {
-     "page": 11,
-     "quote": "On the other hand, the scheme can actually increase a transaction",
-     "kind": "limitation",
-     "note": "Serialising lock acquisition can lengthen the footprint for transactions that could have fetched in parallel. The programmer can disable ordered locking per transaction."
+     "quote": "We acquire the locks in ascending key order",
+     "kind": "key",
+     "note": "Ordered acquisition is the textbook way to make deadlock impossible, and it was always impractical for interactive transactions because the lock set is not known in advance. The dry run removes that obstacle. The chained RPC then turns lock acquisition into one pass along the ranges in key order, with the client paying roughly one round trip plus the chain length. The cost, which Section 8 admits, is that the first range in the chain holds its locks while every later range is visited, so a hot record with a low key sits under lock for the whole chain. For transactions spanning many ranges this can lengthen the footprint of exactly the records the design wants to protect."
     }
    ]
   },
   {
    "title": "9 Evaluation",
-   "page": 11,
-   "summary": "On a contention microbenchmark from Calvin, full Chardonnay keeps throughput almost flat as hot keys concentrate. TPC-C New-Order scales linearly with stable 2PC latency, snapshot reads cost about 220 microseconds and range reads gain about 4.6x.",
+   "page": 10,
+   "summary": "Runs on Azure L8s v2 VMs with data on local SSD and the WAL on a RAM disk, with 10 ms epochs. A Calvin-style contention microbenchmark (10 records per transaction, one or two hot) over 6 ranges compares full Chardonnay, prefetching only, and a baseline without dry runs that uses Wound-Wait: Chardonnay loses about 15% from lowest to highest contention while the baseline loses over 85%, and Chardonnay has no deadlock aborts. TPC-C New-Order, capped at 2,500 transactions per second per node, scales linearly to 200 nodes; the epoch service handles 1.2 million reads per second at a median under 60 microseconds. Snapshot reads take about 220 microseconds (355 under Zipfian skew), plus about 5 ms when linearizable. A range-read test gives 914 inserts per second against 197 for the baseline.",
    "notes": [
     {
-     "page": 12,
-     "quote": "The full Chardonnay configuration performs best under high contention and has zero aborts",
-     "kind": "result",
-     "note": "The baseline falls fastest because it does RPCs and cold reads under locks. Prefetching alone helps but suffers deadlock aborts, and ordered locking removes those entirely."
+     "page": 11,
+     "quote": "We wrote each transaction using simple, synchronous",
+     "kind": "critique",
+     "note": "The benchmark is built to make the baseline's footprint as long as possible: ten reads issued one at a time in random order, so a hot lock taken early is held through up to nine sequential disk reads. The authors say this highlights their benefit, and it does, but a competent developer of the baseline would issue the reads in parallel or touch the hot record last, which Section 7 itself lists as known techniques. The baseline also uses Wound-Wait, which Figure 5 shows aborting many transactions that are not deadlocked; deadlock detection would be fairer when real deadlocks are rare, as in the 10% distributed case. The 85% against 15% contrast mixes the value of dry runs with these choices."
     },
     {
      "page": 12,
-     "quote": "under low contention, the dry run queries in Chardonnay are mostly wasteful",
-     "kind": "limitation",
-     "note": "Dry runs cost extra work when nothing conflicts, so the baseline is slightly ahead at low contention. Users can turn them off per transaction, and the authors plan adaptive use."
-    },
-    {
-     "page": 12,
-     "quote": "The peak throughput under low contention with 100% distributed transactions is roughly",
-     "kind": "result",
-     "note": "Moving from 10% to 100% distributed transactions costs only 22% of throughput, so cross-partition transactions are no longer something to avoid by repartitioning."
-    },
-    {
-     "page": 13,
-     "quote": "The median latency is below 60",
-     "kind": "result",
-     "note": "At 1.2 million read-epoch calls a second the median is under 60 microseconds, less than Prepare, and since the epoch is read in parallel with Prepare, the epoch service adds nothing to commit latency."
-    },
-    {
-     "page": 13,
-     "quote": "The median latency of the read operations increases by",
-     "kind": "result",
-     "note": "Strictly serializable snapshot reads wait for an epoch tick, adding about 5 ms against the 220 microsecond median for plain snapshot reads. That is the price of the linearizability option."
-    },
-    {
-     "page": 14,
-     "quote": "Spanner guarantees correctness of readers by introducing a delay for writers",
-     "kind": "context",
-     "note": "Spanner puts commit-wait on writers, lengthening their lock-holding time. Chardonnay moves the wait to readers, which keeps the writers' contention footprint short.",
+     "quote": "throughput (TPS per node is 90% less than Chardonnay)",
+     "kind": "critique",
+     "note": "The only external system tried was CockroachDB, which ran unchanged with gRPC and a full SQL stack and was set aside as not comparable, reasonably so. The consequence is that every measured comparison is Chardonnay against itself with features disabled. There is no measurement against FoundationDB, Calvin, Aria, or any optimistic or deterministic design on the same hardware, so the paper cannot show where the design sits among the alternatives in Table 1. The comparison with Calvin in Section 9.2 is an argument about batching delay, not an experiment.",
      "refs": [
-      "spanner-2012"
+      "cockroachdb-2020",
+      "foundationdb-2021"
      ]
+    },
+    {
+     "page": 12,
+     "quote": "contention with 100% distributed transactions is roughly",
+     "kind": "result",
+     "note": "Distributed transactions cost only about 22% more than local ones at low contention, and the paper presents this as relief from repartitioning. Read it with the setup in mind: the low-contention case is dominated by cold reads from SSD in the dry run and the real execution, so a fast 2PC is a small addition to an already slow transaction, and local transactions also pay for an epoch read. The gap at high contention comes from touching two hot records rather than from 2PC. The result says 2PC is not the bottleneck here, not that distribution is free in general."
+    },
+    {
+     "page": 13,
+     "quote": "We limit the overall throughput to",
+     "kind": "critique",
+     "note": "Capping each node at 2,500 New-Order transactions per second makes Figure 6 a test of whether the epoch service and 2PC latency stay stable as nodes are added, which they do, rather than a measure of peak capacity. With 10 warehouses (100 districts) per node, each district's next-order-ID row, TPC-C's classic hot spot, sees about 25 updates per second, so contention is minimal. Only New-Order runs, and the 200-node point is impressive mainly as evidence that a read-only epoch does not become a bottleneck. The microbenchmark for the epoch service reports only the median."
+    },
+    {
+     "page": 13,
+     "quote": "with a uniform distribution of keys, the median latency",
+     "kind": "result",
+     "note": "Two things to take from Section 9.3. First, a 220 microsecond median for a snapshot read on data that fits in memory is many times eRPC's round-trip time, so the protocol (epoch read, lease check, lock wait, version lookup) dominates, not the network. Second, linearizable reads cost about 5 ms more, roughly twenty times as much, so in practice applications will use the cheaper serializable snapshots and accept reads that can miss transactions committed in the last 10 ms. The strict serializability headline therefore applies fully to read-write transactions; read-only queries get it only if they pay for it."
+    }
+   ]
+  },
+  {
+   "title": "Appendix A.1 Optimizing 2PC",
+   "page": 15,
+   "summary": "Describes how the protocol reaches its latency: each WAL operation is its own Paxos instance, appends are pipelined rather than batched, and a long-lived range leader completes an append with one RPC in the common case, so Prepare costs about two RPCs plus one NVMe write. The transaction state store runs leaderless Paxos with the client as proposer and chains Paxos phases across the three slots, so recording the decision takes one RPC. Appendix A.2 sketches the epoch ordering proof and A.3 scales the epoch service with publishers, at the cost of epochs that may lag by one.",
+   "notes": [
+    {
+     "page": 15,
+     "quote": "batch multiple operations into a single WAL entry",
+     "kind": "critique",
+     "note": "Not batching is the right call only when each log write is nearly free. Group commit exists because a flush has a fixed cost that batching amortises; with one Paxos instance and one flush per operation, throughput per log device is bounded by its write IOPS and every replica pays per-entry overhead. On a RAM disk that bound is invisible. On real flash, even low-latency flash, the system would likely need adaptive batching, trading some latency for throughput under load, which is the trade-off the paper never explores. This choice doubles down on the hardware premise rather than hedging against it."
     }
    ]
   }
  ],
+ "evaluation": "The setup: Azure L8s v2 VMs (8 vCPUs, 64 GB) with accelerated networking for eRPC, the database on local SSD, and the write-ahead log on a RAM disk standing in for microsecond flash. Epochs advance every 10 ms. Four experiments: Calvin's contention microbenchmark over 6 ranges with a contention index from 0.00001 to 1, TPC-C New-Order up to 200 nodes, YCSB snapshot-read latency, and a single-range insert-versus-scan test.\n\nThe numbers worth remembering: full Chardonnay keeps about 85% of its low-contention throughput at a contention index of 1, while the baseline keeps under 15%; Chardonnay records zero deadlock aborts; 100% distributed transactions cost about 22% at low contention; New-Order scales linearly to 200 nodes at 2,500 transactions per second per node with stable 2PC latency; the epoch service answers 1.2 million reads per second at a median under 60 microseconds; snapshot reads take 220 microseconds median (355 under Zipfian skew) and about 5 ms more if linearizable; range-read insert throughput is 914 against 197.\n\nThreats to validity. The baseline is Chardonnay with dry runs off and Wound-Wait on, the benchmark issues reads sequentially in random order (the authors acknowledge this favours them), and Wound-Wait's spurious aborts inflate the gap. No external system is measured on the same hardware: CockroachDB was tried and dropped, and Calvin, FoundationDB and Aria appear only in argument. The log is emulated in DRAM, so the premise that 2PC is cheap is assumed rather than shown on a durable device. Scaling is capped per node, uses only New-Order, and exercises almost no contention. Latency is reported for TPC-C and snapshot reads but not for the contention microbenchmark, where dry runs add the most. Missing entirely: failure experiments (leader change mid-commit, client crash, epoch-service failover), the cost of logging read locks, memory used by pinned prefetch buffers, misprediction rates for dry runs, CPU overhead of double execution on heavier transactions, and tail latency for epoch reads. The claims that follow: with fast RPC and a fast log, prefetching outside the lock window and ordered locking keep throughput nearly flat as contention rises, and a read-only epoch scales to hundreds of nodes. The claim that this is fast and general for on-disk databases is plausible but rests on hardware and API assumptions the evaluation does not test.",
+ "strengths": [
+  {
+   "point": "A measured diagnosis",
+   "detail": "Section 4 turns a folk belief (2PC is the bottleneck) into an experiment and shows the bottleneck moves to I/O under locks once commit is fast. The contention footprint framing gives designers a concrete quantity to minimise."
+  },
+  {
+   "point": "One mechanism, three payoffs",
+   "detail": "The epoch snapshot gives lock-free read-only queries, a consistent view for dry runs, and the read and write sets needed for ordered locking. Few designs get this much from a single, simple idea, and the epoch ordering proof is short enough to check."
+  },
+  {
+   "point": "Keeps the general programming model",
+   "detail": "Unlike Calvin and Aria, transactions may have dependent reads and arbitrary code inside the transaction function, and a misprediction costs latency rather than an abort. Dry runs at snapshot isolation also avoid OLLP's exposure to anomalies."
+  },
+  {
+   "point": "Clock-free strong consistency",
+   "detail": "Leases measured in epochs and readers waiting on locks give strict serializability without TrueTime or skew bounds, and writers' footprints never include a commit wait. That makes the design deployable on ordinary datacenter hardware for clocks."
+  },
+  {
+   "point": "Careful 2PC engineering",
+   "detail": "Per-transaction leaderless Paxos logs with chained phases, presumed abort, and participant-driven abort on client failure address 2PC's blocking problem while keeping the decision to one round trip."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Hardware premise emulated",
+   "detail": "The microsecond durable log was a RAM disk, and Optane, one of the two cited technologies, was discontinued in 2022. On real cloud log storage the 2PC share of the footprint grows and the per-operation, unbatched WAL design looks expensive."
+  },
+  {
+   "point": "Fast path needs packaged transactions",
+   "detail": "Prefetching and ordered locking require the transaction as a function the library can run twice, so interactive SQL sessions do not benefit. Transactions must be free of external side effects, and every read-write transaction executes twice."
+  },
+  {
+   "point": "Self-referential baseline",
+   "detail": "All measured comparisons are against Chardonnay with features disabled, on a benchmark with sequential reads in random order and Wound-Wait as the deadlock policy. Without FoundationDB, Calvin or an OCC system on the same testbed, the paper cannot place itself among the alternatives it tabulates."
+  },
+  {
+   "point": "A global service on every commit",
+   "detail": "Every transaction reads the epoch from a replicated service, and leader leases expire only as epochs advance. An epoch-service outage halts all commits in the datacenter, the same coupling the paper criticises in sequencer-based designs."
+  },
+  {
+   "point": "Costly strong reads and hidden log volume",
+   "detail": "Linearizable reads wait about 5 ms on average, read locks must be logged at Prepare and held until the decision is recorded, and snapshots older than about a minute fail. None of these costs is measured in the paper."
+  },
+  {
+   "point": "Unproven on realistic access patterns",
+   "detail": "Read-set stability is argued from TPC-C, there are no misprediction or pinning-memory measurements, ranges are static, and no SQL layer was built, though predicates, secondary indexes and long scans are where dry runs and ordered locking get hard."
+  }
+ ],
+ "hindsight": "The paper is recent, so the verdict is provisional, but the ground has moved in several directions since 2023.\n\nThe diagnosis has held up and generalises. Contention footprint as the quantity to minimise was Calvin's argument in 2012; Chardonnay shows it applies once commit is cheap in an ordinary 2PL system, and that the same remedy (read before you lock) applies on a single node. Work on hot-spot contention in the same period approached it from other sides: Bamboo (SIGMOD 2021) releases locks early in violation of 2PL, Chiller (SIGMOD 2020) reorders execution so hot records are touched last, and Plor (SIGMOD 2022) targets tail latency. Epic (OSDI 2024) and deterministic engines go further and plan execution before it starts. Chardonnay's distinctive contribution is doing the planning transparently, from the same code, with a consistent snapshot.\n\nThe hardware premise has weakened. Intel's exit from Optane removed the most visible microsecond persistent device, and the major clouds still do not offer low-latency SLC flash as a log tier; cloud databases instead put the log on replicated storage services (Aurora, Socrates) with millisecond-scale writes. Kernel-bypass RPC is more available than before but still not the default network path for most databases.\n\nThe clock-free stance has become less compelling. Precise clock synchronisation became a cloud service, and new systems lean on clocks: Aurora DSQL (2024) uses synchronised time for its optimistic, multi-region design, and Tiga (SOSP 2025) and Nezha (2023) use synchronised clocks to cut commit round trips. A Chardonnay-like system built today could keep epochs for planning and GC but use tight clocks to make linearizable reads cheap instead of waiting up to 10 ms. NCC, at the same OSDI, showed a different path to strict serializability with little extra coordination, and its timestamp-inversion analysis is a reminder of how subtle real-time order is.\n\nThe same group extended the ideas to geo-distribution in Chablis (CIDR 2024), where cross-region round trips make the footprint arithmetic far harsher. No production database is known to have adopted dry-run prefetching or epoch leases as described, though read-then-lock patterns and epoch-based snapshots are common in practice. Whether the design survives contact with a full SQL layer remains the open question.",
+ "future": "Keep the epoch snapshot and the idea of using it to plan a transaction before taking locks; both are sound and independent of the hardware premise. Keep ordered locking, but restrict it to transactions whose dry run touches known hot keys, and send unpredicted keys through deadlock detection rather than Wound-Wait.\n\nMake dry runs adaptive. Track contention and buffer-miss rates per transaction type and dry-run only when a transaction will hold a hot lock while touching cold data; skip it for cheap, uncontended transactions. Push the dry run to the servers for registered procedures to cut the extra client round trips, and give interactive SQL a partial benefit by prefetching the remainder of a transaction once its first statements have run.\n\nRe-examine the log. Measure on real cloud storage and add adaptive group commit, or treat a quorum of in-memory replicas across fault domains as durable and say so explicitly. Separate the epoch from timestamps: use tightly synchronised clocks, now a cloud service, to make linearizable reads cost tens of microseconds, and keep epochs for coarse ordering, lease intervals and GC. Remove the epoch service from the commit path's availability by letting range leaders learn epochs through their replication stream.\n\nOpen problems: dry runs over SQL with secondary indexes and predicates, where read sets depend on index contents; memory management for pinned prefetch buffers under overload; long-running read-only queries beyond the GC window; and dynamic range splits and moves, which interact with epoch leases and the snapshot proof.",
+ "refs": [
+  "calvin-2012",
+  "spanner-2012",
+  "foundationdb-2021",
+  "cockroachdb-2020",
+  "percolator-2010",
+  "tidb-2020",
+  "silo-2013",
+  "erpc-2019",
+  "ncc-2023",
+  "tiga-2025",
+  "nezha-2023",
+  "epic-2024",
+  "aurora-2018",
+  "socrates-2019"
+ ],
  "terms": [
   {
    "term": "Contention footprint",
-   "meaning": "The time between a transaction's first lock acquisition and its last release, which limits throughput on hot keys."
+   "meaning": "The time from a transaction's first lock acquisition to its last lock release; for a hot record, its inverse bounds that record's throughput."
   },
   {
    "term": "Epoch",
-   "meaning": "A counter advanced on a timer by a replicated service. Each transaction reads it during Prepare, and it orders commits and defines snapshots."
+   "meaning": "A cluster-wide counter advanced every 10 ms by a Paxos-replicated service and read, never incremented, by committing transactions; it prefixes version IDs and defines snapshot points."
   },
   {
-   "term": "Dry run",
-   "meaning": "A lock-free, side-effect-free first execution of the transaction logic on a snapshot, used to prefetch and pin its read set and compute its lock set."
+   "term": "Monotonic epoch invariant",
+   "meaning": "Once a read of the epoch returns e, every later read returns at least e; achieved by majority reads of values applied at a majority."
+  },
+  {
+   "term": "Epoch ordering property",
+   "meaning": "Under strict 2PL, committed transactions with lower epochs precede those with higher epochs in an equivalent serial order, so each epoch boundary is a consistent cut."
+  },
+  {
+   "term": "Epoch-interval lease",
+   "meaning": "A range leader's lease expressed as a range of epochs rather than wall-clock time; leases never overlap, and a transaction may commit only if its epoch lies inside every participant's lease."
   },
   {
    "term": "Leader disjointedness",
-   "meaning": "The invariant that at most one leader per range can hold a lease for any epoch, enforced by epoch-interval leases."
+   "meaning": "The invariant that at most one leader per range can prepare transactions for any given epoch, which the snapshot read proof relies on."
+  },
+  {
+   "term": "Snapshot read",
+   "meaning": "A lock-free read of the newest versions below the current epoch, after waiting once for current write-lock holders; serializable, and linearizable if it first waits for one epoch advance."
+  },
+  {
+   "term": "Dry run",
+   "meaning": "A first execution of the transaction function against a snapshot that prefetches and pins its read set and discovers its likely lock set; its writes are discarded."
+  },
+  {
+   "term": "Prefetch buffer",
+   "meaning": "Per-range-leader memory holding pinned keys and key ranges, kept current by committed writes (write-through), so the real execution reads from memory."
+  },
+  {
+   "term": "Ordered lock acquisition",
+   "meaning": "Taking all predicted locks in ascending key order through a chained RPC across ranges before execution, which makes deadlock impossible for predicted keys."
+  },
+  {
+   "term": "Transaction state store",
+   "meaning": "A replicated service holding each transaction's outcome in its own three-slot Paxos log, so participants can resolve a transaction if the client coordinator fails."
   },
   {
    "term": "Presumed abort",
-   "meaning": "A 2PC rule that a transaction unknown to the coordinator state is treated as aborted."
+   "meaning": "The 2PC convention that an inquiry about an unknown transaction is answered Aborted, letting the state store forget finished transactions."
   },
   {
-   "term": "Wound-Wait",
-   "meaning": "A deadlock prevention scheme where an older transaction aborts a younger one that holds a lock it wants."
+   "term": "OLLP",
+   "meaning": "Calvin's optimistic lock location prediction: a programmer-written reconnaissance query at low isolation that predicts read and write sets, forcing an abort if they change."
   }
  ],
  "questions": [
-  "Why does fast two-phase commit move the contention bottleneck to reading data from SSD, and how does Chardonnay take that read out of the lock-holding window?",
-  "How does a snapshot read know that no transaction with a lower epoch can still commit, and why must it wait on write locks?",
-  "What role do epoch-interval leader leases play in the correctness of the epoch ordering property?",
-  "How does ordered lock acquisition avoid deadlocks, and what does it cost compared with a plain 2PL system?",
-  "Chardonnay and Spanner both give strict serializability. Where does each place the waiting, and what does that do to writers?"
+  {
+   "q": "What is a contention footprint, and why does making 2PC fast not make high-contention workloads fast?",
+   "a": "It is the time between a transaction's first lock and its last release, and a hot record's throughput is bounded by its inverse. 2PC used to dominate it, with two round trips and two log flushes inside the lock window. Cut those to microseconds and the next largest item is reading cold records from SSD while the hot lock is already held, hundreds of microseconds per miss. So the footprint barely shrinks for transactions that mix hot and cold data, which is why Chardonnay moves those reads before lock acquisition."
+  },
+  {
+   "q": "Why is Chardonnay's snapshot read both lock-free and complete?",
+   "a": "Strict 2PL with every lock held until the commit is recorded, plus a monotonic epoch read after all locks are taken, means lower-epoch transactions precede higher-epoch ones in an equivalent serial order. So the start of the current epoch is a consistent cut, provided no transaction can still commit below it. Any transaction that could has already prepared and holds write locks at the current leader, guaranteed by the lease check at commit and by locks surviving leader changes, so the reader waits once for those locks and then reads the newest versions below its epoch. It never acquires locks, so it never lengthens a writer's footprint."
+  },
+  {
+   "q": "Compare Chardonnay's approach to real-time order with Spanner's.",
+   "a": "Spanner assigns commit timestamps from TrueTime and makes the writer wait out the clock uncertainty before releasing locks, so readers at any timestamp see a complete state without waiting; the cost is inside the writer's contention footprint. Chardonnay uses no clocks: readers wait for current write-lock holders, and pay one epoch (about 5 ms on average) if they want linearizability. That favours write-contended workloads and penalises applications that need linearizable reads. With clock uncertainty now often tens of microseconds, Spanner's commit wait has shrunk, which weakens Chardonnay's comparison."
+  },
+  {
+   "q": "How does a dry run differ from Calvin's reconnaissance query, and when does it fail?",
+   "a": "It runs the same transaction function, not a separate query, at snapshot isolation rather than a low isolation level, and it prefetches and pins the data it reads. If the real run touches different keys, the transaction stays correct but reads those keys from disk under locks and uses Wound-Wait for them, whereas OLLP must abort. It fails when read sets change under contention, as with queue heads or latest-record lookups, when transactions have external side effects, or when the caller uses the interactive API, which cannot be dry-run."
+  },
+  {
+   "q": "Is the epoch service a scalability or availability risk?",
+   "a": "For throughput, little: it is read-only, changes every 10 ms, is batched by clients, and handled 1.2 million reads per second at a median under 60 microseconds, and Appendix A.3 adds publishers for more scale. For availability, yes: every commit, local or distributed, reads the epoch, and leader leases expire only as epochs advance, so an outage or slow election in the epoch group stalls the datacenter. It shares that property with Percolator's timestamp oracle and FoundationDB's sequencer, though it does less work per transaction than either."
+  },
+  {
+   "q": "What would you need to believe before deploying Chardonnay in a cloud region?",
+   "a": "That your log writes are genuinely microsecond-scale and durable, or that you accept replicated memory as durability; that your network path supports kernel-bypass RPC; that transactions can be packaged as side-effect-free functions run twice; that read sets rarely change between dry run and execution; and that your contention comes from hot records mixed with cold ones. You would also need a plan for SQL features the prototype lacks (secondary indexes, predicate locking, range splits) and for long analytical reads beyond the one-minute GC window."
+  },
+  {
+   "q": "Why does Chardonnay log read locks at Prepare, and what does it cost?",
+   "a": "The epoch ordering proof needs every lock, including read locks, held until the commit decision is recorded, and the snapshot completeness argument needs locks of prepared transactions to be visible at whichever leader holds the lease, even after a leader change. Both require read locks to be durable, so they go into the Paxos WAL with the Prepare. The cost is more log volume for read-heavy transactions, range locks to persist for scans, and readers blocking writers through the whole commit. The paper does not quantify it."
+  },
+  {
+   "q": "Does ordered lock acquisition always shrink the contention footprint?",
+   "a": "No. It eliminates deadlocks and batches reads, which in the paper beats issuing one RPC per read during execution. But locks are taken range by range along a chain in key order, so the first range's locks are held while every later range is visited and read. A hot record with a low key therefore stays locked for the whole chain, which can lengthen its footprint for transactions that span many ranges. The paper acknowledges this and lets programmers disable ordering per transaction."
+  }
  ],
  "related": [
   {
-   "id": "spanner-2012",
-   "why": "Gets external consistency from TrueTime and commit-wait on writers, where Chardonnay uses an epoch counter and makes readers wait."
+   "id": "calvin-2012",
+   "why": "Source of the contention footprint argument and of OLLP reconnaissance, which Chardonnay's dry run replaces without restricting the programming model."
   },
   {
-   "id": "calvin-2012",
-   "why": "Source of the contention footprint idea and the contention benchmark; needs read sets declared in advance, which dry runs replace."
+   "id": "spanner-2012",
+   "why": "The clock-based route to strict serializability, in which writers wait out uncertainty where Chardonnay makes readers wait on locks."
   },
   {
    "id": "silo-2013",
-   "why": "Inspired the epoch-based ordering of commits, applied here across machines."
-  },
-  {
-   "id": "cockroachdb-2020",
-   "why": "A comparable shared-nothing SQL database, aimed at wide-area deployments and not external consistency."
+   "why": "The multi-core epoch design that Chardonnay lifts to a cluster as a cheap serialisation point."
   },
   {
    "id": "foundationdb-2021",
-   "why": "Another strictly serializable store, using a centralised sequencer instead of an epoch service."
+   "why": "A sequencer-and-log design that Chardonnay positions itself against on scalability and contention, but never measures."
+  },
+  {
+   "id": "percolator-2010",
+   "why": "Uses a timestamp oracle on every transaction, the per-transaction counterpart to Chardonnay's read-only epoch."
   },
   {
    "id": "ncc-2023",
-   "why": "Another OSDI 2023 paper on making strictly serializable distributed transactions cheaper, using natural consistency."
+   "why": "Same-conference work on reducing the cost of strict serializability, by detecting and avoiding timestamp inversion instead of locking."
   },
   {
-   "id": "megastore-2011",
-   "why": "An earlier layered design for ACID transactions over replicated storage."
+   "id": "tiga-2025",
+   "why": "Later geo-distributed design that embraces synchronised clocks to cut commit latency, the opposite bet on clocks."
+  },
+  {
+   "id": "erpc-2019",
+   "why": "The kernel-bypass RPC library whose microsecond latency underpins the claim that 2PC is now cheap."
   }
  ]
 }

@@ -1,300 +1,517 @@
 {
  "id": "silo-2013",
- "tldr": "Silo is an in-memory serializable database for multicore machines. Its optimistic commit protocol never writes to shared memory for records that were only read, and it replaces a global transaction counter with coarse 40 ms epochs that also drive recovery, garbage collection and snapshots.",
- "why": "By 2013 servers had terabytes of RAM and dozens of cores, but databases still funnelled commits through central points: a global timestamp counter, a lock manager, or a shared log. Partitioned systems such as H-Store avoided this but collapsed when transactions crossed partitions. Silo showed that a shared-memory, fully serializable design could scale almost linearly, and its epoch idea and TID words became a template for later OCC engines.",
+ "version": 2,
+ "tldr": "Silo is a single-node, in-memory, serializable database whose optimistic commit protocol performs no shared-memory writes for records a transaction only read, and assigns transaction IDs locally on each core instead of from a global counter. Serial order is fixed exactly only at coarse epoch boundaries (every 40 ms), and that one mechanism also drives group-committed logging, garbage collection and read-only snapshots. On a 32-core machine it runs about 700,000 TPC-C transactions per second with near-linear scaling. Verdict: the reference design for multicore OCC and a lasting lesson about cache-line contention, measured on a workload that is close to partitioned and with recovery left unbuilt.",
+ "why": "Silo is the paper people mean when they say an in-memory engine should never write shared memory on a read, and its epoch trick (a coarse, cheap serialisation point that also bounds group commit and memory reclamation) reappears in SiloR, STAR, Chardonnay and many research engines. It is a standard interview reference for OCC versus locking, phantom handling without next-key locks, and why a single atomic counter can cap a whole database.",
+ "context": "By the early 2010s a commodity server had four or more sockets, 32 to 80 cores and hundreds of gigabytes of DRAM, enough to hold most OLTP databases entirely in memory. With disk out of the critical path, the cost of a transaction became the cost of moving cache lines between cores. A single compare-and-swap on a shared word, a lock manager's hash table, or a reader count updated on every access forces that line to bounce across sockets, and at a few dozen cores those bounces dominate. The concurrency-control literature had been written for disk-bound systems where such costs were noise.\n\nThere were two schools of response. **Partitioned** engines, H-Store (2007) and its product VoltDB, DORA and PLP from the Shore-MT group, gave each core its own slice of data and ran single-partition transactions serially without any locking. That is very fast when the workload partitions cleanly and degrades sharply when transactions span partitions, since cross-partition work needs coarse partition locks or coordination. Porobic et al. (VLDB 2012) had just argued that NUMA effects make shared-nothing the better choice even inside one box. **Shared-everything** engines kept one copy of the data but inherited centralised structures: Shore-MT removed many latching bottlenecks yet kept two-phase locking with read locks, and the optimistic MVCC of Larson et al. (VLDB 2011), which became Hekaton, still took a global critical section to assign timestamps and made readers write into other transactions' dependency sets.\n\nThe underlying obstacle is the **anti-dependency**: if T1 reads x and T2 later overwrites x, a serializable system must place T1 before T2, including after crash recovery. Classic OCC (Kung and Robinson, 1981) enforced that by validating against a global ordering of commits, usually a monotonically increasing transaction ID. Snapshot isolation avoids the problem only by allowing write skew.\n\nThe Silo team, from MIT and Harvard, had built **Masstree** (EuroSys 2012), a concurrent B+-tree/trie hybrid whose readers never write shared memory and instead validate node version numbers. Their bet was that the same discipline could extend from single-key operations to full serializable multi-key transactions: keep a version word per record, validate reads by rereading versions, and give up on knowing the exact serial order online. If the system knows only that every transaction in epoch e precedes every transaction in epoch e+1, and that order within an epoch is consistent but unlogged, then logging, recovery, reclamation and snapshots can all be organised around epochs and no per-transaction global write is needed. The cost they accepted was latency: a client hears about a commit only after its whole epoch is durable.",
  "contributions": [
-  "A three-phase OCC commit protocol that is serializable without any shared-memory write for read-only records",
-  "Decentralised transaction IDs: each worker picks a TID locally, and TID order only has to respect dependencies, not anti-dependencies",
-  "Epoch-based group commit: whole epochs are the unit of durability, so recovery needs no global ordering of every transaction",
-  "Epoch-driven snapshots for long read-only transactions and RCU-style garbage collection",
-  "An evaluation showing near-linear TPC-C scaling to 32 cores and a shared-memory design beating partitioning once cross-partition work appears"
+  "A three-phase OCC commit protocol (lock write set in address order, read the global epoch as the serialisation point, validate read and node sets, then install) that is serializable and writes no shared memory for records that were only read.",
+  "Decentralised TID assignment: each worker picks the smallest TID above everything the transaction observed and its own previous TID, within the current epoch, so no global counter is touched.",
+  "Epochs as the unit of durability: per-worker log buffers, a few logger threads and a global durable epoch, with results released to clients only when their epoch and all earlier ones are on disk.",
+  "Phantom protection without read locks, by recording B+-tree leaf versions in a node-set and validating them at commit.",
+  "Epoch-based (RCU-style) reclamation and consistent read-only snapshot transactions about one second old that never abort.",
+  "An evaluation against the underlying key-value store, a global-TID variant and a VoltDB-style partitioned store that maps where shared-memory OCC beats partitioning."
  ],
  "sections": [
   {
-   "title": "1 Introduction and 2 Related work",
+   "title": "1 Introduction",
    "page": 1,
-   "summary": "The paper frames the goal: use many cores without any centralised contention point. It argues that classic OCC still needs anti-dependency tracking, which pushes systems toward a global TID or shared read sets. The related work places Silo against Masstree, Hekaton, partitioned systems and STM.",
+   "summary": "The introduction frames the problem as contention, not disk: even one shared atomic word limits scaling on tens of cores. It names the specific obstacle to scalable serializable OCC, tracking write-after-read anti-dependencies, which prior designs handled by having readers communicate with writers or by drawing a global transaction ID. Silo's answer has two halves: a commit protocol that keeps results consistent with some serial order without readers writing anything, and epoch-based group commit so that recovery needs only the order between epochs. It also states the scope up front: one-shot requests, no networked clients, and a single shared-memory machine.",
    "notes": [
     {
      "page": 1,
-     "quote": "even single points of contention, like compare-and-swaps on a shared-memory word, can limit scalability",
-     "kind": "key",
-     "note": "This is the design rule of the whole paper. On a many-core machine a single atomic increment that every transaction touches becomes the bottleneck, so Silo removes each one rather than making it faster."
-    },
-    {
-     "page": 1,
-     "quote": "Previous OCC implementations are not free of scaling bottlenecks, however, with a key reason being the requirement for tracking",
+     "quote": "Previous OCC implementations are not free of",
      "kind": "context",
-     "note": "If t1 reads a record that t2 later overwrites, a serializable system must still order t1 before t2 after a crash. Older systems paid for that with posted read sets or a central ID counter. Snapshot isolation skips it and accepts write skew.",
+     "note": "The paragraph that follows is the paper's real problem statement. In Kung and Robinson's OCC, validation compares a transaction against everything that committed during its lifetime, which requires a global commit sequence number. Larson et al. (2011) removed most critical sections but still drew timestamps from one counter and had readers register in writers' dependency lists. Both are a write to a shared cache line on every transaction, sometimes on every read. Silo's claim is narrower and stronger: reads cost only loads, and a commit writes only to the records it modifies.",
      "refs": [
-      "a-critique-of-ansi-sql-isolation-levels-1995"
+      "hekaton-2013"
      ]
     },
     {
-     "page": 2,
-     "quote": "Silo assumes a one-shot request model in which",
-     "kind": "limitation",
-     "note": "The whole request arrives with its parameters and runs to completion on one thread. That keeps transactions short, which keeps OCC abort rates low, but it rules out interactive transactions that wait on a client."
-    },
-    {
-     "page": 3,
-     "quote": "It performs about 50% worse on simple key-value",
-     "kind": "context",
-     "note": "This is the dig at Hekaton's multi-version OCC: a global timestamp critical section and reads that write to other transactions' dependency sets cost it against plain locking. Silo's claim is to stay within a few percent of a raw key-value store.",
+     "page": 1,
+     "quote": "using a form of epoch-based group commit",
+     "kind": "key",
+     "note": "This is the idea that lets the rest work. Silo never computes the exact serial order of transactions inside an epoch; it guarantees only that one exists and that epoch numbers respect it. Because recovery replays whole epochs, the system never needs that inner order, so it never needs a shared counter to record it. The price is that a commit is not acknowledged until its epoch is durable, so latency has a floor near the epoch length. Every later design that uses epochs for commit, from SiloR to Chardonnay, makes the same trade.",
      "refs": [
-      "hekaton-2013"
+      "chardonnay-2023"
      ]
     }
    ]
   },
   {
-   "title": "3 Architecture and 4.1 to 4.3 Epochs, TIDs, data layout",
+   "title": "1 Introduction (scope) and 2 Related work",
+   "page": 2,
+   "summary": "The second page sets the headline numbers (about 700,000 TPC-C transactions per second, 22,000 per core) and the two assumptions that shape everything: one-shot requests and in-process clients. Related work sorts prior systems into non-transactional trees (Masstree, PALM, Bw-tree), OCC and MVCC engines with central commit steps (Larson et al., Hekaton), partitioned engines (DORA, PLP, H-Store, Multimed) and 2PL engines made multicore-friendly (Shore-MT). It explicitly disputes the hardware-islands conclusion that shared-nothing wins on NUMA machines, and argues software transactional memory would abort on irrelevant conflicts such as interior tree nodes.",
+   "notes": [
+    {
+     "page": 2,
+     "quote": "Silo assumes a one-shot request model in which",
+     "kind": "limitation",
+     "note": "One-shot requests are stored procedures by another name, the same assumption H-Store and VoltDB make. OCC depends on it: the window between first read and validation must be short, or concurrent writers invalidate the read set and the transaction aborts after doing all its work. Most production applications use interactive transactions over a network, with think time and round trips inside the transaction, which is the regime where optimistic schemes perform worst. Silo does not claim otherwise, but the result should not be carried to ORM-driven workloads without that caveat.",
+     "refs": [
+      "calvin-2012"
+     ]
+    },
+    {
+     "page": 2,
+     "quote": "Our performance is higher than a full system would",
+     "kind": "critique",
+     "note": "Each worker thread generates its own load in the same address space, so there is no packet processing, no request parsing and no result serialisation. The authors cite a 23% throughput loss from networking in Masstree and expect less for heavier transactions. That is plausible for throughput, but networking also adds queueing between arrival and execution, which affects how long OCC read sets stay open and therefore abort rates under contention. The paper does not test that interaction.",
+     "refs": [
+      "cache-craftiness-for-fast-multicore-key-value-st-2012"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "2.2 Transactional systems and 2.3 Transactional memory",
    "page": 3,
-   "summary": "Tables are sets of Masstree-style trees held in shared memory, and each request runs on one worker thread per core. Time is cut into epochs advanced by one thread. Each record carries a 64-bit TID word holding epoch, sequence and three status bits.",
+   "summary": "This part positions Silo against partitioned and 2PL engines in detail. DORA's gains over locking are modest, PLP needs a routing table and rendezvous points, and H-Store's whole-partition locks make multi-partition transactions expensive. Co-locating lock bits with records, as VLL also does, removes the central lock manager. The authors reject the hardware-islands argument for shared-nothing and explain why an STM would be the wrong tool: it cannot tell a semantically relevant write from a structural one inside a tree node.",
+   "notes": [
+    {
+     "page": 3,
+     "quote": "OLTP on a single multicore machine, and conclude that",
+     "kind": "critique",
+     "note": "Silo's rebuttal of the hardware-islands result is weaker than it sounds. In the TPC-C runs each worker is pinned to its own warehouse and allocates memory on its own socket, so almost all accesses are local and the shared-memory design is in practice softly partitioned. TPC-C sends only about 1% of new-order items and 15% of payments to a remote warehouse. What the evaluation shows is that a shared design with locality-aware placement matches a partitioned one when access is mostly local, and degrades more gracefully when it is not. It does not show that NUMA placement is irrelevant.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "3 Architecture and 4.1 Epochs",
+   "page": 4,
+   "summary": "Tables are a primary Masstree-style tree mapping keys to separately allocated records, plus secondary trees that map secondary keys to primary keys, so a secondary lookup takes two traversals. Each request runs to completion on one worker thread per core, and any worker can touch any data. A designated thread advances a global epoch E every 40 ms; workers read it at commit, and each keeps a local epoch that may lag by at most one. The epoch period trades commit latency (shorter is better) against how often the cached copy of E is invalidated in every core (longer is better).",
    "notes": [
     {
      "page": 4,
-     "quote": "Each one-shot request is dispatched to a single",
-     "kind": "method",
-     "note": "One worker per physical core runs a request start to finish without blocking. Any worker can touch any record, so Silo is shared-everything rather than partitioned."
-    },
-    {
-     "page": 4,
      "quote": "Our implementation updates E once every",
-     "kind": "definition",
-     "note": "The global epoch E advances every 40 ms. It is read often and written rarely, so it stays in every core's cache. The epoch period is also the floor on commit latency, because results wait for the epoch to become durable."
+     "kind": "hindsight",
+     "note": "Forty milliseconds was chosen for disk-era group commit and is the main contributor to Silo's commit latency, since a result waits for its epoch to close and then for the loggers to flush it. Successors moved this dial in both directions. SiloR (OSDI 2014) kept similar epochs and made logging and recovery parallel. STAR (VLDB 2019) and COCO (VLDB 2021) used epochs as the unit of replication across machines, where longer epochs amortise network rounds. With NVMe or persistent memory and a target of sub-millisecond commit, epochs in the low milliseconds or a per-transaction log flush become the better choice.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "4.2 Transaction IDs and 4.3 Data layout",
+   "page": 5,
+   "summary": "A TID is a 64-bit word: the epoch in the high bits, a per-epoch sequence in the middle and three status bits (lock, latest-version, absent) at the bottom. A worker chooses the TID only after validation, as the smallest value above every TID it read or wrote and its own last TID, within the epoch it read at commit. TIDs therefore respect write-read and write-write dependencies but not anti-dependencies, so they are not a total serial order. Records carry the TID word, a previous-version pointer for snapshots, and the data, ideally in the same cache line; committed writes overwrite in place where possible.",
+   "notes": [
+    {
+     "page": 5,
+     "quote": "the epoch-advancing thread delays its epoch",
+     "kind": "critique",
+     "note": "The invariant that no worker lags the global epoch by more than one couples every transaction to the slowest one. A long-running read-write transaction, or a worker stalled by the operating system, holds back epoch advance, which delays the durable epoch for every client, delays garbage collection and therefore grows memory. The paper's remedy, having long transactions refresh their local epoch, works only if the code is written to do so. This is the general weakness of epoch-based reclamation and group commit: progress is a global minimum, so one straggler is everyone's problem.",
+     "refs": []
     },
     {
      "page": 5,
-     "quote": "Unlike many systems, Silo assigns TIDs in a decentralized fashion",
+     "quote": "A worker chooses a transaction’s TID",
+     "kind": "method",
+     "note": "Each of the three rules has a job. Being larger than any TID observed makes TIDs agree with write-read and write-write order, so replaying per-record writes in TID order reproduces the final state. Being larger than the worker's last TID keeps one worker's log monotonic. Staying inside the epoch read at commit keeps epoch boundaries consistent with the serial order. None of the rules needs another core's cooperation, which is the point: the global counter of Larson et al. is replaced by data that the transaction already holds in cache.",
+     "refs": []
+    },
+    {
+     "page": 5,
+     "quote": "TIDs do not reflect anti-dependencies (write-after-read",
      "kind": "key",
-     "note": "A worker chooses the smallest TID larger than every TID it read or wrote, larger than its own previous TID, and in the current epoch. No counter is shared, so no cache line bounces between cores."
-    },
-    {
-     "page": 5,
-     "quote": "However, TIDs do not reflect anti-dependencies",
-     "kind": "limitation",
-     "note": "TID order matches the serial order for read-after-write and write-after-write, but not for write-after-read. That is a deliberate gap. Only epoch boundaries are guaranteed to agree with the serial order."
+     "note": "This is the subtle admission the whole design rests on. If T1 read x and T2 later overwrote x, T1 must serialise first, but T1's TID may be larger than T2's. So TID order is not the serial order, and a log ordered by TID cannot recover a consistent prefix of an epoch. That is why durability works in whole epochs and why recovery discards the partial last one. TicToc (SIGMOD 2016) later went further in the same direction, computing a commit timestamp from read and write intervals so that the timestamp does respect the serial order while still avoiding a global counter.",
+     "refs": []
     }
    ]
   },
   {
    "title": "4.4 Commit protocol",
-   "page": 5,
-   "summary": "At commit the worker locks its write set in address order, reads the global epoch as the serialization point, validates every read-set TID, then installs writes with the new TID and unlocks. The paper argues serializability by reduction to strict two-phase locking.",
+   "page": 6,
+   "summary": "Phase 1 locks every write-set record in a global order (pointer address), then reads E between compiler fences; that read is the serialisation point. Phase 2 aborts if any read record's TID changed, if it is no longer the latest version, or if another transaction holds its lock, and aborts if any scanned leaf's version changed; otherwise it computes the TID. Phase 3 writes each record and releases its lock in the same store that publishes the new TID. Serializability is argued by reduction to strict 2PL, and epoch consistency by the position of the epoch read between locking and validation.",
    "notes": [
     {
      "page": 5,
-     "quote": "To avoid deadlocks, workers lock records in a global order",
+     "quote": "Silo uses the pointer addresses of records.",
      "kind": "method",
-     "note": "Locks are taken in pointer-address order, so no cycle is possible and no deadlock detector is needed. Locks live in the record's TID word, which removes the central lock manager."
+     "note": "Sorting the write set by address is the classic deadlock-avoidance rule, and it is cheap because write sets in OLTP are small. Locks are held only from Phase 1 to Phase 3, a few hundred nanoseconds when nothing is contended, so spinning on a held lock bit costs less than queueing. Under heavy contention on one record the picture changes: every writer of that record serialises on a single cache line, and those that read it optimistically abort in Phase 2. Later designs such as MOCC (VLDB 2016) add pessimistic locking for records detected as hot.",
+     "refs": []
     },
     {
      "page": 6,
-     "quote": "if some record either has a different TID than that observed during execution",
-     "kind": "method",
-     "note": "Phase 2 aborts if a read record changed, is no longer the latest version, or is locked by someone else. Read records are never locked or written, which is how read-only data avoids shared-memory writes."
-    },
-    {
-     "page": 6,
-     "quote": "We argue its serializability by reduction to strict two-phase locking",
+     "quote": "of the global epoch number is the serialization point",
      "kind": "key",
-     "note": "If validation passes, strict 2PL would also have been able to hold read locks from first access to commit. So the committed history is one 2PL could have produced. The fences around the epoch read make validation see the latest TIDs."
+     "note": "Reading E after taking write locks and before validating reads is what makes epochs respect anti-dependencies. Any transaction in a later epoch read E later, so it either sees this transaction's lock bits or its new TIDs, and any data this transaction read cannot come from a later epoch. On x86's total store order these are compiler fences only, which is why the protocol costs almost nothing. On weaker memory models such as Arm, now common in cloud servers, they must be real barrier instructions, and a port that forgets this would be silently unserializable.",
+     "refs": []
     },
     {
      "page": 6,
-     "quote": "committed transactions in earlier epochs never transitively depend on trans",
-     "kind": "key",
-     "note": "This is the bridge to recovery. Epochs obey both dependencies and anti-dependencies, so replaying whole epochs in order gives a state that some serial execution could have reached."
+     "quote": "We argue its serializability by reduction",
+     "kind": "critique",
+     "note": "The reduction to strict 2PL is a convincing sketch, not a proof. It assumes the write set is a subset of the read set, treats node-set validation and in-place overwrite races separately, and relies on fence reasoning stated informally. Concurrency-control bugs typically hide exactly in those gaps: blind writes, inserts that change node versions, and readers seeing a torn record. The design has held up under a decade of reimplementation, which is real evidence, but a reader should know the paper proves less than it implies. Note also that the guarantee is serializability with a serialisation point inside each transaction's execution, so read-write transactions are in fact strictly serializable; snapshot transactions are not.",
+     "refs": []
     }
    ]
   },
   {
-   "title": "4.5 to 4.7 Database operations, phantoms and secondary indexes",
+   "title": "4.5 Database operations and 4.6 Range queries and phantoms",
    "page": 7,
-   "summary": "Writes are mostly in place, so readers use a version-check loop. Inserts add an absent placeholder so there is something to lock. Range scans and failed lookups record leaf-node versions in a node set to catch phantoms. Secondary indexes are just more tables.",
+   "summary": "Writes overwrite records in place when they fit, so readers use a seqlock-style protocol: read the TID word, read the data, fence, reread the TID word, and retry if it changed. Deletes set the absent bit and leave the record in the tree for snapshots and later collection. Inserts place an absent placeholder in the tree before commit so that there is something to lock and validate. Phantoms are caught by a node-set of leaf versions, including the leaf where a missing key would live, with a fix-up so a transaction's own inserts do not invalidate its node-set.",
    "notes": [
     {
      "page": 7,
-     "quote": "However, when the record does not exist, there is nothing to lock",
+     "quote": "Modification in place means that concurrent",
      "kind": "method",
-     "note": "Silo inserts a placeholder in the absent state before commit, then treats the insert as a normal read-modify-write. The placeholder gives the commit protocol something to lock and validate."
+     "note": "In-place overwrite is a deliberate rejection of MVCC for the common path, and the factor analysis shows why: it is worth about a third of throughput (1.21 to 1.62 in Figure 11), mostly by avoiding allocation and keeping the tree's leaf pointing at the same cache line. The cost is that reads are no longer simple loads; a reader can see a half-written record and must detect it by rereading the TID word. Hekaton and HyPer took the opposite path, new versions on every update, because they wanted long readers without aborts. The 2017 MVCC evaluation explains why version storage choices matter more than the protocol.",
+     "refs": [
+      "hekaton-2013",
+      "an-empirical-evaluation-of-in-memory-mvcc-2017"
+     ]
+    },
+    {
+     "page": 7,
+     "quote": "avoid this problem, we insert a new record for the insert",
+     "kind": "critique",
+     "note": "Inserting the placeholder before commit is neat but has side effects the paper does not measure. A transaction that later aborts has already modified the tree, possibly splitting leaves, so it changes node versions and can abort concurrent scanners even though it never commits. Absent records accumulate until garbage collection. And a concurrent reader that finds an absent placeholder must add it to its read set and abort if it becomes present. In insert-heavy workloads with many aborts these effects compound, which none of the benchmarks stresses.",
+     "refs": []
     },
     {
      "page": 7,
      "quote": "Silo deals with this issue by taking advantage of the",
-     "kind": "method",
-     "note": "Instead of next-key locking, which needs read locks, Silo records the version of each B+-tree leaf the scan touched. If any leaf version changed by commit, keys were added or removed in the range and the transaction aborts."
-    },
-    {
-     "page": 7,
-     "quote": "which must cause aborts) and modifications caused by the current transaction",
-     "kind": "method",
-     "note": "A transaction's own insert changes leaf versions before commit. Silo rewrites the node-set entry from the old to the new version, and aborts only if some other writer touched that node."
+     "kind": "key",
+     "note": "Validating leaf versions instead of taking next-key locks keeps scans write-free, but the granularity is the leaf, not the range. Any insert, delete or split anywhere in a scanned leaf aborts the scanner, even if the new key is outside the queried interval, and a long scan must validate every leaf it touched. For TPC-C's short scans this is cheap. For range-heavy or analytic reads under concurrent inserts, false aborts climb, which is one reason the paper adds snapshot transactions and why ERMIA (SIGMOD 2016) found OCC struggling with heterogeneous workloads.",
+     "refs": []
     }
    ]
   },
   {
-   "title": "4.8 and 4.9 Garbage collection and snapshot transactions",
+   "title": "4.8 Garbage collection and 4.9 Snapshot transactions",
    "page": 8,
-   "summary": "Freed nodes and records are reclaimed once every worker's local epoch has passed, as in RCU, so no reference counts are written. Slower snapshot epochs, about one per second, let read-only transactions read an old consistent version and never abort.",
+   "summary": "Freed tree nodes and records go into per-core lists tagged with a reclamation epoch and are freed once every worker's local epoch has passed it, as in read-copy update, with no reference counts. Snapshots are taken at snapshot-epoch boundaries every 25 epochs (about a second). Read-write transactions that would overwrite a version still needed by some snapshot instead preserve it behind a previous-version pointer, and those old versions are reclaimed once no worker's snapshot epoch can reach them. Deletes need a two-stage cleanup because snapshots must still find the old versions through the tree.",
    "notes": [
     {
      "page": 8,
-     "quote": "Rather than reference count these objects",
-     "kind": "method",
-     "note": "Reference counts would make every reader write to shared memory. Epoch reclamation lets readers do nothing: an object is freed only after all workers have moved past the epoch in which it was unlinked."
+     "quote": "Rather than reference count these objects (which would",
+     "kind": "hindsight",
+     "note": "Reference counting would put a shared write on every read, the very thing the design forbids, so reclamation is deferred until all cores have moved past an epoch. This epoch-based reclamation became standard in systems software: the Bw-tree uses it, LeanStore and many in-memory engines use variants, and Rust's crossbeam-epoch library packages it for general concurrent data structures. The known weakness is the one already noted for epochs: a single stalled thread blocks reclamation for everyone, so memory can grow without bound under a straggler.",
+     "refs": [
+      "the-bw-tree-2013",
+      "leanstore-2018"
+     ]
     },
     {
      "page": 8,
-     "quote": "currently k = 25",
-     "kind": "definition",
-     "note": "Snapshot epochs are every 25th epoch, about once a second. That keeps the cost of keeping old versions low, at the price of snapshot readers seeing data up to a second or two old."
-    },
-    {
-     "page": 8,
-     "quote": "it never aborts, since the snapshot is consistent and is never modified",
-     "kind": "key",
-     "note": "A long read-only transaction over hot records would otherwise keep failing validation. Reading a frozen snapshot removes that failure mode entirely."
+     "quote": "k = 25, so a new snapshot is taken about once a second.",
+     "kind": "limitation",
+     "note": "Snapshot transactions read data one to two seconds old and never abort, which suits reporting queries and checkpoints. They are serializable as a group but not strictly serializable with respect to read-write transactions: a client can commit an update and then fail to see it in a snapshot query. The coarse period also bounds version retention: a version is kept only if it crosses a snapshot boundary, which is what keeps space overhead to 3.4% in section 5.6. A finer-grained MVCC, as in Cicada (SIGMOD 2017), gives fresher snapshots at the price of more versions.",
+     "refs": []
     }
    ]
   },
   {
    "title": "4.10 Durability",
    "page": 9,
-   "summary": "Whole epochs are the durability unit. Workers hand log buffers to a few logger threads, each logger publishes the last epoch it has fully written, and the minimum across loggers is the global durable epoch D. Results go to clients only when their epoch is at most D.",
+   "summary": "Durability is defined transitively: a transaction is durable only if all transactions before it are, so recovery must restore a prefix of the serial order. Workers write redo records (TID plus table, key, value) to local buffers in disk format and hand them to one of a few logger threads; each logger flushes, records the epoch it has completed, and a global durable epoch D is the minimum across loggers. Clients hear about commits only when their epoch is at or below D. Recovery replays epochs up to D in per-record TID order, but checkpointing and recovery were not implemented.",
    "notes": [
     {
      "page": 9,
-     "quote": "Silo treats whole epochs as the durability",
+     "quote": "epoch is not recoverable from the information we log,",
      "kind": "key",
-     "note": "Durability needs a prefix of the serial order. Only epoch order is known to be serial, so epochs are the commit unit, and one fsync-like step covers thousands of transactions (group commit)."
+     "note": "Because the serial order inside an epoch is not logged, replaying part of an epoch could produce a state no serial execution reaches, for example T2's overwrite of x without T1's read-dependent write elsewhere. So the last partial epoch is discarded, and clients must not have been told those transactions committed. This makes the epoch length plus the slowest logger's flush time a hard floor on commit latency. Compare ARIES, which logs every update with a log sequence number and can stop at any record, at the price of a shared log tail.",
+     "refs": [
+      "aries-1992"
+     ]
     },
     {
      "page": 9,
-     "quote": "Not recovering more is crucial",
-     "kind": "key",
-     "note": "Within an epoch the logged data does not say which transaction came first, so replaying part of an epoch could produce a state no serial order explains. Recovery therefore takes all transactions with epoch at most D and none beyond it."
-    },
-    {
-     "page": 9,
-     "quote": "Silo uses record-level redo logging exclusively",
-     "kind": "method",
-     "note": "Logging happens after commit, so undo is unnecessary. Replay applies per-record values in TID order, which can run in parallel across records."
-    },
-    {
-     "page": 9,
-     "quote": "We evaluate common-case logging, but have not yet implemented full checkpointing",
-     "kind": "limitation",
-     "note": "Recovery and checkpointing are designed but not built or measured. Later systems such as SiloR filled this gap."
+     "quote": "have not yet implemented full checkpointing",
+     "kind": "critique",
+     "note": "A durability scheme is only half evaluated until recovery runs. Without checkpoints the log grows without bound, and recovery time, the number operators care about, is unknown. Checkpointing a 32-core in-memory database while it runs at full speed is hard: it competes for memory bandwidth and must produce a consistent image. The same group answered this a year later in SiloR (OSDI 2014), with parallel value logging, fuzzy checkpoints and parallel replay across cores. Read this paper's persistence numbers as the steady-state cost of logging only.",
+     "refs": []
     }
    ]
   },
   {
-   "title": "5 Evaluation",
+   "title": "5.1 Setup and 5.2 Overhead of small transactions",
    "page": 10,
-   "summary": "On a 32-core machine, Silo's tracking overhead on a key-value workload is tiny, TPC-C scales almost linearly and logging costs little. A hand-built partitioned store wins only when nearly all transactions are single-partition.",
+   "summary": "All experiments run on one four-socket, 32-core Xeon E7-4830 machine with 256 GB of memory, a NUMA-aware allocator using 2 MB pages, pre-faulted pools, pinned threads and in-process clients. Logging goes to three Fusion-io cards and a RAID-5 array. Against the raw key-value tree on a YCSB variant (80% reads, read-modify-write updates, 100-byte records, 160M uniformly chosen keys) Silo's transactional overhead is at most 7%. Replacing local TID generation with one shared counter collapses throughput beyond 24 workers.",
    "notes": [
     {
      "page": 10,
-     "quote": "The overhead of MemSilo compared to Key-Value is negligible",
+     "quote": "Silo+GlobalTID by 1.80 × at 32 workers. This demon-",
      "kind": "result",
-     "note": "The raw B+-tree beats MemSilo by at most 1.07x on a read-modify-write YCSB variant. Read and write sets are cheap when nothing is shared."
-    },
+     "note": "This is the paper's most cited figure and the right one to remember: a single fetch-and-add per committed transaction halves throughput at 32 cores, even with no data contention at all (uniform keys over 160M records). It is an ideal-case experiment, which makes it a clean measurement of the counter itself. Staring into the Abyss (VLDB 2014) found the same bottleneck at simulated 1,000-core scale for every timestamp-based scheme, and the 2017 MVCC evaluation saw it again. On today's 100-plus-core servers the effect arrives sooner, which is why Hekaton-style global timestamps are batched or replaced by per-core clocks.",
+     "refs": [
+      "an-empirical-evaluation-of-in-memory-mvcc-2017",
+      "hekaton-2013"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "5.3 Scalability and persistence",
+   "page": 11,
+   "summary": "On the full five-transaction TPC-C mix, with one warehouse per worker and no think time, MemSilo scales nearly linearly to 32 workers, keeping 98% of its 8-worker per-core throughput. Durable Silo is slightly slower and degrades past 28 workers, when four logger threads start competing with workers for cores. Logging to tmpfs instead of devices gains at most 3%, so the cost of durability is moving log records between threads, not the storage. Latency spikes near 28 workers for the same reason.",
+   "notes": [
     {
-     "page": 10,
-     "quote": "This demonstrates the necessity of avoiding even a single global",
-     "kind": "result",
-     "note": "Adding one shared TID counter makes throughput collapse after 24 workers, and the plain key-value store is 1.80x faster at 32 workers. This ablation justifies the whole decentralised-TID design."
+     "page": 11,
+     "quote": "on Silo, we assign all clients with the same local ware-",
+     "kind": "critique",
+     "note": "Scaling warehouses with workers and binding each warehouse to one thread fixes contention at TPC-C's low baseline and gives near-perfect NUMA locality. That is the standard way to report TPC-C scaling, but it is also the configuration in which a partitioned design does best, so near-linear scaling here mostly shows the absence of hidden global bottlenecks, which is the paper's point. It does not show OCC behaviour under contention. Experiments with fewer warehouses than threads, as in Staring into the Abyss and TicToc, reveal abort-driven collapse that this figure cannot.",
+     "refs": []
     },
     {
      "page": 11,
-     "quote": "Scaling is close to linear for MemSilo up to 32 workers",
+     "quote": "observed at most a 1.03 × gain in throughput over Silo",
      "kind": "result",
-     "note": "Roughly 700,000 TPC-C transactions a second, about 22,000 per core. Per-core throughput at 32 workers is 98% of that at 8 workers. Silo with durable logging is at most 1.16x slower."
-    },
+     "note": "The tmpfs experiment isolates the logging pipeline from the devices: durable throughput is within 3% of logging to memory. Combined with the factor analysis (log records of eight bytes reach 0.98 of MemSilo, full records 0.90), the cost of durability here is mostly copying and handing buffers to logger threads. The caveat is the hardware: three Fusion-io cards plus a RAID array were provisioned so that bandwidth would not bind. On a cloud volume with throughput and IOPS caps the device becomes the limit, and the latency curve in Figure 7, which already rises near 28 workers, is the more relevant number.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "5.4 Comparison with Partitioned-Store",
+   "page": 12,
+   "summary": "A VoltDB-style Partitioned-Store, built from the same trees with concurrency control removed and whole-partition spinlocks taken in sorted order, wins by 1.54 times on a perfectly partitioned new-order workload. It falls below Silo at about 20% cross-partition transactions and is 2.98 times slower at 60%. Under skew (more workers than partitions) partitioning cannot use extra cores at all, and Silo leads by up to 8.2 times, or 17.2 times when new-order ID generation is moved out of the transaction. Splitting Silo's tables like the partitioned store recovers 13% of the gap at zero cross-partition traffic.",
+   "notes": [
     {
      "page": 12,
-     "quote": "Partitioned-Store outperforms MemSilo by 1.54",
-     "kind": "result",
-     "note": "With zero cross-partition transactions partitioning wins, because it needs no concurrency control and its trees are smaller. At about 20% cross-partition it falls below Silo, and at 60% Silo is 2.98x faster."
+     "quote": "knowledge of the partition locks needed by each",
+     "kind": "critique",
+     "note": "The partitioned baseline is generous in one way and weak in two. It is given perfect advance knowledge of its partitions and pays no durability or snapshot cost. But it takes whole-partition locks for every multi-partition transaction and does not implement the speculative execution and lightweight locking of Jones, Abadi and Madden (SIGMOD 2010), which the paper itself cites and which target exactly this case. Nor does it repartition under skew. The crossover at 20% is therefore a lower bound for a well-engineered partitioned system; deterministic designs like Calvin were already doing better at multi-partition work.",
+     "refs": [
+      "calvin-2012"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "5.4 Skewed workloads and 5.5 Snapshot transactions",
+   "page": 13,
+   "summary": "With four warehouses and up to 32 workers, Silo's throughput still rises while the partitioned store stays flat, but not linearly, because every new-order transaction increments a per-district counter. Moving that counter into a separate transaction removes the hot spot and lets Silo scale to 28 workers. With half the transactions being the large read-only stock-level query, running it as a snapshot transaction cuts aborts sixfold and raises throughput 19%.",
+   "notes": [
+    {
+     "page": 13,
+     "quote": "unique to OCC; in 2PL, conflicting workers would",
+     "kind": "critique",
+     "note": "The claim that 2PL would also serialise on the counter is true but hides the difference that matters. Under 2PL, conflicting transactions wait and then commit, so work is not lost. Under OCC a transaction runs its whole body, reaches validation and discards everything, so wasted work grows with the conflict rate and the length of the transaction. MemSilo+FastIds then sidesteps the hot spot by changing the application and giving up contiguous order IDs, which a TPC-C auditor would not accept. Contention handling became the main line of follow-up work: TicToc, MOCC, Cicada's contention regulation and learned policies in Polyjuice (OSDI 2021).",
+     "refs": []
     },
     {
      "page": 13,
-     "quote": "Because the contention in this workload is a property",
+     "quote": "Silo outperforms MemSilo+NoSS by 1.19",
      "kind": "result",
-     "note": "On a skewed workload the shared order-ID counter limits Silo. Moving ID generation into a separate transaction lifts the gap over partitioning to 17.21x at 32 workers. The lesson is that application structure matters as much as the engine."
+     "note": "Figure 10 shows aborts falling from 15,756 to 2,570 per second when stock-level reads a one-second-old snapshot, for a 19% throughput gain. The mechanism is the expected one: a query touching several hundred hot stock records is very likely to see one of them change before validation. Two caveats. TPC-C already permits stock-level to run at a weaker isolation level, so the snapshot is a legitimate optimisation rather than a trick, but the baseline is somewhat artificial. And the workload, half stock-level, is chosen to show the benefit; on the standard mix snapshots cost more than they save, as the authors say.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "5.7 Factor analysis and 6 Conclusions",
+   "page": 14,
+   "summary": "Starting from a simple version that allocates a new record on every write without NUMA awareness, the NUMA allocator adds 21%, in-place overwrites bring the total to 1.62 times, and removing snapshots and garbage collection would add another 13%. On the persistence side, logging eight-byte records costs 2%, full records 10%, and LZ4 compression makes things worse. The conclusion claims that serializable transactions and multicore scalability can coexist and lists soft partitioning, checkpointing, recovery, replication, load balancing and a SQL front end as future work.",
+   "notes": [
+    {
+     "page": 14,
+     "quote": "in-place updates is an important optimization",
+     "kind": "result",
+     "note": "Read Figure 11 as cumulative ratios. The allocator and in-place writes together are worth 62%, more than any concurrency-control detail, which reinforces the paper's real thesis: in memory, performance comes from cache lines and allocation, not from the abstract protocol. The snapshot plus garbage collection cost of about 12% (1.84 over 1.62) is described as low; it is low relative to the benefit on snapshot-heavy workloads, but on plain TPC-C it is a real tax paid for a feature the benchmark does not use.",
+     "refs": []
     },
     {
-     "page": 13,
-     "quote": "MemSilo outperforms MemSilo+NoSS by",
-     "kind": "result",
-     "note": "Running a large read-only stock-level query on a snapshot gives 1.19x the throughput, mostly by cutting aborts from about 15,800 to 2,600 a second. The authors note that for standard TPC-C snapshots do not pay for themselves."
+     "page": 14,
+     "quote": "recovery, and replication; investigating how to balance",
+     "kind": "hindsight",
+     "note": "Most of this list was picked up by the same group and its students. SiloR (OSDI 2014) built checkpointing and parallel recovery. STAR (VLDB 2019) and COCO (VLDB 2021) made epochs the unit of replication and distributed commit, and Chardonnay (OSDI 2023) used epochs for lock-free snapshot reads in a distributed on-disk engine. Silo itself never became a product or gained SQL. Commercial in-memory engines mostly chose MVCC, as Hekaton and HyPer did, because SQL users run long reads; Silo's influence is through its techniques and its widely reused open-source code.",
+     "refs": [
+      "chardonnay-2023",
+      "hekaton-2013"
+     ]
     }
    ]
   }
  ],
+ "evaluation": "Everything runs on one 2013-era four-socket machine: 32 Xeon E7-4830 cores at 2.1 GHz, 256 GB of DRAM, hyperthreading off, clients in the same process, 60-second runs reported as the median of three. The comparisons are internal, which is both the evaluation's strength and its limit. The key-value tree underneath Silo, a global-TID variant and a partitioned variant all share Silo's code, so differences isolate the mechanism being tested; there is no head-to-head with Hekaton, H-Store/VoltDB, Shore-MT or HyPer on equal terms, only the unnamed commercial system mentioned in passing.\n\nThe numbers to keep:\n- Silo is within 7% of the raw key-value tree on an uncontended YCSB variant, and a global TID counter costs 1.8 times at 32 cores (Figure 4).\n- About 700,000 TPC-C transactions per second on 32 cores, per-core throughput at 32 workers 98% of that at 8 for MemSilo (91% for durable Silo, per the introduction), and durable Silo within 16% of in-memory (Figures 5 and 6).\n- Partitioning wins by 1.54 times with no cross-partition transactions, loses beyond about 20%, and loses by 2.98 times at 60% (Figure 8).\n- Snapshots: 19% more throughput and six times fewer aborts on a stock-level-heavy mix (Figure 10), 3.4% extra memory on an update-heavy YCSB (section 5.6).\n\nWhat the evidence supports is clear and important: the protocol adds no hidden global bottleneck, and the cost of serializable OCC over a raw concurrent tree is small when conflicts are rare.\n\nWhat it does not support, or does not test:\n- **Contention.** TPC-C with one warehouse per worker has very few conflicts. The only contended experiment (Figure 9) shows sublinear scaling and is fixed by changing the application. There is no abort-rate curve, no hot-key YCSB, no long read-write transactions.\n- **Latency.** Figure 7 is the only latency plot, averages only, and it shows the logger contention at 28 workers. No percentiles, and the 40 ms epoch floor is never varied.\n- **Recovery and checkpointing.** Not implemented, so recovery time and checkpoint interference are unknown.\n- **Realistic clients.** No network, no SQL, no interactive transactions. All three would lengthen the window between read and validation.\n- **Generality of hardware.** One x86 machine with abundant flash bandwidth. Fence costs on weaker memory models and behaviour on cloud storage are untested.\n\nThe headline claims follow from the data for the workloads chosen. The broader claim, that shared-memory OCC is preferable to partitioning most of the time, rests on a partitioned baseline without speculation or adaptive repartitioning and should be read as conditional.",
+ "strengths": [
+  {
+   "point": "Contention removed at the root",
+   "detail": "The design follows one rule, no shared-memory writes except to records being modified, and the paper shows the rule matters: one global counter halves throughput at 32 cores (Figure 4). Readers, TIDs, garbage collection and logging are each restructured to obey it, which is why Silo stays within 7% of a non-transactional tree."
+  },
+  {
+   "point": "One mechanism, many jobs",
+   "detail": "Epochs give a cheap serialisation boundary that simultaneously defines group commit, the recovery prefix, the reclamation horizon and snapshot points. Reusing one coarse clock for four problems keeps the system small and has been copied widely, from SiloR to STAR, COCO and Chardonnay."
+  },
+  {
+   "point": "Clean phantom handling without read locks",
+   "detail": "The node-set reuses version numbers Masstree already maintains to validate ranges and absent keys, so serializability includes predicates without next-key locking. The fix-up for a transaction's own inserts shows careful attention to the corner cases."
+  },
+  {
+   "point": "Controlled, mechanism-level experiments",
+   "detail": "Comparing against the underlying tree, a global-TID variant, a partitioned variant and a split-table variant built on the same code isolates each design decision. The factor analysis then attributes throughput to allocator, overwrites, snapshots and logging, which is more informative than a single headline number."
+  },
+  {
+   "point": "Honest about scope",
+   "detail": "The paper states its one-shot request model, the absence of networked clients and the missing checkpointing and recovery, and it reports the conditions under which partitioning wins. A reader can tell exactly what was and was not measured."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Contention barely tested",
+   "detail": "The main results use one warehouse per worker, which keeps conflicts rare, and the only skewed experiment is resolved by altering the application. OCC wastes whole transactions under contention, and later work (Staring into the Abyss 2014, TicToc 2016, MOCC 2016, Cicada 2017) showed Silo-style OCC collapsing on hot records. Adaptive or hybrid locking was the fix."
+  },
+  {
+   "point": "Commit latency tied to the epoch",
+   "detail": "Clients wait for their epoch to close and every logger to flush, so commit latency is at least tens of milliseconds and is never measured at the tail. A single straggling worker or logger holds back the durable epoch for everyone. Shorter epochs or per-transaction flushes are the remedy on fast storage."
+  },
+  {
+   "point": "Durability without recovery",
+   "detail": "Checkpointing and recovery are described but not built, so the recovery time and the cost of consistent checkpoints at full load are unknown. SiloR (OSDI 2014) filled this gap a year later; the original paper's durability results cover steady-state logging only."
+  },
+  {
+   "point": "Mostly partitioned workload, NUMA claim overstated",
+   "detail": "Pinning warehouses to workers and allocating locally makes the shared-memory design behave like a soft-partitioned one, so the rebuttal of the hardware-islands result is weaker than presented. A workload with random cross-socket access would test the claim properly."
+  },
+  {
+   "point": "A partitioned baseline that is easy to beat",
+   "detail": "Partitioned-Store uses whole-partition spinlocks for multi-partition transactions and omits the speculative execution of Jones et al. (2010), which the paper cites. The crossover at 20% cross-partition transactions is therefore conservative for a well-engineered partitioned engine."
+  },
+  {
+   "point": "Stored procedures and in-process clients only",
+   "detail": "One-shot C++ requests with no network and no SQL keep read-validate windows short, which is exactly when OCC looks best. Interactive transactions over a network, the common production pattern, are not evaluated, and the 22,000 transactions per core comparison with an unnamed commercial system is not like for like."
+  },
+  {
+   "point": "Single-version design limits long reads",
+   "detail": "In-place overwrites give speed, but read-only work must either validate against the present and risk aborts or use snapshots up to two seconds stale. Engines that serve mixed workloads, such as Hekaton and HyPer, chose MVCC instead, and ERMIA (2016) showed the cost of OCC on heterogeneous mixes."
+  }
+ ],
+ "hindsight": "Silo aged well as a set of techniques and less well as a complete design. The techniques are now textbook. **Decentralised commit timestamps** derived from the data a transaction touched, rather than drawn from a global counter, became the norm in multicore research engines; TicToc (SIGMOD 2016) refined the idea into data-driven timestamp intervals that also reduce aborts, and Cicada (SIGMOD 2017) used loosely synchronised per-core clocks. **Epoch-based reclamation** spread well beyond databases, to concurrent indexes such as the Bw-tree and to general libraries like Rust's crossbeam-epoch. **Epoch-based group commit** was carried into distributed settings by STAR (VLDB 2019) and COCO (VLDB 2021), which commit and replicate in epochs, and Chardonnay (OSDI 2023) uses epochs to give lock-free snapshot reads in a distributed, on-disk engine. The open-source Silo code became a common substrate for research prototypes, and DBx1000 reimplemented its protocol as a standard point of comparison.\n\nThe main weakness the decade exposed is contention. Staring into the Abyss (VLDB 2014) simulated 1,000 cores and found every scheme, OCC included, hitting bottlenecks in timestamp allocation or aborts. ERMIA (SIGMOD 2016) showed OCC performing badly on heterogeneous workloads with long read-mostly transactions, MOCC (VLDB 2016) added pessimistic locks for hot records, and learned or adaptive schemes such as Polyjuice (OSDI 2021) choose per-access policies. The consensus is that pure optimism is right for low-conflict OLTP and wrong as the only mode.\n\nThe 2017 empirical MVCC study put Silo's single-version OCC beside Hekaton-style and other MVCC designs and found that version storage, garbage collection and index management mattered more than the choice of protocol, which is consistent with Silo's own factor analysis showing allocation and in-place writes dominating. Commercial in-memory systems mostly went multi-version: Hekaton shipped in SQL Server 2014, HyPer's 2015 MVCC used precision locking for serializability, because SQL users need long consistent reads without aborts. Silo-style single-version OCC remains the fastest choice for short stored-procedure transactions, a niche that matters more in research and in specialised systems than in general-purpose databases.\n\nWhat the paper did not anticipate is the move of OLTP to cloud storage and replication across machines. Its durability story assumes local flash with bandwidth to spare; disaggregated designs such as Aurora and Socrates moved the log off the box entirely, and the hard problems shifted from cache-line contention to network round trips, which is where epoch batching found its second life.",
+ "future": "Keep the core: record-level TID words validated without writes, a commit serialisation point taken after locking and before validation, decentralised TIDs and epoch-based reclamation. These are as right on a 192-core server today as they were on 32 cores, and more so, because cross-socket coherence traffic has become relatively more expensive.\n\nChange the defaults around it.\n- **Contention handling.** Detect hot records and switch them to pessimistic locks or queued execution, or adopt TicToc-style timestamp intervals so that more read-write conflicts commit instead of aborting. Expose abort rates as a first-class metric.\n- **Shorter, adaptive epochs.** On NVMe or persistent memory a 40 ms epoch is far longer than the flush itself; epochs of one to a few milliseconds, or an early-release path for transactions with no pending dependencies, would cut commit latency by an order of magnitude.\n- **Versions for readers.** Keep in-place updates for the hot path but retain a small number of recent versions so read-only transactions can run on fresh snapshots, rather than one-second-old ones.\n- **Replication and recovery built in.** Ship each epoch's log to replicas as the unit of replication, as STAR and COCO do, and checkpoint from snapshots with parallel replay as SiloR showed.\n- **Weak memory models.** State the fence requirements explicitly so that Arm ports are correct by construction.\n\nOpen problems remain. How to run interactive, networked transactions optimistically without abort storms is still unsolved in general. Choosing between partitioned and shared execution automatically, per table or per key range, as load shifts, is a policy question no system has settled. And proving these fence-heavy protocols correct, rather than arguing them, is only starting to become practical.",
+ "refs": [
+  "cache-craftiness-for-fast-multicore-key-value-st-2012",
+  "hekaton-2013",
+  "an-empirical-evaluation-of-in-memory-mvcc-2017",
+  "chardonnay-2023",
+  "the-bw-tree-2013",
+  "aurora-2018",
+  "socrates-2019",
+  "calvin-2012",
+  "aries-1992",
+  "leanstore-2018"
+ ],
  "terms": [
   {
-   "term": "OCC",
-   "meaning": "Optimistic concurrency control: run without locks, remember what was read and written, and check at commit that nothing read has changed."
-  },
-  {
    "term": "TID word",
-   "meaning": "A 64-bit field per record holding the commit epoch, a sequence number and lock, latest-version and absent bits. It serves as version, lock and conflict detector."
-  },
-  {
-   "term": "Anti-dependency",
-   "meaning": "A write-after-read conflict: a transaction reads a value that a later transaction overwrites."
+   "meaning": "A 64-bit word per record holding the ID of the transaction that last wrote it (epoch in the high bits) plus lock, latest-version and absent status bits, so a version change and an unlock happen in one store."
   },
   {
    "term": "Epoch",
-   "meaning": "A roughly 40 ms period with a global number. Epoch boundaries agree with the serial order and are the unit of logging and result release."
+   "meaning": "A period of about 40 ms advanced by one thread. Epoch numbers in TIDs respect the serial order, so whole epochs are the units of durability, recovery, reclamation and snapshots."
   },
   {
-   "term": "Node set",
-   "meaning": "The B+-tree leaf versions a transaction saw during scans or failed lookups, rechecked at commit to detect phantoms."
+   "term": "Anti-dependency",
+   "meaning": "A write-after-read conflict: T1 read a value that T2 later overwrote, so T1 must serialise first. Silo's TIDs do not reflect these, which is why the order inside an epoch is unknown."
+  },
+  {
+   "term": "Serialisation point",
+   "meaning": "The read of the global epoch between Phase 1 locking and Phase 2 validation; it fixes which epoch a committing transaction belongs to."
+  },
+  {
+   "term": "Read-set",
+   "meaning": "The records a transaction read with the TID observed for each; Phase 2 aborts if any TID changed, the record was superseded or another transaction holds its lock."
+  },
+  {
+   "term": "Node-set",
+   "meaning": "Leaf nodes of the B+-tree touched by scans or failed lookups, with their version numbers; validating them at commit detects phantoms."
+  },
+  {
+   "term": "Absent bit",
+   "meaning": "Marks a record as logically missing. Used for deletes that snapshots still need and for placeholders inserted before commit."
+  },
+  {
+   "term": "One-shot request",
+   "meaning": "A request whose parameters are all known at start and that runs to completion without talking to the client, in effect a stored procedure."
   },
   {
    "term": "Snapshot transaction",
-   "meaning": "A read-only transaction that reads versions as of a recent snapshot epoch and so never aborts."
+   "meaning": "A read-only transaction that reads the consistent state at the last snapshot epoch boundary (every 25 epochs) and commits without validation, never aborting."
+  },
+  {
+   "term": "Durable epoch (D)",
+   "meaning": "The minimum over loggers of the latest epoch each has fully flushed; transactions in epochs up to D are durable and may be reported to clients."
+  },
+  {
+   "term": "Epoch-based reclamation",
+   "meaning": "Deferring frees until every thread's local epoch has moved past the epoch in which an object became garbage, as in read-copy update, so readers need no reference counts."
+  },
+  {
+   "term": "MemSilo",
+   "meaning": "Silo with logging disabled, used wherever durability is not the subject of the experiment."
+  },
+  {
+   "term": "Partitioned-Store",
+   "meaning": "The authors' VoltDB-like baseline: one worker per partition, no fine-grained concurrency control and whole-partition spinlocks for multi-partition transactions."
   }
  ],
  "questions": [
-  "Why does Silo not need TIDs to reflect anti-dependencies, and what makes recovery still correct?",
-  "Why does Phase 1 read the global epoch after locking the write set and before validating reads, and what would break if the order changed?",
-  "How does Silo detect phantoms without next-key locking, and why does a transaction's own insert need special handling?",
-  "Why must recovery replay exactly the epochs up to D and no partial epoch?",
-  "At what level of cross-partition transactions does a partitioned store lose to Silo, and what trade-off explains that crossover?"
+  {
+   "q": "Why can't Silo just use a global atomic counter for transaction IDs? It is one instruction.",
+   "a": "Because that instruction writes one cache line that every committing core must own exclusively, so commits serialise on coherence traffic between sockets. Figure 4 measures it: with no data conflicts at all, a shared counter makes the system 1.8 times slower than the raw tree at 32 workers, with collapse beginning at 24. Silo instead derives each TID from the TIDs the transaction already read and wrote, plus the worker's last TID and the current epoch, all of which are local or already cached. The trade-off is that TIDs no longer give a total serial order, which the design compensates for with epochs."
+  },
+  {
+   "q": "Walk through why Silo reads the global epoch after locking the write set and before validating the read set.",
+   "a": "Reading E after locking means any transaction that reads E later will find this transaction's locks or new TIDs on the records it writes, so later-epoch transactions cannot miss its writes. Reading it before validation means everything this transaction validated was written no later than its own epoch. Together these guarantee that dependencies and anti-dependencies never point from a later epoch to an earlier one, which is what makes whole-epoch recovery correct. On x86 the fences are free; on Arm they are real barriers and essential."
+  },
+  {
+   "q": "Silo's TIDs don't respect anti-dependencies. Why isn't that a correctness bug?",
+   "a": "Serializability needs some equivalent serial order to exist, not that TIDs encode it. Validation ensures each committed transaction's reads were unchanged at its serialisation point, so a serial order exists within each epoch, and the epoch read ensures epochs respect it across boundaries. The order inside an epoch matters only for recovery, and recovery never replays a partial epoch, so it never needs that order. Per-record TID order is still correct for replaying final values because TIDs do respect write-write order on the same record."
+  },
+  {
+   "q": "How does Silo prevent phantoms without read locks or next-key locks, and what does it cost?",
+   "a": "Scans and failed lookups record the version of each B+-tree leaf they touched in a node-set, and any structural change to a leaf bumps its version, so validation detects inserts or deletes in the scanned range. A transaction's own inserts update its node-set entries so it does not abort itself. The cost is granularity: any change in the leaf, even outside the queried range, causes an abort, and long scans validate many leaves. That is cheap for short OLTP scans and expensive for big ranges under concurrent inserts, which is one motivation for snapshot transactions."
+  },
+  {
+   "q": "What does 700,000 TPC-C transactions per second not tell you?",
+   "a": "It is measured with one warehouse per worker, so conflicts are rare and accesses are mostly NUMA-local; with in-process clients, so no networking or SQL; with stored procedures in C++, so no interactive round trips; and with no think time and no tail latency. Durability adds at least an epoch of latency, which is not in the throughput number. Recovery and checkpointing were not built. It shows the engine has no hidden global bottleneck, not that a deployed database would achieve the same."
+  },
+  {
+   "q": "When would you choose a partitioned engine like H-Store over Silo, and when not?",
+   "a": "Choose partitioning when nearly every transaction touches one partition and load is balanced: it avoids all fine-grained concurrency control and wins by 1.54 times in Figure 8. Choose shared-memory OCC when cross-partition transactions exceed roughly 20%, or when load is skewed so that one partition receives more work than one core can handle, where partitioning cannot use extra cores at all (Figure 9). The crossover depends on how well the partitioned engine handles multi-partition work; with speculation or deterministic scheduling it moves right."
+  },
+  {
+   "q": "Under what workloads does Silo's OCC perform badly, and how would you fix it?",
+   "a": "Hot records, such as TPC-C's per-district order counter, cause repeated validation failures, and every abort discards the whole transaction's work; long read-write transactions and large scans under concurrent inserts make it worse. Fixes include switching detected hot records to pessimistic locking (MOCC), computing commit timestamps from read and write intervals so more interleavings commit (TicToc), backing off or queueing conflicting transactions (Cicada), or restructuring the application to move counters outside the transaction, as the paper's FastIds variant does at the cost of gaps in IDs."
+  },
+  {
+   "q": "How does Silo's durability compare with ARIES-style logging?",
+   "a": "Both use redo records, but Silo logs only after commit and only values, so it needs no undo and no log sequence numbers per page. Instead of one log tail ordered by LSN, each worker hands buffers to one of several loggers and the system tracks the minimum fully flushed epoch, so there is no shared log append on the commit path. The cost is that recovery can stop only at epoch boundaries and clients wait for whole epochs. ARIES supports steal and no-force buffer management over disk pages, which Silo, being memory-resident, does not need."
+  }
  ],
  "related": [
   {
-   "id": "hekaton-2013",
-   "why": "Another main-memory OCC engine from the same year, but multi-version with a global timestamp counter, which Silo criticises."
-  },
-  {
-   "id": "calvin-2012",
-   "why": "Gets scalable serializability by deterministic ordering instead of OCC validation."
-  },
-  {
-   "id": "a-critique-of-ansi-sql-isolation-levels-1995",
-   "why": "Explains write skew, the anomaly Silo avoids by providing full serializability."
-  },
-  {
-   "id": "serializable-isolation-for-snapshot-databases-2008",
-   "why": "Another route to serializability, tracking anti-dependencies on top of snapshot isolation."
-  },
-  {
    "id": "cache-craftiness-for-fast-multicore-key-value-st-2012",
-   "why": "Masstree, the index structure Silo's trees are based on."
+   "why": "Masstree is Silo's index and the source of its read-without-writing discipline; Silo extends it from single keys to serializable transactions."
+  },
+  {
+   "id": "hekaton-2013",
+   "why": "The contemporary industrial answer to the same hardware: optimistic MVCC with a global timestamp counter, which Silo's decentralised TIDs avoid."
   },
   {
    "id": "an-empirical-evaluation-of-in-memory-mvcc-2017",
-   "why": "Compares Silo-style OCC with other in-memory concurrency control schemes."
+   "why": "Benchmarks Silo-style OCC alongside MVCC variants and finds version storage and GC matter more than the protocol."
+  },
+  {
+   "id": "chardonnay-2023",
+   "why": "Carries Silo's epoch idea to a distributed, on-disk engine, using epochs for lock-free snapshot reads."
+  },
+  {
+   "id": "calvin-2012",
+   "why": "The deterministic alternative to optimistic execution, which handles multi-partition transactions without aborts by ordering them in advance."
   },
   {
    "id": "the-bw-tree-2013",
-   "why": "A lock-free multicore index also discussed in the related work."
+   "why": "A latch-free index from the same year that also uses epoch-based reclamation, designed for flash rather than DRAM."
+  },
+  {
+   "id": "aries-1992",
+   "why": "The disk-era logging and recovery design that Silo's epoch-based redo-only logging deliberately replaces."
+  },
+  {
+   "id": "epic-2024",
+   "why": "A later answer to the same question of fast in-memory transactions, using deterministic batches planned on a GPU instead of optimistic validation."
   }
  ]
 }

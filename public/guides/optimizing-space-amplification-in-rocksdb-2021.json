@@ -1,280 +1,438 @@
 {
  "id": "optimizing-space-amplification-in-rocksdb-2021",
- "tldr": "Facebook explains how RocksDB, an LSM-tree engine, was tuned to use about half the flash space of InnoDB under MySQL while keeping throughput and read latency acceptable. The central idea is to treat storage space, not speed, as the scarce resource and spend spare CPU and I/O to save bytes.",
- "why": "Facebook stores tens of petabytes in sharded MySQL on commodity machines with one or two SSDs. Nodes ran far below their IOPS and CPU limits because capacity, not load, set the node count. B-tree engines such as InnoDB waste a third to a half of each page, so a denser engine means fewer machines. The paper showed that an LSM-tree could be competitive on OLTP, which was not widely believed.",
+ "version": 2,
+ "tldr": "Facebook's RocksDB team explains why, for its MySQL fleet on flash, bytes stored rather than throughput or write bandwidth was the cost to minimise, and how RocksDB cut space: level targets derived from the actual size of the last level (dynamic level sizing) to keep space amplification near 1.1, per-level compression with strong codecs only at the bottom, dictionaries, prefix encoding, sequence-number garbage collection, and memory choices such as dropping the last level's Bloom filter. Measured through MyRocks, RocksDB used about half the space of compressed InnoDB and wrote 5 to 10 times less, at 10% to 20% more reads. Verdict: the most useful short practitioner account of LSM economics, with conclusions that held, but the evidence is a vendor-run benchmark with thin configuration detail and no study of the costs (compaction headroom, tail spikes, CPU) that later dominated. The PDF is the CIDR 2017 paper; the 2021 in the id refers to the team's FAST 2021 follow-up, discussed under hindsight.",
+ "why": "It is the clearest statement of a principle every storage interview probes: optimise the resource that actually binds, and here that was capacity on capacity-bound shards, not IOPS. It also explains concrete RocksDB defaults engineers meet daily (dynamic level bytes, bottommost compression, no filter at the last level, prefix Bloom filters) and is the first half of the RocksDB story whose second half, the shift to CPU, is in the FAST 2021 paper.",
+ "context": "Facebook ran one of the largest MySQL deployments in the world, many tens of petabytes of online data in the user database (UDB) and related services, on InnoDB over flash in Open Compute servers with one or two SSDs per node. The data was sharded across very many machines so that it would fit, and reads were mostly absorbed by memcache and TAO caching tiers above MySQL, leaving a read-to-write ratio near 2:1 at the database. The result was a fleet where SSDs and CPUs idled (under 40% CPU at peak) while nodes were full. Every byte saved per node translated directly into fewer nodes, because the remaining headroom in IOPS and CPU could absorb more queries per node.\n\nInnoDB was a poor fit for that objective. B-tree pages under random inserts settle at roughly one half to two thirds full, so space amplification exceeds 1.5 before compression. InnoDB's compression (the KEY_BLOCK_SIZE scheme) compresses each 16 KB page into a fixed smaller slot, wasting the slack and recompressing on every modification, and its write path rewrites whole pages and a doublewrite buffer for small row changes, which is costly for flash endurance. TokuDB's fractal trees offered better compression and write efficiency but at high CPU cost.\n\nThe alternative was an LSM. RocksDB had been forked from Google's LevelDB in 2012 by a team including Dhruba Borthakur and open-sourced in 2013, adding multi-threaded compaction, column families, many tuning options and production features. The **LSM-tree** of 1996 had been designed to turn random writes into sequential ones for disks; on flash its appeal was different, because immutable sorted files can be packed densely, compressed per block with no alignment slack, and merged so that obsolete versions disappear. **Bigtable**, HBase and **Cassandra** had used LSMs for large stores, but not as the engine under a high-volume relational OLTP workload with secondary indexes and transactions. MyRocks, MySQL on RocksDB, was Facebook's bet that it could be.\n\nThe paper, by Dong, Callaghan, Galanis, Borthakur, Savor and Stumm, is short and written for CIDR's audience. It does not present a new data structure. Its claim is that with the right configuration and a handful of space-specific techniques, an LSM engine can halve the storage of a compressed B-tree for OLTP while keeping throughput and latency acceptable, and that resource efficiency, not peak performance, is the right goal for a fleet of this kind. The **RUM conjecture** of the previous year supplies the framing: something else must give, and the team chose to give up some read amplification and CPU.",
  "contributions": [
-  "Dynamic level sizing: set each level's target from the size of the last level, so space amplification stays near 1.11 rather than drifting above 2.",
-  "Tiered compression: no compression on the hot upper levels, light compression in the middle, heavy compression on the last level that holds about 90% of the data.",
-  "Smaller techniques: sequence-ID garbage collection, per-file shared compression dictionaries, prefix Bloom filters and no Bloom filter on the last level.",
-  "Evidence from LinkBench, TPC-C and production servers that MyRocks uses roughly half the space of compressed InnoDB and writes under 20% as much."
+  "An economic argument for optimising space first on capacity-bound, sharded flash fleets, with the arithmetic of why halving bytes per node roughly halves nodes.",
+  "Dynamic level sizing: level targets set top-down from the actual size of the last level so that about 90% of data sits there and space amplification stays near 1.11 instead of exceeding 2.",
+  "A set of space techniques exploiting SST immutability: per-level (tiered) compression, per-file shared dictionaries, key prefix encoding and dropping sequence numbers older than the oldest snapshot.",
+  "Read-side trade-offs tuned for memory and space: no Bloom filter on the last level, prefix Bloom filters for prefix-bounded range queries, uncompressed block cache over a compressed OS page cache.",
+  "Production and benchmark evidence (LinkBench, TPC-C) that MyRocks uses about half the space of compressed InnoDB, writes far less, reads somewhat more, and matches or beats its throughput.",
+  "Production statistics on where reads are served (block cache, page cache, each level) that justify the memory choices."
  ],
  "sections": [
   {
-   "title": "1. Introduction",
+   "title": "Abstract and 1. Introduction",
    "page": 1,
-   "summary": "Facebook's goal is resource efficiency: meet latency targets, then minimise hardware. MyRocks, MySQL on RocksDB, is replacing InnoDB for this reason. The section also explains how a SQL row maps onto key-value pairs.",
+   "summary": "The introduction states the objective: resource efficiency first, performance only to the level that meets service requirements. It explains why space is the binding resource at Facebook: SSDs, shared-nothing commodity servers with one or two drives each, huge data volumes, and a low read-to-write ratio because caches absorb reads. Under InnoDB, nodes run at low IOPS and under 40% CPU because data had to be sharded thinly to fit, so storing twice as much per SSD would roughly halve the fleet. It lists the techniques the paper claims as new and asserts that this is the first demonstration of an LSM engine competitive on OLTP at scale.",
    "notes": [
     {
      "page": 1,
-     "quote": "Resource efficiency is the primary objective in our storage systems strategy at Facebook.",
+     "quote": "by the fact that storage space is most often the primary",
      "kind": "key",
-     "note": "The framing matters more than any one technique. Most database papers chase throughput or latency. Here the objective function is cost per stored byte, subject to latency staying acceptable."
+     "note": "The whole paper is an application of one rule: find the resource that binds and spend the others to save it. It is a claim about Facebook's fleet at a particular time, not about LSMs in general. A system whose nodes are IOPS-bound or CPU-bound would make the opposite choices, and the same team's FAST 2021 paper describes exactly that shift as storage got denser and CPU became the limit. In interviews the transferable skill is the diagnosis, measuring utilisation of each resource per node, not the specific ranking of space over everything else.",
+     "refs": [
+      "designing-access-methods-the-rum-conjecture-2016"
+     ]
     },
     {
-     "page": 2,
-     "quote": "Minimizing space amplification is important to efficient hardware use because storage space is the bottleneck",
+     "page": 1,
+     "quote": "ciency instead of performance is arguably unique in the database",
      "kind": "context",
-     "note": "Under InnoDB the SSDs ran well below their IOPS and CPU stayed under 40%. Data had to be sharded for size, which left each node with few queries. Doubling the data per SSD roughly doubles node efficiency, because the idle I/O capacity is already there."
+     "note": "Database research had long ranked systems by tpmC and latency, and benchmarks rewarded peak throughput on dedicated hardware. Hyperscale operators had a different objective function: total cost for a service level, across hundreds of thousands of machines. This sentence anticipated a shift that cloud databases later made mainstream, where papers report cost per transaction, storage per tenant or servers saved. Aurora, Socrates and later compressed cloud storage such as PolarStore (2026) are all framed in efficiency terms that would have looked odd in a 2005 SIGMOD paper.",
+     "refs": [
+      "aurora-2018",
+      "socrates-2019",
+      "polarstore-2026"
+     ]
     },
     {
      "page": 2,
-     "quote": "it is not possible to simultaneously reduce space, read, and write amplification",
+     "quote": "per node query rate is low, because the amount of data that",
+     "kind": "key",
+     "note": "This is the arithmetic behind capacity-bound sharding. If each node must hold a fixed share of the data, the number of nodes is set by bytes, and queries per node are simply total queries divided by that number. When CPU and IOPS have headroom, halving bytes per node halves the fleet and doubles each node's load, which the hardware can absorb. The argument has a ceiling the authors acknowledge on page 4: once density doubles, CPU, random I/O or RAM can become the new bottleneck, which is what later happened."
+    },
+    {
+     "page": 2,
+     "quote": "the read-write ratio is relatively low at roughly 2:1",
      "kind": "context",
-     "note": "This is the RUM conjecture. The paper is a case study in choosing which two to favour for one workload, accepting somewhat worse read amplification to win on space and writes."
+     "note": "The ratio is low because most reads never reach MySQL: memcache and TAO absorb the read-heavy social graph traffic, so the database tier sees a stream rich in writes and cache misses. That makes an LSM's cheaper writes valuable and its costlier reads tolerable. An engine serving reads directly, without such a cache tier, would see a ratio of 100:1 or more and a different trade-off. The paper's conclusions are tied to this cache-heavy architecture, and readers should not transfer them to a database that is itself the read path.",
+     "refs": [
+      "memcache-at-facebook-2013",
+      "tao-2013"
+     ]
     },
     {
      "page": 2,
-     "quote": "primary keys are encoded in the RocksDB key and all other",
+     "quote": "translated into RocksDB range queries",
      "kind": "method",
-     "note": "Each row is one key-value pair keyed by primary key. A secondary index entry is a key made of the index value plus the primary key, with an empty value, so an index lookup becomes a range scan. A global sequence number per write supports snapshots and MVCC."
+     "note": "MyRocks's data model explains several later choices. Each row is a key-value pair keyed by a 4-byte index id plus the primary key; each secondary index entry is a key made of index id, secondary key and primary key, with an empty value. A secondary-index lookup is therefore a short range scan, which ordinary Bloom filters cannot help, hence prefix Bloom filters. The long shared prefixes make prefix encoding effective, and empty values mean per-key overhead such as sequence numbers is a large fraction of the bytes, which is why sequence-number garbage collection saves up to 23% on edge tables."
     }
    ]
   },
   {
-   "title": "2. LSM-tree background",
+   "title": "2. LSM-Tree Background",
    "page": 2,
-   "summary": "Writes go to a memtable and a write-ahead log, then flush to sorted files. Files live in levels of growing size and are merged downward by compaction. Reads check each level, using Bloom filters and caches to avoid most disk reads.",
+   "summary": "The background describes RocksDB as configured for MyRocks: writes go to a skiplist memtable and a write-ahead log; full memtables are flushed to sorted SST files of 16 KB blocks with an index block; level 0 files may overlap, deeper levels are partitioned into non-overlapping files; when a level exceeds its target, files are merged into the overlapping files of the next level, removing overwritten and deleted entries not needed by snapshots. A manifest logs the set of files. Point lookups search memtables, then L0 files, then one file per level, using Bloom filters cached in memory to skip files and a 12 GB block cache plus the OS page cache to avoid I/O. Range queries must merge across all levels.",
    "notes": [
     {
-     "page": 2,
-     "quote": "it is added to an in-memory write buffer called mem-table",
-     "kind": "method",
-     "note": "The write path is a skiplist insert plus a log append. The flush produces an immutable sorted file, so all I/O is sequential and whole-file. That immutability also makes compression and dictionaries easy later."
-    },
-    {
      "page": 3,
-     "quote": "Level-0 is treated specially in that its SSTs may have overlapping key ranges",
-     "kind": "definition",
-     "note": "Level 0 files are straight memtable flushes, so their key ranges overlap and a read may check all of them. Levels 1 and up have disjoint ranges, so one file per level can hold a key. That is why L0 is kept small (about four files)."
-    },
-    {
-     "page": 3,
-     "quote": "The merging process is called compaction because it removes data marked as deleted",
+     "quote": "level-(L+1) file is used as an input to the compaction and",
      "kind": "method",
-     "note": "Compaction merges a file from level L with overlapping files in L+1 and drops deleted or overwritten entries. It is the garbage collector, and the stale data it has not yet reached is what creates space amplification."
-    },
-    {
-     "page": 3,
-     "quote": "Bloom filters (kept in files but cached in memory) are used to eliminate unnecessary SST",
-     "kind": "method",
-     "note": "A point read needs three binary searches per level (manifest, index block, data block), but Bloom filters let it skip most levels. Range queries cannot use them and must visit every level.",
+     "note": "This line hides the price of leveled compaction's low space amplification. A file moving down from level L overlaps about T files at level L+1 (ten, with the default multiplier), and all of them are rewritten, so each byte is rewritten roughly T times per level on its way to the bottom; with four or five levels, write amplification of 20 to 40 is normal. That is the cost the paper accepts in exchange for one sorted run per level and little stale data. Tiered (universal) compaction makes the opposite trade, fewer rewrites but up to about 2x space, which is why Facebook's space-bound fleet chose leveling.",
      "refs": [
-      "monkey-optimal-navigable-key-value-store-2017"
+      "dostoevsky-2018"
      ]
     }
    ]
   },
   {
-   "title": "3. Space amplification",
+   "title": "3. Space Amplification and 3.1 Dynamic level size adaptation",
    "page": 3,
-   "summary": "A B-tree wastes space through half-empty pages, while an LSM-tree only wastes what compaction has not yet collected. Two levers cut space further: resize levels to the real data size, and compress.",
+   "summary": "B-trees under Facebook's workloads leave pages half to two thirds full, so space amplification exceeds 1.5, and compressed InnoDB wastes more through fixed on-disk page sizes. An LSM writes no alignment slack, so its space amplification is set by stale data awaiting compaction; with a size ratio of 10 and a full last level, the upper levels add at most about 11%. With fixed level targets, however, the last level may be barely larger than the one above, pushing amplification over 2. Dynamic level sizing sets each level's target to a tenth of the level below, starting from the last level's actual size, which keeps amplification below about 1.11. The section notes that larger multipliers lower space and read amplification at the cost of write amplification, and leaves open whether multipliers should differ per level.",
    "notes": [
     {
      "page": 3,
-     "quote": "B-tree space utilization will be poor",
-     "kind": "context",
-     "note": "Facebook measured pages only half to two thirds full, so space amplification is above 1.5 before compression. Compressed InnoDB with fixed on-disk page sizes loses more."
+     "quote": "book, B-tree space utilization will be poor [24] with its pages",
+     "kind": "critique",
+     "note": "Yao's 1978 analysis gives about 69% average fill (ln 2) for B-trees under random inserts, matching the half to two thirds measured here. But part of the gap belongs to InnoDB rather than to B-trees. InnoDB's compressed format stores each page in a fixed smaller slot, so compressibility beyond the slot size is wasted, while WiredTiger compresses pages into variable-size blocks and MySQL 5.7 added page compression with hole punching. A B-tree with variable-size compressed pages and periodic rebuilds can close some of the distance. The comparison is fair to InnoDB as deployed, less so to B-trees as a class.",
+     "refs": [
+      "bf-tree-2024",
+      "polarstore-2026"
+     ]
     },
     {
      "page": 3,
-     "quote": "the levels up to the last level combined are only 11.111...% the size of the last level",
-     "kind": "key",
-     "note": "With a size multiplier of 10, all upper levels together are a tenth of the last one, so the worst-case stale data is about 11%. The bound only holds if the last level is actually full."
-    },
+     "quote": "then in the worst case, LSM-tree space amplification will be",
+     "kind": "critique",
+     "note": "The 1.11 figure is a steady-state bound that assumes every entry above the last level is a stale version of something below and that the last level is full. It omits space that operators must actually provision: transient space during compaction (input and output files coexist until the merge finishes, and a large merge into the last level can need gigabytes of headroom), tombstones that persist until they reach the bottom, versions pinned by long-lived snapshots, and L0 files under write bursts. Lethe (SIGMOD 2020) later showed delete-heavy workloads can hold space far above this bound. Treat 1.11 as the floor, not the provisioning number."
+    }
+   ]
+  },
+  {
+   "title": "3.1 Dynamic level size adaptation (continued)",
+   "page": 4,
+   "summary": "Dynamic sizing is the paper's main structural technique: compute targets from the bottom up so that the ratio between the last level and the rest is always about 10, rather than from the top down with fixed sizes. Most Facebook installations use a multiplier of 10, a few use 8. Footnotes record that the original LSM paper proved equal multipliers optimal for write amplification with a fixed number of levels, while LevelDB and RocksDB fix the multiplier and vary the number of levels, and that early results favour adapting level targets to each level's compression ratio.",
+   "notes": [
     {
      "page": 4,
-     "quote": "then space amplification will be reduced to less than 1",
-     "kind": "method",
-     "note": "With fixed level targets, a database whose last level is barely bigger than the previous target can reach space amplification above 2. Dynamic sizing computes targets backwards from the actual last-level size, restoring the bound at any data size."
-    },
-    {
-     "page": 4,
-     "quote": "The larger the size multiplier is, the lower the space amplification and the read amplification",
-     "kind": "limitation",
-     "note": "A bigger multiplier means fewer levels but each compaction rewrites more data, so write amplification rises. The authors also leave open whether equal multipliers per level are best once compression differs by level."
+     "quote": "if we dynamically adjust the size of each level to",
+     "kind": "hindsight",
+     "note": "Concretely, RocksDB's level_compaction_dynamic_level_bytes computes targets from the last level's actual size upward, leaves the levels that are not yet needed empty, and flushes or compacts L0 directly into the first non-empty level. Without it, a 120 GB database on fixed 10, 100 and 1,000 GB targets has a last level barely larger than the one above, and space amplification can exceed 2. The option existed for years as opt-in, and RocksDB made it the default in release 8.4 (2023), which is the clearest sign that the paper's main recommendation was right for most users, not only for Facebook."
     }
    ]
   },
   {
    "title": "3.2 Compression",
    "page": 4,
-   "summary": "Several small compression techniques stack: key prefix encoding, sequence-ID removal, per-block compression and a shared dictionary. They work well because SST files are immutable.",
+   "summary": "Immutability makes compression easy in an LSM. Key prefix encoding saves 3% to 17%. Dropping sequence numbers older than the oldest live snapshot saves 0.03% for tables with large values and 23% for edge tables with empty values, because the 7-byte number compresses badly. Per-block compression with LZ4, Snappy, zlib or Zstandard, configurable per level, reduces data to about 40% (weak codecs) or 25% (strong codecs) of its raw size. The block cache holds uncompressed blocks while the OS page cache holds compressed file blocks. A dictionary per SST file adds about 3%, and is dropped automatically when the file is deleted.",
    "notes": [
     {
      "page": 4,
-     "quote": "The sequence ID of a key is removed if it is older than the oldest snapshot",
-     "kind": "method",
-     "note": "A seven byte sequence number hardly compresses. Once no snapshot can see older versions it is dropped, saving up to 23% on edge tables whose values are empty, but only 0.03% on tables with large values."
+     "quote": "because the 7 byte large sequence ID does not",
+     "kind": "key",
+     "note": "Per-key metadata is the hidden cost of small-value workloads. An edge row in the social graph may be a few dozen bytes of key and no value, so a 7-byte sequence number plus a type byte is a large fraction of each entry, and it is high-entropy, so compression barely touches it. Zeroing sequence numbers once no snapshot can need them, which naturally happens at the bottom level, recovers that space. The same arithmetic resurfaced when RocksDB added user-defined timestamps, which add bytes per key back for applications that need versioned reads."
     },
     {
      "page": 4,
-     "quote": "weaker compression algorithms can reduce space requirements down to as low as 40%",
-     "kind": "result",
-     "note": "Light algorithms reach about 40% of original size and strong ones about 25% on Facebook data. The gap between them is the prize for using the strong one where CPU cost is tolerable."
+     "quote": "To reduce the frequency of having to uncompress data",
+     "kind": "critique",
+     "note": "Keeping blocks uncompressed in the block cache and compressed in the OS page cache gives two cache tiers, but it means the same data may sit in memory twice, and the second tier is invisible to RocksDB's memory accounting. The appendix shows how much the design depends on it: about half of file-system reads were served from the page cache. That works on a dedicated database host and fails in containers with tight memory limits or with direct I/O. RocksDB later added a compressed secondary cache inside the process, making the second tier explicit and controllable."
     },
     {
      "page": 4,
-     "quote": "The dictionary makes it possible for smaller blocks to benefit from more context.",
+     "quote": "LSM-trees make it easier to build and maintain dictionar",
      "kind": "method",
-     "note": "Small blocks compress poorly because each starts with no history. A dictionary built per file gives each block shared context, for another 3%. Because it lives inside the immutable file, it disappears when the file is deleted."
+     "note": "The general point is that immutability makes heavy compression cheap to manage. A dictionary can be trained on a sample of an SST file's blocks when the file is written, stored inside it, and discarded with it, with no versioning problem. A B-tree that updates pages in place would need a dictionary that stays valid as pages change, or would have to recompress pages on every update and fit them into fixed slots. Small blocks compress poorly on their own, so dictionaries let RocksDB keep 16 KB blocks for read efficiency while recovering some of the ratio of larger ones."
     }
    ]
   },
   {
    "title": "4. Tradeoffs",
    "page": 4,
-   "summary": "Saving space moves the bottleneck: twice the data per node means twice the queries and more CPU. The paper spends compression and Bloom filter budget where reads rarely land.",
+   "summary": "The section uses the RUM framing to discuss what the space choices cost. Fewer levels cut space and read amplification but raise write amplification; larger blocks improve compression without raising write amplification in an LSM, unlike a B-tree, but raise read amplification. Doubling data per node doubles queries per node, which can make CPU, random I/O or RAM the new limit. Tiered compression uses no compression on L0 to L2, LZ4 or Snappy from L3, and zlib or Zstandard on the last level, saving 15% to 30% over light compression alone. No Bloom filter is kept on the last level, and prefix Bloom filters built from a user-defined key prefix cut read amplification on prefix range queries by up to 64%.",
    "notes": [
     {
      "page": 4,
-     "quote": "This allows us to store twice as much data on each node",
-     "kind": "context",
-     "note": "A win on space becomes a load problem. Doubling data doubles QPS per server, so CPU, random I/O and RAM can become the next limit. This is why compression is tiered rather than maximal."
-    },
-    {
-     "page": 5,
-     "quote": "because most (close to 90%) of the data is located at that level",
+     "quote": "leads to improved compression without degrading write",
      "kind": "key",
-     "note": "Almost all bytes sit in the last level but few reads reach it, so strong compression there saves 15% to 30% extra space at small CPU cost. Levels 0 to 2 stay uncompressed for fast reads and hold little data."
+     "note": "This asymmetry is worth stating in an interview. In a B-tree a page is the unit of both reading and rewriting, so larger pages mean rewriting more bytes for each small update and reading more for each lookup. In an LSM, files are written sequentially in bulk regardless of block size, so the block size only sets the read granularity and the compression context. You can therefore choose large blocks for write-heavy, compressible tables and small ones for point-lookup-heavy tables, a knob a B-tree cannot offer independently."
+    },
+    {
+     "page": 4,
+     "quote": "workload (QPS) per server, which could cause the system to",
+     "kind": "hindsight",
+     "note": "This sentence predicted the next five years of RocksDB development. Once space per node dropped and nodes were consolidated, CPU became the limit for many deployments, especially with strong compression on the last level and faster NVMe drives. The team's FAST 2021 paper (Dong, Kryczka, Jin and Stumm) describes the priority sequence as write amplification first, then space amplification, then CPU efficiency, and the work that followed: cheaper compression settings, faster filters, reduced key comparison costs and less locking. Saving one resource moved the bottleneck, as it always does."
     },
     {
      "page": 5,
-     "quote": "we do not use a Bloom filter at the",
-     "kind": "method",
-     "note": "A Bloom filter for the last level is about nine times the size of all other filters combined. It would crowd useful data out of cache, and few reads get that far, so dropping it improved read amplification overall."
+     "quote": "rithm (like zlib or Zstandard) is typically used at the last",
+     "kind": "key",
+     "note": "Tiered compression matches cost to access skew. About 90% of bytes live on the last level, but a small share of reads and writes touch it, so expensive compression there buys most of the space saving for a small share of the CPU. The upper levels, rewritten constantly by compaction and read most often, stay uncompressed or lightly compressed. This became standard practice through RocksDB's bottommost_compression and per-level compression options. The cost not discussed is that uncompressed upper levels inflate bytes written by compaction, which matters for flash endurance."
     },
     {
      "page": 5,
-     "quote": "Bloom filters do not help with range queries.",
+     "quote": "some tradeoffs are subtle, we do not use a Bloom filter at the",
+     "kind": "critique",
+     "note": "The last level's filter is about nine times all the others combined, and the appendix shows that most reads which miss the cache are hits on the last level, where a filter cannot help. So the memory is better spent on caching. But not every MyRocks lookup is a hit: inserts check primary and unique keys for existence, and each such zero-result lookup now reads an index and a data block from the last level. Monkey (SIGMOD 2017) reached the opposite default for miss-heavy workloads, giving the last level fewer bits but not none. The right answer depends on the hit ratio, which the paper reports only in aggregate.",
+     "refs": [
+      "monkey-optimal-navigable-key-value-store-2017"
+     ]
+    },
+    {
+     "page": 5,
+     "quote": "that helps with range queries, based on the observation that",
      "kind": "method",
-     "note": "A prefix Bloom filter indexes a caller-defined key prefix such as user id. Range queries on that prefix can skip files, cutting read amplification by up to 64%."
+     "note": "Prefix Bloom filters hash a user-defined key prefix (for example the user id in a user-id and timestamp key), so a scan bounded within one prefix can skip files that contain no keys with it. They only work when queries stay inside a prefix and the extractor is defined consistently; changing the extractor on an existing database or issuing a scan that crosses prefixes can silently lose the benefit or require special handling. General range filters came later in research, with SuRF (SIGMOD 2018) and Rosetta (SIGMOD 2020), but prefix filters remain the practical tool for MyRocks-style secondary-index scans."
     }
    ]
   },
   {
    "title": "5. Evaluation",
    "page": 5,
-   "summary": "LinkBench and TPC-C compare RocksDB with InnoDB and TokuDB, with data in and out of memory. RocksDB wins on space, write volume and throughput and loses a little on reads.",
+   "summary": "A review of production MySQL installations finds RocksDB using about 50% less space than compressed InnoDB, writing 10% to 15% as much, and reading 10% to 20% more. Controlled experiments use LinkBench (social-graph traces, many range queries) and TPC-C on a 24-core Xeon with 256 GB of RAM and about 5 TB of NVMe in RAID 0, each with an in-memory and an out-of-memory configuration, comparing MyRocks, InnoDB and TokuDB with several compression settings. On the 1B-vertex LinkBench with memory limited to 50 GB, RocksDB uses the least space, has 3% to 16% higher throughput than InnoDB with CPU as the bottleneck, under 20% of InnoDB's write volume, 10% to 22% more read volume, and much lower 99th-percentile latency. TPC-C results point the same way, with database size harder to compare because it grows with transactions executed.",
    "notes": [
     {
      "page": 5,
-     "quote": "the storage space used by RocksDB is about 50% lower",
+     "quote": "the amount of data written to storage by RocksDB is",
      "kind": "result",
-     "note": "Headline production numbers: about half the space of compressed InnoDB, 10% to 15% of its bytes written, and 10% to 20% more reads."
+     "note": "Writing 10% to 15% of InnoDB's bytes is the less advertised but perhaps larger win. InnoDB writes whole 16 KB pages for small row changes, plus the doublewrite buffer and redo log, so a few-hundred-byte update can cost tens of kilobytes of flash writes. A leveled LSM rewrites each entry roughly once per level, which is large in absolute terms but amortised over full sequential files. Lower write volume extends flash life and allowed cheaper, lower-endurance drives. The paper notes the measurements had to be corrected because iostat counts TRIM of deleted files as bytes written."
+    },
+    {
+     "page": 5,
+     "quote": "commit was disabled, binlog/oplog and redo logs were enabled",
+     "kind": "critique",
+     "note": "The benchmark setup has several soft spots. Sync-on-commit was off, so commit-path costs, where InnoDB's redo and binlog coordination and MyRocks's write-ahead log behave differently, are hidden. The engines also come from different server builds: RocksDB in Facebook's MySQL 5.6, InnoDB from MySQL 5.7.10, TokuDB from Percona Server 5.6. Buffer pool sizes, InnoDB page and compressed block sizes and RocksDB options are not listed, and each result is a single run. The authors are expert benchmarkers, and the production numbers agree in direction, but the controlled results cannot be reproduced from the paper."
     },
     {
      "page": 6,
-     "quote": "RocksDB exhibits higher",
+     "quote": "cases, CPU is the bottleneck preventing throughput",
      "kind": "result",
-     "note": "On LinkBench with data larger than memory, throughput is 3% to 16% above InnoDB and CPU is the limit in every case. The write volume per transaction is under 20% of InnoDB's, which also saves flash endurance."
+     "note": "Throughput gains over InnoDB are modest, 3% to 16%, and CPU is the limit in every configuration, so the result is not that RocksDB is faster but that it is not slower while using half the space. With strong compression RocksDB spends under 20% more CPU per transaction than uncompressed InnoDB and less than compressed InnoDB. This one sentence, hidden in a bullet, is the seed of the FAST 2021 shift: once space was solved, CPU per transaction became the number to optimise."
     },
     {
      "page": 6,
-     "quote": "The behavior of RocksDB is an order of magnitude better than the behavior",
-     "kind": "result",
-     "note": "Figure 4 shows 99th percentile latencies for gets and updates. Read tail latency is the usual worry for LSM-trees, so this result is the key support for the claim of acceptable reads."
+     "quote": "The behavior of RocksDB is an order of magnitude better",
+     "kind": "critique",
+     "note": "The 99th-percentile claim in Figure 4 is striking and unexplained. The paper does not say why InnoDB's tail is ten times worse (page flushing stalls, compression failures that split pages, or lock waits are all candidates), nor does it show RocksDB's own tail sources: write stalls when L0 fills, compaction competing for I/O and CPU, and large merges into the last level. Later work, notably SILK (ATC 2019), documented exactly those LSM latency spikes under sustained write load. A p99 from one hour of one benchmark is not evidence about tails in general."
+    }
+   ]
+  },
+  {
+   "title": "5. Evaluation (TPC-C) and 6. Concluding Remarks",
+   "page": 7,
+   "summary": "TPC-C database size is confounded by throughput: compressed InnoDB looks small only because it executed fewer transactions before measurement, and its size grows faster per transaction than RocksDB's. Overall RocksDB writes less per transaction, reads and uses CPU marginally more, and has higher throughput. The conclusion lists five techniques as new (dynamic level sizing, tiered compression, a shared compression dictionary, prefix Bloom filters, different multipliers per level) and claims the first demonstration of an LSM engine competitive on traditional OLTP.",
+   "notes": [
+    {
+     "page": 7,
+     "quote": "surements were taken; in fact, InnoDB database size grows",
+     "kind": "critique",
+     "note": "This is an honest admission that the TPC-C size bars cannot be compared directly, since TPC-C inserts orders and order lines continuously and each engine had executed a different number of transactions when measured. A sounder metric would be bytes per warehouse after a fixed number of transactions, or growth rate per thousand transactions. The authors give the qualitative conclusion (InnoDB grows faster) without the number, so the TPC-C space result rests on the reader's trust rather than on the figure."
     },
     {
      "page": 7,
-     "quote": "InnoDB database size grows",
-     "kind": "limitation",
-     "note": "TPC-C size numbers are hard to compare because the database grows with the number of transactions done. Compressed InnoDB looks small only because it completed far fewer transactions."
+     "quote": "tree levels. Moreover, we believe this is the first time a",
+     "kind": "critique",
+     "note": "Two claims here deserve scepticism. Different size multipliers per level is listed as a contribution, but section 3.1 describes it only as an open question with initial results in a footnote; no design or measurement is given. And first LSM competitive on OLTP depends on definitions: TokuDB's fractal tree, a close cousin of the LSM, had served MySQL OLTP for years, though with the CPU cost the paper shows. The defensible claim is the first LSM engine shown to replace a B-tree for a very large, real OLTP fleet, which MyRocks did."
     }
    ]
   },
   {
    "title": "Appendix: production statistics",
    "page": 8,
-   "summary": "Statistics from three production servers show how the levels behave and where reads are served from.",
+   "summary": "Statistics from three production MyRocks servers on an update-heavy social workload over a month show file counts and sizes growing about 10x per level (L1 to L4), compaction counts per level, and bytes written per level split into new keys, replaced keys and copies of existing data. Read-source data shows 79.3% of data-block reads served by the RocksDB block cache and 99.97% of index and filter reads; of the rest, about half are served by the OS page cache, with page-cache hit rates of 98%, 98%, 93%, 77% and 46% for L0 to L4, and 92% of block-cache misses landing on L4. Fewer than 10% of reads reach the disk.",
    "notes": [
     {
-     "page": 8,
-     "quote": "grow by roughly a factor of 10 at each level",
+     "page": 9,
+     "quote": "10% of read queries result in a disk access.",
      "kind": "result",
-     "note": "File counts and sizes grow tenfold per level in production, so the theory of dynamic sizing matches practice."
+     "note": "This figure explains why the engine can trade read amplification for space. With 79% of data reads in the block cache, almost all metadata reads cached and about half of the remainder in the page cache, extra reads from an LSM's multiple levels mostly cost memory accesses, not I/O. It also shows how much the results depend on the memory hierarchy, including the OS page cache that RocksDB does not manage. A deployment with less memory per byte stored, or with direct I/O and no page cache, would feel the 10% to 20% read increase much more."
     },
     {
      "page": 9,
-     "quote": "for data blocks, the hit rate is 79.3%",
-     "kind": "result",
-     "note": "The block cache serves 79.3% of data block reads and 99.97% of index and filter block reads. Fewer than 10% of reads reach disk, which is why modest read amplification costs little."
-    },
-    {
-     "page": 9,
-     "quote": "92% of all read queries that miss in the block cache are served by L4",
-     "kind": "result",
-     "note": "Nearly all remaining misses go to the last level, which holds about 90% of the space. That supports putting heavy compression and no Bloom filter there."
+     "quote": "has a poorer RocksDB block cache hit rate, 92% of all read",
+     "kind": "key",
+     "note": "This is the evidence behind dropping the last level's Bloom filter, and it is worth connecting. If 92% of reads that miss the block cache are served from L4, most of them find their key there, and a filter on L4 cannot save a read that must happen anyway. The filters on L0 to L3 are what keep those lookups from wasting I/Os on the way down. The statistic is aggregated over three servers on one workload, so it supports the choice for that workload; a miss-heavy table would need its own measurement."
     }
    ]
   }
  ],
+ "evaluation": "The evidence comes in two kinds and should be weighed differently. The **production observations** (about 50% less space than compressed InnoDB, 10% to 15% of the write volume, 10% to 20% more reads) are the paper's strongest claims because they come from many real installations, but they are reported as summary percentages with no distribution, no description of which databases were compared, and no account of how much was due to configuration rather than engine. The MyRocks VLDB 2020 paper later reported the completed user-database migration with savings of the same order, which corroborates the direction.\n\nThe **controlled benchmarks** use LinkBench and TPC-C on one 24-core server with NVMe, each in a memory-resident and an out-of-memory configuration, against InnoDB and TokuDB with several compression settings. The useful readings: in the 1B-vertex LinkBench with 50 GB of RAM, RocksDB has the smallest footprint, 3% to 16% more throughput than InnoDB with CPU the bottleneck for all engines, under 20% of InnoDB's bytes written, and 10% to 22% more bytes read; Figure 4 shows a much better 99th percentile. These are 24th-hour steady-state numbers, which is good practice for an LSM whose shape takes hours to settle.\n\nThreats to validity are substantial. The engines come from three different MySQL builds. Sync-on-commit is disabled. Configuration details for InnoDB (buffer pool, page and compressed block size) and RocksDB (options per level) are not given, so results cannot be reproduced. Each data point is a single run. The TPC-C size comparison is confounded by different numbers of executed transactions, which the authors acknowledge. The tail-latency result is not explained.\n\n**Missing**: the provisioning cost of compaction headroom and how much free space operators actually keep; write stalls and compaction-induced latency spikes; CPU cost of the compression scheme broken down by level; behaviour under deletes and long-lived snapshots; and any sensitivity analysis of the techniques individually (how much of the 50% comes from dynamic sizing versus compression versus fill factor). The paper is persuasive as an experience report and weak as an experiment; its claims held up mostly because the production fleet later confirmed them.",
+ "strengths": [
+  {
+   "point": "Optimises the binding resource",
+   "detail": "The paper derives its objective from fleet arithmetic: idle CPU and IOPS on full nodes mean bytes per node set the fleet size. That reasoning, rather than any one technique, is what transfers to other systems."
+  },
+  {
+   "point": "Simple, high-leverage techniques",
+   "detail": "Dynamic level sizing, bottommost compression and sequence-number garbage collection are configuration-level changes with large effects. Several became RocksDB defaults or standard practice, dynamic level bytes by default in 2023."
+  },
+  {
+   "point": "Exploits immutability well",
+   "detail": "Per-file dictionaries, per-level codecs and larger blocks without write cost all follow from SST files never changing after they are written. The paper makes this structural advantage over update-in-place B-trees concrete."
+  },
+  {
+   "point": "Production evidence and statistics",
+   "detail": "Fleet-level numbers and the appendix's read-source breakdown are rare in papers and show where reads are actually served. They justify choices, such as no last-level filter, that would look wrong from first principles."
+  },
+  {
+   "point": "Candid about trade-offs",
+   "detail": "The paper states that reads rise 10% to 20%, that CPU may become the bottleneck after consolidation, and that TPC-C sizes are confounded. It reads as engineering judgement rather than advocacy."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Thin, unreproducible benchmarks",
+   "detail": "Different MySQL builds, sync-on-commit off, single runs and missing configuration details mean the controlled results cannot be checked. The conclusions rest largely on the authors' production authority."
+  },
+  {
+   "point": "Space bound ignores provisioning reality",
+   "detail": "The 1.11 amplification excludes compaction headroom, tombstones, snapshot-pinned versions and L0 bursts. Lethe (SIGMOD 2020) later showed deletes can keep space well above the bound."
+  },
+  {
+   "point": "Tail latency and stalls unexamined",
+   "detail": "LSMs suffer write stalls and compaction interference that the paper never measures, while it reports one striking p99 comparison without explanation. SILK (ATC 2019) and later work made LSM tail latency a research topic."
+  },
+  {
+   "point": "Workload-specific conclusions",
+   "detail": "The 2:1 read-to-write ratio depends on memcache and TAO in front of MySQL, and the read-source statistics come from three servers on one workload. Choices such as no last-level filter can be wrong for miss-heavy or uncached workloads."
+  },
+  {
+   "point": "Overstated novelty claims",
+   "detail": "Per-level size multipliers are claimed as a contribution but only raised as an open question. The first-competitive-LSM-for-OLTP claim overlooks TokuDB's fractal trees, though MyRocks's scale is genuinely new."
+  }
+ ],
+ "hindsight": "The paper's main recommendations became defaults. RocksDB made dynamic level sizing the default in 2023 (release 8.4), per-level and bottommost compression are standard configuration, Zstandard with trained dictionaries is the usual last-level codec, and sequence numbers are zeroed at the bottom level. The MyRocks migration of Facebook's user database completed around 2017, and the MyRocks VLDB 2020 paper by Matsunobu, Dong and Lee reported space savings of the same order as this paper predicted, along with the operational work (online migration, replication, backups) that the CIDR paper omits.\n\nThe team's **FAST 2021** paper, Evolution of Development Priorities in Key-value Stores Serving Large-scale Applications: The RocksDB Experience, is the natural sequel and the reason for this catalog id. It describes priorities moving from write amplification (early SSD endurance) to space amplification (this paper) to CPU efficiency once nodes were consolidated and NVMe got faster, exactly as page 4 warned. It adds lessons the CIDR paper lacks: hundreds of options made misconfiguration a leading failure mode; silent data corruption from hardware and software appears at fleet scale and needs checksums end to end, including on data handed between components; many RocksDB instances per host need shared caches, write-buffer managers and rate limiters; and features such as transactions, TTL, user-defined timestamps and BlobDB key-value separation (a production cousin of **WiscKey**) were driven by users.\n\nThe broader ecosystem confirmed the LSM-for-OLTP bet: TiKV under **TiDB**, CockroachDB (which moved to its own RocksDB-compatible Go engine, Pebble, in 2020 for control and simplicity), Kafka Streams and Flink state backends, Ceph's BlueStore metadata and many others ran on RocksDB or its descendants. Research filled gaps the paper left: Monkey and **Dostoevsky** gave the theory behind per-level filters and lazy leveling (Dostoevsky's lazy leveling keeps space amplification close to leveling while cutting writes), Lethe addressed deletes and space, SILK addressed compaction-induced tail latency, and ZNS SSDs with RocksDB's ZenFS backend attacked device-level write amplification.\n\nWhat did not hold as stated: space ceased to be the binding constraint for many fleets, and the B-tree side responded with variable-size compressed pages (WiredTiger) and with designs such as Bf-Tree (2024). Cloud databases moved compression into the storage service, as PolarStore (2026) shows, so the engine-level techniques here now compete with compression done below the engine.",
+ "future": "Starting today I would keep the paper's method, which is to measure which resource binds per node and design for it, and its structural choices: size levels from the bottom, compress hardest where bytes are coldest, and use immutability to simplify compression and metadata.\n\nI would change the objective to a cost model that includes CPU, memory, flash wear and, for cloud deployments, object-storage requests, because the binding resource now differs across tables and over time. An engine should pick compression, filter allocation and level shape per column family or key range from observed access statistics, rather than through hundreds of static options, and expose few knobs with good automatic defaults; the FAST 2021 paper's account of configuration as an operational hazard argues for that.\n\nI would make space accounting complete: provision for compaction headroom explicitly, bound tombstone lifetime (as Lethe proposes), and treat page-cache dependence as a configured, in-process compressed cache. On modern NVMe and in the cloud, a tiered design that keeps the last level on object storage or a disaggregated storage service, as SlateDB, rocksdb-cloud and Flink 2.0's disaggregated state do, changes the space question again. Open problems: predictable tail latency under compaction, compression that is cheap enough for CPU-bound fleets, and auto-tuning that tolerates workload drift.",
+ "refs": [
+  "the-lsm-tree-1996",
+  "bigtable-2006",
+  "cassandra-2009",
+  "designing-access-methods-the-rum-conjecture-2016",
+  "monkey-optimal-navigable-key-value-store-2017",
+  "dostoevsky-2018",
+  "wisckey-2016",
+  "memcache-at-facebook-2013",
+  "tao-2013",
+  "tidb-2020",
+  "aurora-2018",
+  "socrates-2019",
+  "polarstore-2026",
+  "bf-tree-2024",
+  "disaggregated-state-management-in-apache-flink-2-2025"
+ ],
  "terms": [
   {
    "term": "Space amplification",
-   "meaning": "Bytes stored on disk divided by bytes of live user data. In an LSM-tree it is mostly stale data awaiting compaction."
+   "meaning": "Bytes stored on the device divided by the logical size of live data; here driven by B-tree page slack or by stale versions awaiting compaction in an LSM."
   },
   {
-   "term": "SST file",
-   "meaning": "Sorted Sequence Table: an immutable sorted file of key-value pairs, split into blocks with an index block."
-  },
-  {
-   "term": "Leveled compaction",
-   "meaning": "A policy where each level above 0 has non-overlapping files and a size target, and files are merged into the next level once a level overflows."
+   "term": "Dynamic level sizing",
+   "meaning": "Setting each level's target size from the actual size of the level below, starting at the last level, so the last level always holds about 90% of data; RocksDB's level_compaction_dynamic_level_bytes."
   },
   {
    "term": "Size multiplier",
-   "meaning": "The ratio between the target sizes of adjacent levels, usually 10. It sets the number of levels and the trade between space, read and write amplification."
+   "meaning": "The ratio between the target sizes of adjacent levels, usually 10 at Facebook; larger values cut space and read amplification and raise write amplification."
+  },
+  {
+   "term": "Leveled compaction",
+   "meaning": "Compaction that keeps each level below L0 as non-overlapping files and merges a file into the overlapping files of the next level when its level exceeds its target."
+  },
+  {
+   "term": "Tiered compression",
+   "meaning": "The paper's name for per-level compression: none on L0 to L2, a light codec from L3, a strong codec such as Zstandard on the last level."
+  },
+  {
+   "term": "Sequence ID garbage collection",
+   "meaning": "Removing the 7-byte per-key sequence number once it is older than every live snapshot, saving up to 23% on tables with empty values."
+  },
+  {
+   "term": "Prefix encoding",
+   "meaning": "Storing only the suffix of each key that differs from the previous key in a block, saving 3% to 17%."
+  },
+  {
+   "term": "Dictionary compression",
+   "meaning": "Compressing all blocks of an SST file with a shared dictionary trained from that file and stored in it, so small blocks compress better."
   },
   {
    "term": "Prefix Bloom filter",
-   "meaning": "A Bloom filter built over a defined prefix of each key so that range queries on that prefix can skip files."
+   "meaning": "A Bloom filter over a user-defined key prefix that lets range scans confined to one prefix skip files."
   },
   {
    "term": "MyRocks",
-   "meaning": "RocksDB packaged as a MySQL storage engine."
+   "meaning": "MySQL with RocksDB as its storage engine; rows and secondary-index entries become key-value pairs prefixed by an index id."
+  },
+  {
+   "term": "Block cache",
+   "meaning": "RocksDB's in-process cache of uncompressed data, index and filter blocks, distinct from the OS page cache that holds compressed file pages."
+  },
+  {
+   "term": "LinkBench",
+   "meaning": "A benchmark derived from Facebook's social-graph MySQL traces, with node and link operations and many short range queries."
   }
  ],
  "questions": [
-  "Why does Facebook care more about space amplification than about peak throughput, and what had to be true of its nodes for that to hold?",
-  "Why is the worst-case space amplification of a leveled LSM-tree about 1.11 with a multiplier of 10, and why does a fixed per-level size break that bound?",
-  "Why is it sensible to compress the last level strongly, leave levels 0 to 2 uncompressed and skip the last-level Bloom filter?",
-  "What does a larger level size multiplier do to space, read and write amplification, and why can there be no free choice?",
-  "Which results in the evaluation support the claim that an LSM-tree is acceptable for OLTP, and what caveat applies to the TPC-C size numbers?"
+  {
+   "q": "Why did Facebook optimise space before throughput or write amplification?",
+   "a": "Because nodes were capacity-bound: data had to be sharded thinly to fit on one or two SSDs per server, leaving CPU under 40% and IOPS far below the drives' capability. Fleet size was therefore set by bytes per node, and halving bytes would roughly halve servers while the spare CPU and IOPS absorbed the doubled per-node load. The same reasoning reverses once nodes are consolidated, which is why the team's later priority became CPU."
+  },
+  {
+   "q": "How does dynamic level sizing bound space amplification, and what does the bound leave out?",
+   "a": "With fixed targets, the last level can be barely larger than the one above, so stale data in upper levels can exceed the live data and amplification can pass 2. Computing targets from the last level's actual size keeps every upper level a tenth of the one below, so all upper levels together are at most about 11% of the last and amplification stays near 1.11. The bound leaves out compaction headroom, tombstones that persist until the bottom, versions pinned by snapshots, and L0 bursts, which operators must still provision for."
+  },
+  {
+   "q": "Why can an LSM use larger blocks for compression without paying in writes, when a B-tree cannot?",
+   "a": "In a B-tree the page is the unit of in-place rewriting, so larger pages mean rewriting more bytes per small update and reading more per lookup. In an LSM, files are written sequentially in bulk by flushes and compactions regardless of block size, so block size only affects read granularity and compression context. You can choose large blocks for compressible, write-heavy data and small blocks for point lookups, and immutable files also make per-file dictionaries trivial to manage."
+  },
+  {
+   "q": "RocksDB at Facebook dropped the last level's Bloom filter, while Monkey says the last level should keep a filter with slightly fewer bits. Who is right?",
+   "a": "Both, for different workloads. The last level's filter is about 90% of filter memory, and Facebook's statistics show most reads that miss the cache are hits on the last level, where a filter cannot help, so the memory is worth more as cache. Monkey optimises zero-result lookups, where a last-level filter saves an I/O on almost every query. Decide by measuring the fraction of lookups that miss every level; insert-heavy tables with unique-key checks, or deduplication workloads, should keep the filter."
+  },
+  {
+   "q": "What would you check before trusting the 50% space saving for your own migration from InnoDB?",
+   "a": "Whether your InnoDB tables are fragmented or compressed with fixed slot sizes, since part of the gain is InnoDB-specific; whether your data compresses well with strong codecs at the bottom level; how much free space you need for compaction headroom; how many deletes and long snapshots you have; and whether your read path relies on a cache tier as Facebook's did. Then run a shadow replica on real traffic for days, since an LSM's shape takes hours to settle, and compare bytes per row, CPU per query and tail latency."
+  },
+  {
+   "q": "Why did the paper's own success make CPU the next bottleneck?",
+   "a": "Halving bytes per node meant consolidating, which doubled queries per node; strong compression on the last level and decompression of every block read outside the block cache add CPU per query; and faster NVMe drives removed I/O wait that had hidden CPU costs. LinkBench already showed CPU as the bottleneck for all engines. The FAST 2021 paper records the resulting shift of development priority to CPU efficiency."
+  },
+  {
+   "q": "How do MyRocks secondary indexes map onto RocksDB, and what does that imply for filters and compression?",
+   "a": "Each secondary-index entry is a key of index id, secondary key and primary key with an empty value, so a secondary lookup is a short range scan. Ordinary Bloom filters cannot help scans, which motivated prefix Bloom filters on the index-id and secondary-key prefix. Shared prefixes make prefix encoding effective, and empty values make per-key metadata such as sequence numbers a large share of bytes, hence the value of dropping old sequence numbers."
+  },
+  {
+   "q": "What are the weakest parts of the paper's evaluation?",
+   "a": "The controlled benchmarks compare engines from different MySQL builds with sync-on-commit disabled, give no configuration details and report single runs, so they cannot be reproduced. The TPC-C size comparison is confounded by different numbers of transactions executed. The p99 improvement is unexplained and the paper never measures LSM-specific tail sources such as write stalls and compaction interference. The production numbers are more convincing but are summary percentages without distributions."
+  },
+  {
+   "q": "If you were designing a new LSM engine for a cloud service today, which ideas from this paper would you keep?",
+   "a": "Bottom-up level sizing, strong compression only where data is cold, per-file dictionaries and sequence-number cleanup are cheap and still right. I would replace reliance on the OS page cache with an explicit compressed cache, make filter and compression choices per key range from measured access statistics, and cost everything including CPU and object-storage requests. With the last level on object storage, space efficiency moves partly to the storage service, so compaction and filter decisions would be driven by request cost and latency as much as by bytes."
+  }
  ],
  "related": [
   {
    "id": "the-lsm-tree-1996",
-   "why": "The original LSM-tree design that RocksDB builds on."
-  },
-  {
-   "id": "bigtable-2006",
-   "why": "Popularised SSTables, memtables and compaction in a distributed store, the lineage RocksDB descends from."
-  },
-  {
-   "id": "wisckey-2016",
-   "why": "Attacks LSM write amplification by separating keys from values, a different point on the same trade-off."
+   "why": "The original LSM-tree, whose equal-multiplier result for write cost the paper revisits for space."
   },
   {
    "id": "monkey-optimal-navigable-key-value-store-2017",
-   "why": "Shows how to allocate Bloom filter memory across levels, formalising the choice to skip the last level's filter."
+   "why": "Derives per-level Bloom filter allocation and reaches a different default for the last level's filter under miss-heavy workloads."
   },
   {
    "id": "dostoevsky-2018",
-   "why": "Tunes compaction policy per level to get better space-time trade-offs."
+   "why": "Shows that eager merging only at the last level (lazy leveling) keeps space amplification near leveling's while cutting writes."
   },
   {
-   "id": "cassandra-2009",
-   "why": "Another LSM-tree store, using different compaction methods than leveled compaction."
+   "id": "designing-access-methods-the-rum-conjecture-2016",
+   "why": "The read, update and memory trade-off the paper cites to justify spending reads to save space."
+  },
+  {
+   "id": "wisckey-2016",
+   "why": "Key-value separation, a different way to cut LSM write cost that RocksDB later offered as BlobDB."
+  },
+  {
+   "id": "tao-2013",
+   "why": "Facebook's caching graph store that absorbs reads in front of MySQL and explains the low read-to-write ratio the design assumes."
+  },
+  {
+   "id": "bigtable-2006",
+   "why": "Popularised the memtable, SSTable and compaction design that LevelDB and then RocksDB inherited."
+  },
+  {
+   "id": "polarstore-2026",
+   "why": "Applies the space-amplification lesson to cloud database storage by compressing below the engine in software and in the drive."
   }
  ]
 }

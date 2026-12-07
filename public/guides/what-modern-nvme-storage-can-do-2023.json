@@ -1,235 +1,462 @@
 {
  "id": "what-modern-nvme-storage-can-do-2023",
- "tldr": "An array of eight NVMe SSDs can deliver about 12 million random reads per second, but existing database engines reach under a third of that. The paper measures the hardware, shows where software loses the gap, and redesigns LeanStore around 4 KB pages, user-space cooperative tasks and polled I/O until it saturates the array.",
- "why": "Flash is cheap and fast, and a single server can hold tens of terabytes of it, yet storage engines are still built like disk systems: big pages, threads that block on pread and background eviction threads. The authors show that the CPU, not the drives, is the limit, and that old assumptions (I/O is slow, so CPU cost of I/O does not matter) are now wrong. The paper is a practical guide to what an out-of-memory engine needs on modern hardware.",
+ "version": 2,
+ "tldr": "Haas and Leis measure an array of eight PCIe 4.0 NVMe SSDs (12.5M random 4 KB reads per second), show that every storage engine they test reaches under a third of it, and rebuild LeanStore's miss path until it saturates the array: 4 KB pages, cooperative user-space tasks instead of thousands of OS threads, eviction and I/O folded into every worker, a per-worker queue pair to every drive, and SPDK or polled io_uring. The idea that makes it work is accounting: at 12M IOPS on 64 cores there are about 13,000 cycles per I/O, half of which the kernel eats, so the entire out-of-memory path must be engineered like the in-memory one. Verdict: the right diagnosis and a lasting method, demonstrated under conditions (erased drives, no WAL, lowest isolation, IOMMU off, uniform keys) that flatter the headline numbers.",
+ "why": "Flash costs a tenth to a fiftieth of DRAM per byte, so the economics of OLTP keep pushing data out of memory, and this paper is the clearest statement of what an engine has to do once the device stops being the bottleneck. It gives interviewers and engineers a reusable arithmetic (outstanding I/Os from Little's law, cycles per I/O, page size against amplification) for the question 'our database gets a third of what the SSDs can do, why?'. It also marks the point where the database community started treating the kernel I/O stack, not the disk, as the cost to engineer around.",
+ "context": "By 2022 the hardware under OLTP had changed twice in a decade. SATA flash had replaced spinning disks, and then NVMe over PCIe removed the SATA controller and the single command queue: a PCIe 4.0 x4 drive such as the Samsung PM1733 is rated at 1.5M random 4 KB reads per second, and a single-socket AMD EPYC with 128 PCIe lanes can host eight of them at full speed. At under $200 per TB, eight 4 TB drives give 32 TB with 56 GB/s of bandwidth for the price of 2 TB of extra DRAM. Intel had just announced the end of Optane in July 2022, removing the persistent-memory middle tier that much 2015 to 2021 database research had targeted. Flash was the only cheap capacity left.\n\nThe software had not caught up. Engines that advertised themselves as flash-optimised were designed for SATA SSDs with tens of thousands of IOPS. **RocksDB** optimised for write amplification on devices where the CPU was idle waiting for I/O. **WiredTiger** converts pages between in-memory and on-disk forms (reconciliation), cheap when I/O costs milliseconds and expensive when it costs 80 microseconds. **PostgreSQL** and **MySQL** run a process or thread per connection and fault pages in with blocking `pread`, so the number of outstanding I/Os equals the number of threads blocked in the kernel. The authors' own **LeanStore** (ICDE 2018) had made the in-memory path of a buffer-managed engine as fast as a main-memory system with pointer swizzling and optimistic latches, but it kept 16 KB pages, page-provider background threads, synchronous reads and a global lock on the I/O stage, on the stated assumption that cold-path costs did not matter because the I/O itself was slow.\n\nPrior attempts to use NVMe arrays fully were partial. **KVell** (SOSP 2019) got closest with a shared-nothing, unsorted key-value store and asynchronous batched I/O, but its keys are unsorted on disk (bad for range scans) and it was CPU bound at about 75% of a 3.3M IOPS setup. PA-Tree used SPDK from a single thread. The same authors' CIDR 2020 paper, Exploiting Directly-Attached NVMe Arrays in DBMS, had already listed the necessary ingredients (O_DIRECT, no file system, batching) and shown that one SSD could be saturated but not eight. The 'Are You Sure You Want to Use MMAP' critique (CIDR 2022) had closed off the shortcut of letting the OS page cache do the work.\n\nThe bet in this paper is that nothing new is required, only a ruthless application of known pieces across the whole engine: if every component on the miss path (scheduling, eviction, submission, completion, latching, allocation) is made cheap and parallel, a B-tree engine with sorted keys and transactions can run at the device's limit. The paper is structured to defend that bet: first a hardware study that fixes the numbers, then a design driven by them, then an ablation showing that removing any one piece leaves a large gap.",
  "contributions": [
-  "Hardware measurements: eight PM1733 SSDs scale linearly to about 12M random 4 KB reads per second and 4.7M writes per second, and 4 KB is the best page size for IOPS and latency.",
-  "A diagnosis of the 3.5x (lookups) and 4.7x (TPC-C) gap between existing systems and the hardware, tied to context switching, oversubscribed threads and a tight cycle budget per I/O.",
-  "A design with cooperative user-space tasks, background work run as system tasks on worker threads, and an all-to-all I/O model without dedicated I/O threads.",
-  "A step-by-step ablation in LeanStore, with comparison of libaio, io_uring and SPDK, showing each technique is needed.",
-  "Results of 13M lookups per second and over 1M TPC-C transactions per second, far above RocksDB and WiredTiger."
+  "A measurement study of eight PCIe 4.0 SSDs: linear scaling to 12.5M random-read IOPS, the read/write mix curve, 4 KB as the best page size for IOPS and latency, about 3,000 outstanding requests to saturate the array, and the CPU cost of libaio, io_uring and SPDK.",
+  "A cycles-per-I/O budget (about 13,000 cycles per I/O, roughly half consumed by the kernel) that explains why engines with blocking reads and thread-per-query designs cannot reach the hardware.",
+  "An engine design that runs user transactions as cooperative user-space tasks, folds eviction and I/O submission and polling into every worker's scheduler loop, and gives each worker its own queue pair to every SSD with an in-engine RAID 0.",
+  "A cumulative ablation in LeanStore (4 KB pages, CPU work on the miss path, custom RAID, tasks, SPDK) showing that each step is needed to close the gap.",
+  "Results of 13.2M random lookups per second and 1.07M TPC-C transactions per second at 10 times out of memory, and 400K transactions per second at 16 TB with a 400 GB buffer pool."
  ],
  "sections": [
   {
    "title": "1 Introduction",
    "page": 1,
-   "summary": "Sets the premise: NVMe flash offers huge bandwidth and capacity per dollar, but today's systems cannot use it. Lists five research questions and previews the results.",
+   "summary": "The introduction makes an economic argument and then a performance one. A fixed server budget buys 13 times more capacity as flash than as DRAM, and an eight-drive PCIe 4.0 array approaches DRAM bandwidth, so out-of-memory OLTP is the cost-effective design. Yet five engines, including the authors' own, reach at most 3.6M of a possible 12M lookups per second. The paper frames six questions (does the hardware deliver, which I/O API, which page size, how to manage parallelism, how to make the engine cheap enough, who performs I/O) and promises answers that generalise beyond LeanStore.",
    "notes": [
     {
      "page": 1,
-     "quote": "spending more money on SSDs",
+     "quote": "enterprise-grade SSDs cost less than $200",
      "kind": "context",
-     "note": "For a fixed budget, flash buys about 32 TB against about 2.5 TB of DRAM. This is why out-of-memory systems matter again, and why the authors expect flash to remain the main cheap capacity tier after Optane ended."
+     "note": "This is the five-minute rule in new clothes. With 4 KB pages, a drive giving 1.5M IOPS for about $800 and DRAM at a few dollars per GB, the break-even reuse interval comes out well under a minute: a page touched less often than that is cheaper to re-read from flash than to keep in memory. Gray and Putzolu's 1987 answer was five minutes; on these devices it is tens of seconds. Memory prices are volatile (the AI-driven DRAM shortage of 2025 widened the gap again), but the conclusion that cold data belongs on flash has only strengthened since 2023."
+    },
+    {
+     "page": 1,
+     "quote": "Optane did not achieve commercial success",
+     "kind": "hindsight",
+     "note": "Intel announced the wind-down of Optane in July 2022, and with it went a decade of research on persistent-memory indexes, logging and buffer managers. The paper's bet that flash is the only viable capacity tier has held: the middle tier that emerged since is CXL-attached DRAM, which is memory expansion rather than persistence. One consequence is that byte-granular durability tricks from the Optane era do not transfer, and engines are back to page-granular I/O, which is why the page-size argument in Section 2.2 matters."
     },
     {
      "page": 2,
-     "quote": "the best system only achieves 3.6 M lookups/s",
-     "kind": "result",
-     "note": "Eight drives rated at 1.5M IOPS each promise 12M lookups per second, but the best existing system reaches 3.6M, a 3.5x gap. For TPC-C the gap is 4.7x."
+     "quote": "we find that the best system only achieves 3.6 M lookups/s",
+     "kind": "critique",
+     "note": "The best system in Figure 1 is the authors' own LeanStore baseline, already patched with partitioned I/O locks, and the others are shown at thread counts up to 2,000. PostgreSQL and MySQL are not designed for a 100 GB dataset with a 10 GB pool at this concurrency, so their curves say more about thread-per-connection architecture than about tuning. The 4.7x TPC-C gap quoted in the next line has no matching figure; Section 4.2 later shows RocksDB and WiredTiger about 25 to 100 times below LeanStore, which is a different and less believable number."
     },
     {
      "page": 2,
-     "quote": "Our high-level goal of",
+     "quote": "Admittedly our techniques are more carefully engineered than totally",
      "kind": "context",
-     "note": "The five questions cover drive scaling, which I/O interface to use (SPDK or not), page size, managing the parallelism needed and making the engine cheap enough per I/O. The paper answers them in order."
+     "note": "An honest framing, and the right way to read the paper. User-space cooperative scheduling with asynchronous I/O is what Seastar (the engine under ScyllaDB, 2015) does with futures and a shard-per-core model, and kernel-bypass storage is SPDK's entire purpose. The contribution is integration in a B-tree engine with shared data and transactions, plus the measurements that justify each choice. Interviewers value the method (measure the device, derive the budget, find the component that breaks it) more than any single technique."
     }
    ]
   },
   {
-   "title": "2 What modern NVMe storage can do",
+   "title": "2.1 Drive Scalability and 2.2 The Case for 4 KB Pages",
    "page": 2,
-   "summary": "An experimental study of the hardware: scaling with drive count, read/write mix, page size, internal parallelism, I/O interfaces and the CPU cost of each.",
+   "summary": "With SPDK and freshly erased drives, throughput scales perfectly with drive count to 12.5M random-read IOPS; random writes on empty drives give 4.7M, and 10% or 25% writes give 8.9M or 7.0M. The page-size argument trades buffer-management overhead, which favours large pages, against I/O amplification and latency, which favour small ones. On these drives 4 KB gives the best IOPS and latency while losing only 8% of peak bandwidth, and pages smaller than 4 KB are slower because the flash translation layer and internal buffers are built around 4 KB.",
    "notes": [
     {
      "page": 2,
-     "quote": "Figure 2 shows that the throughput indeed scales perfectly with",
-     "kind": "result",
-     "note": "Q1 answered: eight drives give about 12M read IOPS, so the hardware meets its specification. Writes on a fresh drive reach 4.7M, but full drives with sustained writes are slower, an important caveat."
+     "quote": "the data sheet specifies the worst-case, per-drive",
+     "kind": "critique",
+     "note": "The gap here is large: 4.7M write IOPS across eight empty drives is about 590K per drive, against a datasheet steady-state figure of 135K, more than four times lower. Every experiment later starts from erased drives, and TPC-C at 1M transactions per second writes about 2.8 pages per transaction, a heavy sustained random-write load that will trigger FTL garbage collection within minutes on a full drive. The TPC-C results in Section 4 are therefore fresh-out-of-box numbers; the standard SNIA practice of preconditioning drives to steady state would likely cut them substantially."
+    }
+   ]
+  },
+  {
+   "title": "2.2 Page size, continued",
+   "page": 3,
+   "summary": "Page 3 completes the page-size case with Figure 3: IOPS fall and latency rises as pages grow beyond 4 KB, while bandwidth is nearly flat. The authors also note the catch that frames the rest of the paper: smaller pages multiply the number of I/Os and buffer-pool operations, so an engine only benefits if its miss path is cheap enough.",
+   "notes": [
+    {
+     "page": 3,
+     "quote": "show that using smaller pages than 4 KB significantly decreases",
+     "kind": "hindsight",
+     "note": "The 4 KB sweet spot reflects the FTL's mapping unit, and that unit is changing. High-capacity QLC enterprise drives (30 TB and up) increasingly use 16 KB or larger indirection units to keep the mapping table's DRAM affordable, and on those a 4 KB random write becomes a read-modify-write inside the drive. The right rule is to match the page size to the device's indirection unit, which the paper's own data supports, rather than to treat 4 KB as a constant. Engines that pick a page size once at format time will need to revisit it."
     },
     {
      "page": 3,
-     "quote": "Better go small (but not too small).",
+     "quote": "most DBMS will not benefit just from",
      "kind": "key",
-     "note": "4 KB pages give the highest random read throughput and lowest latency on flash. Larger pages cause I/O amplification (a 100 byte record on a 16 KB page reads 160 times more than needed). 512 byte pages are slower because of flash translation layer overhead."
+     "note": "This is the sentence the whole paper hangs on. Shrinking pages quarters the bytes moved per record, but it also quadruples page faults, evictions, latch acquisitions and submissions per gigabyte, and in an engine whose miss path costs tens of thousands of cycles that is a loss. WiredTiger's result in Section 4.2 (25K to 40K TPC-C transactions per second when going from 32 KB to 4 KB pages, against an 8x IOPS headroom) is the evidence. Even 4 KB still moves 40 times the bytes of a 100-byte record, which is why later designs such as Bf-Tree cache and buffer individual records instead of whole pages."
     },
     {
      "page": 3,
-     "quote": "Flash random read latency is on the order of 100 microseconds",
+     "quote": "1000 concurrent I/O requests, i.e., more than 100 per device, are",
      "kind": "key",
-     "note": "By Little's law, 100 microsecond latency means about 10,000 reads per second per outstanding request, so tens of millions of IOPS needs thousands of requests in flight. This is why a thread-per-query design struggles."
-    },
+     "note": "This follows from Little's law: 12M IOPS at roughly 100 to 250 microseconds of device latency needs 1,200 to 3,000 requests in flight. The design problem is where that concurrency comes from. A B-tree lookup is a chain of dependent reads, so one transaction has at most one outstanding I/O at a time; the parallelism must come from thousands of concurrent transactions or from prefetching. The paper's workloads supply enough concurrent clients; an application with a few hundred connections, or analytic queries with sequential dependencies, cannot fill the queues however efficient the engine is."
+    }
+   ]
+  },
+  {
+   "title": "2.4 I/O Interfaces and 2.5 A Tight CPU Budget",
+   "page": 4,
+   "summary": "All Linux interfaces end at the same NVMe submission and completion queues; they differ in how many system calls, interrupts and kernel layers sit in between. Blocking pread takes one call and one sleep per I/O; libaio batches submissions; io_uring shares rings with the kernel and can poll completions (IOPOLL) or have a kernel thread poll submissions (SQPOLL); SPDK maps the queue pairs into user space and polls. In a microbenchmark, interrupt-driven libaio and io_uring stall at about 10M IOPS on 32 threads, polled io_uring nears the full 12.5M with 16 threads, and SPDK needs three. With 13,000 cycles per I/O available and the kernel consuming about half, the rest of the engine gets roughly 6,500 cycles per page miss.",
+   "notes": [
     {
      "page": 4,
-     "quote": "SPDK completely bypasses the operating system kernel",
-     "kind": "definition",
-     "note": "SPDK drives the NVMe queue pairs directly from user space with polling only. Submitting a request is a write to a ring buffer and a doorbell write. It removes the kernel block layer, file system and page cache."
+     "quote": "Note that to achieve these numbers we had to disable",
+     "kind": "critique",
+     "note": "The kernel numbers are for raw block devices with no file system, no md RAID and no page cache, on kernel 5.19 and with the IOMMU off. That is a fair way to isolate interface cost, but it is not how most databases are deployed: production engines run on XFS or ext4 for backups, tooling and space management, and the file-system path adds its own locking and metadata cost. The paper also does not report using io_uring features that matter at this rate, such as registered buffers and fixed files, so the kernel results may understate what a tuned io_uring setup could do."
     },
     {
      "page": 4,
      "quote": "this leaves us with only 6500 cycles for all remaining",
      "kind": "key",
-     "note": "A back-of-the-envelope budget: with 64 cores at 12M IOPS, each I/O gets only a few thousand cycles in total, and kernel I/O interfaces eat a large part of it. Everything else (index traversal, eviction, scheduling) must fit in about 6500 cycles."
-    },
-    {
-     "page": 4,
-     "quote": "the full bandwidth cannot be reached",
-     "kind": "result",
-     "note": "Interrupt-based libaio and io_uring cannot reach full bandwidth even with many threads. io_uring in poll mode does better, and SPDK reaches full bandwidth with the fewest cores. Even fio can be the bottleneck, which says that high I/O rates in a full DBMS are hard."
+     "note": "The budget is worth internalising. 6,500 cycles is a few dozen last-level cache misses, or about one kernel context switch, or one malloc and free under contention. Into it go the B-tree descent, latching, choosing and writing back a victim page, task switching and the transaction itself. This is why the paper attacks allocations, the global I/O lock and parent lookups in Section 3.5: each is negligible when an I/O costs 10 milliseconds and fatal when it costs 80 microseconds. The calculation also assumes perfect scaling across 64 cores, so any shared cache line on the miss path shrinks the budget further."
     }
    ]
   },
   {
-   "title": "2.6 Implications and 3 Design for NVMe",
+   "title": "2.6 Implications for High-Performance Storage Engines",
    "page": 5,
-   "summary": "Explains where the original LeanStore loses the gap, then presents the design: user-space cooperative multitasking, system tasks for background work, a unified I/O backend and CPU optimisations.",
+   "summary": "The section diagnoses the baseline LeanStore. Its workers fault pages in with blocking pread, so thousands of OS threads are needed to keep enough I/Os outstanding, and its page-provider threads must be pinned to dedicated cores to keep up with eviction. Past 500 to 1,000 threads every core is busy, mostly in the kernel doing context switches. The authors conclude that 4 KB pages are right but make the I/O path even more demanding.",
    "notes": [
     {
      "page": 5,
-     "quote": "thousands of worker threads are now competing over the remaining CPU cores",
-     "kind": "limitation",
-     "note": "The original design needs 500 to 1000 or more worker threads to keep SSDs busy, so all cores run at 100% with most time in the kernel on context switches. It is neither efficient nor dependable."
-    },
-    {
-     "page": 5,
-     "quote": "The solution is to embrace parallelism in every part of the system.",
-     "kind": "key",
-     "note": "The design covers request parallelism, page replacement at millions of pages per second, dirty page writes and the I/O path, all on a limited number of cores."
-    },
+     "quote": "Page provider threads are pinned to CPU cores and workers",
+     "kind": "hindsight",
+     "note": "This is the shape of nearly every mainstream engine, with dedicated background writers beside a thread or process per connection. PostgreSQL moved in the paper's direction with version 18 (2025), which added an asynchronous I/O subsystem with an io_uring backend for scans and vacuum, and RocksDB added io_uring-based parallel reads for MultiGet and an async_io option for iterator prefetching around 2022. Neither adopted user-space task scheduling: both chose to issue more I/Os per thread rather than to multiplex many transactions on one thread, which captures part of the benefit with far less rewriting."
+    }
+   ]
+  },
+  {
+   "title": "3.1 Design Overview and 3.2 DBMS-Managed Multitasking",
+   "page": 5,
+   "summary": "The design starts from three levels of parallelism: thousands of concurrent requests, dozens of cores, and thousands of outstanding I/Os. One worker thread per core runs a scheduler over lightweight stackful tasks built on Boost fcontext, switching in about 20 cycles. A task that faults on a page submits an asynchronous read and yields; latches yield after spinning; the worker resumes the task when its completion is polled. Blocking calls are banned because one would stall every task on that core.",
+   "notes": [
     {
      "page": 6,
      "quote": "costs only around ~20 CPU cycles, instead of several thousand for",
-     "kind": "method",
-     "note": "A user-space task switch costs about 20 cycles against thousands for the kernel. Workers equal the number of cores and each runs a scheduler of lightweight tasks, so thousands of concurrent queries need no thousands of threads."
+     "kind": "critique",
+     "note": "Twenty cycles is the register save and restore. The real cost of switching is the resumed task's working set: its stack, the B-tree nodes it was traversing and its transaction state are often out of the L1 and L2 caches by the time the I/O completes, which is unavoidable but means the cheap switch is not the whole story. Stackful tasks also need a stack each, so 10,000 in-flight tasks at 64 KB is 640 MB of memory. Stackless C++20 coroutines, used for interleaving index lookups in CoroBase (VLDB 2021), cut that cost but require rewriting call chains, which is the porting effort stackful contexts avoid."
     },
     {
      "page": 6,
-     "quote": "counters a page fault, the I/O request will be submitted to the I/O",
-     "kind": "method",
-     "note": "On a miss the task submits the read and yields to the scheduler, which resumes it on completion. Latches also yield eventually, so a worker is never stuck on a held latch."
-    },
-    {
-     "page": 6,
-     "quote": "Instead, workers naturally start spending more CPU time on eviction",
-     "kind": "method",
-     "note": "Eviction and dirty page writes run as system tasks inside the workers. The number of eviction threads no longer needs tuning, and a worker that sees few free pages does more eviction itself, so load balances automatically."
-    },
-    {
-     "page": 7,
-     "quote": "can access every SSD without requiring message passing.",
-     "kind": "method",
-     "note": "In the all-to-all model each worker has its own queue pair to every SSD and handles I/O itself. Dedicated I/O threads (even io_uring SQPOLL) cost cores and need hard tuning, and one thread manages only about 630K requests per second."
-    },
-    {
-     "page": 8,
-     "quote": "This is an efficient and robust",
-     "kind": "context",
-     "note": "All workers are identical, with no special roles, so the engine also runs well on one core."
-    },
-    {
-     "page": 8,
-     "quote": "LeanStore does not employ parent pointers",
-     "kind": "method",
-     "note": "Without parent pointers, each eviction candidate needs a tree traversal to find its parent, which is costly at millions of evictions per second. Caching a parent hint that is checked on use removes most traversals. The global lock around cooling and I/O is also split by page id."
+     "quote": "to prevent a worker from being stalled due to latching, we modified",
+     "kind": "critique",
+     "note": "Cooperative scheduling turns every hidden blocking point into a stall of a whole core. Latches are fixed here, but so must be malloc locks, logging and fsync, OS page faults on task stacks, and any library call that takes a mutex, and nothing enforces that discipline at compile time. There is also no preemption: a long scan or an expensive query holds the core until it yields, inflating tail latency for every short transaction queued behind it. Mixed OLTP and analytics, which the evaluation does not test, is where this design needs priorities or time slicing that the paper does not provide."
     }
    ]
   },
   {
-   "title": "4 Evaluation",
+   "title": "3.3 Background Work Through System Tasks",
+   "page": 6,
+   "summary": "Page providers are replaced by eviction that runs inside the worker loop. On every context switch a worker checks the free-page count and, if low, evicts directly in its main context. Figure 9 walks through one page fault: the task registers the I/O and yields, the loop submits, runs eviction if needed, polls completions, runs other tasks, and later marks the faulting task ready.",
+   "notes": [
+    {
+     "page": 6,
+     "quote": "workers naturally start spending more CPU time on eviction if the",
+     "kind": "key",
+     "note": "This is self-regulating backpressure: the threads that consume free pages are the ones that produce them, so eviction capacity tracks demand without anyone tuning a thread count, and a worker can never starve waiting on a slower background thread. The cost is that eviction work lands on foreground requests, exactly like Linux direct reclaim, which is notorious for latency spikes. Because all workers are symmetric the cost is spread evenly, but any transaction that happens to trigger a batch of evictions and dirty writes pays for it in latency."
+    }
+   ]
+  },
+  {
+   "title": "3.4 Managing I/O",
+   "page": 7,
+   "summary": "The I/O backend wraps libaio, io_uring and SPDK behind one interface and stripes pages across drives in an in-engine RAID 0. Three models are compared: dedicated I/O threads, SSDs assigned to threads, and all-to-all, where each worker owns a queue pair (an I/O channel) to every SSD. A single I/O thread manages only 630K to 820K IOPS and SQPOLL kernel threads steal cores, and the assigned model is no faster in a microbenchmark, so the authors choose all-to-all because it needs no message passing and treats every worker the same.",
+   "notes": [
+    {
+     "page": 7,
+     "quote": "As Figure 11 shows, both approaches achieve",
+     "kind": "critique",
+     "note": "All-to-all means workers times drives queue pairs: 512 on this machine, more with more cores or drives. NVMe drives expose a finite number of I/O queues, often in the tens to low hundreds, and the kernel or SPDK must share them once that limit is passed. Each worker also polls eight completion queues per loop iteration, mostly finding nothing at low load. The microbenchmark shows parity at 64 threads and 8 drives; it does not show what happens at 192 cores and 24 drives, where a hybrid (each worker owns queues to a subset of drives) may be needed."
+    }
+   ]
+  },
+  {
+   "title": "3.5 CPU Optimizations and Scalability",
    "page": 8,
-   "summary": "Compares LeanStore with RocksDB and WiredTiger, then adds each feature in turn, measures scaling with data size, compares I/O interfaces and CPU use, and reports latency.",
+   "summary": "Once the I/O path can issue millions of requests per second, the CPU becomes the bottleneck. The original LeanStore's single global lock over in-flight I/O and the cooling stage is split into independent locks partitioned by page id. Eviction critical sections are shortened, some structures become lock-free, memory allocation leaves the hot path, and optimistic parent pointers remove most of the root-to-leaf traversals that the swizzling design needed to update a parent during eviction.",
+   "notes": [
+    {
+     "page": 8,
+     "quote": "NVMe SSDs, this global lock quickly becomes the performance",
+     "kind": "hindsight",
+     "note": "The 2018 LeanStore paper argued that this lock was harmless because it sat on the cold path. That argument expired in five years, and the general lesson is that 'cold path' is a statement about a ratio between CPU and device speed, not about code. The same group's vmcache work (SIGMOD 2023) went further, replacing swizzling and its parent bookkeeping with virtual-memory-based translation, partly because the eviction-time cost of swizzled pointers is exactly what this section has to patch."
+    }
+   ]
+  },
+  {
+   "title": "4.1 Experimental Setup and 4.2 System Comparison",
+   "page": 8,
+   "summary": "The machine is a 64-core EPYC 7713 with 512 GB of DRAM and eight 3.84 TB PM1733 drives, IOMMU disabled and drives erased before each run. RocksDB 6.15.5 and WiredTiger 3.2.1 run with 4 KB pages, O_DIRECT, logging off and the weakest isolation, each at its best thread count. With a 16 GB pool and 160 GB of TPC-C (1,000 warehouses), LeanStore with SPDK reaches 1.07M transactions per second against about 10K for RocksDB and 40K for WiredTiger; on uniform random lookups it reaches 13.2M per second against 2.8M and 1.8M.",
+   "notes": [
+    {
+     "page": 8,
+     "quote": "this performance cannot be reached if the IOMMU is",
+     "kind": "critique",
+     "note": "The IOMMU isolates devices' DMA from memory they should not touch, and on a shared or virtualised host it is not optional: cloud VMs with local NVMe reach the drives through it. Turning it off is common in storage benchmarks, but it means the 12.5M figure is not reachable on the platform most readers would deploy on. Combined with SPDK's need for root and whole-device ownership, the results most transferable to production are the polled io_uring ones, not the SPDK headline."
+    },
+    {
+     "page": 8,
+     "quote": "in all systems we disable logging",
+     "kind": "critique",
+     "note": "With the WAL off and isolation at its weakest, 1.07M TPC-C transactions per second is a measure of the buffer manager and I/O path, which is the paper's stated focus, not a durable OLTP number. At that rate a real system must write and make durable several gigabytes of log per second and schedule commits around flash write latency. The same group took this on separately: Haubenschild et al. (SIGMOD 2020) on scalable logging for LeanStore, and Nguyen, Alhomssi and Leis (SIGMOD 2025) on replacing group commit for NVMe. The interaction between log writes and page reads on shared drives is not measured here."
+    },
+    {
+     "page": 8,
+     "quote": "RocksDB achieves around 10k tps and WiredTiger around",
+     "kind": "critique",
+     "note": "A hundredfold gap to RocksDB on TPC-C is too large to attribute to the I/O architecture alone, since RocksDB reaches 2.8M lookups per second in the next experiment, a quarter of LeanStore. TPC-C on a raw key-value API depends on how the harness implements secondary access and range scans, and LSM iterators over many levels are costly; RocksDB 6.15 also dates from late 2020. The comparison shows what these engines do out of the box at this scale, but the claim that the techniques transfer to LSM engines, made in Section 5, is argued and not demonstrated."
+    }
+   ]
+  },
+  {
+   "title": "4.2 Random lookups, page size and 4.3 Incremental Performance Improvements",
+   "page": 9,
+   "summary": "LeanStore's 13.2M lookups per second equals the drives' 12M IOPS once the 10% of lookups served from memory are counted. WiredTiger gains little from 4 KB pages, supporting the claim that page size only helps a cheap miss path. The ablation starts from LeanStore with partitioned locks and adds, in order, 4 KB pages, CPU optimisations, in-engine RAID 0, user-space tasks and SPDK. 4 KB pages double TPC-C because 16 KB pages had made it bandwidth-bound; CPU work and the custom RAID add about 30% each on TPC-C, and the RAID nearly doubles lookups because Linux md caps at about 15 GB/s.",
    "notes": [
     {
      "page": 9,
-     "quote": "LeanStore achieves 13.2M lookups/s which corresponds to the full",
+     "quote": "theoretical SSD bandwidth of 12M IOPS, considering 10% of lookups",
      "kind": "result",
-     "note": "WiredTiger reaches 1.8M and RocksDB 2.8M lookups per second, and LeanStore 13.2M, the full SSD capability. On TPC-C it is orders of magnitude ahead."
+     "note": "With a 16 GB pool over 160 GB, every inner node of the B-tree stays cached and each lookup costs exactly one leaf read, which is the ideal case for converting IOPS into lookups. Uniform keys also defeat any caching of leaves, so this workload measures pure miss-path throughput. A Zipfian workload, more typical of real OLTP, would hit memory far more often and move the bottleneck to the CPU, where the relevant comparison is with in-memory engines rather than with the SSD datasheet."
     },
     {
      "page": 9,
-     "quote": "Page size. In Section 2.2 we argued that 4 KB page size is the optimal",
+     "quote": "this has a big impact on TPC-C performance, which doubles to over",
      "kind": "result",
-     "note": "Switching page size from 16 KB to 4 KB gives a large gain in TPC-C because writes are about 40% of I/O and write bandwidth is lower. Read-only gains are more modest. Running WiredTiger with smaller pages gains little, so the engine design matters as well."
+     "note": "Read Figure 13 cumulatively, because the order of the steps shapes the bars. 4 KB pages help TPC-C most because its 16 KB baseline was already at the drives' mixed read/write bandwidth, so cutting bytes per I/O directly raises transactions. SPDK is added last, after tasks have removed most CPU waste, and so looks minor on TPC-C; added first, it would look larger. The ablation shows each step is useful on top of the previous ones, not the independent value of each technique."
+    }
+   ]
+  },
+  {
+   "title": "4.3 continued and 4.4 Out-Of-Memory Scalability",
+   "page": 10,
+   "summary": "Replacing up to 1,500 oversubscribed worker threads and 40 isolated eviction threads with tasks adds 16% on TPC-C and 25% on lookups and removes all thread-count tuning. SPDK then lifts lookups from about 10M (an interrupt-driven ceiling) to 13.26M, while polled io_uring reaches the same TPC-C throughput as SPDK with 128 rather than 64 threads. With a 400 GB pool, TPC-C degrades from over 2M transactions per second in memory to 1.1M at 4 TB and 400K at 16 TB.",
+   "notes": [
+    {
+     "page": 10,
+     "quote": "up to 1500 worker threads and 40 isolated background threads",
+     "kind": "result",
+     "note": "The tasks step is smaller than Section 2.6's description of oversubscription suggests: a carefully tuned engine with 1,500 OS threads gets within 16 to 25% of the task-based design. The stronger argument for tasks is operational, since the thread-based configuration needed per-workload tuning of worker and eviction thread counts and pinned cores, while the task-based one runs one thread per core with nothing to tune. That is a fair reason, but it is a different claim from the paper's opening, which frames context switching as the reason for the gap."
     },
     {
      "page": 10,
-     "quote": "No high pole in the tent.",
-     "kind": "key",
-     "note": "In the ablation each step helps and removes a bottleneck that exposes the next: partitioned locks, 4 KB pages, tasks instead of oversubscribed threads, then SPDK. No single trick delivers the result."
+     "quote": "In this setting, LeanStore still achieves",
+     "kind": "critique",
+     "note": "Out-of-memory factors on TPC-C overstate how cold the workload is. Most TPC-C data growth is in append-mostly tables (order lines, history) whose old rows are rarely read, while the hot set (districts, stock and items per warehouse, recent orders) grows with warehouse count more slowly than the total. A 40x ratio of data to pool is therefore far smaller as a ratio of working set to pool. The graceful curve in Figure 14 is real, but it should not be read as 400K transactions per second with 97% of accesses going to flash."
+    }
+   ]
+  },
+  {
+   "title": "4.5 I/O Interfaces, 4.6 CPU Usage and 4.7 Latency",
+   "page": 11,
+   "summary": "With fewer cores, SPDK's advantage grows: 60 to 80% faster than kernel interfaces on lookups, falling to about 50% with more cores and less on TPC-C, which is less I/O-bound. Default io_uring is about 2% slower than libaio and polled io_uring 5 to 8% faster. A CPU breakdown attributes 16 to 19% of time to I/O submission through the kernel against about 2% with SPDK, and eviction takes about 14 to 18%. Latency under a target arrival rate rises with load; TPC-C needs about 3.5 synchronous reads per transaction and its reads can queue behind 2.8 page writes.",
+   "notes": [
+    {
+     "page": 11,
+     "quote": "submitting IO requests is much more efficient in SPDK",
+     "kind": "hindsight",
+     "note": "The 16 to 19% figure is the Linux block layer, not the system-call interface, as the authors say. That diagnosis anticipated where the kernel went next: io_uring NVMe passthrough (uring_cmd, merged around Linux 5.19 and 6.0, described in the FAST 2024 I/O Passthru paper) lets an application send NVMe commands through io_uring while skipping most of the block layer, keeping kernel protection and file permissions. It narrows much of the gap to SPDK without root-only whole-device ownership, which makes it the likely default for engines built today."
     },
     {
      "page": 11,
-     "quote": "the kernel libraries. With more CPU cores available the difference",
-     "kind": "result",
-     "note": "With few cores, SPDK is 60% to 80% faster than libaio and io_uring on lookups, shrinking to about 50% with more cores. Default io_uring is about 2% slower than libaio. Polling and batching help the kernel libraries, but the block layer overhead remains."
-    },
-    {
-     "page": 11,
-     "quote": "Saturating all SSDs in a microbenchmark with SPDK requires only",
-     "kind": "result",
-     "note": "SPDK saturates eight SSDs with three cores, and a poll call costs about 80 ns. The cost of avoiding SPDK is paid in CPU cycles, though the paper notes kernel interfaces are improving."
-    },
-    {
-     "page": 11,
-     "quote": "tail latency for reads, as they could be stalled by write operations",
+     "quote": "on average 3.5 synchronous read operations",
      "kind": "limitation",
-     "note": "Under TPC-C, latency is dominated by waiting for dirty page writes, and reads can be stalled behind slow flash writes. Throughput tuning is not the same as tail latency tuning."
+     "note": "The latency section is thin for a paper about OLTP. It reports average and p99 only for SPDK and only for LeanStore, so there is no tail comparison with the kernel interfaces or the other engines, and none under sustained writes on aged drives, where flash program and erase operations block reads on the same die. Production systems care about p99.9 at a fixed throughput far more than about peak throughput. NVMe features such as I/O determinism or read-priority queues, and engine-side prioritisation of reads over background writes, are not explored."
+    }
+   ]
+  },
+  {
+   "title": "5 Related Work and 6 Conclusions",
+   "page": 12,
+   "summary": "Related work groups the early flash-as-cache research, specialised SSD interfaces (open-channel, ZNS) and Optane-era systems, and argues that RocksDB, WiredTiger, PA-Tree, Tucana and KVell all fall short of saturating an NVMe array. The conclusion answers the six questions: the hardware delivers, all asynchronous interfaces can reach full bandwidth but SPDK uses far less CPU, 4 KB pages are best, cooperative tasks manage the parallelism, the miss path must be partitioned and optimised, and workers should do all I/O themselves.",
+   "notes": [
+    {
+     "page": 12,
+     "quote": "comes closest to exploiting full NVMe array bandwidths",
+     "kind": "context",
+     "note": "KVell's choices are an instructive contrast. It partitions data by core with no sharing, keeps keys unsorted on disk with an in-memory index, and batches I/O per core, which buys simplicity and throughput at the price of range scans and memory for the index. LeanStore keeps a shared, sorted B-tree with transactions and pays for it with the latching and eviction work of Section 3.5. The paper's claim to be the only system that saturates an NVMe array ignores Seastar-based systems such as ScyllaDB, which were never benchmarked on this setup."
+    },
+    {
+     "page": 12,
+     "quote": "disadvantages, for example, it requires root privileges and exclusive",
+     "kind": "hindsight",
+     "note": "The prediction that PCIe 5.0 would push engines towards bypass has only partly come true. PCIe 5.0 drives roughly doubled random-read IOPS per device, but core counts per socket also grew (192 cores on 2024 EPYC parts), and io_uring passthrough reduced the kernel's cost per I/O. The deeper obstacle to SPDK is the one named here: a database that owns raw devices loses the file system, standard backup tooling and the ability to share drives, which most operators will not accept outside appliances and storage services."
     }
    ]
   }
+ ],
+ "evaluation": "The evaluation has two parts, and they deserve different levels of trust. The **hardware study** (Section 2) is careful and reusable: drive scaling, the read/write curve, the page-size curves in Figure 3, the queue-depth curve in Figure 4 and the per-interface thread curves in Figure 6 are the numbers later papers cite. Their one systematic bias is device state: every run starts on erased drives for 60 seconds, so write and mixed numbers are best-case.\n\nThe **system results** are strong on the question the paper sets, whether an engine can turn device IOPS into transactions, and weaker on how far they generalise.\n\n- **Configuration flatters the absolute numbers.** WAL off, weakest isolation, IOMMU off, raw devices with no file system, SPDK with exclusive device ownership, and uniform keys that make every lookup exactly one leaf read. Each is defensible for isolating the I/O path, but together they mean 1.07M TPC-C transactions per second is not a number any deployed configuration will see.\n- **Baselines are not comparable engineering.** RocksDB 6.15 and WiredTiger 3.2 run through the authors' TPC-C harness; a 100x gap to RocksDB on TPC-C, against 4.7x on lookups, points at harness and engine fit as much as at I/O architecture. No re-engineered LSM or Seastar-style engine is measured.\n- **The ablation (Figure 13) is cumulative**, so each bar shows the marginal value of a step given the earlier steps. It establishes that all steps together are needed; it does not rank them.\n- **Missing measurements:** steady-state drives, tail latency across interfaces and engines, mixed OLTP and analytics (where cooperative scheduling is weakest), skewed keys, multi-socket or virtualised platforms, cost per transaction, and power.\n- **Figure 14's out-of-memory factor** overstates coldness because TPC-C's growth is concentrated in rarely read tables.\n\nThe central claims follow from the evidence: the hardware can deliver its datasheet, the gap is in software, and an engine with tasks, in-worker eviction and asynchronous I/O can close it. The broader claims (that the techniques apply to most engines, and that LeanStore is the only system able to saturate NVMe arrays) are argued rather than shown.",
+ "strengths": [
+  {
+   "point": "Measure first, then design",
+   "detail": "Section 2 fixes the device limits, the required queue depth and the cycles-per-I/O budget before any design choice, and every later decision cites those numbers. This is the most reusable part of the paper and the reason later engine papers open with the same arithmetic."
+  },
+  {
+   "point": "A systemic, ablated argument",
+   "detail": "Figure 13 shows that no single change (page size, polling, tasks or bypass) closes the gap, which corrects the common belief that switching to io_uring or SPDK is enough. The paper admits its pieces are known and argues that the integration is the contribution, which is the honest framing."
+  },
+  {
+   "point": "Self-regulating background work",
+   "detail": "Running eviction and I/O inside the worker loop removes a set of thread counts that otherwise need per-workload tuning, and makes eviction capacity scale with demand. The symmetric design also lets the engine run on a single core, which matters for small deployments and tests."
+  },
+  {
+   "point": "Honest about the kernel",
+   "detail": "Rather than declaring kernel bypass mandatory, the paper shows that polled io_uring saturates the array with more cores, quantifies the extra CPU (16 to 19% on submission against 2%), and attributes it to the block layer. That nuance has aged better than either camp's absolutes."
+  },
+  {
+   "point": "Open artifact",
+   "detail": "The code is in a public LeanStore branch, so the I/O backend, task scheduler and ablation can be rerun and inspected, which is rarer than it should be for systems papers with headline numbers this large."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Best-case device state",
+   "detail": "Drives are erased before every run and runs last 60 seconds, while the datasheet's steady-state random-write rate is about a quarter of the fresh rate the paper measures. TPC-C writes 2.8 pages per transaction, so the mixed-workload results would likely fall sharply on preconditioned drives."
+  },
+  {
+   "point": "Not a durable OLTP configuration",
+   "detail": "Logging is off and isolation is at its weakest in every system, so the transaction rates measure the buffer manager and I/O path only. The cost of a WAL at a million transactions per second, and of log writes competing with page reads on the same drives, is left to other papers by the same group."
+  },
+  {
+   "point": "Weak competitor comparison",
+   "detail": "RocksDB and WiredTiger are run through a custom harness at versions two to three years old, and the 100x TPC-C gap is not explained beyond architecture. Seastar-based engines, KVell and SplinterDB, which share the paper's goals, are not measured on the same hardware."
+  },
+  {
+   "point": "Cooperative scheduling hazards untested",
+   "detail": "Any blocking call or long-running task stalls a whole core's tasks, and there is no preemption or priority. The evaluation contains only short OLTP transactions and point lookups, so the design's behaviour under scans, analytics or a misbehaving library call is unknown."
+  },
+  {
+   "point": "Platform assumptions",
+   "detail": "The results need a single socket, 32 dedicated PCIe lanes, IOMMU off and, for the best numbers, SPDK with whole-device ownership. Cloud instances with local NVMe sit behind virtualisation and an IOMMU, and network block storage has an entirely different latency and IOPS profile, so the paper's ceiling is not the one most deployments face."
+  },
+  {
+   "point": "Thin latency analysis",
+   "detail": "Figure 17 gives average and p99 latency for one configuration only. There is no tail comparison across interfaces or engines, no study of reads queued behind flash writes, and no p99.9, which is what OLTP service levels are written against."
+  },
+  {
+   "point": "Fixed 4 KB rule",
+   "detail": "The page-size conclusion is tied to drives whose FTL maps at 4 KB. Large QLC drives with 16 KB or bigger indirection units, and engines that compress pages to variable sizes, need a different answer, and the paper presents 4 KB as more general than its evidence allows."
+  }
+ ],
+ "hindsight": "Three years on, the paper's main legacy is a way of reasoning rather than a system. Storage-engine papers since 2023 routinely open with its arithmetic: device IOPS, the queue depth needed by Little's law, cycles per I/O on the available cores, and what the miss path costs. The phrase 'the CPU is the bottleneck on modern flash' has become conventional wisdom, and this paper, with the same group's CIDR 2020 precursor, is where most people learned the numbers.\n\n**Kernel interfaces caught up faster than expected.** The paper measured kernel 5.19, the release in which io_uring NVMe passthrough first landed. Passthrough, registered buffers, fixed files and later single-issuer and deferred task-run modes cut the per-I/O cost of the kernel path substantially, and the FAST 2024 I/O Passthru paper reported throughput close to SPDK while keeping kernel protection. The practical consensus is now polled io_uring, with passthrough where the engine owns the device, and SPDK reserved for storage appliances and services that can dedicate drives. That is close to the paper's own conclusion, which hedged correctly.\n\n**Mainstream engines adopted asynchrony, not tasks.** PostgreSQL 18 (2025) added an asynchronous I/O subsystem with an io_uring backend; RocksDB gained io_uring-based parallel reads for MultiGet and asynchronous iterator prefetch around 2022. Neither rewrote its execution model around user-space tasks. They raise the number of I/Os per thread rather than multiplexing transactions on one thread, accepting a lower ceiling for far less disruption. Fully task-based engines remain the exception: Seastar and ScyllaDB had done it since 2015, and TUM's research systems and their commercial descendants carry the approach forward.\n\n**The same group kept pulling on the threads the paper left loose.** vmcache and exmap (SIGMOD 2023) replaced pointer swizzling, whose eviction-time parent bookkeeping Section 3.5 had to patch, with virtual-memory-based translation. Work on logging and commit for NVMe (SIGMOD 2020, SIGMOD 2025) addressed the durability the evaluation switched off. Leis and Dietrich's VLDB 2024 vision paper on cloud-native databases and unikernels argued that the remaining kernel costs justify a database-specialised OS, an extension of this paper's frustration with the block layer.\n\n**What the paper did not anticipate.** First, the cloud: most OLTP now runs on network block storage such as EBS, whose latency is several times local NVMe and whose IOPS are capped and billed, so the binding constraint is often provisioned IOPS and cost rather than CPU. Local NVMe instances exist but are ephemeral, which pushes durability into replication. Second, device evolution: large QLC drives with coarser indirection units, and placement features such as Flexible Data Placement and zoned namespaces, change the page-size and write-amplification calculus. Third, the claim that LeanStore was the only system able to saturate NVMe arrays was too strong; it ignored engines that were never tested on this hardware.",
+ "future": "**Keep** the measurement-first method, one worker per core with eviction and I/O in the worker loop, asynchronous I/O with per-worker queues, and the discipline of costing the miss path in cycles. These are correct on any fast local storage.\n\n**Change** the I/O layer to polled io_uring with registered buffers and NVMe passthrough as the default, with SPDK as an option for dedicated appliances. Size pages to the device's indirection unit, and consider record-level caching on top of pages (as Bf-Tree does) to cut the remaining amplification for small records. Replace stackful contexts with a mix of stackless coroutines on hot paths and a preemption or time-slice mechanism so that a long query cannot hold a core; add read-over-write priority to protect tail latency.\n\n**Evaluate differently**: preconditioned drives at steady state, WAL on with realistic isolation, skewed and mixed workloads, p99.9 latency, and cost per transaction on cloud instance types as well as bare metal.\n\n**Open problems** remain. How to get NVMe-class performance on network block storage, where latency is several times higher and IOPS are capped, is largely unsolved for single-node engines. How cooperative scheduling coexists with analytics in one engine is unresolved. Using device-side placement hints (FDP, ZNS) to cut FTL write amplification without giving up a B-tree's in-place updates is an active line of work. Finally, the CPU-to-IOPS ratio will keep moving with PCIe 6.0 and CXL, so the budget must be recomputed every generation rather than settled once.",
+ "refs": [
+  "leanstore-2018",
+  "are-you-sure-you-want-to-use-mmap-in-your-dbms-2022",
+  "vmcache-and-exmap-2023",
+  "bf-tree-2024",
+  "ebs-2024",
+  "arrakis-2014",
+  "junction-2024"
  ],
  "terms": [
   {
    "term": "IOPS",
-   "meaning": "Input/output operations per second, here usually random 4 KB reads or writes."
+   "meaning": "I/O operations per second; here random 4 KB reads or writes across the array, the unit in which out-of-memory OLTP throughput is bounded."
   },
   {
    "term": "I/O depth",
-   "meaning": "The number of requests outstanding at once on a device. Flash needs hundreds to thousands per array to reach full speed."
+   "meaning": "The number of requests outstanding across all drives at once. By Little's law it must be about IOPS times latency, roughly 1,000 to 3,000 here."
+  },
+  {
+   "term": "Queue pair",
+   "meaning": "An NVMe submission queue and its completion queue. Drives support many, so each worker can own one per drive and submit without synchronising with other threads."
   },
   {
    "term": "SPDK",
-   "meaning": "Storage Performance Development Kit: a user-space NVMe driver that bypasses the kernel and polls for completions."
+   "meaning": "Intel's Storage Performance Development Kit, whose user-space NVMe driver maps queue pairs into the process and polls completions, bypassing the kernel entirely at the cost of root access and exclusive device ownership."
   },
   {
-   "term": "io_uring",
-   "meaning": "A Linux asynchronous I/O interface using shared submission and completion rings, with optional polling."
+   "term": "IOPOLL and SQPOLL",
+   "meaning": "io_uring modes. IOPOLL replaces completion interrupts with polling of the NVMe completion queue; SQPOLL has a kernel thread poll the submission ring so the application needs no system calls."
+  },
+  {
+   "term": "I/O amplification",
+   "meaning": "Bytes moved to or from storage divided by bytes the operation needs; a 100-byte record in a 16 KB page is 160x."
+  },
+  {
+   "term": "Cycles per I/O budget",
+   "meaning": "Total CPU cycles per second divided by target IOPS, about 13,000 on this machine; everything on the miss path, including the kernel's share, must fit in it."
   },
   {
    "term": "Cooperative multitasking",
-   "meaning": "Tasks scheduled in user space that yield explicitly, for example when they wait for I/O, instead of being preempted by the kernel."
+   "meaning": "User-space tasks that run until they choose to yield (on a page fault, a contended latch or completion), scheduled by the engine rather than the OS, with no preemption."
+  },
+  {
+   "term": "Page provider",
+   "meaning": "The original LeanStore's background threads that choose victims and write dirty pages; replaced here by eviction run inside each worker's loop."
+  },
+  {
+   "term": "Cooling stage",
+   "meaning": "LeanStore's replacement scheme: randomly chosen pages are unswizzled into a FIFO and evicted unless touched again, which needs the parent's pointer to be updated."
+  },
+  {
+   "term": "Pointer swizzling",
+   "meaning": "Storing a cached child page's memory address in its parent instead of a page id, so hot accesses avoid a hash-table lookup; eviction must then find and update the parent."
   },
   {
    "term": "All-to-all I/O model",
-   "meaning": "Every worker thread can issue requests to every SSD through its own queue pair, with no I/O thread."
+   "meaning": "Every worker has its own I/O channel to every SSD and does its own submission and polling, with no dedicated I/O threads and no message passing."
+  },
+  {
+   "term": "FTL and steady state",
+   "meaning": "The flash translation layer maps logical blocks to flash pages and garbage-collects; a drive reaches its lower steady-state write rate only once full and written for a sustained period."
   }
  ],
  "questions": [
-  "Why does 100 microsecond flash latency force thousands of concurrent requests, and why is thread-per-query a poor fit for that?",
-  "What makes 4 KB the best page size for these SSDs, and what goes wrong with 512 bytes or 16 KB?",
-  "Why does the paper run eviction and dirty page writing as tasks on workers instead of as background threads?",
-  "Why does an all-to-all I/O model beat dedicated I/O threads, despite more shared state?",
-  "How much does SPDK help over io_uring and libaio, and under what conditions does the difference shrink?"
+  {
+   "q": "Your engine on eight NVMe drives gets a third of the datasheet IOPS. How do you find where the rest went?",
+   "a": "Start from the budget: drive IOPS times latency gives the outstanding requests needed (about 3,000 here), and cores times clock divided by IOPS gives cycles per I/O (about 13,000). Then check whether the engine can generate that concurrency, which blocking pread from per-query threads cannot without thousands of threads, and profile where cycles go on a page miss: kernel submission, context switches, eviction, latching, allocation. In this paper the answers were too few outstanding I/Os, oversubscribed threads, a global I/O lock, Linux md capping at 15 GB/s and parent traversals during eviction, each found by measurement."
+  },
+  {
+   "q": "Why 4 KB pages, when the original LeanStore chose 16 KB, and when would you not use 4 KB?",
+   "a": "On these drives 4 KB gives the highest random IOPS and lowest latency with only 8% bandwidth loss, and it cuts I/O amplification for small records by four times against 16 KB. The cost is four times more buffer-pool and I/O operations per gigabyte, which only pays off if the miss path is cheap, which is why WiredTiger gained little from smaller pages. I would not use 4 KB on drives whose FTL maps at 16 KB or more, as many large QLC drives do, or when pages are compressed to variable sizes, or for scan-heavy analytical data where sequential bandwidth matters more than IOPS."
+  },
+  {
+   "q": "Why do cooperative user-space tasks beat thousands of OS threads here, and what do they cost?",
+   "a": "Saturating the array needs thousands of outstanding I/Os, and with blocking reads each needs its own thread, so the OS spends its time context switching, at thousands of cycles each against about 20 for a user-space switch. Tasks let one thread per core keep many I/Os in flight. The cost is discipline: every blocking point (latches, allocators, logging, library calls) must yield or it stalls the whole core, there is no preemption so long queries hurt tail latency, and stackful tasks need memory per in-flight transaction. The measured gain over a tuned thread design was only 16 to 25%, so much of the benefit is not having to tune thread counts."
+  },
+  {
+   "q": "Should a database use SPDK, io_uring or libaio in 2026?",
+   "a": "Default to polled io_uring, with NVMe passthrough when the engine owns the device: in this paper polled io_uring reached the same TPC-C throughput as SPDK given more cores, and passthrough since 2022 removes much of the block-layer cost that made kernel submission take 16 to 19% of CPU. SPDK wins when cores are scarce relative to IOPS (60 to 80% faster on lookups with few cores), but it needs root, exclusive whole devices, polling cores and its own tooling, which suits storage appliances and services rather than general databases. libaio has no advantage left except availability on old kernels."
+  },
+  {
+   "q": "Why does the paper reject dedicated I/O threads, and is all-to-all always right?",
+   "a": "A single I/O thread managed only 630K to 820K IOPS in their setup, the right number of I/O threads depends on the workload, and handing each request to another thread adds synchronisation; SQPOLL kernel threads lowered efficiency by taking cores from workers. All-to-all, a queue pair per worker per drive, needs no message passing and measured as fast as assigning drives to threads. It stops being free when workers times drives exceeds the queues a drive exposes, or when polling many mostly empty completion queues per loop becomes significant, so at 192 cores and 24 drives a partitioned hybrid may be better."
+  },
+  {
+   "q": "What would most change the headline numbers if you reran them in production conditions?",
+   "a": "Preconditioning drives to steady state, since the datasheet's sustained random-write rate is about a quarter of the fresh rate and TPC-C writes 2.8 pages per transaction. Turning on the WAL and realistic isolation, which adds log bandwidth and commit latency on the same drives. Enabling the IOMMU or running in a VM, and using a file system rather than raw devices. Skewed keys, which raise hit rates and move the bottleneck to the CPU. I would expect TPC-C to fall well below a million, while the qualitative ranking of designs probably holds."
+  },
+  {
+   "q": "Moving eviction into worker threads removes background threads. What new problem does it create?",
+   "a": "Eviction cost lands on whichever foreground transaction happens to find free pages low, much as Linux direct reclaim does, so some requests pay for victim selection and dirty-page writes in their latency. The benefit is that eviction capacity grows automatically with demand and workers never wait on a slower provider thread. Mitigations include bounding eviction work per context switch, keeping a reserve of clean pages, and preferring clean victims on the foreground path while writes are batched."
+  },
+  {
+   "q": "Would these techniques transfer to an LSM engine like RocksDB?",
+   "a": "The I/O-side ones would: asynchronous reads issued from task-based or coroutine-based lookups, per-worker queues, polled completion and in-engine striping all apply to point reads through an LSM's levels and blocks. But an LSM's costs are elsewhere too: compaction is large sequential I/O and CPU for merging, reads may probe several levels, and filters and block caches dominate the hot path, so the budget breaks down differently. RocksDB's actual move was io_uring parallel reads in MultiGet and asynchronous prefetch, not a task scheduler, which suggests the paper's claim of easy transfer is optimistic."
+  },
+  {
+   "q": "Is TPC-C at 40 times out of memory really a 40-times-colder workload?",
+   "a": "No. TPC-C's growth is dominated by append-mostly tables such as order lines and history, whose old rows are rarely read again, while the hot set grows more slowly than total size. So the ratio of working set to buffer pool is much smaller than 40, and the graceful degradation in Figure 14 partly reflects that. For capacity planning, measure the miss rate on your own access distribution and plot cost per transaction against pool size rather than relying on data-to-memory ratios."
+  }
  ],
  "related": [
   {
    "id": "leanstore-2018",
-   "why": "The storage engine this paper rebuilds for NVMe arrays."
+   "why": "The engine this paper starts from: its in-memory design survives, and its cold-path assumptions (global I/O lock, page providers, 16 KB pages) are exactly what this paper replaces."
   },
   {
    "id": "vmcache-and-exmap-2023",
-   "why": "Companion work on using virtual memory for translation, with exmap fixing kernel page table scalability on the same hardware."
+   "why": "The same group's next step on buffer management, replacing pointer swizzling and its eviction-time parent lookups with virtual-memory translation and a kernel module."
   },
   {
    "id": "are-you-sure-you-want-to-use-mmap-in-your-dbms-2022",
-   "why": "Shows mmap cannot use fast NVMe arrays, the same gap this paper closes by other means."
-  },
-  {
-   "id": "optimizing-space-amplification-in-rocksdb-2021",
-   "why": "RocksDB, one of the systems compared, designed for flash but not for NVMe arrays."
+   "why": "Rules out the shortcut of letting the OS page cache manage I/O, and shows it cannot keep up with fast NVMe, which is the premise for an engine-managed asynchronous design."
   },
   {
    "id": "bf-tree-2024",
-   "why": "A recent index designed for modern storage and larger-than-memory data."
+   "why": "Attacks the I/O amplification that 4 KB pages still leave for small records by caching and buffering at record granularity inside variable-size mini-pages."
+  },
+  {
+   "id": "arrakis-2014",
+   "why": "The dataplane-OS argument that the kernel should be a control plane while applications drive devices directly, the idea SPDK embodies for storage."
+  },
+  {
+   "id": "junction-2024",
+   "why": "Tries to make kernel bypass practical in shared cloud environments, addressing the deployment obstacles this paper cites against SPDK."
+  },
+  {
+   "id": "ebs-2024",
+   "why": "Network block storage, where most cloud OLTP actually runs, has latency and IOPS limits that change this paper's local-NVMe arithmetic entirely."
   }
  ]
 }

@@ -1,259 +1,449 @@
 {
  "id": "wisckey-2016",
- "tldr": "WiscKey is a LevelDB-derived key-value store that keeps only keys and value addresses in the LSM-tree and puts values in a separate append-only value log. This cuts write amplification to close to 1 for kilobyte values, and SSD parallel reads make up for the unsorted values.",
- "why": "LSM-trees were designed for hard disks, where random I/O is around 1000 times slower than sequential, so re-sorting data over and over in compaction was a good trade. On SSDs random reads are cheap and parallel, and writes wear the device, so the same compaction wastes bandwidth and flash lifetime. WiscKey asked what an LSM-tree looks like when it is built for SSD characteristics, and started a line of key-value separation designs.",
+ "version": 2,
+ "tldr": "WiscKey is a LevelDB fork that stores only keys and small value pointers in the LSM-tree and appends values to a separate value log (vLog), so compaction stops rewriting the bulk of the data. Because the key tree becomes small enough to cache, a lookup costs about one random read, and range scans recover their speed by fetching values in parallel from the SSD. Verdict: the idea was right and is now a standard option in production LSM engines, but the paper prices the value log's garbage collection at almost nothing, and its biggest numbers come from a weak, untuned LevelDB baseline on a consumer SATA SSD.",
+ "why": "Key-value separation is the main way modern LSM engines cut write amplification for large values: Badger is built on it, TiKV ships it as Titan, RocksDB has an integrated BlobDB and Pebble added blob files. Interviewers use WiscKey to test whether you can reason about read, write and space amplification together, and whether you see that moving values out of compaction moves the cost into a garbage collector rather than removing it.",
+ "context": "By 2015 the LSM-tree was the default write-optimised index. Google's Bigtable and LevelDB, Facebook's RocksDB and HBase, and Cassandra all buffered writes in memory, flushed sorted runs and merged them in the background. The design comes from the 1996 **LSM-tree** paper, whose cost model assumed disk arms: random I/O was two to three orders of magnitude slower than sequential, so rewriting each record ten or more times in large sequential merges was cheaper than one random B-tree update.\n\nSSDs broke that model in three ways the paper lists on page 2. Random reads are only a few times slower than sequential ones and, with enough outstanding requests, can match sequential bandwidth. The device has internal parallelism across channels and dies that a single-threaded engine leaves idle. And flash cells wear out, so the extra bytes compaction writes cost device lifetime as well as bandwidth. A leveled LSM with a size ratio of ten rewrites each byte roughly once per level per merge; the authors measure LevelDB's write amplification at 14 and its read amplification at 327 on a 100 GB database of 1 KB pairs.\n\nThe idea of separating values from the sorted index was not new. Bitcask and FAWN kept values in an append-only log with an in-memory hash index, SILT layered several such structures, and Purity, Walnut and Atlas separated index from data in specific products. Those hash-indexed stores gave up ordered scans and snapshots, which is what made LSM-trees attractive as embedded engines under MySQL (MyRocks), MongoDB and file-system metadata. On the LSM side, bLSM bounded write latency, VT-tree avoided re-sorting already sorted runs, and RocksDB added multi-threaded compaction and tuning knobs, but all of them still moved every value through every merge.\n\nThe Wisconsin group (Lu, Pillai and the two Arpaci-Dusseaus) bet that a general-purpose ordered store could keep the full LevelDB API while compaction touched only keys. Three things had to be solved for that: scans lose value locality, deleted values need a collector, and two structures must stay crash-consistent. Their answers lean on SSD parallelism for the first, a circular-log cleaner for the second, and a file-system property their own ALICE work had characterised for the third. Pillai was an ALICE author, which explains both the confidence about append semantics and the use of ALICE to test the result.",
  "contributions": [
-  "Key-value separation: compaction sorts only keys and small value pointers, while values live in a vLog",
-  "Parallel prefetching of values during range queries, using the SSD's internal parallelism to offset unsorted values",
-  "An online garbage collector for the vLog that moves live values from a tail to a head and needs only sequential I/O",
-  "Crash consistency for the split layout, resting on the property that file appends survive a crash only as a prefix",
-  "Removal of the LSM-tree's own write-ahead log, since the vLog already holds the keys, plus a user-space write buffer"
+  "Key-value separation inside an ordered LSM store: the tree holds key to <vLog offset, size>, so compaction rewrites roughly 30 bytes per pair instead of the whole value, and the tree shrinks enough to stay cached.",
+  "A range-scan path that detects sequential iteration and prefetches the upcoming values from the vLog with a 32-thread pool, using SSD parallelism to compensate for lost locality.",
+  "An online head-to-tail garbage collector for the vLog that stores each key next to its value so liveness can be checked against the tree, and that orders fsync and pointer updates so a crash during cleaning loses nothing.",
+  "A crash-consistency argument that uses the prefix-append behaviour of ext4, XFS and btrfs, plus key matching on read, so the vLog can replace the LSM-tree's write-ahead log.",
+  "An evaluation against LevelDB and RocksDB with db_bench and YCSB, including the cases where separation loses (small values scanned in random-load order) and a space-amplification comparison."
  ],
  "sections": [
   {
-   "title": "1 Introduction and 2 Background and motivation",
+   "title": "Abstract and 1 Introduction",
    "page": 2,
-   "summary": "The paper recaps LSM-trees and LevelDB and measures their amplification. It then shows why the trade-off, tolerable on HDDs, wastes an SSD.",
+   "summary": "The introduction sets up the hardware argument: LSM-trees trade extra sequential I/O for fewer random I/Os, which is a good deal on disks and a poor one on SSDs where random reads are cheap, the device is parallel and writes wear it out. It then states the idea in one line, keep only keys sorted and put values in a log, and frames it as decoupling sorting from garbage collection, which LevelDB performs in the same compaction. The authors list the three problems separation creates (scans, reclamation, crash consistency) and admit up front that random-ordered small values scanned in bulk get slower.",
    "notes": [
     {
      "page": 2,
-     "quote": "the same data is read and written multiple times",
-     "kind": "context",
-     "note": "Compaction re-reads and re-writes each key-value pair as it moves down the levels. The paper cites amplification of 50x or more, which on SSD burns bandwidth and erase cycles."
+     "quote": "amplification in typical LSM-trees can reach a factor of",
+     "kind": "critique",
+     "note": "The 50x figure is a worst-case bound for leveled compaction with a size ratio of ten across six levels, and the paper's own measurement on page 4 is 14 at 100 GB. Production RocksDB deployments usually report leveled write amplification in the 10 to 30 range, and tiered or universal compaction (later formalised by Dostoevsky, 2018) brings it lower without separating anything. The motivation holds, but the headline number frames the problem as worse than the authors measured."
     },
     {
      "page": 2,
-     "quote": "First, the difference between random and sequential performance is not nearly as large",
+     "quote": "key sorting and garbage collection in WiscKey while",
      "kind": "key",
-     "note": "This is the hardware argument. Three changes from HDD to SSD matter: a small random-sequential gap, internal parallelism, and limited write endurance. Each one weakens a reason LSM-trees do so much sequential work."
+     "note": "This is the best one-line summary of the design. LSM compaction does two jobs at once: it keeps keys sorted for lookups and it discards overwritten and deleted data. WiscKey keeps the first job in the tree and gives the second to a separate cleaner over the vLog. The consequence that the rest of the paper underplays is that reclamation is still needed and still costs I/O; it just runs on a schedule you choose and over bytes the tree no longer has to sort.",
+     "refs": [
+      "the-lsm-tree-1996"
+     ]
     },
     {
-     "page": 4,
-     "quote": "write amplification of moving a file across two levels can",
-     "kind": "method",
-     "note": "Each level is ten times the size of the one above. Merging one file down may read and rewrite up to ten files, and a pair crossing about six levels can be rewritten over 50 times in the worst case."
+     "page": 3,
+     "quote": "interesting property in modern file systems, that appends never",
+     "kind": "critique",
+     "note": "The crash argument rests on behaviour that POSIX does not promise. ALICE (2014), by the same group, catalogued which file systems and modes give prefix-append semantics; ext4 in data=writeback mode, for example, can expose garbage after a crash. A store that is meant to run anywhere cannot inherit its correctness from a mount option. Every production descendant (Badger, Titan, BlobDB) puts a checksum on each value record instead, which the paper mentions on page 8 only as an optional extra.",
+     "refs": [
+      "all-file-systems-are-not-created-equal-2014"
+     ]
     },
     {
+     "page": 3,
+     "quote": "if small values are written in random order, and a large dataset",
+     "kind": "limitation",
+     "note": "An honest admission, then a weak dismissal: the next sentence says the workload does not reflect real use. Small values are in fact common. Facebook's 2020 RocksDB workload study found many production column families with values of tens to a few hundred bytes, and secondary indexes and metadata stores are almost all small values. That is why every later implementation applies separation only above a size threshold rather than to every pair."
+    }
+   ]
+  },
+  {
+   "title": "2 Background and Motivation",
+   "page": 3,
+   "summary": "The section recaps the LSM-tree and LevelDB (memtable, immutable memtable, L0 with overlapping files, L1 to L6 growing ten times per level) and derives worst-case amplification: up to ten rewrites per level for writes and 14 files times 24 KB for a point read. Measurements on 1 GB and 100 GB databases show both amplifications climbing with size. It then argues these costs were rational on disks, with a 1000:1 random to sequential latency ratio, and shows on a Samsung 840 EVO that 32 concurrent random readers match sequential bandwidth once requests exceed 16 KB.",
+   "notes": [
+    {
      "page": 4,
-     "quote": "Therefore, considering the 14 SSTable files in",
-     "kind": "result",
-     "note": "Worst-case read amplification is 24 KB per file times 14 files, which is 336. Measured on a 100 GB database it is 327, versus 8.2 on 1 GB where index and filter blocks fit in cache. Write amplification goes from 3.1 to 14 over the same sizes."
+     "quote": "amplification follows the same trend: 8.2 for the 1-GB",
+     "kind": "critique",
+     "note": "Read amplification of 327 at 100 GB is largely an artefact of LevelDB's defaults. LevelDB writes 2 MB tables, so 100 GB is about 50,000 files, while its table cache keeps only 1,000 open by default. Most lookups therefore reopen files and re-read a 16 KB index block and a filter block, exactly the 24 KB per file the page computes. RocksDB with 64 MB tables and pinned index and filter blocks reads close to one data block per lookup. The figure is real for LevelDB as shipped, but it measures configuration as much as structure."
     },
     {
      "page": 5,
-     "quote": "It should be noted that the high write and read amplifications are a justified tradeoff for hard drives",
-     "kind": "context",
-     "note": "With a 1000:1 random-to-sequential ratio, a scheme that writes 50 times as much but sequentially still wins on HDD. The paper does not say LSM-trees were wrong, only that the numbers changed."
-    }
-   ]
-  },
-  {
-   "title": "3.1 and 3.2 Design goals and key-value separation",
-   "page": 5,
-   "summary": "WiscKey stores keys with value addresses in the LSM-tree and appends values to a vLog. Compaction then moves only small entries, so the tree is far smaller and mostly fits in memory.",
-   "notes": [
-    {
-     "page": 6,
-     "quote": "Compaction only needs to sort keys, while values can be managed separately",
-     "kind": "key",
-     "note": "The central insight. Sorting exists to make lookups fast, and lookups only need sorted keys. Values are usually much larger than keys, so leaving them out of compaction removes most of the I/O."
-    },
-    {
-     "page": 6,
-     "quote": "the effective write amplification of WiscKey is only",
+     "quote": "by 32 threads, the aggregate throughput matches",
      "kind": "result",
-     "note": "With 16 byte keys, 1 KB values, amplification of 10 for keys and 1 for values, the blended figure is 1.14. The benefit grows with value size and vanishes for tiny values."
-    },
-    {
-     "page": 6,
-     "quote": "the size of the LSM-tree is only around 2 GB",
-     "kind": "method",
-     "note": "A 100 GB dataset of 1 KB values gives a tree of about 2 GB, which a server can cache. A lookup then costs one random read for the value, so reads get faster despite the extra indirection."
-    },
-    {
-     "page": 6,
-     "quote": "Deleting a key simply deletes it from the LSM tree, without touching the vLog",
-     "kind": "method",
-     "note": "Deletes and overwrites leave dead values in the vLog. This is why a separate garbage collector is needed."
-    }
-   ]
-  },
-  {
-   "title": "3.3 Challenges: range queries, garbage collection, crash consistency",
-   "page": 7,
-   "summary": "Separation breaks sorted value order, needs value-log space reclamation and complicates crash recovery. WiscKey answers with parallel prefetch, a tail-to-head collector and reliance on prefix-only appends.",
-   "notes": [
-    {
-     "page": 7,
-     "quote": "WiscKey leverages the parallel I/O characteristic of SSD devices to prefetch",
-     "kind": "method",
-     "note": "When an iterator shows a sequential access pattern, WiscKey reads ahead in the LSM-tree and queues the value addresses for a pool of threads that fetch from the vLog in parallel. Figure 3 shows 32 parallel random reads matching sequential throughput at 16 KB and above."
-    },
-    {
-     "page": 7,
-     "quote": "we also store the corresponding key along with the value",
-     "kind": "method",
-     "note": "Storing the key in the vLog entry lets the collector check each value against the LSM-tree without scanning the whole tree. That turns an offline pass into an online one."
-    },
-    {
-     "page": 7,
-     "quote": "WiscKey first reads a chunk of key-value pairs",
-     "kind": "method",
-     "note": "The collector reads a few MB at the tail, checks which values the LSM-tree still points to, re-appends the live ones at the head and frees the old chunk. All I/O is sequential, and valid data always sits between tail and head."
-    },
-    {
-     "page": 8,
-     "quote": "WiscKey has to make sure that the newly appended valid values and the new tail are",
-     "kind": "method",
-     "note": "GC must fsync the re-appended values and record the new tail in the LSM-tree before it frees space. If a crash comes earlier, the old copies still exist and nothing is lost."
-    },
-    {
-     "page": 8,
-     "quote": "only some prefix of the appended bytes will be added",
-     "kind": "key",
-     "note": "Modern file systems never expose random bytes from a crashed append, only a prefix. So if a value is lost, every later value is lost too. On lookup WiscKey checks that the address is in the valid vLog range and that the stored key matches, and treats a failure as a missing key."
-    }
-   ]
-  },
-  {
-   "title": "3.4 and 3.5 Optimisations and implementation",
-   "page": 8,
-   "summary": "Values are buffered in user space before writing to the vLog, and the LSM-tree log is dropped. The implementation uses fadvise hints, a 32-thread prefetch pool and hole punching to free vLog space.",
-   "notes": [
-    {
-     "page": 8,
-     "quote": "WiscKey buffers values in a userspace buffer",
-     "kind": "method",
-     "note": "Small write() calls cost far more per byte than 4 KB or larger ones. Buffering gives big writes, at the price that unflushed values can be lost on a crash, which matches LevelDB's guarantees for asynchronous writes."
-    },
-    {
-     "page": 9,
-     "quote": "writes to the LSM-tree log file can be avoided without affecting correctness",
-     "kind": "key",
-     "note": "The vLog already records every key, so it can replay the LSM-tree log's job. WiscKey persists a head offset in the LSM-tree and recovery rescans the vLog from there."
-    },
-    {
-     "page": 9,
-     "quote": "we use the hole-punching functionality of modern",
-     "kind": "method",
-     "note": "fallocate hole punching frees physical blocks at the tail of a huge sparse file. The file offset keeps growing, which the authors judge fine given file size limits from 64 TB to 16 EB."
-    }
-   ]
-  },
-  {
-   "title": "4 Evaluation",
-   "page": 9,
-   "summary": "Microbenchmarks and YCSB on a SATA SSD compare WiscKey with LevelDB and RocksDB. Loads are dramatically faster and random lookups win, with small-value range scans on a random-loaded database as the clear exception.",
-   "notes": [
-    {
-     "page": 9,
-     "quote": "Since it does not write to the LSM-tree log and buffers appends",
-     "kind": "result",
-     "note": "Even sequential loads, which trigger no compaction, run 3x faster for small values. WiscKey reaches full device bandwidth from 4 KB values upward."
-    },
-    {
-     "page": 10,
-     "quote": "WiscKey’s throughput is 46",
-     "kind": "result",
-     "note": "On random load WiscKey is 46x LevelDB at 1 KB values and 111x at 4 KB. LevelDB's compaction both eats bandwidth and throttles foreground writes. WiscKey's write amplification falls to nearly 1 at 1 KB."
-    },
-    {
-     "page": 10,
-     "quote": "WiscKey’s throughput is 12",
-     "kind": "result",
-     "note": "Random lookups at 1 KB are 12x faster. The smaller tree and gentler compaction explain this."
-    },
-    {
-     "page": 11,
-     "quote": "However, WiscKey performs 12",
-     "kind": "limitation",
-     "note": "For 64 byte pairs in a randomly loaded database, range scans are 12 times slower, because small parallel random reads do not saturate the SSD. The authors call this a worst case and suggest log reorganisation, and later systems added sorted value-log layouts."
-    },
-    {
-     "page": 11,
-     "quote": "if 100% of data read by the garbage collector is invalid, the throughput is only",
-     "kind": "result",
-     "note": "Foreground throughput drops about 10% when GC frees everything, and about 35% in other cases. WiscKey stays at least 70 times faster than LevelDB while collecting."
-    },
-    {
-     "page": 12,
-     "quote": "for 1-KB values, LevelDB takes 0.7 seconds to recover",
-     "kind": "limitation",
-     "note": "Recovery is slower, 2.6 seconds against 0.7, because it rescans the vLog from the last head. Persisting the head more often trades some write cost for faster restart."
-    },
-    {
-     "page": 12,
-     "quote": "No key-value store can minimize read amplification, write amplification, and space amplification at the same time",
-     "kind": "key",
-     "note": "A concise statement of the amplification trade-off, later formalised as the RUM conjecture. WiscKey buys low I/O amplification with extra space until GC runs, and decouples GC from compaction so it can run when convenient.",
+     "note": "Figure 3 is the evidence for the whole scan design, and it is narrower than the prose suggests. Matching sequential bandwidth needs 32 outstanding requests and requests of at least 16 KB; at 4 KB the parallel curve is still well below sequential, and a 64 B value read still costs a 4 KB page. So the scan argument holds for large values and fails for small ones, which is exactly what Figure 12 later shows. On a modern NVMe drive with a million 4 KB IOPS the small-request gap narrows a lot, which favours the design more today than in 2016.",
      "refs": [
-      "designing-access-methods-the-rum-conjecture-2016"
+      "what-modern-nvme-storage-can-do-2023"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "3.1 Design Goals and 3.2 Key-Value Separation",
+   "page": 5,
+   "summary": "WiscKey keeps LevelDB's API (Put, Get, Delete, Scan, snapshots) and targets small keys with values from 100 B to several KB. Compaction sorts only keys, so the authors argue it moves far fewer bytes; with 16 B keys and 1 KB values the blended write amplification is about 1.14 if keys see ten rewrites and values one. A Put appends the value to the vLog then inserts key to <offset, size> into the tree; a Get looks up the pointer and does one more read. For 100 GB of 1 KB values the tree is about 2 GB, which fits in memory, so the extra read replaces several index and filter reads rather than adding to them.",
+   "notes": [
+    {
+     "page": 6,
+     "quote": "only needs to sort keys, while values can be",
+     "kind": "key",
+     "note": "The core insight in one clause. Sorting exists so that lookups can find keys and scans can walk them in order; neither needs the value bytes to move. What breaks without the value's address in the tree is obvious, but what breaks without values in the tree is subtler: scans lose physical order, and the tree no longer knows when a value's space can be freed. Sections 3.3.1 and 3.3.2 are the price of this sentence."
+    },
+    {
+     "page": 6,
+     "quote": "KB value, and a write amplification of 10 for keys (in the",
+     "kind": "critique",
+     "note": "The 1.14 figure assumes value write amplification of exactly 1, which is true only if garbage collection never moves a live value. It is the same accounting LFS had to face in 1991: cleaning a region where a fraction u is still live rewrites u/(1-u) bytes per byte freed. Clean at 50% live and value write amplification is 2; at 80% it is 5. The formula is correct for a load phase with no overwrites and misleading for a steady-state update workload, which is where the comparison with LevelDB matters.",
+     "refs": [
+      "the-design-and-implementation-of-a-log-structure-1992"
+     ]
+    },
+    {
+     "page": 6,
+     "quote": "then the size of the LSM-tree is only around",
+     "kind": "limitation",
+     "note": "The lookup win depends on this ratio. With 16 B keys and a 12 B pointer, each entry is about 28 B plus tree overhead, so the tree is under 3% of the data for 1 KB values but over 20% for 100 B values. The evaluation machine has 64 GB of RAM against a 2 GB tree, so every lookup finds the pointer in memory. At a terabyte per node with small values the tree no longer fits, and WiscKey pays LSM read amplification plus one extra value read."
+    },
+    {
+     "page": 6,
+     "quote": "deletes it from the LSM tree, without touching the vLog.",
+     "kind": "method",
+     "note": "This sets the invariant the collector depends on: a vLog record is live if and only if the tree's current entry for its key points at its offset. That makes liveness a lookup rather than a reference count, which is cheap to state and has two consequences. Space is not reclaimed until a collector visits the record, so space amplification grows with the update rate; and any reader that still needs an older version (an open snapshot or iterator) is invisible to the check, which section 3.3.2 never addresses."
+    }
+   ]
+  },
+  {
+   "title": "3.3.1 Parallel Range Query",
+   "page": 7,
+   "summary": "Because values are stored in arrival order rather than key order, a scan turns into a sequence of random reads. WiscKey keeps LevelDB's iterator interface and adds prefetching: once it sees consecutive Next or Prev calls it reads ahead a batch of keys from the tree and hands their value addresses to background threads, which read the values into the page cache in parallel. The bet is that only keys need careful layout and that values can be fetched with enough concurrency to fill the device.",
+   "notes": [
+    {
+     "page": 7,
+     "quote": "query. Once a contiguous sequence of key-value pairs is",
+     "kind": "critique",
+     "note": "The prefetcher is a heuristic layered on a synchronous iterator, using 32 blocking threads and the kernel page cache as the hand-off buffer. Table 1 shows the cost: range-query CPU use rises from 11% to 30%. Short scans pay a random read for the first few values before the pattern is detected, and long scans pollute the page cache. With io_uring (2019) or SPDK a single thread could keep the same queue depth, and Badger exposes prefetch size as an iterator option rather than guessing from the access pattern."
+    }
+   ]
+  },
+  {
+   "title": "3.3.2 Garbage Collection",
+   "page": 7,
+   "summary": "A naive collector would scan the whole tree to find live addresses, which only works offline. WiscKey instead stores the key alongside each value in the vLog, keeps live data between a tail and a head, and cleans from the tail: read a few MB, look up each key in the tree to see whether it still points there, append the live ones at the head, fsync, write the new addresses and the new tail into the tree synchronously, and only then punch out the old region. Collection can run continuously, on a threshold or offline.",
+   "notes": [
+    {
+     "page": 7,
+     "quote": "values in the vLog, we also store the corresponding key",
+     "kind": "key",
+     "note": "A small layout change that carries three features. With the key in the record, the collector can test liveness by asking the tree, recovery can rebuild tree entries by replaying the vLog (section 3.4.2), and reads can detect a pointer that lands on the wrong record (section 3.3.3). The price is duplicated key bytes, negligible for 16 B keys and 1 KB values but significant for long keys and small values, which again argues for applying separation only to large values."
+    },
+    {
+     "page": 7,
+     "quote": "valid (not yet overwritten or deleted) by querying the",
+     "kind": "critique",
+     "note": "Three problems hide in this check. First, a user Put of the same key between the collector's check and its pointer update can be overwritten by the relocated old value; Titan later added a write callback that re-checks the pointer atomically for this reason. Second, the check uses the latest version, so a value needed only by an open snapshot is reclaimed. Third, cleaning strictly from the tail ignores data temperature: cold live values are copied on every pass, the exact failure LFS's cost-benefit cleaner was designed to avoid and HashKV (2018) revisited.",
+     "refs": [
+      "the-design-and-implementation-of-a-log-structure-1992"
+     ]
+    },
+    {
+     "page": 8,
+     "quote": "these new value’s addresses and current tail to the LSM-",
+     "kind": "method",
+     "note": "The ordering is the right one: relocated values are durable before the tree points at them, and the tail moves only after both, so a crash at any step leaves either the old copy or the new copy reachable. The cost is that every cleaning round performs a synchronous tree write, and the relocated pointers enter the memtable like user writes, so collection generates compaction work in the key tree. The paper does not measure that feedback."
+    }
+   ]
+  },
+  {
+   "title": "3.3.3 Crash Consistency",
+   "page": 8,
+   "summary": "LSM stores promise atomic inserts and that recovery yields a prefix of the insert order. WiscKey argues it keeps both: since the vLog is only appended to, a crash loses a suffix of it, and a key whose value fell in the lost suffix is detected at read time because its pointer falls outside the valid range or the record's key does not match. The key is then deleted and the read returns not found. Synchronous inserts flush the vLog before writing the tree.",
+   "notes": [
+    {
+     "page": 8,
+     "quote": "i.e., only some prefix of the appended bytes will be added",
+     "kind": "hindsight",
+     "note": "The prefix property is what lets a single append stand in for a write-ahead log record, and it is correct for ext4 ordered mode, XFS and btrfs as ALICE characterised them. Later systems chose not to depend on it. Badger frames every vLog entry with a CRC and truncates at the first bad record on open; RocksDB's blob files carry per-record checksums and footers. The design survived; the reliance on file-system behaviour did not.",
+     "refs": [
+      "all-file-systems-are-not-created-equal-2014"
+     ]
+    },
+    {
+     "page": 8,
+     "quote": "WiscKey assumes that the value was lost",
+     "kind": "critique",
+     "note": "Treating any mismatch as crash loss and silently deleting the key is too generous. A mismatch can also come from a bug, a misdirected write or media corruption, and in those cases turning a read into a delete destroys evidence and converts corruption into apparent data loss. A production engine should distinguish a pointer past the recovered head (expected after a crash) from a pointer inside the valid range that lands on the wrong record (a fault that should surface as an error)."
+    }
+   ]
+  },
+  {
+   "title": "3.4 Optimizations and 3.5 Implementation",
+   "page": 8,
+   "summary": "Small write() calls dominate load time on fast devices (Figure 6), so WiscKey buffers vLog appends in user space and flushes them in large writes or on a synchronous insert. Because the vLog already holds every key in insertion order, the LSM-tree's own write-ahead log is dropped; the vLog head is recorded in the tree periodically and recovery replays the vLog from there. The implementation is LevelDB 1.18 with fadvise hints, a 32-thread prefetch pool and fallocate hole punching to free cleaned regions of a single growing file.",
+   "notes": [
+    {
+     "page": 8,
+     "quote": "consistency guarantee obtained is similar to LevelDB.",
+     "kind": "critique",
+     "note": "Not quite. LevelDB with sync off still issues a write() per batch, so acknowledged data sits in the kernel page cache and survives a process crash; only a machine crash loses it. WiscKey's buffer lives in user space, so a process crash (an OOM kill, a segfault elsewhere in the host program) loses acknowledged writes too. For an embedded engine that runs inside a database server, process crashes are the common case, so this is a weaker guarantee than the sentence suggests."
+    },
+    {
+     "page": 9,
+     "quote": "the previous section. Hence, writes to the LSM-tree log",
+     "kind": "hindsight",
+     "note": "Badger adopted this directly: its value log is its write-ahead log, and small values are kept inline in the tree with the log replayed from a recorded head. RocksDB's integrated BlobDB and Titan kept the ordinary WAL, because the blob file is written during flush and compaction rather than on the write path, which keeps WAL semantics, replication hooks and column-family atomicity unchanged. Removing the log is also the main reason for the 3x sequential-load gain on small values, which has nothing to do with separation."
+    }
+   ]
+  },
+  {
+   "title": "4.1 Microbenchmarks",
+   "page": 9,
+   "summary": "On a two-socket Xeon with 64 GB of RAM and a 500 GB Samsung 840 EVO SATA SSD, with compression off and 16 B keys, the authors load 100 GB sequentially and randomly with values from 64 B to 256 KB. WiscKey saturates the device on random load above 4 KB values while LevelDB crawls at 2 to 4 MB/s; random lookups are up to 12x faster at 1 KB; scans lose 12x at 64 B and win up to 8.4x at large values. Garbage collection costs 10 to 35% of load throughput, recovery takes 2.6 s against 0.7 s, and WiscKey uses more space until it cleans.",
+   "notes": [
+    {
+     "page": 9,
+     "quote": "The storage device used is a 500-GB Samsung 840 EVO",
+     "kind": "critique",
+     "note": "A consumer TLC SATA drive with an SLC write cache, about 500 MB/s and modest queue-depth scaling. It is the device that makes small random reads look expensive (hurting scans) and makes LevelDB's single-threaded compaction look terrible (helping loads). Server NVMe drives of the time already offered several times the parallel IOPS. The direction of the results would likely hold, but the magnitudes are tied to this drive and to a database larger than RAM but with a key tree smaller than RAM."
+    },
+    {
+     "page": 9,
+     "quote": "for different value sizes. We disable data compression",
+     "kind": "critique",
+     "note": "Disabling compression simplifies the byte accounting but changes the comparison. Production LSM stores compress data blocks, which shrinks the bytes LevelDB rewrites during compaction and narrows WiscKey's write advantage for compressible values. The vLog stores values individually, where block compression is far less effective, so WiscKey's space amplification would look worse. Integrated BlobDB later added per-blob compression to address this."
+    },
+    {
+     "page": 10,
+     "quote": "and 111 × of LevelDB for the 1-KB and 4-KB value size",
+     "kind": "result",
+     "note": "The 111x is real but describes LevelDB's failure more than WiscKey's success. LevelDB has one compaction thread and stalls writers when L0 exceeds eight files, so a 100 GB random load runs at 2 to 4 MB/s on a 400 MB/s device. RocksDB's multi-threaded compaction exists to fix exactly that, yet in Figure 15 default RocksDB loads at 0.74K ops/s, slower than LevelDB's 1.6K, which says more about its untuned settings than about LSM-trees. The fair claim is that separation removes the compaction bottleneck; the specific multiplier depends on how bad the baseline's compaction is."
+    },
+    {
+     "page": 10,
+     "quote": "more than 12, while that of WiscKey decreases quickly",
+     "kind": "critique",
+     "note": "Figure 10's near-1 write amplification excludes deferred work. db_bench's random load draws keys uniformly with replacement, so roughly a third of the inserts overwrite earlier keys and leave dead values in the vLog; Figure 14 shows the resulting space overhead. Those bytes will be read and partly rewritten by the collector later, and none of that appears here. A fair comparison would run until space amplification reaches a fixed target and report total bytes written per user byte."
+    },
+    {
+     "page": 11,
+     "quote": "of LevelDB. However, WiscKey performs 12 × worse",
+     "kind": "result",
+     "note": "The clearest loss in the paper. A 64 B value costs a whole 4 KB page read, so a scan reads about 64 times more data than it returns, and even 32 threads cannot hide that on a SATA drive. The sequential-load scan is still 25% slower because the vLog repeats each key. This is the case for size-based separation: values small enough to share a page should stay in the tree, which is what the min_blob_size setting in RocksDB and the value threshold in Badger and Titan do."
+    },
+    {
+     "page": 11,
+     "quote": "put drops about 35% since the garbage collection thread",
+     "kind": "critique",
+     "note": "The GC experiment is narrow. Deletions are uniform, values are 4 KB (the friendliest size), and the run is short, so it measures one cleaning pass rather than the steady state where the collector must keep pace with an update stream. It also does not report how much space overhead the system settles at for a given throughput, which is the trade-off an operator actually tunes. Skewed updates, where cold live data piles up at the tail, are the case HashKV (2018) later showed to be expensive."
+    }
+   ]
+  },
+  {
+   "title": "4.2 YCSB Benchmarks",
+   "page": 13,
+   "summary": "On a 100 GB database with 1 KB and 16 KB values, WiscKey beats LevelDB and RocksDB on all six YCSB workloads, including a variant with garbage collection running continuously. The margin is largest on load and update-heavy workloads and smaller on read-heavy Zipf workloads where hot items are cached. Workload E's short scans favour WiscKey because each scan starts with a random lookup and returns at most 100 pairs.",
+   "notes": [
+    {
+     "page": 13,
+     "quote": "SSD-optimized version of LevelDB with many optimiza",
+     "kind": "critique",
+     "note": "RocksDB is used with default settings, which in 2015 meant small write buffers, a modest block cache, no pinned index and filter blocks, and conservative compaction threads. Anyone running RocksDB on 100 GB would tune those, and tuned RocksDB closes much of the read gap. The comparison shows that separation wins against defaults; it does not show the gap against a tuned leveled or universal configuration, which is the alternative an engineer would actually weigh."
+    },
+    {
+     "page": 13,
+     "quote": "For reads, the Zipf distribution used in most workloads",
+     "kind": "result",
+     "note": "Read the bar labels in Figure 15 against both baselines. Against LevelDB the read workloads still show gains near 20x, because LevelDB's point reads are crippled by its table cache. Against RocksDB the picture is closer to reality: at 1 KB values about 8x on update-heavy A but only about 2x to 2.6x on read-heavy B and C, since a Zipf key distribution keeps the hot set cached for every engine. With a warm cache, separation helps reads mostly by freeing device bandwidth from compaction. Workload E runs at roughly 20 to 130 scans per second for all systems, so its ratios rest on small absolute numbers."
+    }
+   ]
+  },
+  {
+   "title": "5 Related Work",
+   "page": 14,
+   "summary": "The authors place WiscKey between hash-indexed log stores (FAWN, FlashStore, SkimpyStash, BufferHash, SILT), which share the log layout but drop ordered scans, and LSM optimisations (bLSM, VT-tree, LOCS, LSM-trie, RocksDB), which keep values in the merge path. Systems that already separated index from data (Walnut, IndexFS, Purity) are acknowledged, and the claim of novelty is generality and completeness rather than the idea itself.",
+   "notes": [
+    {
+     "page": 14,
+     "quote": "a more generic and complete manner, and optimize both",
+     "kind": "context",
+     "note": "This is a fair statement of the contribution. Separating a sorted index from an append-only data log is old: Bitcask and FAWN, log-structured file systems, Purity's flash array and Atlas all did it. What WiscKey added was the full engineering inside an ordered, snapshot-capable LSM store, and a public, measurable prototype. That is also why it became the reference: Badger's README cites it, and the follow-up literature (HashKV, DiffKV, Parallax) uses it as the baseline.",
+     "refs": [
+      "the-design-and-implementation-of-a-log-structure-1992"
      ]
     }
    ]
   }
  ],
+ "evaluation": "The setup is one machine: two Xeon E5-2667 v2 sockets, 64 GB of RAM, Linux 3.14 on ext4, and a 500 GB Samsung 840 EVO SATA SSD rated at 500 MB/s reads and 400 MB/s writes. Keys are 16 B, values range from 64 B to 256 KB, compression is off, and the database is 100 GB. Baselines are LevelDB 1.18 for the microbenchmarks and LevelDB plus default-configured RocksDB for YCSB.\n\nThe numbers that matter are the random-load throughput (Figure 9) and write amplification (Figure 10), the random-lookup throughput (Figure 11), and the scan figure (Figure 12), because those three show both where separation wins and where it loses. Read Figure 12 with the device curve in Figure 3 next to it: the scan loss for small values is the device's small-request random-read throughput, and the crossover near 4 KB is where 32-way parallel reads approach sequential bandwidth.\n\nWhat is missing or weak:\n\n- **A steady state with garbage collection.** Figure 10 and the headline load numbers exclude collection, although the uniform random load leaves about a third of the values dead. The GC experiment (Figure 13) is one cleaning pass with uniform deletes at 4 KB. There is no curve of throughput against space overhead under a continuous update stream, and no skewed-update case.\n- **A strong baseline.** LevelDB's single compaction thread and L0 stalls explain most of the 46x to 111x load gaps; RocksDB appears only in YCSB and only with default settings. Tuned universal compaction, the obvious write-optimised alternative, is absent.\n- **Tail latency.** Every result is mean throughput. Separation changes stall behaviour and collection adds background I/O; p99 numbers would show whether it smooths or worsens the tail.\n- **Memory sensitivity.** The 2 GB key tree fits easily in 64 GB, and LevelDB's 100 GB does not. A run where the key tree exceeds memory would show where the lookup advantage ends.\n- **Compression and snapshots.** Both are features the design goals promise; neither is exercised.\n\nThe qualitative claims follow from the evidence: separation cuts compaction bytes, makes the tree cacheable and speeds loads and point reads for values of about 1 KB and up. The magnitudes do not transfer, and the claim that collection is lightweight is asserted more than measured.",
+ "strengths": [
+  {
+   "point": "One idea that changes the cost structure",
+   "detail": "Removing value bytes from compaction lowers write amplification by roughly the key-to-value size ratio, and it does so for any key distribution, unlike VT-tree's trick that helps only already-sorted input. Figure 10 shows LevelDB above 12 and WiscKey near 1 at 1 KB values, and the same lever is what every later blob-separation feature pulls."
+  },
+  {
+   "point": "Keeps the ordered API",
+   "detail": "Unlike FAWN, SILT and other hash-indexed log stores, WiscKey keeps range queries, iterators and the LevelDB interface, so it can sit under a database or a file system's metadata. That is what made it adoptable: Badger replaced RocksDB under Dgraph with the same semantics."
+  },
+  {
+   "point": "Small cacheable index as a read optimisation",
+   "detail": "The paper notices that the write-side change also helps reads: a 2 GB key tree for 100 GB of data stays in memory, so a point lookup costs one value read instead of several index, filter and data block reads. This second-order effect is easy to miss and explains the 12x lookup gain at 1 KB values."
+  },
+  {
+   "point": "Careful crash ordering and a self-describing log",
+   "detail": "Storing the key next to each value lets one log serve as write-ahead log, collector input and corruption check. The GC sequence (append, fsync, synchronous pointer and tail update, then free) is correct at every crash point, and the authors test the write path with ALICE rather than arguing informally."
+  },
+  {
+   "point": "Reports its own losses",
+   "detail": "The paper shows the 12x scan loss at 64 B, the 25% loss even on sorted data, the slower recovery and the higher space use before collection. Those results are exactly the ones later systems used to design size thresholds and better collectors, so the honesty made the work more useful."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Garbage collection is priced at almost zero",
+   "detail": "The 1.14 write amplification assumes values are written once, while a log cleaner rewrites u/(1-u) bytes per byte freed at live fraction u. Tail-first cleaning ignores temperature, so cold live values are copied on every pass under skewed updates. HashKV (2018) and later DiffKV (2021) and integrated BlobDB (2021) exist largely to fix this."
+  },
+  {
+   "point": "Snapshot and concurrency gaps in the collector",
+   "detail": "Liveness is checked against the newest version, so values still visible to an open snapshot or iterator can be reclaimed, even though snapshots are a stated goal. The check-then-update sequence can also race with a user Put and resurrect an old value. Titan added an atomic write callback, and Badger tracks discard statistics and read timestamps, to close these holes."
+  },
+  {
+   "point": "Small values are a loss",
+   "detail": "Below about 1 KB the extra pointer, the duplicated key in the vLog and page-granular random reads make scans much slower and save little write traffic. The paper treats this as unrealistic, but small values are common in production; every successor applies separation only above a configurable size."
+  },
+  {
+   "point": "Weak baselines inflate the headline",
+   "detail": "LevelDB's single compaction thread, 2 MB tables and 1,000-file table cache produce much of the 111x load gap and the 327 read amplification. RocksDB is run with defaults and only in YCSB. The design is sound, but the multipliers in the abstract should not be quoted as properties of key-value separation."
+  },
+  {
+   "point": "Durability claims rest on environment details",
+   "detail": "Crash consistency relies on prefix-append semantics that depend on the file system and its mount mode, and the user-space write buffer loses acknowledged writes on a process crash, which LevelDB's page-cache writes do not. Production systems added per-record checksums and kept clearer durability contracts."
+  },
+  {
+   "point": "No tail latency, compression or long-running results",
+   "detail": "All numbers are mean throughput over runs of minutes, with compression disabled. Space amplification under continuous updates and p99 latency during collection, the two things an operator would ask about first, are not reported."
+  }
+ ],
+ "hindsight": "Key-value separation became a standard tool rather than a standard default. **Badger** (Dgraph Labs, 2017) is the most direct descendant: a Go engine whose README cites WiscKey, with the value log as its write-ahead log and a size threshold below which values stay inline in the tree. **Titan** (PingCAP, 2019) added blob files to RocksDB for TiKV, and TiDB later enabled it by default for new clusters; its collector uses per-file discardable ratios and a write callback so relocation cannot overwrite a newer user write. RocksDB's original stacked BlobDB was replaced around 2021 (RocksDB 6.18) by an **integrated BlobDB**, where blob files are written during flush and compaction, garbage is tracked per file, and old blobs are relocated as part of compacting the keys that point to them, so no separate liveness lookup is needed. CockroachDB's Pebble added value separation in its 2025 releases. TerarkDB at ByteDance shipped a similar design.\n\nThe research line went mostly after the collector. **HashKV** (USENIX ATC 2018) partitions the value store by key hash and separates hot and cold data, because WiscKey's tail-first cleaning copies cold values repeatedly under skew. **UniKV** (ICDE 2020), **DiffKV** (ATC 2021) and **Parallax** (SoCC 2021) treat small, medium and large values differently, which is the size threshold idea made systematic. The underlying lesson is one LFS had already taught in 1991: a log-structured store lives or dies by its cleaner, and greedy or cost-benefit segment selection with temperature separation beats oldest-first.\n\nOther threads made WiscKey's specific trade less central. **Dostoevsky** (2018) and RocksDB's universal compaction showed that tiering reduces write amplification for all value sizes without separating anything, at some read cost. **Monkey** (2017) and pinned index and filter blocks fixed much of the read amplification the paper measured in LevelDB. And with NVMe drives, CPU and software overhead, not device bandwidth, became the bottleneck: **KVell** (SOSP 2019) dropped on-disk sorting entirely and kept the index in memory, and the 2023 study of what modern NVMe can do showed that a well-written engine can drive millions of IOPS, which makes parallel value fetches cheap but also exposes the per-request overhead that WiscKey's thread pool would add.\n\nWhat aged well: the core claim that compaction should not move large values, the self-describing log record, and the GC crash ordering. What did not: oldest-first cleaning over one huge file, unconditional separation for every value, removing the WAL as a general recommendation, and reliance on file-system append semantics without checksums. The same separation now also appears at cluster scale, with metadata in an LSM-tree on local NVMe and large objects in a blob tier or object store.",
+ "future": "Keep the separation, the key in every value record and the crash ordering of relocation. Change most of the rest.\n\nSeparate by size and by temperature. Values below a few hundred bytes, or below the device's efficient read size, stay in the tree; large values go to blob files. Partition blob files by key range or hash, and by observed update frequency, so hot values are collected often and cold ones rarely, as HashKV argued.\n\nFold relocation into compaction. When the tree compacts a range, it already holds the keys and pointers; that is the cheapest moment to decide whether a referenced blob file is worth rewriting, as integrated BlobDB does with an age cutoff. A separate liveness pass then becomes a background repair tool rather than the main mechanism.\n\nUse modern I/O. With io_uring or SPDK, scan prefetching needs no thread pool, and queue depth can be set per iterator. On zoned namespace SSDs, blob files map naturally onto zones that are reset whole, which removes hole punching and device-level garbage collection together.\n\nMeasure what operators care about: total bytes written per user byte and space amplification in steady state under skewed updates, p99 latency while collection runs, and behaviour when the key tree no longer fits in memory.\n\nOpen problems remain. Choosing the separation threshold and the space-versus-write-amplification target automatically for a changing workload is still mostly manual tuning. Snapshot-aware collection that does not pin whole files for long-running readers is unsolved in general. And in disaggregated deployments, where the blob tier is object storage with high latency and per-request cost, the scan problem returns in a harsher form than it had on a SATA SSD.",
+ "refs": [
+  "the-lsm-tree-1996",
+  "bigtable-2006",
+  "all-file-systems-are-not-created-equal-2014",
+  "the-design-and-implementation-of-a-log-structure-1992",
+  "dostoevsky-2018",
+  "monkey-optimal-navigable-key-value-store-2017",
+  "what-modern-nvme-storage-can-do-2023",
+  "tidb-2020",
+  "cockroachdb-2020"
+ ],
  "terms": [
   {
-   "term": "vLog",
-   "meaning": "WiscKey's value log: an append-only file holding (key size, value size, key, value) records."
+   "term": "Key-value separation",
+   "meaning": "Storing only keys and a pointer to the value in the sorted LSM-tree, with values kept in an append-only log outside the compaction path."
+  },
+  {
+   "term": "vLog (value log)",
+   "meaning": "WiscKey's append-only file of (key size, value size, key, value) records, with a head where appends go and a tail where garbage collection starts."
   },
   {
    "term": "Write amplification",
-   "meaning": "Bytes written to the device divided by bytes the user wrote."
+   "meaning": "Bytes written to the device divided by bytes the user asked to write. In this paper it counts compaction rewrites but not the deferred rewrites of value-log cleaning."
   },
   {
    "term": "Read amplification",
-   "meaning": "Bytes read from the device divided by bytes the user asked for."
+   "meaning": "Bytes read from the device per byte returned to the user. LevelDB's 327 at 100 GB comes from re-reading index and filter blocks of many uncached tables."
+  },
+  {
+   "term": "Space amplification",
+   "meaning": "On-disk size divided by logical data size. WiscKey raises it, because dead values stay in the vLog until a collector reaches them."
   },
   {
    "term": "Head and tail",
-   "meaning": "The vLog's append end and its garbage-collection end. Only the span between them holds valid values."
+   "meaning": "The two ends of the valid region of the vLog. Both are persisted as special keys in the LSM-tree so that recovery and collection can find them."
   },
   {
-   "term": "Compaction",
-   "meaning": "Merging sorted files from one LSM level into the next to keep keys sorted and drop obsolete entries."
+   "term": "Prefix-append property",
+   "meaning": "The behaviour of ext4 ordered mode, XFS and btrfs that a crash during an append leaves the file with some prefix of the appended bytes, never garbage or a non-prefix subset."
   },
   {
    "term": "Hole punching",
-   "meaning": "A file-system call that frees the blocks of part of a file without changing its length."
+   "meaning": "fallocate with FALLOC_FL_PUNCH_HOLE, which frees the physical blocks behind a byte range of a file without changing its size. WiscKey uses it to release cleaned regions."
+  },
+  {
+   "term": "Leveled compaction",
+   "meaning": "The LevelDB policy where each level is about ten times larger than the one above and holds non-overlapping files, so a byte is rewritten roughly once per level crossing, up to ten times per merge."
+  },
+  {
+   "term": "L0 stall",
+   "meaning": "LevelDB's throttling of foreground writes when level 0 holds more than eight overlapping files, which is why its random load runs at a few MB/s."
+  },
+  {
+   "term": "Range-query prefetching",
+   "meaning": "WiscKey's detection of consecutive iterator steps followed by parallel background reads of the upcoming values into the page cache."
+  },
+  {
+   "term": "Cleaning cost",
+   "meaning": "From LFS: reclaiming a region whose live fraction is u rewrites u/(1-u) bytes per byte freed, the term missing from WiscKey's write-amplification estimate."
   }
  ],
  "questions": [
-  "Why does separating values from keys cut write amplification, and for what value sizes does the saving disappear?",
-  "How does WiscKey make range queries on unsorted values tolerable, and when does that approach still fail?",
-  "Why is it safe to remove the LSM-tree's write-ahead log in WiscKey?",
-  "What property of file-system appends does the crash-consistency argument depend on, and what checks happen on a lookup?",
-  "WiscKey trades space and recovery time for lower I/O amplification. Where does each cost show up in the evaluation?"
+  {
+   "q": "Key-value separation lowers write amplification. Where does the cost go, and how would you account for it honestly?",
+   "a": "It moves to value-log garbage collection and to space. A cleaner that reclaims regions with live fraction u rewrites u/(1-u) bytes per byte freed, so a store cleaned at 50% live has value write amplification of about 2, not 1. The honest metric is total device bytes written per user byte in steady state, at a fixed space-amplification target, under the real update skew. WiscKey reports load-phase write amplification without collection, which overstates the gain."
+  },
+  {
+   "q": "Why are WiscKey's point lookups faster than LevelDB's despite the extra read?",
+   "a": "Because the key tree is small. With 16 B keys, 12 B pointers and 1 KB values the tree is about 2% of the data, so for 100 GB it is about 2 GB and stays in memory, and a lookup costs one device read for the value. LevelDB's tree is the whole 100 GB, its default table cache keeps only 1,000 of about 50,000 files open, and each miss re-reads index and filter blocks. The advantage disappears if values are small or the key tree outgrows memory."
+  },
+  {
+   "q": "When would you not use key-value separation?",
+   "a": "When values are small (below roughly a page or a few hundred bytes), because the pointer and duplicated key cost almost as much as the value and scans become random page reads; Figure 12 shows a 12x loss at 64 B. When the workload is dominated by long range scans over data written in random order. When storage is a hard disk, where random value reads are fatal. And when space is the binding constraint, since dead values wait for the collector. Modern engines solve this with a per-value size threshold."
+  },
+  {
+   "q": "Walk through WiscKey's garbage collection. What can go wrong under concurrency?",
+   "a": "It reads a chunk from the tail, checks each record's key in the tree, appends live values at the head, fsyncs, writes the new pointers and the new tail synchronously into the tree, then punches out the old chunk. The crash ordering is correct. Under concurrency, a user Put of the same key between the check and the pointer update can be clobbered by the relocated old value, so the update must be a conditional write that re-checks the pointer, as Titan does with a write callback. The liveness check also ignores open snapshots, which may still need old values."
+  },
+  {
+   "q": "How does WiscKey get rid of the LSM-tree's write-ahead log, and would you do the same in production?",
+   "a": "Each vLog record contains its key, so the vLog is already an ordered log of inserts. WiscKey records the vLog head in the tree at memtable flush and, on recovery, replays from that head and reinserts keys. Badger does this. I would be careful: it ties recovery time to memtable size, couples WAL semantics to blob layout, and complicates replication that ships the WAL. RocksDB's integrated BlobDB keeps the normal WAL and writes blobs at flush, which keeps those properties."
+  },
+  {
+   "q": "Is the 111x load speedup a fair number to quote?",
+   "a": "No. It compares against LevelDB, whose single compaction thread and L0 write stalls hold random load to 2 to 4 MB/s on a 400 MB/s drive, with compression off, and before any garbage collection. In YCSB, default RocksDB loads even more slowly than LevelDB (0.74K against 1.6K ops/s), a sign that it was not tuned; a RocksDB with more write buffers, compaction threads or universal compaction would narrow the gap a lot. The qualitative claim, that removing values from compaction removes the compaction bottleneck for large values, is the part that holds."
+  },
+  {
+   "q": "Is WiscKey's crash consistency sound?",
+   "a": "On the file systems it names, mostly yes. Appends are prefix-preserving, values are fsynced before pointers in synchronous mode, and a read verifies that the record at the pointer has the right key. The weak points are reliance on file-system behaviour that differs by mode, the absence of checksums by default, a user-space buffer that loses data on process crash, and treating any mismatch as crash loss by deleting the key. ALICE testing covered a few Put calls, not a garbage-collection round."
+  },
+  {
+   "q": "How does WiscKey's value-log cleaner relate to LFS, and what lessons did it miss?",
+   "a": "It is the LFS segment cleaner applied to values: free space by copying live data from old regions to the head. LFS found that oldest-first cleaning performs badly under skew and that choosing segments by cost-benefit and separating hot from cold data cuts cleaning cost sharply. WiscKey cleans strictly from the tail, so cold live values are rewritten on every pass. HashKV and the per-file garbage statistics in Badger, Titan and BlobDB applied the LFS lessons."
+  }
  ],
  "related": [
   {
    "id": "the-lsm-tree-1996",
-   "why": "The data structure WiscKey modifies; its compaction trade-off is the thing being rethought for SSDs."
+   "why": "The structure WiscKey modifies; its disk-era cost model is exactly what the paper argues SSDs invalidate."
   },
   {
-   "id": "designing-access-methods-the-rum-conjecture-2016",
-   "why": "Frames the read, update and memory overhead trade-off that WiscKey's closing discussion touches."
+   "id": "the-design-and-implementation-of-a-log-structure-1992",
+   "why": "LFS's segment cleaner is the ancestor of the vLog collector, and its cost-benefit and hot-cold lessons are what later fixes to WiscKey applied."
   },
   {
-   "id": "monkey-optimal-navigable-key-value-store-2017",
-   "why": "Another way to cut LSM read cost, by tuning Bloom filters per level."
+   "id": "all-file-systems-are-not-created-equal-2014",
+   "why": "ALICE, from the same group, characterises the prefix-append behaviour WiscKey relies on and is the tool used to test it."
   },
   {
    "id": "dostoevsky-2018",
-   "why": "Tunes LSM merge policy to the workload instead of separating values."
+   "why": "Reduces LSM write amplification by changing merge policy rather than layout, the main alternative to key-value separation."
   },
   {
-   "id": "optimizing-space-amplification-in-rocksdb-2021",
-   "why": "RocksDB's practical treatment of space amplification in a production LSM."
+   "id": "monkey-optimal-navigable-key-value-store-2017",
+   "why": "Attacks LSM read cost through bloom filter allocation, complementary to WiscKey's smaller-tree argument."
+  },
+  {
+   "id": "what-modern-nvme-storage-can-do-2023",
+   "why": "Shows what NVMe parallelism makes possible today, which changes the economics of WiscKey's random value reads and its thread-pool prefetcher."
+  },
+  {
+   "id": "tidb-2020",
+   "why": "TiKV under TiDB ships Titan, a production descendant of WiscKey's design built as a RocksDB plugin."
   },
   {
    "id": "bigtable-2006",
-   "why": "Origin of the SSTable and memtable design that LevelDB and WiscKey inherit."
-  },
-  {
-   "id": "f2fs-2015",
-   "why": "A flash-friendly log-structured file system with similar write-pattern concerns."
+   "why": "Bigtable and its open-source descendant LevelDB established the LSM design that WiscKey forks."
   }
  ]
 }

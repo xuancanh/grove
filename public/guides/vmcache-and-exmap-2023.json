@@ -1,240 +1,477 @@
 {
  "id": "vmcache-and-exmap-2023",
- "tldr": "vmcache is a buffer manager that uses the CPU's virtual memory hardware to translate page ids to pointers, while the database keeps control of reading, writing and evicting pages. exmap is a Linux kernel module that removes the page-table bottlenecks that otherwise cap vmcache on fast NVMe SSDs.",
- "why": "Buffer managers faced a trade-off. Hash-table translation is flexible but slow on every cache hit. Pointer swizzling is fast but needs invasive changes to each data structure and cannot represent graphs or multiple references to a page. mmap is fast but gives eviction to the OS, which breaks transactions. This paper claims a fourth route: use the page table for translation and keep eviction in user space, with a small kernel extension for scalability.",
+ "version": 2,
+ "tldr": "vmcache is a database buffer pool that uses the CPU's page table, rather than a hash table or swizzled pointers, to turn page ids into addresses: it reserves anonymous virtual memory as large as the database, reads pages into place itself and evicts them with madvise, so the DBMS keeps full control of I/O and eviction while hits cost a plain memory access. A separate 64-bit state word per page carries latches and an optimistic-read version, and the zero page that appears after eviction makes optimistic reads safe without epochs. exmap is a Linux kernel module that removes the TLB-shootdown and page-allocator bottlenecks that make the basic design kernel-bound on fast SSDs. Verdict: a genuinely simpler third option between hash tables and swizzling, with an honest evaluation that shows a draw with LeanStore out of memory, and a kernel module that has stayed outside mainline.",
+ "why": "Every engine that caches pages from SSD must choose how to translate page ids, and every interview that mentions mmap ends with what a database should do instead. vmcache is the cleanest current answer: borrow the MMU for translation, keep faulting and eviction in the database. It also teaches why OS virtual memory primitives, designed for general processes, become the bottleneck at millions of I/Os per second.",
+ "context": "A buffer manager's core job is to map a page identifier to the memory holding that page, if it is cached. For forty years the standard answer was a hash table keyed by page id (Effelsberg and Haerder, 1984), which is simple and lets pages reference each other arbitrarily but charges a dependent lookup on every hit. That cost was invisible when a miss meant a 10 ms disk seek and became dominant once data mostly fitted in memory: Harizopoulos and colleagues found in 2008 that buffer management was one of the largest overheads in an in-memory OLTP engine.\n\nTwo answers emerged. Main-memory systems such as Hekaton, HyPer and Silo dropped the buffer pool altogether, but DRAM prices stopped falling in the 2010s while NVMe SSDs became 20 to 50 times cheaper per byte and reached a million random reads per second each. **Pointer swizzling**, revived by Graefe and colleagues (VLDB 2014) and made fast by **LeanStore** (2018) and **Umbra** (2020), replaces a child's page id with its memory address inside the parent while it is cached, so hits cost nothing. But swizzling is invasive: every buffer-managed data structure must be written for it, unswizzling a page requires finding and latching its unique parent, and anything with more than one incoming reference (B+-tree leaf sibling links, graphs, secondary indexes pointing at tuples) needs workarounds.\n\nThe third option, letting the OS do it with **mmap**, was the subject of Crotty, Leis and Pavlo's CIDR 2022 critique. mmap gives TLB-speed hits but hands eviction to the kernel, which can write a dirty page before its log record is durable and so breaks ARIES-style WAL, and it hides I/O stalls inside page faults with no asynchronous interface. Its measurements also showed Linux's page-fault and eviction path falling far short of NVMe bandwidth, by roughly 20 times for scans across ten SSDs.\n\nViktor Leis, an author of both LeanStore and the mmap critique, with OS researchers from Hamburg, asked whether the database can use the page table for translation without giving up control. The bet has two halves. First, that standard POSIX primitives already allow it: anonymous memory, explicit pread into the mapped range, and madvise to drop pages. Second, that where Linux's implementation of those primitives cannot keep up with modern SSDs, the fix is a narrower kernel interface with different semantics (batched frees, a process-private page pool), not a smarter buffer manager. The paper grew out of a 2021 Dagstuhl seminar on data structures for modern memory and storage, and it is explicitly a DBMS and OS co-design.",
  "contributions": [
-  "vmcache: map storage into anonymous virtual memory, read pages in with pread and evict with madvise(MADV_DONTNEED), so translation is done by the MMU and the DBMS decides everything else.",
-  "A 64-bit page state per storage page that supports exclusive locks, shared locks and optimistic versioned reads, with clock-style eviction in batches.",
-  "Variable page sizes that are any multiple of 4 KB, with no fragmentation, because contiguous virtual ranges can map to scattered physical pages.",
-  "exmap: a kernel module with batched frees, no zeroing, per-thread free lists and no TLB shootdown on allocation, which brings page table operations up to NVMe speed.",
-  "An evaluation showing vmcache with exmap matches LeanStore and beats WiredTiger and LMDB, with allocation up to 301M ops/s."
+  "vmcache: a buffer manager that maps the whole database into anonymous virtual memory at page id times page size, reads and writes pages explicitly and evicts with MADV_DONTNEED, so translation is done by the MMU and control stays with the DBMS.",
+  "A 64-bit per-page state word combining exclusive and shared latches, a clock mark and a 56-bit version counter, supporting optimistic reads that need no epoch-based reclamation because an evicted page reads as zeros and fails validation.",
+  "Variable-size pages as any multiple of 4 KB, contiguous in virtual memory but not in physical memory, which removes chunking for large strings and compressed column chunks without memory fragmentation.",
+  "An analysis showing Linux page allocate-and-free tops out at 1.51M operations per second on 128 threads, with 79% of CPU time in TLB shootdowns, roughly one SSD's worth of random reads.",
+  "exmap, a loadable Linux module with batched frees, shootdown-free allocation, per-thread private page pools, lock-free page-table updates and a proxy file descriptor that combines allocation and scattered reads, reaching up to 301M operations per second."
  ],
  "sections": [
   {
-   "title": "1 Introduction and 2 Background",
+   "title": "1 Introduction",
    "page": 1,
-   "summary": "Lays out the design space of buffer managers (mmap, hash table, pointer swizzling) and what each gives up, then states the two contributions.",
+   "summary": "The introduction recalls the long-standing mismatch between what operating systems offer and what databases need. The OS has privileged control of the page table and offers transparent caching through mmap, but the database loses control of faulting and eviction and Linux's implementation is too slow for NVMe. Databases therefore build their own buffer pools, either with a hash table (slow hits) or pointer swizzling (hard to implement, no graphs). The paper proposes using hardware virtual memory as the translation layer while the database keeps control, plus a kernel extension for when the standard primitives do not scale.",
    "notes": [
     {
      "page": 1,
-     "quote": "Two major problems of mmap are that (1) the",
+     "quote": "raised four decades ago [40], and the situation has not improved",
      "kind": "context",
-     "note": "The starting point is the critique by Crotty et al.: file-backed mmap loses control of faulting and eviction, and Linux's virtual memory is too slow for NVMe.",
+     "note": "The reference is Stonebraker's 1981 'Operating System Support for Database Management', which complained that OS buffer caches, prefetching and file systems served databases badly. The usual response since has been to bypass the OS: O_DIRECT I/O, private buffer pools, user-space scheduling, and in the extreme SPDK and kernel bypass. vmcache takes the opposite stance for one service: use the OS mechanism that is genuinely better (hardware translation) and bypass only the policy (eviction). exmap goes further and changes the OS itself, which is why the paper frames itself as co-design rather than avoidance."
+    }
+   ]
+  },
+  {
+   "title": "Table 1, Contribution 2 and 2 Background: hash tables, main memory and swizzling",
+   "page": 2,
+   "summary": "Table 1 compares six designs on translation mechanism, who controls eviction, variable page sizes, graph support, implementation effort and in-memory and out-of-memory speed, and vmcache plus exmap is the only column with every box favourable. The background then explains each design. Hash-table translation is simple and general but pays on every hit, and in fact involves two translations, page id to virtual and virtual to physical. Pure in-memory systems are uneconomic now that SSDs are far cheaper per byte than DRAM. Pointer swizzling gives fast hits but must be built into every data structure and supports only trees.",
+   "notes": [
+    {
+     "page": 2,
+     "quote": "the storage device into anonymous (rather than file-backed) vir-",
+     "kind": "key",
+     "note": "This is the one trick the paper rests on. A file-backed mapping ties each virtual page to a file offset, so the kernel can fault it in or write it back on its own initiative. An anonymous mapping has no backing file, so the kernel never reads or writes database pages by itself; it only provides physical memory when the database writes into the range. The database performs every read and write-back, so it can enforce WAL ordering and choose its own replacement policy, while hits still go through the TLB. Everything else in vmcache follows from that one choice."
+    },
+    {
+     "page": 2,
+     "quote": "However, it requires adaptations for every buffer-managed data",
+     "kind": "critique",
+     "note": "This is the strongest argument against swizzling and the paper is right to lead with it, but it understates one thing: vmcache also requires adaptation, just of a different kind. Data structures on vmcache must use optimistic reads that tolerate reading garbage or zeros mid-operation, bounded loops and bounds checks on every offset taken from a page, and restart logic, which is the same discipline as optimistic lock coupling in LeanStore. What vmcache removes is the parent-child bookkeeping of swizzling, not the need to write concurrency-aware page code."
+    }
+   ]
+  },
+  {
+   "title": "2 Background: mmap, variable-sized pages and fast virtual memory manipulation",
+   "page": 3,
+   "summary": "This part restates why file-backed mmap fails databases: the kernel may evict a dirty page before its log record is durable, which breaks ARIES, and the DBMS cannot choose its replacement policy. It then poses the paper's question: can the database use virtual memory for translation while keeping faulting and eviction? Variable-size pages become easy with a page table, since a 12 KB page can be three non-contiguous physical pages; Umbra did this with one virtual area per size class but still swizzled. Finally, it warns that any VM-based design inherits TLB shootdowns and kernel scalability limits, which mmap measurements already exposed.",
+   "notes": [
+    {
+     "page": 3,
+     "quote": "of ARIES-style transactions. ARIES uses in-place writes and pre-",
+     "kind": "key",
+     "note": "This is the precise reason mmap is unusable for an update-in-place engine. WAL requires that a dirty page never reaches storage before the log records describing its changes; with a shared file mapping the kernel may write the page back whenever memory pressure or a periodic flush decides to. LMDB sidesteps this by never updating in place (copy-on-write B-tree with a single writer), which is why it can use mmap safely, and why it does not scale on TPC-C later in the paper. vmcache restores the guarantee simply because nothing is written unless the database calls pwrite.",
      "refs": [
+      "aries-1992",
       "are-you-sure-you-want-to-use-mmap-in-your-dbms-2022"
      ]
     },
     {
-     "page": 2,
-     "quote": "Pointer swizzling offers very good in-memory performance.",
-     "kind": "limitation",
-     "note": "Swizzling needs per-data-structure changes and intricate synchronisation to find and lock a parent on eviction. Each page can have only one incoming reference, so B+-tree leaf links, secondary index pointers and graphs need workarounds.",
-     "refs": [
-      "leanstore-2018"
-     ]
-    },
-    {
-     "page": 2,
-     "quote": "Traditional buffer managers and pointer swizzling present an unsatisfactory and seem-",
-     "kind": "key",
-     "note": "The framing question: can we avoid both the hash table cost and the loss of graph support? The answer is to let hardware do translation, as the MMU already does."
+     "page": 3,
+     "quote": "changes, the OS therefore generally has to interrupt all CPU cores",
+     "kind": "hindsight",
+     "note": "This is an x86 problem more than a virtual memory problem. x86 has no hardware broadcast of TLB invalidations, so the kernel sends inter-processor interrupts to every core that may cache the mapping. Arm's TLBI instructions with the inner-shareable qualifier broadcast invalidations in hardware without interrupting other cores, and AMD added a broadcast invalidation instruction (INVLPGB) from Zen 3, which Linux kernels started to use from 2025. On such hardware the largest cost exmap removes shrinks, though the page allocator and per-page system-call costs remain."
     },
     {
      "page": 3,
-     "quote": "ARIES uses in-place writes and pre-",
-     "kind": "context",
-     "note": "ARIES must stop a dirty page being evicted before its log record is flushed. That needs eviction control, which file-backed mmap cannot give.",
+     "quote": "happens to be in the L1 cache, an access can take as little as 1 ns.",
+     "kind": "critique",
+     "note": "The 1 ns case requires a TLB hit, and with 4 KB pages and random access over a large pool that is the exception. An L2 TLB of a few thousand entries covers only tens of megabytes at 4 KB granularity, so a random access across a 128 GB pool usually needs a page walk, possibly with cache misses on the page-table entries themselves. vmcache cannot use 2 MB or 1 GB pages for its pool without giving up 4 KB eviction granularity. Table 2 shows this indirectly: the baseline random read already costs about 219 ns, well above a DRAM access."
+    }
+   ]
+  },
+  {
+   "title": "3.1 Page table manipulation and 3.2 Page states",
+   "page": 4,
+   "summary": "vmcache reserves anonymous, private, non-reserved virtual memory as large as storage. To cache page P it calls pread into base plus P times page size, which makes the kernel install a physical page; to evict it writes back if dirty and calls madvise with MADV_DONTNEED, which unmaps and frees the physical page. Because the page table cannot be read from user space and TLB hits never consult it, synchronisation needs a separate state array with one entry per storage page. Pages move between Evicted, Locked, Unlocked and Marked, and Listing 1 shows exclusive fix and unfix built from CAS on that state.",
+   "notes": [
+    {
+     "page": 4,
+     "quote": "by physical memory, which is important because storage capacity",
+     "kind": "limitation",
+     "note": "Reserving a virtual range as large as storage works because MAP_NORESERVE does not commit memory up front, but it has consequences the design must live with. The database's maximum size is fixed by the reservation unless the area is remapped. Page-table pages are allocated as the range is touched and, on Linux, are not freed by MADV_DONTNEED, so page-table memory grows towards covering all of storage over time; section 3.6 counts this cost. And MAP_PRIVATE anonymous memory cannot be shared between processes, so a process-per-connection engine such as PostgreSQL cannot adopt vmcache without restructuring."
+    },
+    {
+     "page": 4,
+     "quote": "Strictly speaking, the OS could decide to evict vmcache pages",
+     "kind": "critique",
+     "note": "The footnote is right that this cannot corrupt data, since swap writes anonymous pages to swap space and brings them back intact. But it can silently ruin performance: a swapped-out buffer page turns a supposed cache hit into a synchronous swap-in hidden inside an ordinary memory access, which is exactly the uncontrolled stall the paper criticises in mmap. In practice vmcache requires swap disabled or the range locked, and mlocking hundreds of gigabytes needs privileges or raised limits. That is an operational requirement worth stating in the main text."
+    }
+   ]
+  },
+  {
+   "title": "3.2-3.3 Exclusive access and advanced synchronisation",
+   "page": 5,
+   "summary": "Listing 2 shows optimistic reads: read the state, if unlocked run the read, then re-read the state and restart if the version changed. Shared locks count readers inside the state word. The version is bumped on every exclusive unlock and on eviction, so a read that races with eviction fails validation. The state is one 64-bit word: 8 bits encode unlocked, 252 shared counts, locked, marked or evicted, and 56 bits hold the version. Because MADV_DONTNEED leaves the zero page mapped, an optimistic reader of an evicted page reads zeros rather than faulting, so no epochs or hazard pointers are needed. A parking lot adds blocking with one bit per page.",
+   "notes": [
+    {
+     "page": 5,
+     "quote": "Note that the version counter is incremented not just",
+     "kind": "key",
+     "note": "Bumping the version on eviction is what makes the whole lock-free read path sound. Without it, a reader could validate successfully against a page that was evicted and re-read from storage while it was reading, if the content happened to match, or worse, against a page that was evicted and reloaded with different content between its two state reads. Tying residency changes to the same version as content changes means validation answers one question: did anything at all happen to this frame since I started? That is simpler than LeanStore's swizzling-aware validation."
+    },
+    {
+     "page": 5,
+     "quote": "it is replaced by the zero page. In that situation the optimistic",
+     "kind": "critique",
+     "note": "The zero-page trick is clever but has costs and caveats. Touching an evicted anonymous page triggers a minor page fault so the kernel can map the shared zero page, which is a kernel entry on the read path and a page-table change that must later be undone when the page is read back. A reader seeing zeros must also not loop forever or index out of bounds before it validates, so page-layout code must be defensive. And the argument applies to the madvise variant: exmap read-protects freed entries instead of mapping the zero page, and the paper does not explain what an optimistic reader racing with an exmap free observes."
+    }
+   ]
+  },
+  {
+   "title": "3.4 Replacement strategy, 3.5 Page sizes and 3.6 Discussion",
+   "page": 6,
+   "summary": "Clock replacement marks unlocked pages, and any access, including an optimistic read, clears the mark. To find candidates without scanning a state array as large as storage, resident page ids are kept in a fixed-size open-addressing hash table sized to memory, touched only on faults and evictions. Eviction runs in batches of 64 in five steps: collect marked candidates, write dirty ones with libaio, upgrade to exclusive locks, unmap, then remove from the table. Pages default to 4 KB; larger pages are any multiple of 4 KB, contiguous virtually but not physically, which helps strings and compressed columns. The discussion argues that the extra state-array access overlaps with the data access because both addresses are computed, unlike a hash table's dependent load.",
+   "notes": [
+    {
+     "page": 6,
+     "quote": "in a hash table. The size of the hash table is equal to the number",
+     "kind": "critique",
+     "note": "The hash table returns, but off the hit path. That is the right place for it, and it shows the design's honest accounting: translation on hits is free, bookkeeping on misses is not. Two consequences follow. Clock over a hash table approximates recency coarsely, with no scan resistance or frequency signal of the kind 2Q, ARC or LeanStore's cooling stage provide. And the table must be updated on every miss and eviction, so at a million misses a second it is another shared structure under contention, which the paper does not measure separately.",
      "refs": [
-      "aries-1992"
+      "arc-a-self-tuning-low-overhead-replacement-cache-2003"
+     ]
+    },
+    {
+     "page": 6,
+     "quote": "a contiguous virtual memory range will in general not be physically",
+     "kind": "key",
+     "note": "This is the most underrated benefit in the paper. Supporting pages of several sizes in a conventional buffer pool means size classes, fragmentation and complex allocation, so most engines pick one size and chunk large objects, which makes every string comparison, regex or decompression routine deal with pieces. Here the MMU stitches non-contiguous 4 KB frames into one contiguous view, so a 100 KB string or a compressed column chunk can be passed straight to a library. Umbra got size classes with one virtual area per power of two; vmcache gets arbitrary multiples of 4 KB with no waste."
+    },
+    {
+     "page": 6,
+     "quote": "upfront. As a consequence, the out-of-order execution of modern",
+     "kind": "key",
+     "note": "The key performance argument for vmcache over a hash table is memory-level parallelism, not fewer instructions. A hash lookup must load the bucket before it knows where the page is, so two cache misses happen in sequence. Here both the state word and the page address are arithmetic on the page id, so the CPU issues both loads at once and pays roughly one miss latency. Table 2 confirms it: adding the state access raises misses from 1.0 to 2.0 on 128 GB but latency only from 235 to 236 ns."
+    },
+    {
+     "page": 6,
+     "quote": "So in total, vmcache requires around 16 bytes of DRAM per 4 KB on",
+     "kind": "result",
+     "note": "Sixteen bytes per 4 KB is 4 GB of DRAM per TB of SSD, which the paper prices at about 20% of the flash cost given a 50 times price ratio. That is acceptable for a single SSD but scales with storage, not with memory: a server with 30 TB of NVMe and 256 GB of DRAM would spend 120 GB, nearly half its memory, on metadata for mostly cold data. The paper's suggested compressions (2-bit states, state inside the page) give up optimistic reads or shared locks, so for very high storage-to-memory ratios a design whose metadata is sized to the cache, like swizzling or a hash table, regains an advantage."
+    }
+   ]
+  },
+  {
+   "title": "3.6 Address space and 4.1 Motivation for exmap",
+   "page": 7,
+   "summary": "The address-space discussion notes 128 TB of user space with 48-bit addressing and 64 PB with 57-bit, enough for this design. Section 4 then measures the cost of vmcache's hot path in the kernel: allocating pages by faulting and freeing them with MADV_DONTNEED on an anonymous mapping reaches only 1.51M operations per second on 128 threads, about what one PCIe 4.0 SSD delivers in random reads. A flame graph attributes 79% of CPU time to TLB shootdowns, which need an inter-processor interrupt to every other core per evicted page, with the global page allocator and its mandatory zeroing as the next bottleneck. The authors argue both stem from the POSIX API's semantics, not fixable implementation details.",
+   "notes": [
+    {
+     "page": 7,
+     "quote": "PCIe 4.0 SSD can achieve 1.5M random 4KB reads per second [4]. In",
+     "kind": "result",
+     "note": "Figure 3 is the most important number in the paper because it puts the kernel on the same scale as the device: all 128 hardware threads doing nothing but page-table churn can keep up with one SSD. A server with eight such drives would need eight times the CPU just to map and unmap pages. The benchmark is a worst case, every operation a fault plus a free with no data access, but in an out-of-memory workload with a hit rate near zero it is close to reality. This is the measurement that justifies writing a kernel module at all."
+    },
+    {
+     "page": 7,
+     "quote": "unscalable as it requires N-1 IPIs for every evicted page.",
+     "kind": "critique",
+     "note": "N-1 interrupts per page is what Linux does for a process whose threads have run on every core, but it is not inherent. Linux tracks which CPUs have used an address space and only interrupts those, and it batches flushes within one madvise range. The pathological case here comes from 128 threads all touching the mapping and from freeing one page per call. Batching alone, which the paper's own ablation shows gives 3.4 times, recovers part of the loss without new semantics. The fundamental part of the argument is about allocation, where a fresh mapping should never need a shootdown at all."
+    }
+   ]
+  },
+  {
+   "title": "4.2 Design principles and 4.3 Overview and usage",
+   "page": 8,
+   "summary": "exmap is a loadable kernel module offering its own memory object. Batched frees cut shootdowns by the batch size. Freed page-table entries are read-protected rather than pointed at the zero page, so a later allocation never leaves a stale TLB entry and needs no shootdown. Physical pages are drained from Linux once, zeroed once, and kept in per-interface free lists, typically one interface per thread, with stealing when one runs dry. The surface is mapped exactly once; EXMAP_ALLOC and EXMAP_FREE take vectors of ranges, and the exmap file descriptor acts as a proxy for the backing device so a pread or preadv both allocates and reads, including scattered reads that Linux otherwise cannot express.",
+   "notes": [
+    {
+     "page": 8,
+     "quote": "always read-protects the page table entry of a freed page (by setting",
+     "kind": "key",
+     "note": "This small semantic change is the cleverest idea in exmap. Linux maps the zero page into a freed anonymous entry, so other cores may cache that translation, and installing a real page later requires invalidating those cached zero-page translations. If the freed entry is instead marked not readable, no core can have cached a valid translation for it, and installing a fresh page needs no shootdown. Allocation is on the latency-critical miss path, so removing its shootdown entirely matters more than batching it. The flip side is the open question of what optimistic readers see on a freed page."
+    },
+    {
+     "page": 8,
+     "quote": "allocates physical memory at creation and keeps them in scalable",
+     "kind": "limitation",
+     "note": "A private pool drained from Linux at creation means the buffer pool's memory is fixed and invisible to the rest of the system. That is normal for a dedicated database server, but in a container or a co-located deployment the kernel cannot reclaim it under pressure, and growing or shrinking the pool means creating a new exmap object. Cloud databases that resize memory elastically, such as Aurora Serverless, need the opposite property. The paper treats predictability as a pure benefit; it is a trade-off against elasticity.",
+     "refs": [
+      "resource-management-in-aurora-serverless-2024"
      ]
     }
    ]
   },
   {
-   "title": "3 vmcache",
-   "page": 3,
-   "summary": "Describes the design: anonymous virtual memory as the cache, explicit reads and evictions, a page state array and the locking modes.",
+   "title": "4.4 Implementation details and 4.5 Discussion",
+   "page": 9,
+   "summary": "Write-back stays explicit through the real device descriptor, decoupled from batched frees. The page allocator is per-exmap and per-interface, avoiding the buddy allocator and repeated zeroing since pages never leave the process; stealing tries the last victim, then the fuller of two random interfaces, then all. Single-entry page-table updates use an atomic exchange instead of Linux's last-level page-table lock. Pre-populating ranges and the proxy descriptor avoid one page fault per page in scattered reads. The discussion positions exmap as O_DIRECT for virtual memory, accepts the loss of copy-on-write fork and swapping, and claims portability across Linux versions, architectures and potentially other kernels.",
    "notes": [
     {
-     "page": 4,
-     "quote": "However, unlike with file-backed mmap this allocation is not directly backed by storage.",
-     "kind": "key",
-     "note": "The central trick. The cache is an anonymous mapping as large as the storage device, so page id N lives at base + N * pageSize. Nothing is loaded until the DBMS reads into it, so the OS never faults pages in by itself."
-    },
-    {
-     "page": 4,
-     "quote": "This call will remove the physical page from the page table",
-     "kind": "method",
-     "note": "madvise with MADV_DONTNEED frees the physical page and the page-table entry. Dirty pages are written back with pwrite first. Together with pread, these are the entire cache management interface, using portable calls."
-    },
-    {
-     "page": 4,
-     "quote": "Our approach, in contrast, needs an additional data structure for",
-     "kind": "method",
-     "note": "A hit does not pass through any table the DBMS owns, so the DBMS needs a separate array with one state per storage page: Evicted, Locked, Unlocked or Marked. The array is the single source of truth for who may touch a page."
-    },
-    {
-     "page": 5,
-     "quote": "Both exclusive and shared locks write to shared memory when acquiring or releasing the lock",
-     "kind": "method",
-     "note": "Locks write to a shared cache line, which hurts B-tree inner nodes. Optimistic reads avoid writes: read the version, read the page, and recheck, restarting on change. Eviction also bumps the version so a racing optimistic read fails."
-    },
-    {
-     "page": 5,
-     "quote": "the page is removed from the page table using the MADV_DONTNEED",
-     "kind": "method",
-     "note": "An evicted page is replaced by the zero page, so a stale optimistic reader reads zeros, not a crash, and then fails validation. This removes the need for epochs or hazard pointers."
-    },
-    {
-     "page": 6,
-     "quote": "Accesses to large pages only use the page state of the head page",
-     "kind": "method",
-     "note": "Any multiple of 4 KB can be a page, because contiguous virtual addresses are backed by scattered physical frames. This avoids main-memory fragmentation without Umbra's power-of-two size classes. It helps for large strings or compressed column chunks."
-    },
-    {
-     "page": 6,
-     "quote": "Note that, in contrast to traditional buffer managers, this",
-     "kind": "method",
-     "note": "A small hash table lists the cached page ids only so clock can iterate over them. It is not touched on a hit, so it does not return the hash lookup cost. Eviction works in batches of 64 to share locking and I/O."
-    },
-    {
-     "page": 6,
-     "quote": "However, these two approaches are very different from each other in terms",
-     "kind": "context",
-     "note": "A hit reads the page state and the page content, but both addresses are known up front, so the CPU fetches them in parallel. A hash table makes the second address depend on the first lookup."
-    },
-    {
-     "page": 7,
-     "quote": "DRAM for the internal buffer manager state, which is a reasonable",
-     "kind": "limitation",
-     "note": "The cost is DRAM for page tables plus 8 bytes of state per storage page, around 20% of the flash price at 50x cheaper per byte. The paper suggests trimming it to two bits per page or storing the state inside the page."
-    }
-   ]
-  },
-  {
-   "title": "4 exmap",
-   "page": 7,
-   "summary": "Shows why Linux virtual memory is too slow for page turnover at SSD speed and presents a kernel module with a new interface to fix it.",
-   "notes": [
-    {
-     "page": 7,
-     "quote": "Linux spends 79% of all CPU time in the",
-     "kind": "result",
-     "note": "With 128 threads allocating and evicting pages, most CPU goes to TLB shootdowns and the page allocator. A 128-thread machine could be busy managing memory for a single SSD."
-    },
-    {
-     "page": 7,
-     "quote": "The two perfor-",
-     "kind": "key",
-     "note": "The two bottlenecks are TLB shootdowns (N-1 interrupts per evicted page) and the kernel allocator, which zeroes every page for security as pages can move between processes. Both come from API semantics, not tuning, so a new interface is needed."
-    },
-    {
-     "page": 8,
-     "quote": "exmap provides a batching interface to free multiple",
-     "kind": "method",
-     "note": "Freeing many pages in one call shares one round of shootdowns. For allocation, exmap marks freed page table entries as read-protected so no stale TLB entry can be used, which removes shootdowns on allocation."
-    },
-    {
-     "page": 8,
-     "quote": "exmap, in contrast, pre-",
-     "kind": "method",
-     "note": "exmap takes physical memory at creation into a private pool of per-thread free lists. Pages circulate only inside the process, so zeroing is unnecessary. When a list is empty, the thread steals from another list."
+     "page": 9,
+     "quote": "design, exmap is efficient but does not support copy-on-write fork-",
+     "kind": "critique",
+     "note": "Losing fork is more than a footnote for some engines. Redis and Valkey snapshot by forking and relying on copy-on-write, and PostgreSQL forks a backend per connection sharing one buffer pool through shared memory; neither model works with a surface that can be mapped exactly once in one process. So exmap fits thread-per-core or thread-pool engines like LeanStore, Umbra or a modern embedded engine, not the most widely deployed open-source databases. The paper's claim that few buffer pools rely on this functionality is true of research engines more than of production ones."
     },
     {
      "page": 9,
-     "quote": "One analogy is that",
-     "kind": "context",
-     "note": "exmap is to virtual memory what O_DIRECT is to I/O: a narrow interface for systems that manage hardware themselves. It drops copy-on-write fork and swapping, which buffer pools do not use."
+     "quote": "portable between Linux versions and suggests that the concept can",
+     "kind": "hindsight",
+     "note": "Portability across kernel versions is not the obstacle that matters; deployability is. An out-of-tree module must be built and loaded on every host, which managed cloud services, container platforms and most enterprise operators will not allow for a database. As of 2026 exmap has not been merged into mainline Linux, and no widely used engine requires it. The idea's influence has been as an argument about what kernel interfaces databases need, and the authors' later work moved towards replacing the general-purpose OS for databases altogether."
     }
    ]
   },
   {
-   "title": "5 Evaluation",
+   "title": "5.1 Experimental setup, 5.2 In-memory and 5.3 Out-of-memory comparison",
    "page": 10,
-   "summary": "Compares vmcache, vmcache+exmap, LeanStore, WiredTiger and LMDB on TPC-C and random lookups, in and out of memory, plus microbenchmarks for page access and allocation.",
+   "summary": "The evaluation uses the authors' B+-tree with optimistic lock coupling on vmcache and on vmcache plus exmap, each with 4 KB pages and synchronous pread, against LeanStore and WiredTiger (both swizzling) and LMDB (mmap with copy-on-write). All systems run with WAL disabled and the lowest isolation level, on one 64-core EPYC 7713 with 512 GB of RAM (128 GB used as cache) and one Samsung PM1733 SSD. Workloads are random 8-byte-key lookups and TPC-C. In memory, vmcache reaches almost 90M lookups and about 3M TPC-C transactions per second, ahead of all competitors. Out of memory, with ten times more data than cache, exmap adds about 60% for lookups and both vmcache variants become I/O-bound on TPC-C.",
    "notes": [
     {
      "page": 10,
      "quote": "that we see the main benefits of vmcache as qualitative rather than",
      "kind": "context",
-     "note": "The authors frame the win as functionality (graphs, variable pages, ease of implementation) at equal speed, not a speed record."
+     "note": "Read the evaluation with this sentence in mind; it is unusually candid. The paper is not claiming vmcache is much faster than LeanStore, only that it matches it while being far simpler to build, supporting graphs and variable-size pages. That kind of claim is hard to show with throughput numbers, and the paper offers no measure of simplicity such as lines of code or a port of a non-tree structure. The open-source reference implementation, small enough to read in an afternoon, is the real evidence for the qualitative claim."
     },
     {
      "page": 10,
-     "quote": "Because no page eviction",
-     "kind": "result",
-     "note": "In memory, both vmcache variants beat the other systems, and exmap adds nothing because there is no page turnover."
+     "quote": "management, in all systems we disable write ahead logging and",
+     "kind": "critique",
+     "note": "Disabling logging isolates the buffer manager, which is reasonable, but it removes the very reason vmcache exists. The argument against mmap is that it breaks WAL; here no system has WAL, so LMDB's and WiredTiger's durability machinery is idle and vmcache's eviction never has to wait for a log flush. A run with logging on would show whether dirty-page write-back under WAL ordering changes the out-of-memory picture, especially for TPC-C, which is write-heavy. The 3M TPC-C transactions per second are index operations, not durable transactions."
     },
     {
      "page": 10,
-     "quote": "vmcache and exmap. For the random lookup benchmark, we see",
-     "kind": "result",
-     "note": "Out of memory, exmap lifts random lookups by about 60% over basic vmcache, which is held back by kernel scalability. Only with exmap does it become fully I/O bound, like LeanStore."
+     "quote": "pread system call. Therefore, there is at most one outstanding read",
+     "kind": "critique",
+     "note": "One synchronous read per thread means queue depth equals thread count, so with 128 threads the experiment can just saturate one SSD that handles 128 parallel requests. This configuration flatters a design whose kernel overhead is per page, because every thread is either computing or blocked, and it does not test the asynchronous I/O paths the paper advertises. With several SSDs, or fewer threads and io_uring, the share of CPU spent in page-table manipulation would be higher, which is exactly where exmap should matter more and basic vmcache less."
     },
+    {
+     "page": 10,
+     "quote": "we see that vmcache is substantially slower than LeanStore for ran-",
+     "kind": "result",
+     "note": "This is the honest headline of the out-of-memory experiment: on stock Linux, vmcache loses to pointer swizzling once misses are frequent, because madvise and the page allocator bind it. Only with exmap does it catch up, and then it ends in a draw that the authors attribute to B-tree compactness and LeanStore's background eviction threads rather than to buffer management. So the practical choice is between swizzling, with high implementation cost and stock kernels, and vmcache, with low implementation cost and either a kernel module or lower out-of-memory throughput.",
+     "refs": [
+      "leanstore-2018"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "5.3 continued and 5.4 vmcache ablation study",
+   "page": 11,
+   "summary": "In steady state vmcache plus exmap and LeanStore are both I/O-bound and close; WiredTiger suffers from 32 KB pages and LMDB from kernel overhead on lookups and its single writer on TPC-C. The ablation in Table 2 measures random 4 KB page hits. On 128 GB, a plain random read takes 219 ns; spreading it over a 1 TB virtual range adds 7% from TLB pressure; adding the state-array access and version check leaves it at 236 ns, under 8% over the raw read. An exclusive uncontended fix and unfix costs 238 ns. An unsynchronised open-addressing hash table takes 336 ns.",
+   "notes": [
     {
      "page": 11,
-     "quote": "Even such a fast hash table results in substantially higher latencies be-",
-     "kind": "result",
-     "note": "In a page-access microbenchmark, vmcache adds little over raw memory access, while even an unsynchronised hash table is clearly slower. The hash table figure is therefore a lower bound on its real cost."
+     "quote": "Note that our hash table implementation is not synchronized, and",
+     "kind": "critique",
+     "note": "The paper presents this as making the hash-table result a lower bound, which is true for that design. But a real traditional buffer manager would not do a hash lookup on every node visit; implementations cache frame pointers in the calling code while a page is pinned, and modern ones partition the table to cut contention. A fairer baseline would be a well-engineered pinned-frame buffer pool, for example the one in WiredTiger without swizzling, or PostgreSQL's. The 100 ns gap is the right order of magnitude for an unoptimised path, not necessarily for a tuned one."
+    }
+   ]
+  },
+  {
+   "title": "5.5 exmap allocation performance and 5.6 Read I/O performance",
+   "page": 12,
+   "summary": "Allocating and freeing batches of 512 pages, exmap reaches up to 301M operations per second, the equivalent of 1,150 GiB/s, far above DRAM bandwidth, against process_madvise with TLB batching as the baseline. Page stealing costs moderately with paired interfaces and 73% under heavy cross-thread pressure. For read I/O on one SSD with a 6 GiB/s random-read ceiling, synchronous pread cannot saturate the device in any variant; with io_uring, fixed buffers need 3 threads, vmcache on stock Linux 11, and vmcache with exmap 4.",
+   "notes": [
+    {
+     "page": 12,
+     "quote": "of the art in Linux significantly in all scenarios, and we reach up to",
+     "kind": "critique",
+     "note": "The 301M figure is impressive but measures something no database needs: page-table churn without data movement, far beyond any storage rate. What matters is whether VM manipulation stops being the bottleneck, and that is shown more modestly in Figure 9. Note also that the baseline here, process_madvise with TLB batching, already required kernel changes, so the comparison is between two modified kernels; stock madvise is the 1.51M from Figure 3."
     },
     {
      "page": 12,
-     "quote": "Results. Figure 8 shows that exmap outperforms the current state",
+     "quote": "When using the regular Linux system-call interface to implement",
      "kind": "result",
-     "note": "exmap reaches up to 301M alloc and free operations per second, far past DRAM speed, so memory management is not the bottleneck. Heavy page stealing costs about 73% in the worst scenario, so each thread should balance allocation and frees."
+     "note": "Figure 9 is the most practically useful result. With io_uring and 256 reads in flight per thread, stock vmcache needs 11 threads to saturate one SSD where fixed buffers need 3, so each vmcache thread spends most of its time on VM manipulation. With exmap, 4 threads suffice. For an engine using several SSDs, the difference between 11 and 4 threads per device is the difference between spending most cores on I/O bookkeeping and having them for query work. This is where the case for exmap is strongest."
+    }
+   ]
+  },
+  {
+   "title": "5.7 exmap ablation study and 6 Related work",
+   "page": 13,
+   "summary": "The ablation builds exmap up from a base that performs like madvise, where shootdowns take 98% of CPU. TLB batching gives 92M operations per second, the private page pool 267M, and lock-free page-table updates 286M, about 190 times stock madvise. For reads into an exmap surface from a null block device, pre-populating ranges adds 67% and the proxy descriptor another 35%. Related work covers other database uses of VM remapping, DBMS-OS co-design projects (MxKernel, DBOS), TLB shootdown research, incremental Linux VM fixes (Bonsai, RadixVM) and alternative VM subsystems (UMap, FastMap), which speed up mmap-style I/O but leave eviction to the kernel.",
+   "notes": [
+    {
+     "page": 13,
+     "quote": "up random page-sized surface manipulations and with this we reach",
+     "kind": "result",
+     "note": "The ablation tells you where Linux's cost really was. Batching shootdowns gives about 55 times over the unbatched exmap base, the private pool about 2.9 times on top, and lock-free updates only 7%. So nearly all of the gain is from two semantic changes, fewer shootdowns and no shared allocator with zeroing, not from clever kernel code. Those two changes are the part worth upstreaming, and Linux has since been moving towards batched and broadcast TLB invalidation on its own."
     }
    ]
   }
  ],
+ "evaluation": "The evaluation runs on one 64-core AMD EPYC 7713 with 512 GB of RAM, a 128 GB buffer pool, and a single Samsung PM1733 PCIe 4.0 SSD (about 1.5M random reads per second, 6 GiB/s). The workloads are random point lookups over 8-byte keys with 120-byte values and TPC-C, both linked directly into the engine. All engines run with write-ahead logging off and the lowest isolation level. The vmcache variants use the authors' own B+-tree with optimistic lock coupling and synchronous pread, so at most one read is in flight per thread.\n\nThe numbers to keep:\n- **In memory** (Figure 6): almost 90M lookups per second and about 3M TPC-C transactions per second, ahead of LeanStore, with WiredTiger well behind and LMDB not scaling on TPC-C because of its single writer.\n- **Out of memory** (Figure 7, about 1 TB of data): stock vmcache is substantially slower than LeanStore on random lookups; exmap adds about 60% and both end I/O-bound and close.\n- **Hit cost** (Table 2): 236 ns for a full optimistic read against 219 ns for a raw random read and 336 ns for an unsynchronised hash table.\n- **Kernel cost**: stock Linux tops out at 1.51M allocate-and-free operations per second on 128 threads, 79% of it shootdowns; exmap reaches 286 to 301M.\n- **I/O** (Figure 9): io_uring saturates the SSD with 3 threads on fixed buffers, 4 with exmap and 11 with stock vmcache.\n\nWhat the evidence supports: page-table translation makes in-memory hits as cheap as swizzling, the extra state-array access is nearly free because it overlaps, and Linux's VM primitives, not the design, are what hold basic vmcache back on fast SSDs.\n\nWhat is missing:\n- **Durability.** No WAL anywhere, so the property that motivates the design, WAL-safe eviction, is never exercised and write-back ordering costs are absent.\n- **Several SSDs.** One drive caps the out-of-memory experiments at roughly the rate the kernel can already almost sustain; the multi-SSD claim is extrapolated.\n- **Huge-page baselines.** No hash-table pool backed by 2 MB or 1 GB pages, which would remove the TLB misses vmcache must pay.\n- **Simplicity.** The qualitative advantages are argued but not measured: no line counts, no graph or secondary-index workload, no port of another structure.\n- **Latency.** Throughput over time only, with no tail latency for misses or eviction stalls.\n- **High storage-to-memory ratios.** Metadata is sized to storage, but the experiments use a ratio of about 8 to 1.\n\nThe claims follow for what is measured. The paper is careful not to claim a win over LeanStore out of memory, and its main evidence for simplicity is the code itself.",
+ "strengths": [
+  {
+   "point": "Separates mechanism from policy",
+   "detail": "vmcache takes the one thing the OS does better, hardware address translation, and keeps the thing the database must own, faulting and eviction. That single distinction resolves the mmap debate more convincingly than either 'never use mmap' or 'mmap is fine'."
+  },
+  {
+   "point": "Simple to implement and general",
+   "detail": "There is no parent tracking, no unswizzling and no restriction to trees, so leaf sibling links, graphs and secondary indexes pointing at pages just work. The reference implementation is small enough to read in one sitting, which is rare for a buffer manager with optimistic latching."
+  },
+  {
+   "point": "Optimistic reads without a reclamation scheme",
+   "detail": "Combining version bumps on eviction with the zero page that MADV_DONTNEED leaves behind removes the need for epochs or hazard pointers, a subsystem that latch-free designs like the Bw-tree must build and tune. It is an elegant use of an OS behaviour most engineers never think about."
+  },
+  {
+   "point": "Careful accounting of costs",
+   "detail": "The paper prices its DRAM overhead (16 bytes per 4 KB, about 20% of flash cost), measures the extra state access, admits a loss to LeanStore without exmap, and calls its benefits qualitative. That candour makes the results easy to trust."
+  },
+  {
+   "point": "Pinpoints the kernel bottleneck precisely",
+   "detail": "The flame graph and ablation show that shootdowns and the global zeroing allocator, not page-table locking, are what fail at SSD speed. That gives OS developers a specific target, and the read-protect-on-free trick is a useful idea independent of exmap."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Out-of-memory performance needs a kernel module",
+   "detail": "Stock vmcache is substantially slower than LeanStore when misses are frequent, and exmap is an out-of-tree module most operators and cloud platforms will not load. The portable variant and the competitive variant are therefore different systems."
+  },
+  {
+   "point": "Metadata sized to storage, not memory",
+   "detail": "Page tables and the state array cost about 16 bytes per 4 KB of storage whether cached or not. At high storage-to-memory ratios this consumes a large share of DRAM, where a hash table or swizzling scales with the cache instead."
+  },
+  {
+   "point": "Bound to 4 KB translation",
+   "detail": "To evict at 4 KB, vmcache must map at 4 KB and cannot use huge pages for its pool, so random hits over large pools pay page walks. Table 2's 219 ns baseline already contains that cost, and no huge-page hash-table baseline is measured."
+  },
+  {
+   "point": "Durability never exercised",
+   "detail": "All engines run without WAL, although WAL-safe eviction is the design's reason to exist. Write-back ordering, log-flush waits during eviction and recovery behaviour are untested."
+  },
+  {
+   "point": "Process model restrictions",
+   "detail": "A private anonymous mapping, or an exmap surface mapped exactly once with no fork, rules out PostgreSQL-style process-per-connection engines and fork-based snapshots as in Redis. That limits adoption to thread-based engines."
+  },
+  {
+   "point": "Gaps in the optimistic-read story under exmap",
+   "detail": "The zero-page argument covers madvise eviction, but exmap read-protects freed entries, and the paper does not say what a racing optimistic reader sees or how the fault is handled. Readers must also be written to survive garbage before validation, a discipline the paper mentions only in passing."
+  },
+  {
+   "point": "Single-SSD evaluation",
+   "detail": "With one drive and synchronous I/O, the out-of-memory experiments stop at a load the kernel nearly sustains anyway. Multi-SSD arrays, where VM overhead per I/O matters most, are argued from Figure 9 rather than measured end to end."
+  }
+ ],
+ "hindsight": "**What stuck.** vmcache settled the shape of the mmap debate. After the 2022 critique showed what goes wrong when the kernel controls eviction, vmcache showed that the useful part of mmap, hardware translation, can be had without that loss, using only anonymous memory, pread and madvise. 'Anonymous mapping plus explicit eviction' is now the standard third option, beside hash tables and swizzling, in engine design discussions and courses, and the open-source vmcache repository serves as a compact reference for a modern buffer manager with optimistic latching. The page-state-word design, one 64-bit value with latch bits and a version, is the same pattern LeanStore and Umbra use and has become the default for new engines.\n\n**What did not.** exmap has not been merged into Linux or adopted by a production engine, as of 2026. The reasons are practical: out-of-tree modules are not deployable on managed clouds, and the no-fork, no-sharing, fixed-pool semantics suit research engines more than PostgreSQL, MySQL or Redis. Meanwhile some of the underlying problem has been eroded from below. Linux has continued to batch TLB flushes, and support for AMD's INVLPGB broadcast invalidation landed around 2025, while Arm servers (Graviton, Grace, Ampere) broadcast TLB invalidation in hardware. Per-VMA locking (Linux 6.4, 2023) removed another class of mmap-lock contention, though it helps vmcache's single large mapping less than workloads with many mappings.\n\n**Successors and neighbours.** The same year, Haas and Leis's NVMe paper set out what an engine must do to reach several drives' worth of I/O, with user-space tasks and asynchronous I/O in every worker, and it is the natural partner of vmcache's translation scheme. Leis and Dietrich then argued (VLDB 2024) that cloud databases should run on specialised unikernels that give the engine direct control over virtual memory and I/O, which generalises exmap's lesson that the general-purpose OS interface is the obstacle. Work on CXL-attached and tiered memory, such as TPP (2023), raised a related question that vmcache does not address: when memory itself has tiers, who decides placement, the kernel through the page table or the database through its buffer manager?\n\n**What the paper did not anticipate.** Cloud economics push towards elasticity, where a database's memory grows and shrinks with load, and a fixed private pool fights that. And the metadata-per-storage-page cost matters more as NVMe capacity per server has grown much faster than DRAM, making storage-to-memory ratios of 50 or 100 to 1 common.",
+ "future": "**Keep** the separation of translation and control: computed addresses for hits, explicit reads, explicit write-back and DBMS-chosen eviction. Keep the single state word with a version that also changes on eviction, and keep variable-size pages built from non-contiguous frames, which remove a great deal of chunking code for strings and compressed data.\n\n**Change** the I/O path to asynchronous by default: io_uring with registered buffers and user-level tasks per worker, so a miss costs a task switch rather than a blocked thread, as the NVMe paper showed is needed for several SSDs. Push the semantic fixes upstream rather than as a module: batched frees with one shootdown per batch, a process-private page cache that skips re-zeroing, and read-protect-on-free, or rely on hardware broadcast invalidation where it exists. Add a two-level layout for very large stores, page-table translation for a hot range and a compact hash or swizzled scheme for cold ranges, so metadata scales with memory rather than with storage. Replace plain clock with a scan-resistant policy and measure it on mixed OLTP and analytical workloads.\n\n**Evaluate** with WAL and group commit on, with several SSDs, with tail latency, and against a hash-table pool on huge pages.\n\n**Open problems.** How a database should share placement decisions with the kernel when memory is tiered across DRAM and CXL. Whether optimistic reads over memory that may be unmapped can be made safe without per-structure defensive code. And whether specialised database kernels or unikernels, rather than modules for Linux, are the practical way to give engines this level of control in the cloud.",
+ "refs": [
+  "are-you-sure-you-want-to-use-mmap-in-your-dbms-2022",
+  "leanstore-2018",
+  "what-modern-nvme-storage-can-do-2023",
+  "the-bw-tree-2013",
+  "aries-1992",
+  "hekaton-2013",
+  "silo-2013",
+  "tpp-transparent-page-placement-for-cxl-enabled-t-2023",
+  "arc-a-self-tuning-low-overhead-replacement-cache-2003",
+  "resource-management-in-aurora-serverless-2024"
+ ],
  "terms": [
   {
+   "term": "Buffer pool",
+   "meaning": "The database's in-memory cache of fixed-size pages from storage, whose central operation is translating a page id to the memory holding that page."
+  },
+  {
+   "term": "Page id (PID)",
+   "meaning": "The identifier that determines a page's location on storage. In vmcache it also determines its virtual address, base plus PID times page size."
+  },
+  {
+   "term": "Pointer swizzling",
+   "meaning": "Replacing a cached child's page id with its memory pointer inside the parent, so hits need no lookup; requires each page to have one parent that must be updated on eviction."
+  },
+  {
    "term": "Anonymous mapping",
-   "meaning": "A virtual memory region not tied to a file, which starts empty and gets physical pages only when touched or filled."
+   "meaning": "Virtual memory not backed by a file. The kernel gives it physical pages on first touch and never reads or writes it to storage on its own, which is why vmcache keeps control of I/O."
   },
   {
    "term": "MADV_DONTNEED",
-   "meaning": "A madvise hint that drops the physical pages behind a range so they can be reused, and that later reads see as zeros."
+   "meaning": "An madvise hint that, on private anonymous memory, unmaps and frees the physical pages of a range; later reads see zeros. vmcache's eviction primitive."
   },
   {
-   "term": "Page state",
-   "meaning": "A 64-bit word per storage page holding its caching state, reader count and a version counter for optimistic reads."
+   "term": "Page state word",
+   "meaning": "vmcache's 64-bit per-page value: 8 bits for Unlocked, a shared-lock count, Locked, Marked or Evicted, and a 56-bit version used to validate optimistic reads."
+  },
+  {
+   "term": "Optimistic read",
+   "meaning": "Reading a page without taking a latch, then re-reading its version and restarting if it changed. Readers write no shared memory, which is what makes it scale."
+  },
+  {
+   "term": "Zero page",
+   "meaning": "A single shared physical page of zeros that Linux maps into untouched or freed anonymous memory for reads. vmcache relies on it so that a reader of an evicted page reads zeros instead of crashing."
   },
   {
    "term": "TLB shootdown",
-   "meaning": "An interrupt that makes other cores flush cached translations after a page table change, a major cost for eviction."
+   "meaning": "Invalidating stale address translations cached in other cores' TLBs after a page-table change. On x86 this needs inter-processor interrupts, which dominate the cost of frequent unmapping."
   },
   {
-   "term": "exmap interface",
-   "meaning": "A per-thread control channel on an exmap object, with its own free list of physical pages, used to allocate and free pages."
+   "term": "Clock replacement",
+   "meaning": "An approximation of LRU: candidates are marked, an access clears the mark, and pages still marked when the hand returns are evicted."
+  },
+  {
+   "term": "exmap",
+   "meaning": "The paper's Linux kernel module providing a private virtual memory object with batched allocate and free, shootdown-free allocation, per-interface page pools and a proxy descriptor for reads."
+  },
+  {
+   "term": "Control interface",
+   "meaning": "An exmap handle, usually one per thread, that owns a local free list of physical pages; allocations draw from it and frees return to it, with stealing between interfaces when needed."
+  },
+  {
+   "term": "Proxy file descriptor",
+   "meaning": "The exmap descriptor used in place of the device descriptor for reads, so one pread or preadv both allocates surface pages and fills them, including scattered ranges."
+  },
+  {
+   "term": "Parking lot",
+   "meaning": "A lock waiting scheme that keeps wait queues in a global hash table keyed by lock address, so each lock needs only a single has-waiters bit."
   }
  ],
  "questions": [
-  "How does vmcache keep control of eviction while still using the page table for translation, unlike file-backed mmap?",
-  "Why does an optimistic read of a page that is concurrently evicted fail safely, without epochs or hazard pointers?",
-  "Which two Linux mechanisms limit page turnover on fast SSDs, and how does exmap change the semantics to remove each?",
-  "What does vmcache give up compared with pointer swizzling in speed, and what does it gain in function?",
-  "Why does exmap make a large difference in the random lookup benchmark out of memory but no difference in memory?"
+  {
+   "q": "vmcache and mmap both use the page table. Why is one acceptable for a database and the other not?",
+   "a": "File-backed mmap lets the kernel fault pages in and write dirty pages back whenever it chooses, so it can persist a page before its log records are durable, breaking WAL, and it hides I/O stalls in page faults. vmcache maps anonymous memory, which the kernel never reads or writes to storage itself, and does every read, write-back and eviction explicitly. Translation is the same hardware path in both, but control of I/O and eviction stays with the database. That is the whole difference, and it is the one that matters for transactions."
+  },
+  {
+   "q": "Why does vmcache's extra state-array access not double the cost of a hit, while a hash table does?",
+   "a": "Both the state word and the page address are computed from the page id by arithmetic, so the CPU issues both loads in parallel and the two misses overlap. A hash table must load the bucket before it knows the page's address, so its two misses happen in sequence. Table 2 shows two cache misses but only 1 ns of extra latency for vmcache, against about 100 ns more for an unsynchronised hash table. The lesson is that independent misses are cheap and dependent ones are not."
+  },
+  {
+   "q": "How can vmcache allow lock-free reads without epoch-based reclamation?",
+   "a": "Eviction never frees the virtual address; MADV_DONTNEED leaves the zero page mapped there, so a reader racing with eviction reads zeros rather than freed memory. Eviction also locks and unlocks the page, bumping its version, so the reader's validation fails and it restarts. The reader's code must tolerate garbage before validation, with bounded loops and checked offsets. Under exmap, freed entries are read-protected instead, and the paper does not explain the equivalent guarantee, which is a gap worth raising."
+  },
+  {
+   "q": "What makes stock Linux too slow for vmcache at SSD speed, and what does exmap change?",
+   "a": "Each eviction unmaps a page, which on x86 requires interrupting every core that may cache the translation, and returns the frame to a global allocator that must zero it before reuse; allocation also may need to invalidate stale zero-page translations. Together these cap Linux at about 1.5M allocate-and-free operations per second on 128 threads, one SSD's worth. exmap batches frees, read-protects freed entries so allocation needs no shootdown, and keeps a private, already-zeroed pool per thread. The ablation shows batching and the private pool give almost all of the gain."
+  },
+  {
+   "q": "When would you choose pointer swizzling over vmcache today?",
+   "a": "When the data set is much larger than memory and you cannot load a kernel module, because stock vmcache is kernel-bound out of memory and loses to LeanStore. Also when the storage-to-memory ratio is very high, since vmcache's metadata is sized to storage while swizzling's is sized to the cache. And in a process-per-connection engine, where a private anonymous mapping cannot be shared. Choose vmcache when you need graphs, sibling links, multiple references or variable-size pages and want a simple implementation."
+  },
+  {
+   "q": "The paper reports about 16 bytes of DRAM per 4 KB of storage. When does that become a problem?",
+   "a": "It is 4 GB per TB of SSD, fine for a server with a few TB and hundreds of GB of RAM. But it grows with storage, not with the cache, so a node with 30 TB of NVMe and 256 GB of DRAM would spend almost half its memory on page tables and state words for mostly cold pages. Shrinking the state word loses optimistic reads or shared locks. At that ratio you would partition storage, map only a hot range, or switch to translation whose metadata scales with memory."
+  },
+  {
+   "q": "The evaluation disables write-ahead logging in every system. What could change if it were on?",
+   "a": "Eviction of a dirty page would have to wait until its log records are durable, so write-back ordering and log-flush latency would enter the eviction path, which matters on write-heavy TPC-C. LMDB and WiredTiger would pay their real durability costs, possibly changing the ranking. And the absolute TPC-C numbers, about 3M per second in memory, would fall sharply. The core claims about translation cost would hold, but the out-of-memory comparison could shift."
+  },
+  {
+   "q": "Is the TLB-shootdown problem fundamental to virtual-memory-based buffer pools?",
+   "a": "Partly not. It is worst on x86, which needs inter-processor interrupts; Arm broadcasts TLB invalidations in hardware, and AMD's INVLPGB does the same on newer x86 parts. Batching frees amortises shootdowns on any architecture, and exmap's read-protect-on-free removes them from allocation. What remains fundamental is that every miss and eviction changes the page table, so some per-page kernel work is unavoidable, which is why a fixed-buffer design still needs fewer threads to saturate an SSD."
+  }
  ],
  "related": [
   {
-   "id": "leanstore-2018",
-   "why": "The pointer swizzling buffer manager that vmcache is compared with and tries to match without invasive changes."
+   "id": "are-you-sure-you-want-to-use-mmap-in-your-dbms-2022",
+   "why": "The critique this paper answers, co-authored by Leis: it shows what breaks when the kernel controls eviction, and vmcache keeps mmap's translation while fixing exactly that."
   },
   {
-   "id": "are-you-sure-you-want-to-use-mmap-in-your-dbms-2022",
-   "why": "Documents the mmap problems that vmcache is designed to avoid."
+   "id": "leanstore-2018",
+   "why": "The pointer-swizzling buffer manager vmcache is designed to replace and is benchmarked against; both share the optimistic-latch state-word design."
   },
   {
    "id": "what-modern-nvme-storage-can-do-2023",
-   "why": "Studies how to saturate NVMe SSDs, the hardware that makes page-table overhead visible."
+   "why": "Same group, same year: the I/O-path design for saturating several NVMe SSDs that vmcache's translation scheme needs alongside it."
+  },
+  {
+   "id": "the-bw-tree-2013",
+   "why": "Uses a software mapping table for indirection and epochs for reclamation, the two mechanisms vmcache replaces with the page table and the zero page."
   },
   {
    "id": "aries-1992",
-   "why": "The recovery scheme that needs eviction control, motivating the design."
+   "why": "Defines the WAL rule that file-backed mmap cannot honour and that vmcache's explicit eviction restores."
   },
   {
-   "id": "bf-tree-2024",
-   "why": "A later larger-than-memory index that deals with buffer management for modern storage."
+   "id": "tpp-transparent-page-placement-for-cxl-enabled-t-2023",
+   "why": "Kernel-managed page placement across memory tiers, the opposite policy choice to vmcache's database-controlled eviction."
+  },
+  {
+   "id": "hekaton-2013",
+   "why": "Representative of the pure in-memory designs whose economics vmcache's DRAM-plus-SSD argument rejects."
   }
  ]
 }

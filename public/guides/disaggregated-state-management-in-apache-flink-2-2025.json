@@ -1,296 +1,453 @@
 {
  "id": "disaggregated-state-management-in-apache-flink-2-2025",
- "tldr": "Flink 2.0 stores operator state in a remote distributed file system instead of on each worker's local disk. Two things make that workable: an asynchronous execution model that overlaps slow remote reads with other records' processing, and ForSt, an LSM-tree state store whose files are shared with checkpoints by reference, so a checkpoint becomes a metadata update.",
- "why": "Flink 1.x keeps state in embedded RocksDB on local disks. That caps state at disk size, which in containerised deployments is fixed per CPU core, and makes checkpoints, recovery and rescaling copy state whose volume grows with the job. Alibaba found a third of its logistics jobs were disk-bound, buying CPUs only for storage. The paper shows how to separate compute from state without losing Flink's per-key ordering, exactly-once and watermark guarantees.",
+ "version": 2,
+ "tldr": "Flink 2.0 makes a remote file system (HDFS, S3, Alibaba OSS) the primary home of operator state, with memory and local disk as a cache, through ForSt, a RocksDB-derived LSM store whose files are written straight to the DFS. Because the working state is already where checkpoints live, a checkpoint becomes a set of reference-counted links and recovery or rescaling opens those files instead of downloading them; an asynchronous execution model hides 1.5 to 23 ms remote reads by keeping thousands of records in flight while preserving per-key order, checkpoints and watermarks. Verdict: the right architecture for multi-terabyte state in containers, convincingly shown for reconfiguration time, but the steady-state evidence rests on a weak local-disk baseline and the cost of cold caches, hot keys and object-store requests is left unmeasured.",
+ "why": "Every large Flink deployment hits the same wall: checkpoints, restores and rescales that scale with state size, and containers whose disk is fixed per CPU. This paper is the design rationale for the biggest architectural change in Flink's history and the streaming version of the compute-storage split that Aurora, Socrates and Snowflake made for databases. It is essential for interview questions about where streaming state lives, what recovery time depends on, and how to keep per-key semantics while making state access asynchronous.",
+ "context": "Flink's state model had been stable since about 2017. Each parallel task owns a set of **key groups** and keeps their state in an embedded store, usually RocksDB on local disk, accessed synchronously on the task thread. Durability comes from periodic aligned checkpoints (asynchronous barrier snapshots, a variant of Chandy-Lamport) that upload changed SST files to a DFS; the Apache Flink paper of 2017 describes the scheme. It was fast in steady state and gave exactly-once state, and it shaped the industry: Kafka Streams and Samza used the same local-store pattern with a changelog topic instead of DFS snapshots.\n\nThe pattern assumed that state was modest relative to local disk and that machines were long-lived. Alibaba's workloads broke both assumptions. The logistics job in the paper keeps 60 days of order and shipping events, hundreds of gigabytes to terabytes, and runs on Kubernetes where a compute unit is sold as 1 core, 4 GB of memory and 20 GB of disk. Figure 1 shows that 35% of the logistics jobs needed extra compute units only for disk. The costs showed up as operational pain: incremental checkpoints of about 2 GB took up to a minute, a 290 GB job took over five minutes to rescale because every new task had to download and rebuild its RocksDB instance, and compaction and checkpoint uploads produced periodic CPU and I/O spikes that forced over-provisioning.\n\nThe obvious fix had been tried and found wanting. **MillWheel** (2013) kept state in Bigtable and later Spanner, but read it synchronously on the critical path. Facebook's stream systems used ZippyDB for remote state, workable mainly for append-style aggregations. Databases had already split compute from storage (Aurora 2017, Socrates 2019, Snowflake 2016, Neon), and **RisingWave** built its streaming database on object storage from the start with its Hummock LSM store. Inside Flink, the changelog state backend (FLIP-158, Flink 1.15, 2022) shortened checkpoints by continuously uploading a state changelog, but restores still downloaded everything.\n\nThe authors' bet was that two changes together are enough: make remote storage the source of truth with a local cache, and change the execution model so a task overlaps many remote reads instead of blocking on each one, without breaking any of Flink's guarantees (per-key FIFO processing, exactly-once checkpoints, watermark completeness). The design was developed and run inside Alibaba Cloud's real-time compute service for over two years before being contributed to Apache Flink 2.0 (released March 2025). Two authors, Kalavri and Carbone, also wrote foundational Flink state and Megaphone migration papers, which explains the emphasis on reconfiguration.",
  "contributions": [
-  "A diagnosis of the limits of embedded state: disk-bound sizing, background compaction and checkpoint spikes, and minutes-long checkpoint and rescale times",
-  "An asynchronous record execution framework with an Async Execution Controller that keeps per-key order while overlapping remote state I/O",
-  "Async draining and an epoch manager that keep exactly-once checkpoints and watermark completeness correct under out-of-order execution",
-  "ForSt and a unified file system layer with hard-link style sharing, giving checkpoints that take seconds and recovery that avoids state download",
-  "Remote compaction and a tiered local cache, evaluated on a production logistics job and Nexmark"
+  "An analysis, from a decade of Alibaba production use, of why embedded local state limits Flink: disk-bound compute units, interference from compaction and checkpoint uploads, and checkpoint and rescale times that grow with state size.",
+  "An asynchronous execution model (Asynchronous Execution Controller, async draining, Epoch Manager) that runs state access on a thread pool while preserving per-key FIFO order, exactly-once checkpoints and watermark completeness.",
+  "ForSt, an LSM state store that writes SST files directly to a DFS, with a Unified File System layer providing reference-counted logical links so working state and checkpoints share physical files.",
+  "Checkpointing reduced to link creation and metadata registration, and recovery and rescaling that open existing remote files instead of downloading them, plus experimental remote compaction and a two-tier memory and disk cache.",
+  "An evaluation on a 290 GB production logistics workload and Nexmark reporting checkpoints under 3 seconds, up to 49 times faster rescaling, half the compute units, and cache-backed throughput comparable to local RocksDB."
  ],
  "sections": [
   {
-   "title": "1-2 Introduction and Flink preliminaries",
+   "title": "1 Introduction",
    "page": 1,
-   "summary": "Motivates the move from Map-Reduce-era coupled clusters to cloud-native, disaggregated designs and reviews Flink's architecture and the three guarantees it must keep: per-key FIFO order, exactly-once processing and low-watermark event-time order.",
+   "summary": "Flink underpins Alibaba's real-time business at more than 4.4 billion events per second at peak, and the deployment model has moved from co-located compute and storage clusters to containers on Kubernetes with cheap object storage and fast networks. Embedded state, which made Flink fast, now blocks low-downtime rescaling and does not handle multi-terabyte state well. The paper proposes making the DFS the primary store with local disk as an optional cache, names the two hard parts (remote latency under a synchronous execution model, and redesigning fault tolerance and rescaling around a new file layout) and introduces the asynchronous execution framework and ForSt as the answers.",
    "notes": [
+    {
+     "page": 1,
+     "quote": "to 94% reduction in checkpoint duration, up to 49 × faster recovery",
+     "kind": "critique",
+     "note": "Read the headline numbers for what they measure. The 49 times is scale-out time to restart the job, where Flink 1.20 must download twice the state, its worst case; recovery after failure is 16 times. They count time until the job is running, not time until it is back to full throughput with a warm cache. And the baseline is Flink 1.20 with RocksDB and incremental checkpoints, not the changelog state backend that already targeted checkpoint duration. The improvements are real and large, but they are the upper end of the range."
+    },
     {
      "page": 2,
-     "quote": "We observe that 35% of jobs are disk-bound,",
+     "quote": "We observe that 35% of jobs are disk-bound",
      "kind": "context",
-     "note": "Using 20 GB of state per core as the line between CPU-bound and disk-bound jobs, over a third of the logistics jobs needed extra compute units only for disk. That waste is the business case for remote state."
+     "note": "This is the economic argument, and it is stronger than the performance one. Cloud stream services sell compute units that bundle CPU, memory and disk in fixed ratios (20 GB per core at Alibaba, 50 GB per core for AWS's Flink service). A job with large but cold state must buy CPUs it does not use to get disk. Moving state to remote storage priced per gigabyte breaks that coupling, the same argument Snowflake made for warehouses in 2016. The figure counts jobs, not cores, so it does not tell us how much money the disk-bound third accounts for."
     },
     {
-     "page": 3,
-     "quote": "Each stream task in Flink 1.x also follows a",
-     "kind": "definition",
-     "note": "Flink 1.x tasks read one record, run the logic and update state as one atomic, blocking step. The three guarantees all lean on this sequential behaviour, which is why remote latency cannot just be tolerated.",
+     "page": 2,
+     "quote": "Flink 2.0 avoids expensive state migration",
+     "kind": "key",
+     "note": "This sentence states the real payoff. In Flink 1.x the working state and the checkpoint are two physical copies in two places, so any restore is a bulk copy. If they are the same files, a checkpoint is metadata and a restore is opening files. The bytes no longer move; ownership of key-group ranges does. That changes the shape of the rescaling problem studied in Megaphone (2019), co-authored by Kalavri: instead of shipping state between workers, the new owner reads shared files and warms a cache.",
      "refs": [
-      "apache-flink-2017"
-     ]
-    },
-    {
-     "page": 3,
-     "quote": "Flink employs an asynchronous 2-phase-",
-     "kind": "method",
-     "note": "Exactly-once uses aligned checkpoint markers: once a task sees the marker on all inputs it snapshots state and acknowledges, and the coordinator then announces completion so transactional sinks can commit.",
-     "refs": [
-      "distributed-snapshots-1985"
-     ]
-    },
-    {
-     "page": 3,
-     "quote": "Watermarks are used as a",
-     "kind": "definition",
-     "note": "A watermark promises that no earlier-timestamped record is still unprocessed. In Flink 1.x this completeness comes for free from synchronous execution, and async execution must rebuild it.",
-     "refs": [
-      "watermarks-in-stream-processing-systems-2021"
+      "megaphone-2019"
      ]
     }
    ]
   },
   {
-   "title": "3 Disaggregated state management",
+   "title": "2 Preliminaries",
+   "page": 2,
+   "summary": "Flink 1.x has a Job Manager that compiles and schedules the dataflow and coordinates checkpoints, and Task Managers running one thread per task. Each task processes its input synchronously: pull a record, run the logic, update state and emit output as one atomic step. State is partitioned into key groups held by an embedded backend, with checkpoints uploaded to a DFS. Three guarantees follow and must survive the redesign: per-key FIFO processing, exactly-once state via aligned checkpoint markers with a two-phase commit for sinks, and watermark completeness, meaning everything before a watermark has been processed when it arrives.",
+   "notes": [
+    {
+     "page": 3,
+     "quote": "synchronous FIFO execution: pulls the next input element, executes",
+     "kind": "context",
+     "note": "Every Flink guarantee quietly rests on this synchronous loop. Per-key order, watermark completeness and checkpoint consistency are all free because one record finishes before the next begins. That is why the paper spends most of Section 4 rebuilding them: the moment state access becomes asynchronous, records overlap, and each guarantee needs explicit bookkeeping. Kafka Streams and Samza have the same synchronous loop, which is why neither has moved state off local disk."
+    }
+   ]
+  },
+  {
+   "title": "3 Disaggregated State Management",
    "page": 3,
-   "summary": "A 60-day order and shipping join shows why embedded state hurts: terabytes of state, fixed disk per core, background interference and slow checkpoints. Flink 2.0 answers with the DFS as primary storage, an Async Execution Controller and the ForSt backend.",
+   "summary": "A real job motivates the design: a logistics pipeline that deduplicates orders from several marketplaces and joins order updates with shipping events, keeping 60 days of state because customs and delays stretch some deliveries, hence hundreds of gigabytes to terabytes. The limitations of embedded state are listed with numbers: fixed disk per compute unit, CPU and I/O spikes from compaction and checkpoint uploads, minute-long incremental checkpoints and rescaling of a 290 GB job beyond five minutes. Flink 2.0's answer has two halves: an Asynchronous Execution Controller in the runtime, and ForSt with a Unified File System on the storage side, where working state and checkpoints share files so a checkpoint is a metadata update.",
    "notes": [
     {
-     "page": 4,
-     "quote": "State size constraints imposed by local disk storage.",
-     "kind": "limitation",
-     "note": "Managed services sell compute units with fixed CPU and disk, so state growth forces buying more cores. Elastic remote storage breaks that link."
+     "page": 3,
+     "quote": "deduplication and join operators need to maintain 60 days’ worth",
+     "kind": "context",
+     "note": "This example is well chosen because it is the workload remote state suits best: very large, mostly cold state with a small hot set. Nearly all packages are delivered within a week, so most of the 60 days are rarely read but must be kept for the long tail. A cache of recent orders gets high hit rates while the cold majority sits cheaply on the DFS. Workloads with uniformly accessed state, such as a join over a random key space, would look much worse, and the paper's production results do not cover one."
     },
     {
      "page": 4,
-     "quote": "As state size increases, both the resource consumption",
-     "kind": "limitation",
-     "note": "Recovery and rescaling must re-download checkpointed state into local RocksDB, so their time grows with state. The baseline numbers in the paper are one-minute incremental checkpoints and over five minutes to rescale 290 GB."
-    },
-    {
-     "page": 4,
-     "quote": "The core design",
-     "kind": "key",
-     "note": "Compute and state are decoupled at two levels: the runtime (asynchronous execution) and the storage layer (ForSt on a DFS). The design also insists on staying compatible with Flink 1.x semantics, so users can migrate with few changes."
+     "quote": "Rescaling with a 290 GB total state size exceeds fi ve minutes",
+     "kind": "critique",
+     "note": "The baseline pain is real, but the paper does not show how much of it Flink 1.x could already remove. The changelog state backend (Flink 1.15) made checkpoints small and frequent regardless of state size, task-local recovery kept a local copy for restarts on the same machine, and Flink 1.20 improved RocksDB rescaling by ingesting SST files instead of re-inserting keys. None appears as a baseline. Those features attack checkpoint time and same-host recovery, not rescaling or disk-bound cost, so the paper's conclusion likely stands, but by a smaller margin."
     }
    ]
   },
   {
-   "title": "4 Asynchronous execution model",
+   "title": "4.1-4.3 Asynchronous execution and per-key order",
    "page": 5,
-   "summary": "Remote reads are far slower than local ones, so each record's life is split into non-state work, asynchronous state access and callbacks. The Async Execution Controller schedules these so that records on different keys overlap while the same key stays strictly ordered.",
+   "summary": "Remote reads are two orders of magnitude slower than local ones (Table 1: 68 microseconds on NVMe, 199 on cloud SSD, 1.5 ms on HDFS, 23 ms on OSS), so a task that blocks on each read would starve. Flink 2.0 splits each record's processing into non-state work, state access and post-state callbacks; state access runs on a thread pool, callbacks return to the task thread and take priority over new input. Operators express this through async state APIs with THEN-style chaining. The Asynchronous Execution Controller allows at most one in-flight computation per key, parking later records for the same key in a blocking buffer, so per-key FIFO order holds while different keys overlap. In-flight records are capped (6000 by default), and a full buffer triggers backpressure.",
    "notes": [
     {
      "page": 5,
-     "quote": "Reading from remote storage, like HDFS",
-     "kind": "context",
-     "note": "Table 1 puts local NVMe at 68 microseconds, HDFS at 1.5 ms and object storage at 23 ms. A blocking one-record-at-a-time loop would leave the CPU and network idle for most of that time."
+     "quote": "or object storage (OSS, S3), is two orders of magnitude slower",
+     "kind": "result",
+     "note": "Table 1 is the number that drives the whole design. At 23 ms per OSS read, a synchronous task with every read missing the cache manages about 43 records per second; at 1.5 ms on HDFS, about 670. To process tens of thousands of records per second per task you need hundreds of outstanding reads, which is exactly what the asynchronous model provides. Note that these are single-read latencies with no tail: object-store p99s are often several times the median, and the paper never reports the tail of state access."
     },
     {
      "page": 5,
-     "quote": "The AEC enforces a single",
-     "kind": "key",
-     "note": "A Key Accounting Unit records which keys have work in flight, and a record whose key is busy waits in a blocking buffer. Parallelism comes from different keys, and per-key FIFO order and single-writer state access are kept. Up to 6000 in-flight records are allowed by default, and a full buffer causes backpressure."
+     "quote": "active in- fl ight computation per key, within each task, at a time",
+     "kind": "critique",
+     "note": "One in-flight computation per key preserves order but serialises hot keys on remote latency. If a popular key's state misses the cache, every record for it waits a full remote round trip in turn: at 23 ms per OSS read that key is capped near 43 records per second, however many threads exist. Skew is common in streaming (a big seller, a viral item), and the cache usually saves you because hot keys stay cached, but a cold start after recovery or rescaling is exactly when hot keys miss. The paper does not measure skewed workloads."
     },
     {
      "page": 6,
-     "quote": "Flink 2.0 introduces an async draining mechanism to",
+     "quote": "By default, this is set to 6000 records",
      "kind": "method",
-     "note": "A checkpoint marker could arrive while state reads and callbacks for earlier records are still pending. Draining blocks later input until everything before the marker has finished, so the snapshot still reflects exactly the records before the marker. It lengthens checkpoints a little, bounded by the in-flight limit."
-    },
-    {
-     "page": 7,
-     "quote": "To address this, we introduce the notion of event-time “epochs”,",
-     "kind": "method",
-     "note": "Records between two watermarks form an epoch that is open, closed or finished. A watermark is only forwarded when its epoch and all earlier ones are finished, which restores the promise that nothing older is pending. Out-of-order execution is allowed within epochs but not across watermark boundaries.",
-     "refs": [
-      "the-dataflow-model-2015"
-     ]
+     "note": "Apply Little's law to see what this cap buys. Throughput per task is at most in-flight records divided by average latency per record, so 6000 records over 23 ms of OSS latency allows roughly 260,000 records per second if keys are distinct, and far more with cache hits. The cap is therefore not the bottleneck for throughput; it is a bound on memory and on checkpoint draining time. Tuning it is a trade between hiding latency and making checkpoints and watermarks slower to pass through the task."
     }
    ]
   },
   {
-   "title": "5 ForSt: disaggregated state backend",
+   "title": "4.4-4.5 Exactly-once checkpoints and watermarks",
+   "page": 6,
+   "summary": "Checkpoints and watermarks both assumed that everything before a marker had finished. For checkpoints, an async draining step blocks input after an aligned checkpoint marker until every earlier in-flight record, buffered record and callback has completed, then snapshots and forwards the marker; unaligned checkpoints remain available and need no draining. For watermarks, the Epoch Manager groups records into epochs between consecutive watermarks, and a watermark is emitted only when its epoch and all earlier epochs have finished, preserving the completeness that timers and windows rely on. Short correctness arguments are given for both.",
+   "notes": [
+    {
+     "page": 6,
+     "quote": "The draining procedure prolongs checkpoint duration; however, in most",
+     "kind": "critique",
+     "note": "Draining is a small pause that the paper waves through. While draining, the task accepts no new input, so each checkpoint adds a stall roughly equal to the slowest in-flight remote read, plus any chained reads. With object storage tails of tens to hundreds of milliseconds and checkpoints every minute that is negligible, but under aggressive checkpoint intervals (seconds, as exactly-once sinks with low latency need) it becomes visible. The evaluation reports total checkpoint duration but not the stall it imposes on processing."
+    },
+    {
+     "page": 7,
+     "quote": "An epoch can only be dequeued if it is in",
+     "kind": "critique",
+     "note": "The epoch queue preserves watermark completeness, but it reintroduces head-of-line blocking on event time. One slow remote read in an old epoch holds back every later watermark from that task, and therefore every downstream window and timer, even if all later epochs finished long ago. Because downstream watermarks take the minimum over inputs, a single task with a stuck read delays event-time progress for the whole job. Output latency of event-time results will track the tail of state access latency, not its median, and the paper does not measure it."
+    }
+   ]
+  },
+  {
+   "title": "5.1-5.2 ForSt, the Unified File System, checkpoints and reconfiguration",
    "page": 7,
-   "summary": "ForSt keeps LSM-tree state files on the DFS, behind a unified file system that gives logical files, reference counts and cheap linking even on stores without hard links. Checkpoints, recovery, compaction and caching are redesigned around that sharing.",
+   "summary": "ForSt is an LSM tree whose SST files are streamed directly to the DFS through the Unified File System. The UFS hides differences between HDFS and object stores, maps logical files to physical ones with reference counts, and provides link operations so files can be shared without copying. A checkpoint creates links for the current files and registers them with the Job Manager; deleting an obsolete checkpoint only decrements counts, and the physical file disappears at zero. Recovery and rescaling open the linked files directly in the new instance instead of downloading them to local disk.",
    "notes": [
     {
      "page": 7,
-     "quote": "Distributed storage systems, such as HDFS and object storage services,",
-     "kind": "method",
-     "note": "HDFS and S3 differ in consistency and rarely support hard links. The unified file system hides those differences, tracks logical-to-physical mappings and reference counts, and lets two directories point at the same bytes."
+     "quote": "employs an eventual consistency model, which may result in de",
+     "kind": "critique",
+     "note": "This is out of date. Amazon S3 has offered strong read-after-write consistency for all objects since December 2020, and Google Cloud Storage and Azure Blob are also strongly consistent; OSS's behaviour may differ, but S3 is the wrong example. What remains true is that object stores lack rename, hard links and cheap listing, which is the real reason a logical file layer is needed. The argument for the UFS survives; the stated reason is partly stale."
+    },
+    {
+     "page": 7,
+     "quote": "maintains the mapping and reference counts between logical fi les",
+     "kind": "limitation",
+     "note": "Reference counting across two owners is easy to describe and hard to make crash-safe. If a Task Manager dies between creating a physical file and recording its reference, or the Job Manager fails over mid-deletion, files can leak or, worse, be deleted while a retained checkpoint still needs them. The paper does not say where the counts live, how they survive failures, or how orphaned objects are collected. Every shared-file design (Delta Lake's VACUUM, RocksDB-Cloud's file tracking) eventually needs a garbage collector that scans storage against metadata."
     },
     {
      "page": 8,
-     "quote": "This transforms check-",
+     "quote": "pointing from a data-intensive operation to a lightweight reference",
      "kind": "key",
-     "note": "Because state files are already on the DFS, a checkpoint just hard-links them and registers references with the Job Manager. File deletion is delegated to the file system and happens only when the reference count reaches zero. The cost of a checkpoint no longer scales with state size.",
+     "note": "This is where checkpoint cost stops depending on state size. The SST files were uploaded when the memtable flushed, so at checkpoint time only the latest memtable flush and the links remain. Note what moved: the upload cost has not vanished, it now happens continuously as part of normal writes, spread over the interval instead of bunched at the checkpoint. That is why CPU and network become smoother in Figure 11, and why write-heavy jobs pay the remote write bandwidth all the time."
+    },
+    {
+     "page": 8,
+     "quote": "directly from linked fi le copies, resulting in near-instant recovery",
+     "kind": "critique",
+     "note": "Near-instant means the job is running, not that it is running at speed. After recovery or rescaling every cache is empty, so the first minutes are served entirely from remote storage, which Section 6.2 shows halves throughput for I/O-heavy queries without a cache, and hot keys are serialised behind remote misses. Rescaling also leaves each new task's files covering key-group ranges it does not own, which must be filtered on read and cleaned by later compaction. A fair comparison would report time to recover full throughput and the backlog accumulated meanwhile."
+    }
+   ]
+  },
+  {
+   "title": "5.3-5.4 Remote compaction and local cache",
+   "page": 8,
+   "summary": "Because the working files are on shared storage, compaction can run on separate stateless compactor workers: the backend sends a request with metadata, a scheduler assigns it round robin, and the backend updates its LSM metadata when the job is done. This removes compaction CPU and I/O spikes from Task Managers and lets compaction capacity be pooled across jobs. Remote compaction is still experimental in Flink. Reads go through a memory block cache (LRU) and a local disk file cache that holds whole SST files, evicted by LRU and loaded when a remote file's access rate over the last minute crosses a threshold.",
+   "notes": [
+    {
+     "page": 8,
+     "quote": "This enables ForSt to introduce compaction-as-a-service",
+     "kind": "hindsight",
+     "note": "Offloading LSM compaction to separate machines was already established when this was written. Rockset's RocksDB-Cloud did it around 2020, RisingWave runs dedicated compactor nodes for Hummock, and cloud databases such as Neon run storage-side work away from compute. RocksDB itself gained a remote compaction interface. The streaming-specific twist is that compaction can be pooled across many jobs whose spikes are staggered. The paper gives no numbers on compaction lag, and as it notes later, the benefit holds only while the service keeps up."
+    },
+    {
+     "page": 9,
+     "quote": "Files on the remote store with an access frequency",
+     "kind": "method",
+     "note": "Caching whole SST files on local disk, admitted by recent access frequency, is a coarse but sensible choice for object storage, where each GET has a fixed cost and latency, so fetching a 64 MB file once beats many small range reads. The frequency threshold is an admission filter against scans polluting the cache, the same idea as TinyLFU. The downsides are granularity, since one hot key pulls in a whole file of cold ones, and lag, since a one-minute window means newly hot data is served remotely until the next load cycle.",
      "refs": [
-      "the-lsm-tree-1996"
+      "tinylfu-a-highly-efficient-cache-admission-polic-2017"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "6.1 Real-world workload evaluation",
+   "page": 9,
+   "summary": "A reduced copy of the logistics job, about 290 GB of state at daily production input rates, runs on six 32-vCPU instances against a three-node HDFS cluster delivering about 5 Gb/s, with repeats on OSS. Flink 2.0 needs 8 compute units instead of 16 because it is no longer limited by 20 GB of disk per unit. All Flink 2.0 checkpoints finish within 3 seconds (4 on OSS), while about a fifth of Flink 1.20's take over 30 seconds. Recovery, scale-in and scale-out complete within tens of seconds, 16, 12 and 49 times faster than Flink 1.20, with OSS about 10 to 20 seconds slower than HDFS because of metadata loading. Task Manager CPU becomes smooth with remote compaction.",
+   "notes": [
+    {
+     "page": 9,
+     "quote": "Flink 1.20 needs at least 16 CUs",
+     "kind": "critique",
+     "note": "The halving of cost is narrower than it reads. It counts compute units only, about $344 a month saved, while the paper prices the compute and storage clusters at about $7,300 and $1,000. It assumes the HDFS cluster is already paid for, and it ignores per-request charges, which on S3 or OSS can dominate for random state reads. It also ignores the remote compaction service's machines. A full comparison would include storage request and transfer cost at the job's read rate; that is the bill that surprises teams moving state to object storage."
+    },
+    {
+     "page": 9,
+     "quote": "points in Flink 2.0 can fi nish within 3 seconds, no matter how big",
+     "kind": "result",
+     "note": "Figure 9 is the cleanest result in the paper: a flat CDF under 3 seconds against a long tail for Flink 1.20, where 19.7% of checkpoints exceed 30 seconds with 1.89 GB average increments. Shorter, steadier checkpoints matter beyond speed: exactly-once sinks commit at checkpoints, so end-to-end latency for transactional output is bounded below by checkpoint interval plus duration. The comparison would be fairer against Flink 1.x's changelog backend, which was designed to fix the same tail."
+    },
+    {
+     "page": 10,
+     "quote": "Flink employs pause-and-restart recon fi gura",
+     "kind": "hindsight",
+     "note": "Flink 2.0 still stops the whole job to rescale; it only made the stop short. That is a pragmatic answer to the problem Megaphone (2019) attacked with live fine-grained migration: rather than move state while running, make moving state unnecessary and accept a pause of tens of seconds. For most operators that trade is right, since a predictable short restart is simpler than a live protocol. The remaining pause is now dominated by scheduling, metadata loading and cache warm-up, which is where future work, including live ownership hand-off, would have to go.",
+     "refs": [
+      "megaphone-2019"
      ]
     },
     {
-     "page": 8,
-     "quote": "data transfer can be entirely avoided.",
-     "kind": "key",
-     "note": "A new or resized worker opens the linked files directly instead of downloading the checkpoint. What remains is rebuilding metadata for the store."
+     "page": 10,
+     "quote": "loading metadata to rebuild the ForSt instance is still required",
+     "kind": "limitation",
+     "note": "On object storage the residual cost is metadata, not data. Opening an LSM tree means reading its manifest and the index and filter blocks of many SST files, each a separate GET with tens of milliseconds of latency, which is why OSS is 10 to 20 seconds slower than HDFS. The same small-file and metadata problem dominates lakehouse table formats. Larger SST files, consolidated metadata objects, or a metadata service would reduce it, and the authors list merging metadata reads as future work."
     },
     {
-     "page": 8,
-     "quote": "The disaggregated design of ForSt facilitates the decoupling of",
-     "kind": "method",
-     "note": "Compaction is CPU and I/O heavy and used to compete with the foreground job. Since all files live on shared storage, stateless compactor workers can do it, and pooled across jobs their spikes average out."
-    },
-    {
-     "page": 9,
-     "quote": "The LRU-based eviction policy, while simple, has proven",
-     "kind": "method",
-     "note": "The cache has an in-memory block LRU plus a local-disk file cache. Eviction is LRU, and files whose access frequency over the past minute passes a threshold are loaded back, which prevents thrashing."
+     "page": 10,
+     "quote": "as long as the compaction service can keep pace",
+     "kind": "critique",
+     "note": "This qualification deserves weight. If the shared compaction service falls behind, LSM levels deepen, read amplification rises, each state read touches more remote files, and throughput falls in exactly the jobs with the most state. Pooling compaction across jobs smooths average load but couples tenants: a burst of writes in one job delays compaction for others. The experiment ran one job for an hour with a dedicated pod, so it shows the smoothing but not the failure mode."
     }
    ]
   },
   {
-   "title": "6.1 Production workload evaluation",
-   "page": 9,
-   "summary": "A 290 GB replica of the logistics job runs on Flink 1.20 with RocksDB and on Flink 2.0, on HDFS and on object storage. The measures are cost, checkpoint time, recovery and rescaling time, and CPU smoothness.",
-   "notes": [
-    {
-     "page": 9,
-     "quote": "Flink 1.20 needs at least 16 CUs,",
-     "kind": "result",
-     "note": "Flink 1.20 needs 16 compute units to keep state under the 20 GB per unit disk cap, while Flink 2.0 needs 8 and is memory-bound, which halves the monthly cost. The storage cluster costs the same in both."
-    },
-    {
-     "page": 9,
-     "quote": "Overall, all the check-",
-     "kind": "result",
-     "note": "All Flink 2.0 checkpoints finish within 3 seconds regardless of size. In Flink 1.20, with 1.89 GB incremental checkpoints, nearly 20 percent take over 30 seconds. On object storage the gap comes from long-tail upload latency."
-    },
-    {
-     "page": 10,
-     "quote": "Compared to Flink 1.20, it provides 16",
-     "kind": "result",
-     "note": "On HDFS, recovery is 16 times faster, scale-in 12 times and scale-out 49 times. Scale-out gains most because 1.x must fetch twice the data. On OSS, reconfiguration is 10 to 20 seconds slower because metadata lookups and small reads are slower."
-    },
-    {
-     "page": 10,
-     "quote": "Flink 1.20 shows signi",
-     "kind": "result",
-     "note": "CPU in 1.20 spikes at every checkpoint interval from file uploads and compaction, so capacity must be reserved for peaks. Flink 2.0 task managers are flat, and compaction nodes are capped separately."
-    }
-   ]
-  },
-  {
-   "title": "6.2 Nexmark benchmark and CPU overhead",
+   "title": "6.2 Performance on Nexmark",
    "page": 10,
-   "summary": "Nexmark queries isolate the effect of ForSt, async execution and caching on steady-state throughput, and the paper measures what the new model costs in CPU.",
+   "summary": "On a four-node compute cluster with a four-DataNode HDFS cluster, the authors compare maximum throughput for Nexmark queries across Flink 1.20, Flink 2.0 with ForSt on local disk, and Flink 2.0 on HDFS with and without async execution and a 1 GB cache. ForSt on local disk matches RocksDB. Remote state without cache loses 48% throughput on I/O-heavy queries; with a 1 GB cache it is about 4% faster than local state on average. For the five I/O-intensive queries, synchronous remote access is very slow, async doubles throughput and caching adds up to 3.7 times more. Light-state queries show little difference. Async execution costs about 30% more CPU for stateful operators.",
    "notes": [
     {
      "page": 11,
-     "quote": "Enabling disaggregated state management without",
-     "kind": "result",
-     "note": "With remote state and no cache, I/O-heavy queries lose 48 percent of throughput on average. With a 1 GB local cache, throughput is 4 percent better than local state, even though the cache is smaller than the state."
+     "quote": "We disabled the bloom fi lter on both Flink 1.20 and 2.0",
+     "kind": "critique",
+     "note": "Disabling Bloom filters is an odd choice for a performance comparison. Filters let an LSM tree skip files that cannot contain a key, which matters most when each file probe is a remote read. Turning them off inflates I/O for both systems, which makes the async and cache machinery look more necessary and the local baseline slower than any production deployment. The stated aim is to stress I/O, but the result is a configuration nobody runs, so the absolute throughput numbers do not transfer."
     },
     {
      "page": 11,
-     "quote": "As expected, naively employing dis-",
+     "quote": "degrading throughput by 48% on average for queries with heavy I/O",
      "kind": "result",
-     "note": "On the five I/O-heavy queries, synchronous remote access is very slow, async execution roughly doubles throughput and the cache adds up to 3.7 times more. Each mechanism is needed."
+     "note": "This is the honest number: without a cache, remote state roughly halves throughput on I/O-heavy queries even with async execution. It is also the regime right after recovery or rescaling, when the cache is empty. So the steady-state parity claimed with a cache is conditional on hit rate, and any workload whose working set outgrows memory plus local disk drifts toward this figure. Teams adopting Flink 2.0 should size the cache from the hot set, not the total state."
+    },
+    {
+     "page": 11,
+     "quote": "it outperforms local state setup",
+     "kind": "critique",
+     "note": "The surprising result that remote state with a 1 GB cache beats local RocksDB says more about the baseline disk than about remote storage. The compute nodes' local disk is an ESSD PL0 with 3,000 IOPS and 125 MB/s, while the HDFS cluster spreads reads across four DataNodes and a 5 Gbps network. With Bloom filters also disabled, local RocksDB is I/O-starved. On NVMe local disks, the 68-microsecond reads in Table 1, local state would very likely win. The fair conclusion is that remote state can match a weak local disk, which is still the common cloud case."
     },
     {
      "page": 12,
      "quote": "results demonstrate a 30% average increase in CPU utilization",
-     "kind": "limitation",
-     "note": "Async execution raises CPU use by about 30 percent for stateful operators, from context switches, AEC scheduling, I/O batching and Future garbage collection. For CPU-bound, small-state jobs the sync mode is still the better choice, and the paper leaves reducing the overhead to future work."
+     "kind": "result",
+     "note": "This is the price of asynchrony, and the breakdown is telling: context switches, scheduling in the controller, I/O batching and garbage collection of Future objects each take a large share. These are JVM and threading costs, not storage costs. For I/O-bound jobs the extra CPU is cheap relative to the saved disk, but for CPU-bound stateful jobs it is a straight loss, which is why Flink 2.0 keeps a synchronous mode. A runtime with cheaper continuations (Java virtual threads, or a non-JVM engine) could shrink this considerably."
     }
    ]
   },
   {
    "title": "7 Related work",
    "page": 12,
-   "summary": "Compares Flink 2.0 to earlier stream systems that put state in an external store, to SQL streaming databases such as RisingWave and to out-of-order execution engines.",
+   "summary": "The section separates database disaggregation, whose requirements differ, from streaming systems with external state: MillWheel with synchronous Bigtable and Spanner state, Facebook's use of ZippyDB for append-style processing, Storm and S4 leaving state to users, and SQL streaming databases with remote storage, RisingWave being closest. It positions Flink 2.0 as offering remote state with custom state and arbitrary user logic, not only SQL, and as allowing out-of-order processing within watermark boundaries without the scheduling overhead of StreamBox or Cameo.",
    "notes": [
     {
      "page": 12,
-     "quote": "MillWheel [4] uses BigTable [22] and Spanner [31]",
+     "quote": "is performed synchronously, on the critical path of record",
      "kind": "context",
-     "note": "MillWheel also keeps state remotely, but accesses it synchronously on the critical path to get exactly-once. Flink 2.0 hides that latency with asynchrony and still keeps its guarantees.",
+     "note": "MillWheel is the right ancestor to name. Google put streaming state in Bigtable in 2013 and paid with synchronous remote reads per record, accepting it because exactly-once required atomic per-key writes with the checkpoint. Flink 2.0's contribution relative to MillWheel is not remote state itself but the combination of asynchrony that hides latency with a cache and file-level snapshots that keep checkpoints cheap. Google Dataflow's later Streaming Engine moved state into a service too, which the paper does not discuss.",
      "refs": [
-      "millwheel-2013",
-      "bigtable-2006",
-      "spanner-2012"
+      "millwheel-2013"
      ]
     },
     {
      "page": 12,
      "quote": "RisingWave’s architecture [45] is perhaps the",
-     "kind": "context",
-     "note": "RisingWave also uses remote storage as the source of truth and remote compaction, but is SQL-first. Flink 2.0 targets arbitrary user-defined state and event logic."
+     "kind": "hindsight",
+     "note": "RisingWave got here first in open source: from 2022 it kept all state in Hummock, an LSM on S3, with dedicated compactor nodes and barrier-based checkpoints that are metadata commits. The paper's distinction, that RisingWave targets SQL while Flink must support arbitrary user state and code, is the real reason Flink's version is harder: a SQL engine can rewrite its operators to batch and prefetch, while Flink must run legacy DataStream code, which only benefits after migration to the new async state API."
     }
    ]
   }
  ],
+ "evaluation": "The evaluation has two parts that answer different questions, and it is stronger on the first.\n\n**Production workload (6.1).** A 290 GB slice of the logistics job on six 32-vCPU nodes, against a small HDFS cluster (about 5 Gb/s) and OSS. The reconfiguration results are convincing because the mechanism makes them almost inevitable: if a restore does not copy 290 to 580 GB, it finishes in tens of seconds rather than minutes. Figure 9 (checkpoint duration CDF) and Figure 10 (recovery, scale-in and scale-out times, three repeats each) are the figures to read. Figure 11 shows smoother Task Manager CPU, though the comparison folds in a dedicated compaction pod whose capacity was set by hand.\n\n**Nexmark (6.2).** Maximum throughput on four 16-vCPU nodes, with several Flink 2.0 configurations to isolate async execution and caching. The ablation is useful: synchronous remote access is very slow, async roughly doubles it, caching adds up to 3.7 times, and with a 1 GB cache the system matches or slightly beats local RocksDB.\n\n**Threats to validity.**\n- The local baseline runs on a 3,000-IOPS, 125 MB/s cloud disk with Bloom filters disabled, which handicaps RocksDB. On NVMe the comparison would likely reverse.\n- Only maximum throughput is reported for Nexmark. There is no record latency, no p99, and no event-time output latency, which the epoch queue and draining could worsen.\n- Recovery time stops when the job restarts, not when throughput returns; cold-cache behaviour and catch-up backlog are absent.\n- No skewed-key workload, though one in-flight computation per key makes hot keys the obvious weak point.\n- Cost counts compute units only, omitting object-store request charges, network transfer and the compaction service.\n- The baselines exclude Flink 1.x features aimed at the same pain (changelog state backend, task-local recovery), and there is no comparison with RisingWave or other remote-state engines.\n- The authors built and operate the system, and the production workload is a reduced replica, not traces from the two-year deployment they mention.\n\n**Do the claims follow?** Faster checkpoints, recovery and rescaling: yes, clearly. Lower cost for disk-bound jobs: yes in compute units, not demonstrated in total bill. Steady-state parity with local state: only with a warm cache and against a weak local disk.",
+ "strengths": [
+  {
+   "point": "Reconfiguration cost decoupled from state size",
+   "detail": "Sharing physical files between working state and checkpoints turns checkpoints into metadata and restores into file opens. Figure 9 and Figure 10 show the effect directly: checkpoints within 3 seconds regardless of size and rescaling within tens of seconds instead of minutes."
+  },
+  {
+   "point": "Guarantees preserved explicitly",
+   "detail": "The paper identifies each guarantee that synchronous execution gave for free (per-key FIFO, checkpoint consistency, watermark completeness) and rebuilds each with a specific mechanism and a correctness argument. That discipline is why the change could ship in a mainstream engine without breaking applications."
+  },
+  {
+   "point": "Fixes the economics of bundled cloud resources",
+   "detail": "By escaping fixed disk per CPU, disk-bound jobs need half the compute units in the production case. This is the argument cloud operators care about most, and Figure 1's 35% of disk-bound jobs shows it is common."
+  },
+  {
+   "point": "Clean ablation of async and cache",
+   "detail": "Figure 13 separates the contributions: synchronous remote access, async alone, and async with cache. It shows that asynchrony is necessary but not sufficient and that even a small cache does most of the work, which is useful guidance for anyone building remote-state systems."
+  },
+  {
+   "point": "Production-grounded and shipped",
+   "detail": "The design ran for two years in Alibaba's service before being contributed to Apache Flink 2.0, and the motivation comes with concrete operational numbers. The compatibility choices (synchronous mode retained, unaligned checkpoints still work) reflect real migration constraints."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Weak local baseline",
+   "detail": "Nexmark runs on a slow cloud disk with Bloom filters disabled, so local RocksDB is I/O-starved. The claim that cached remote state beats local state therefore applies to that setup, not to NVMe-backed deployments."
+  },
+  {
+   "point": "No latency or tail measurements",
+   "detail": "Only throughput is reported for Nexmark. Draining before checkpoints, the epoch queue for watermarks and serialised per-key access all affect latency, especially at the tail of remote reads, and none is measured."
+  },
+  {
+   "point": "Cold caches after recovery ignored",
+   "detail": "Recovery and rescaling are timed until restart. Throughput right after restart is near the no-cache case, which loses about half on I/O-heavy queries, and hot keys are serialised behind remote misses. Time to recover full throughput is the number operators care about."
+  },
+  {
+   "point": "Hot keys and skew",
+   "detail": "One in-flight computation per key means a cache-missing hot key is limited by remote latency, around 43 records per second at 23 ms. No skewed workload is evaluated, though skew is the norm in the e-commerce workloads that motivate the paper."
+  },
+  {
+   "point": "Incomplete cost accounting",
+   "detail": "Savings count compute units only. Object-store request and transfer charges, which grow with cache misses, and the compaction service are left out, and the HDFS cluster is treated as sunk cost."
+  },
+  {
+   "point": "Operational details of shared files",
+   "detail": "Reference-count durability, orphaned file collection, the cleanup of foreign key-group data after rescaling, and the behaviour when remote compaction falls behind are all unaddressed. These are where shared-file designs usually fail in production."
+  },
+  {
+   "point": "Programming model burden",
+   "detail": "Benefits require operators to use the new asynchronous state API. Flink SQL operators were rewritten, but existing DataStream jobs with custom state must be ported, and callback-style code is harder to write and debug."
+  }
+ ],
+ "hindsight": "The paper describes a system that shipped in Apache Flink 2.0 in March 2025, so hindsight is short. Some judgements are already possible.\n\n**The direction is settled.** Streaming has followed databases in separating durable state from compute. RisingWave (Hummock on S3, from 2022) and Arroyo (checkpoints to object storage) were built that way; Google Dataflow moved state into its Streaming Engine service years earlier; and with Flink 2.0 the most widely deployed stateful engine has joined them. The pattern of cache locally, store remotely, compact elsewhere and snapshot by reference is now standard, as Aurora, Socrates and Snowflake made it for databases between 2016 and 2019.\n\n**What will decide adoption** is the async API. Flink SQL operators were rewritten for asynchronous state and benefit immediately, but DataStream jobs need porting to the new state API (FLIP-423 and its sub-FLIPs), and the Flink 2.x line has been filling in coverage. Expect a long period where SQL jobs use disaggregated state and older DataStream jobs stay on RocksDB.\n\n**Likely pain points**, judging from the database experience with disaggregation: object-store request costs that grow with cache misses; cold-start throughput after failover, which Aurora and Neon handle by keeping caches warm on replicas; metadata latency on object stores, which the authors already flag; and hot keys. Kafka Streams and Samza, which use local state with changelogs, have not followed, because their synchronous per-record loop would need the same rebuild.\n\n**What this did to the migration problem.** Megaphone (2019) and its successors (Rhino 2020, Meces 2022) studied how to move state with little disruption. With shared remote files, moving state is cheap, and Flink 2.0 simply restarts quickly instead of migrating live. The remaining costs are warming caches and the stop itself; live ownership hand-off at a barrier, as RisingWave does for its virtual nodes, is the natural next step.\n\n**Claims likely to age poorly.** The statement that S3 is eventually consistent was already outdated in 2020. The result that cached remote state beats local state is specific to a slow local disk. The view that async CPU overhead is a secondary concern may not hold for CPU-bound stateful jobs.",
+ "future": "**Keep** remote storage as the source of truth, file sharing between working state and checkpoints, the per-key ordering controller and the epoch mechanism for watermarks. These are the parts that make disaggregation safe for arbitrary user code.\n\n**Change the cache story.** Size and warm caches deliberately: on rescaling or failover, prefetch each new owner's hot files using access statistics recorded before the change, or keep a warm standby as Kafka Streams does with standby tasks. Cache at block or key granularity for hot keys rather than whole SST files, and use Bloom filters and partitioned indexes to avoid remote probes.\n\n**Handle hot keys.** Allow read-only state access for a key to proceed concurrently when the operator declares it safe, or batch consecutive records for the same key into one state access, so a cache miss is paid once per batch instead of once per record.\n\n**Make cost visible.** Expose cache hit rate, remote requests per second and request cost per operator, and let the scheduler trade cache memory against request spend. On object stores, consider a write-optimised tier (S3 Express One Zone or a replicated log) for recent files and standard storage for cold ones.\n\n**Cut the remaining pause.** Combine fast restore with live hand-off of key-group ownership at a checkpoint barrier, so only moving key groups pause, and consolidate LSM metadata into a single object per instance so opening state takes one read.\n\n**Open problems.** Latency guarantees under remote tail latency, fairness when many jobs share a compaction service, and whether a non-JVM runtime can make asynchronous state access cheap enough to be the only mode.",
+ "refs": [
+  "apache-flink-2017",
+  "millwheel-2013",
+  "megaphone-2019",
+  "samza-2017",
+  "aurora-2018",
+  "socrates-2019",
+  "snowflake-2016",
+  "consistency-and-completeness-rethinking-distribu-2021",
+  "distributed-snapshots-1985",
+  "the-lsm-tree-1996",
+  "delta-lake-2020",
+  "tinylfu-a-highly-efficient-cache-admission-polic-2017"
+ ],
  "terms": [
   {
    "term": "Disaggregated state",
-   "meaning": "Operator state kept primarily in a remote file system, with local memory and disk used only as a cache."
-  },
-  {
-   "term": "AEC (Async Execution Controller)",
-   "meaning": "The task component that runs state accesses asynchronously while allowing only one in-flight computation per key."
-  },
-  {
-   "term": "Async draining",
-   "meaning": "Waiting for all pending state accesses and callbacks to finish before a checkpoint is taken, so the snapshot is consistent."
-  },
-  {
-   "term": "Epoch (event-time)",
-   "meaning": "The group of records between two watermarks, tracked as open, closed or finished so watermarks are emitted only when earlier work is complete."
+   "meaning": "Operator state whose primary, durable copy lives in a remote file system or object store, with memory and local disk acting only as a cache."
   },
   {
    "term": "ForSt",
-   "meaning": "Flink 2.0's LSM-tree state store whose files live on a DFS, with a local cache and optional remote compaction."
+   "meaning": "For Streaming: Flink 2.0's LSM-tree state store derived from RocksDB, which writes SST files directly to a DFS through the Unified File System."
   },
   {
-   "term": "UFS (Unified File System)",
-   "meaning": "ForSt's file layer that presents logical files, tracks reference counts and delegates operations so state and checkpoint files can be shared without copying."
+   "term": "Unified File System (UFS)",
+   "meaning": "A layer that gives ForSt and the Job Manager logical files mapped to shared physical files with reference counts, emulating hard links on stores that lack them."
+  },
+  {
+   "term": "Asynchronous Execution Controller (AEC)",
+   "meaning": "The per-task component that runs state access on a thread pool, allows at most one in-flight computation per key, and parks later records for that key in a blocking buffer."
+  },
+  {
+   "term": "Async draining",
+   "meaning": "Blocking new input after an aligned checkpoint marker until all earlier in-flight records and callbacks finish, so the snapshot reflects exactly the records before the marker."
+  },
+  {
+   "term": "Epoch Manager",
+   "meaning": "A queue of event-time epochs (spans between consecutive watermarks) that releases a watermark only when its epoch and all earlier ones have finished processing."
+  },
+  {
+   "term": "Key group",
+   "meaning": "Flink's fixed unit of state partitioning, set by maximum parallelism; tasks own contiguous ranges of key groups, and rescaling reassigns ranges."
+  },
+  {
+   "term": "Compute unit (CU)",
+   "meaning": "A cloud billing bundle of 1 CPU core, 4 GB of memory and 20 GB of disk in Alibaba's service, which ties disk capacity to CPU count."
+  },
+  {
+   "term": "Remote compaction",
+   "meaning": "Running LSM compaction on separate stateless workers that read and write the shared DFS files, so Task Managers do not spend CPU and I/O on it."
+  },
+  {
+   "term": "History-based cache policy",
+   "meaning": "ForSt's local disk cache that holds whole SST files, evicts by LRU and loads files whose remote access frequency in the last minute exceeds a threshold."
+  },
+  {
+   "term": "Aligned and unaligned checkpoints",
+   "meaning": "Aligned checkpoints wait for markers on all inputs before snapshotting; unaligned checkpoints snapshot immediately and store in-flight buffers as state, so they need no draining."
+  },
+  {
+   "term": "Watermark completeness",
+   "meaning": "The promise that when a watermark w reaches a task, every record with timestamp below w has already been processed there, which timers and windows rely on."
   }
  ],
  "questions": [
-  "Why does a naive switch from local RocksDB to a remote store hurt a synchronous Flink task so much, and how does the AEC avoid that without breaking per-key order?",
-  "Why must a checkpoint drain pending asynchronous operations, and what would be wrong with a snapshot taken without draining?",
-  "How do epochs let Flink keep watermark completeness when records are processed out of order?",
-  "Why is checkpoint duration in Flink 2.0 independent of state size, and what does the file system layer do to make that true?",
-  "In which workloads does disaggregated state lose, according to the Nexmark results and CPU overhead analysis?"
+  {
+   "q": "Why does moving state to remote storage make checkpoints and rescaling fast, and what cost does it move rather than remove?",
+   "a": "Because working state files are already durable on the DFS, a checkpoint only links them and registers metadata, and a restore opens them instead of downloading. The upload cost is not removed: SST files are written remotely at every memtable flush, so remote write bandwidth is paid continuously rather than in a burst. Read cost also moves, from local disk to the network and the cache. Figure 9 and Figure 10 show the gains; the price is remote I/O in steady state, which the cache must absorb."
+  },
+  {
+   "q": "How does Flink 2.0 keep per-key ordering when state access is asynchronous, and where does that hurt?",
+   "a": "The Asynchronous Execution Controller allows only one in-flight computation per key in a task and holds later records for that key in a blocking buffer, while records for other keys proceed. Channels already deliver each key's records in order, so the combination gives per-key FIFO. The cost is that a hot key whose state misses the cache is processed one remote round trip at a time, about 43 records per second at 23 ms OSS latency. Skewed workloads after a cold start are the worst case."
+  },
+  {
+   "q": "What would happen to event-time windows if Flink simply forwarded watermarks under async execution?",
+   "a": "A watermark promises that everything earlier has been processed. With async execution, records before the watermark may still be waiting on state reads, so a window could fire without them and produce wrong results. The Epoch Manager tracks records per epoch and releases a watermark only when its epoch and all earlier epochs finish. The trade-off is head-of-line blocking: one slow read delays event-time progress for everything downstream."
+  },
+  {
+   "q": "The paper reports cached remote state beating local RocksDB. Do you believe it generalises?",
+   "a": "Not as stated. The local baseline uses a cloud disk with 3,000 IOPS and 125 MB/s and Bloom filters disabled, so RocksDB is starved, while the remote path spreads reads across a four-node HDFS cluster. On local NVMe with filters enabled, local state would very likely be faster. What does generalise is that a small cache plus async access can reach parity with the typical slow cloud disk, which is still a strong result."
+  },
+  {
+   "q": "What is the real cost model of disaggregated streaming state, beyond compute units?",
+   "a": "Compute shrinks because disk no longer forces CPU purchases. Added costs are object-store requests (priced per thousand GETs and PUTs), cross-network transfer, the remote compaction service and about 30% more CPU in stateful operators. Requests scale with cache misses, so cost depends on hit rate, which depends on the workload's hot set. The paper counts only compute units; a real business case must model requests at the expected miss rate."
+  },
+  {
+   "q": "How does Flink 2.0's rescaling compare with Megaphone's live migration?",
+   "a": "Megaphone moves state while running, bin by bin, coordinated by logical time, trading a long but gentle migration for a short spike. Flink 2.0 still stops the job, but because restores only open shared files, the stop takes tens of seconds instead of minutes. For most operators a short predictable pause is simpler and good enough. Combining the two, live ownership hand-off of key groups with shared files, would remove even that pause."
+  },
+  {
+   "q": "Why is metadata the residual bottleneck on object storage?",
+   "a": "Opening an LSM instance requires reading its manifest and index and filter blocks for many SST files, each a separate request with tens of milliseconds of latency on object storage, while HDFS serves metadata from a NameNode quickly. That is why OSS recovery was 10 to 20 seconds slower than HDFS. Consolidating metadata into fewer, larger objects or caching it in a service would remove most of it."
+  },
+  {
+   "q": "What failure modes would you test before running ForSt in production?",
+   "a": "Crash between file creation and reference registration, to check for leaks or premature deletion; Job Manager failover during checkpoint subsumption; remote compaction falling behind under a write burst, to see read amplification; object-store throttling and tail latency spikes, to see backpressure and watermark lag; and recovery under skew with cold caches. Each targets a part the paper describes but does not evaluate."
+  }
  ],
  "related": [
   {
    "id": "apache-flink-2017",
-   "why": "The original Flink design with embedded state and aligned checkpoints that Flink 2.0 extends."
-  },
-  {
-   "id": "distributed-snapshots-1985",
-   "why": "The snapshot idea behind Flink's checkpoint markers, which must still work with asynchronous execution."
+   "why": "Describes the Flink 1.x architecture of embedded state and asynchronous barrier snapshots that this paper replaces."
   },
   {
    "id": "millwheel-2013",
-   "why": "An earlier engine that kept state in remote storage but accessed it synchronously."
-  },
-  {
-   "id": "the-lsm-tree-1996",
-   "why": "The data structure behind ForSt, whose immutable files make sharing and remote compaction possible."
-  },
-  {
-   "id": "watermarks-in-stream-processing-systems-2021",
-   "why": "Explains the watermark semantics that the epoch manager preserves."
+   "why": "The earlier remote-state streaming design, with synchronous per-record Bigtable and Spanner access that Flink 2.0's asynchrony is built to avoid."
   },
   {
    "id": "megaphone-2019",
-   "why": "Another approach to cheap state migration in streaming dataflows, for rescaling."
+   "why": "Live fine-grained state migration for rescaling; Flink 2.0 instead makes stop-and-restart cheap by sharing files, and Kalavri co-authored both."
   },
   {
-   "id": "ursa-a-lakehouse-native-data-streaming-engine-fo-2025",
-   "why": "A similar move for the log: separating compute from storage on object stores to cut cost and ease scaling."
+   "id": "samza-2017",
+   "why": "The local-state-plus-changelog pattern that Flink 1.x shares, and the coupling of state and compute this paper breaks."
+  },
+  {
+   "id": "aurora-2018",
+   "why": "The database precedent for separating durable storage from compute, with caches on compute nodes and storage-side work."
+  },
+  {
+   "id": "socrates-2019",
+   "why": "Another disaggregated database that separates log, page servers and compute, showing the same architectural move and its cache warm-up costs."
+  },
+  {
+   "id": "the-lsm-tree-1996",
+   "why": "ForSt is an LSM tree, and its remote compaction and file-level checkpoints follow from the immutability of LSM files."
+  },
+  {
+   "id": "consistency-and-completeness-rethinking-distribu-2021",
+   "why": "Kafka Streams keeps local state with changelogs and a synchronous loop, the alternative design Flink 2.0 moves away from."
   }
  ]
 }

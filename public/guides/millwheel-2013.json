@@ -1,275 +1,486 @@
 {
  "id": "millwheel-2013",
- "tldr": "MillWheel is Google's framework for low-latency stream processing. Users write per-key computations in a dataflow graph and the system gives them persistent state, exactly-once record delivery and a low watermark that says how complete the data is. Fault tolerance comes from checkpointing state, timers and outgoing records in one atomic write per key.",
- "why": "Google needed streaming pipelines such as the Zeitgeist query trend detector to run on thousands of failing machines, keep weeks of model state and still answer in seconds. MapReduce style batch systems were too slow, and early streaming systems like S4 and Storm either lacked fault-tolerant state or constrained operators. MillWheel set out the mix that later systems copied: keyed state, timers driven by event time and framework-level exactly-once.",
+ "version": 2,
+ "tldr": "MillWheel is Google's record-at-a-time stream processor: users write per-key computations over (key, value, timestamp) records, and the framework gives them persistent per-key state, timers, a system-computed low watermark of event time, and exactly-once effects. Exactly-once comes from one idea applied at every edge: deduplicate each delivery by record ID and commit the record ID, the state change, new timers and the outgoing records in a single atomic per-key write to Bigtable or Spanner, fenced by a sequencer token. Verdict: the semantics (event time, low watermarks, timers, keyed state, exactly-once as an effect) became the field's vocabulary, while the cost model of a remote transactional write per record lost to batched snapshots everywhere outside Google.",
+ "why": "Every modern streaming engine answers the two questions MillWheel posed: how do I know a window is complete when data arrives late, and how does state survive a crash without double counting. Reading the paper shows where low watermarks and event-time timers came from, and why a design with no global rollback has to make every output durable before sending it. It is the direct ancestor of the Dataflow model, Cloud Dataflow and Apache Beam, and the clearest statement of the per-step commit approach that Kafka Streams later rebuilt on Kafka transactions.",
+ "context": "In 2012 Google had good batch tools and poor streaming ones. MapReduce and FlumeJava ran pipelines over hours of logs; Percolator (OSDI 2010) gave incremental processing over Bigtable with cross-row transactions and notifications, but its observers ran with latencies of minutes and its transaction protocol was heavy for per-event work. Teams that needed answers within seconds, such as the Zeitgeist query-trend detector behind Hot Trends, Ads dashboards fed by streaming joins, and billing, built ad hoc systems and reinvented deduplication and recovery each time.\n\nOutside Google, the options each lacked something. **S4** (Yahoo, 2010) processed events with low latency but lost state on failure. **Storm** (open-sourced by Twitter in 2011) guaranteed at-least-once delivery with its acker tree, and its **Trident** layer offered exactly-once only by processing small batches with strictly ordered transaction IDs, which serialises commits. **Spark Streaming** (D-Streams, HotCloud 2012, SOSP 2013) gave exactly-once through deterministic recomputation of micro-batches, which needs deterministic, rollback-capable operators and imposes a latency floor of about a second. The streaming databases of the early 2000s (Aurora, Borealis, STREAM, TelegraphCQ) had good query models but expressed custom logic and large persistent state awkwardly. The out-of-order processing work of Li et al. (OOP, VLDB 2008) and Gigascope's heartbeats had shown that a progress signal on timestamps is better than assuming ordered input.\n\nThe environment shaped the design. Jobs ran on shared clusters where machines and processes were preempted or failed routinely, so recovery was a normal event, not an exception. Google already had **Bigtable** with atomic single-row writes and was rolling out **Spanner**, so a replicated store that could absorb small writes at high rates existed as a service. Event sources were global: queries from many datacentres arrive late and out of order, and the Zeitgeist example of a dip in Arabic queries (a real outage, or merely delayed logs?) is a question about completeness that no ordering assumption can answer.\n\nThe bet was that a durable, transactional per-key write for every processed record (or small group of records) was affordable at Google's scale and cost structure, and that paying it bought three things at once: millisecond-scale latency without a batch boundary, exactly-once effects without requiring user code to be deterministic, and recovery that touches only the failed key ranges instead of rolling back the whole pipeline. Separately, the authors bet that completeness should be a system-computed quantity (the low watermark) rather than something each application infers from arrival times.",
  "contributions": [
-  "A programming model of computations over (key, value, timestamp) records, with per-key serialised processing, persistent state and timers, in which user code can be written as if failures do not occur.",
-  "Low watermarks: a system-computed lower bound on timestamps of data still to arrive, which lets applications decide when a time window is complete despite out-of-order data.",
-  "Exactly-once delivery by unique record ids, deduplication in the same atomic write as state, and strong productions that checkpoint outputs before sending.",
-  "Single-writer guarantees with sequencer tokens so zombie writers cannot corrupt state, plus a central low-watermark authority.",
-  "Latency and scalability measurements and production uses in Ads, billing and image processing."
+  "A programming model of user computations over (key, value, timestamp) records, serialised per key and parallel across keys, with per-key persistent state, productions to named streams, and per-key timers on wall time or event time.",
+  "The low watermark, a recursively defined, monotonic lower bound on the event timestamps of all pending work in and upstream of a computation, seeded by injectors and computed by a central authority.",
+  "Exactly-once effects from at-least-once retries plus record-ID deduplication, with the seen IDs, state, timers and outgoing records committed in one atomic per-key write.",
+  "Strong productions (checkpoint outputs before sending) to make non-deterministic user code safe to retry, and weak productions with selective straggler checkpointing for idempotent pipelines.",
+  "Single-writer enforcement with sequencer tokens checked by the storage layer, which keeps both persisted state and in-memory soft state consistent when key ranges move.",
+  "Production evidence of latency at scale (median 3.6 ms with guarantees off, 33.7 ms on), watermark lag, a workload-aware cache, and an honest list of workloads the design handles badly."
  ],
  "sections": [
   {
-   "title": "1 Introduction and 2 Motivation",
+   "title": "1 Introduction and 2 Motivation and requirements",
    "page": 1,
-   "summary": "Argues that streaming needs fault tolerance, persistent state and scalability, and uses the Zeitgeist trend detector to derive requirements: persistent storage, low watermarks and duplicate prevention.",
+   "summary": "The introduction positions MillWheel as the streaming analogue of MapReduce: users write node-level logic and treat the framework's fault tolerance as an axiom. It contrasts MillWheel with Spark Streaming and Sonora (restricted operators), S4 (no fault-tolerant state), Storm and Trident (ordered transactions) and streaming SQL (awkward for imperative logic). Section 2 then derives requirements from Zeitgeist: short- and long-lived state, a way to tell delayed data from missing data, and no duplicates. The requirement list (no batch barriers, state in the consistency model, out-of-order tolerance, a monotonic low watermark, flat latency with scale, exactly-once) is effectively the design specification for every later chapter.",
    "notes": [
     {
      "page": 1,
-     "quote": "the API that MillWheel provides for record processing handles each",
+     "quote": "progress at fine granularity, eliminating any need to buffer pending",
      "kind": "key",
-     "note": "The promise is that user code is run idempotently. Whatever happens in the framework, from the user's view each record is processed once. This keeps application logic free of retry and rollback code."
+     "note": "This is the latency argument against snapshot-based recovery in one phrase. If a system checkpoints every minute (the D-Streams and S-Guard figure the related work cites), sources must keep everything since the last checkpoint and recovery replays up to a minute of input. MillWheel commits per record or per small group, so a sender can drop a record as soon as the receiver ACKs. The cost moves from replay time to storage write rate, which is the trade the whole paper is built on."
     },
     {
      "page": 1,
-     "quote": "Other streaming systems do not provide this combination of fault",
+     "quote": "does not provide fully fault-tolerant persistent state, while Storm’s",
      "kind": "context",
-     "note": "S4 lacked fault-tolerant state, Storm's Trident needed strict transaction ordering, Spark Streaming depended on RDDs, and streaming SQL was awkward for complex logic. MillWheel aimed for generality plus guarantees.",
+     "note": "The comparison is fair for 2012 but dated quickly. Trident's ordered transaction IDs serialised state commits per batch, which is why the authors dismiss it. Within four years Flink (asynchronous barrier snapshots, 2015) and Kafka Streams (transactions, 2017) offered exactly-once state with general operators, so MillWheel's claim to a unique combination held only briefly. The lasting distinction is architectural: those systems recover by rolling back to a consistent cut, while MillWheel never rolls anything back.",
      "refs": [
+      "apache-flink-2017",
       "discretized-streams-2013"
      ]
     },
     {
      "page": 2,
-     "quote": "In a distributed system with inputs from all over the world, data ar-",
+     "quote": "time does not strictly correspond to its generation time",
      "kind": "key",
-     "note": "A dip in traffic can mean either no queries or delayed queries. Arrival time is not generation time, so the system needs a notion of completeness. The low watermark answers whether data up to time t has fully arrived, which removes any need for ordered input."
-    },
-    {
-     "page": 2,
-     "quote": "exactly-once processing is a",
-     "kind": "context",
-     "note": "Duplicates would create spurious spikes in Zeitgeist and double-count revenue for billing users. The authors want the framework to do deduplication once rather than every team reinventing it."
+     "note": "This sentence is where event time enters mainstream systems practice. The dip example is the useful one: a spike can be declared early because late data only makes it larger, but a dip cannot be declared until you know the missing data is not merely delayed. That asymmetry, answerable early versus answerable only at completeness, is exactly the split the Dataflow model later formalised as triggers that fire speculatively versus at the watermark.",
+     "refs": [
+      "the-dataflow-model-2015"
+     ]
     }
    ]
   },
   {
-   "title": "3 and 4 System overview and core abstractions",
+   "title": "3 System overview and 4 Core concepts",
    "page": 3,
-   "summary": "Introduces computations, keys, streams, persistent state, low watermarks and timers, and states the delivery guarantee.",
+   "summary": "Records are (key, value, timestamp) triples; each consumer chooses its own key extractor per input stream, so one stream can be aggregated by query in one computation and by cookie in another. User code runs in the context of a single key, serialised per key and parallel across keys, with access to that key's opaque persistent state stored in Bigtable or Spanner. The section states the central guarantee (internal updates are atomically checkpointed per key and records are delivered exactly once, but not to external systems) and defines the low watermark recursively over the dataflow graph. Timers can fire on wall time or on low-watermark values, are journaled, fire in timestamp order and inherit the exactly-once guarantee.",
    "notes": [
     {
      "page": 3,
-     "quote": "Computation code is written to operate in the",
-     "kind": "definition",
-     "note": "Code sees only one key at a time. Processing is serialised per key and parallel across keys, so developers write single-threaded logic and the framework spreads keys over machines. A hot key therefore limits throughput."
+     "quote": "per-key and records are delivered exactly once",
+     "kind": "critique",
+     "note": "Read 'delivered exactly once' as 'applied exactly once to MillWheel's own state'. On the wire, delivery is at-least-once with retries; the effect is made exactly-once by deduplication and atomic commits. The next clause excludes external systems, which is where most real bugs live: a computation that writes to an external database or sends an email inside ProcessRecord will repeat that effect on retry. The empirical study How Reliable Are Streams? (2025) found that end-to-end guarantees fail precisely at such boundaries in other engines.",
+     "refs": [
+      "how-reliable-are-streams-2025"
+     ]
     },
     {
-     "page": 3,
-     "quote": "All internal updates within the MillWheel framework resulting from record processing are atomically check-",
+     "page": 4,
+     "quote": "oldest work of A be a timestamp corresponding to the oldest",
+     "kind": "definition",
+     "note": "Oldest work includes records in flight, records stored in state, and pending deliveries, so a computation that buffers a window's records in state holds its own watermark back until it emits them. That is what makes the watermark compose: downstream watermarks cannot pass data that is still sitting upstream in any form. The cost is that one slow key range anywhere upstream holds back every downstream timer, the head-of-line effect the paper later admits in Section 8.4."
+    },
+    {
+     "page": 4,
+     "quote": "dropped (empirically around 0.001% of records). Other pipelines",
+     "kind": "result",
+     "note": "This number shows that the watermark is a heuristic, not a guarantee, once data comes from outside. Injectors estimate pending external work, so a small fraction of records arrive behind the watermark. Zeitgeist's 1 in 100,000 is low because its inputs are well-instrumented logs; for mobile or IoT sources with devices offline for hours the rate can be orders of magnitude higher. The paper leaves late-data policy to application code, which the Dataflow model replaced with allowed lateness, triggers and accumulation modes.",
+     "refs": [
+      "the-dataflow-model-2015"
+     ]
+    },
+    {
+     "page": 4,
+     "quote": "that a computation’s low watermark is monotonic even in the face",
      "kind": "key",
-     "note": "The delivery guarantee covers state, timers and outputs inside MillWheel. It does not reach external systems, where users must make their own effects idempotent."
+     "note": "Monotonicity is what makes event-time timers safe: once a timer has fired for window end t, nothing may later claim the watermark is below t. The consequence, spelled out in Section 6.2, is that any erroneous advance is permanent, so every component that contributes to the watermark must be exact about pending work. This is why the paper invests so heavily in single-writer guarantees and in-memory structures that are provably consistent with the store."
     },
     {
-     "page": 4,
-     "quote": "The low watermark for a computation provides a bound on the",
-     "kind": "definition",
-     "note": "A computation's low watermark is the minimum of its oldest unfinished work and the low watermark of every computation that feeds it. Injectors seed values from external sources, and late records behind the watermark can still occur and are handled by user code."
-    },
-    {
-     "page": 4,
-     "quote": "Timers are per-key programmatic hooks that trigger at a specific",
-     "kind": "definition",
-     "note": "A timer fires on wall time or on a low watermark value. Watermark timers suit windowed aggregates, because they fire once the window is complete. Timers are journaled, fire in timestamp order and have the same exactly-once guarantee as records."
+     "page": 5,
+     "quote": "Zeitgeist can detect spiking queries without timers, since a spike",
+     "kind": "context",
+     "note": "A useful design principle hides here: wait for completeness only when the answer can change in a direction that matters. Monotone conclusions (a count already exceeds a threshold) can be emitted early; non-monotone ones (a count is too low) need a completeness signal. The same reasoning reappears in the CALM theorem work on coordination-freedom and in Structured Streaming's rule that append mode needs a watermark for aggregations.",
+     "refs": [
+      "structured-streaming-2018"
+     ]
     }
    ]
   },
   {
-   "title": "5 API",
+   "title": "5 API: computations, injectors and the low watermark API",
    "page": 5,
-   "summary": "A Computation class with ProcessRecord and ProcessTimer hooks, access to state, timers and productions, and injectors for external data.",
+   "summary": "Users subclass a Computation with two hooks, ProcessRecord and ProcessTimer, and call SetTimer, ProduceRecord and MutablePersistentState inside them; the framework performs the actual RPCs and storage writes after the hook returns, so user code contains no recovery logic. Persistent state can carry a timestamp that holds back the watermark, which is how buffered windows stay accounted for. Injectors bring external data in and publish an injector watermark, for example the minimum creation time of unfinished log files, aggregated across an expected set of injector processes. When an injector is wrong and a record arrives behind the watermark, application code decides whether to drop it or amend an aggregate.",
    "notes": [
     {
      "page": 5,
-     "quote": "The two main entry points into user code are provided by the Pro-",
-     "kind": "method",
-     "note": "User code only reacts to records and timers, and the Zeitgeist examples contain no failure recovery code at all. The framework performs the RPCs and state changes after the hook returns."
+     "quote": "making this metric robust against process failures",
+     "kind": "critique",
+     "note": "The expected-set mechanism stops the watermark advancing when an injector process disappears, which is correct for completeness but means one dead or wedged injector stalls every event-time timer in the pipeline. The paper gives no figure for how often this happens or how operators unblock it. Production experience with Dataflow and Flink shows idle or stuck sources holding back watermarks is one of the most common streaming incidents, which is why Flink added idleness detection for sources."
     },
     {
      "page": 5,
-     "quote": "Much of the conceptual simplicity of MillWheel’s programming",
-     "kind": "key",
-     "note": "The whole model rests on taking non-idempotent user code and running it as if it were idempotent. Section 6 is the machinery that delivers it."
+     "quote": "a late record behind the low watermark, the user’s application code",
+     "kind": "hindsight",
+     "note": "Leaving late data to application code was the paper's main semantic gap, and its own authors closed it two years later. The Dataflow model (VLDB 2015) made lateness a declared policy: allowed lateness bounds how long state is kept, triggers decide when panes fire, and accumulation modes (discarding, accumulating, accumulating and retracting) say how refinements relate. Beam, Flink and Structured Streaming all adopted that vocabulary instead of per-application handling.",
+     "refs": [
+      "the-dataflow-model-2015",
+      "watermarks-in-stream-processing-systems-2021"
+     ]
     }
    ]
   },
   {
-   "title": "6 Fault tolerance",
+   "title": "6.1 Delivery guarantees: exactly-once, strong and weak productions",
    "page": 5,
-   "summary": "Describes the exactly-once protocol, strong and weak productions, atomic per-key checkpoints, and sequencer tokens that keep a single writer per key.",
+   "summary": "On receiving a record the framework deduplicates it against stored record IDs, runs user code, commits pending state, timers and productions to the backing store, ACKs the sender, and only then sends productions downstream. Senders retry until ACKed, so at-least-once plus deduplication gives an exactly-once effect; a Bloom filter avoids storage reads for records never seen, and IDs are garbage-collected once senders stop retrying. Strong productions checkpoint outputs in the same write as state, so a retried non-deterministic computation resends the identical record rather than a different one. For idempotent pipelines both features can be disabled; weak productions send optimistically before persisting, and MillWheel checkpoints only productions whose downstream ACK is slow, to stop failure probability compounding with pipeline depth.",
    "notes": [
     {
      "page": 6,
-     "quote": "The system assigns unique IDs to all records at production time.",
-     "kind": "method",
-     "note": "On receipt: check for a duplicate, run user code, commit state, timers and outputs, ACK the sender, then send outputs. The record id is stored in the same atomic write as the state change, so a retry after a crash before the ACK is recognised and discarded."
-    },
-    {
-     "page": 6,
-     "quote": "we maintain a Bloom filter of known record finger-",
-     "kind": "method",
-     "note": "The Bloom filter gives a fast path for records that have provably never been seen. Only on a filter hit does the system read the store. Ids are garbage collected once senders have stopped retrying, within minutes normally, or hours for sources with late data."
-    },
-    {
-     "page": 6,
-     "quote": "we checkpoint produced records before delivery",
+     "quote": "The record is checked against deduplication data from previous",
      "kind": "key",
-     "note": "Strong productions: outputs are saved in the same atomic write as the state update, before they are sent. Without it, a crash after sending but before saving could produce a slightly different record for the same logical window on replay, forcing downstream conflict logic."
+     "note": "The five steps are ordered so that the single atomic commit is the only point of no return. A crash before it leaves nothing durable and the sender's retry is applied normally; a crash after it leaves the record ID in the row, so the retry is recognised, ACKed and discarded. ACKing before the commit would lose data; sending productions before the commit would let downstream see outputs of state that might never be saved. Every exactly-once scheme is some arrangement of these same steps."
+    },
+    {
+     "page": 6,
+     "quote": "As an optimization, the above operations may be coalesced into",
+     "kind": "critique",
+     "note": "This one sentence carries most of the system's throughput and the paper never quantifies it. Committing one Bigtable row write per record would cap a worker at a few thousand records per second per key range; batching many records into one checkpoint amortises that, at the cost of holding ACKs longer. How large the groups are, and how latency trades against write amplification, is exactly what a reader needs to cost the design, and it is absent. Group commit is also the bridge to Flink-style epochs: grow the group enough and you have a snapshot."
+    },
+    {
+     "page": 6,
+     "quote": "we maintain a Bloom filter of known record",
+     "kind": "method",
+     "note": "Deduplication by random record IDs needs per-key state proportional to records still eligible for retry, which is why the IDs must be garbage-collected and why a Bloom filter screens out the common case of a record never seen. A filter false positive costs a storage read, never a correctness error. The alternative later systems chose is per-sender sequence numbers (Kafka's idempotent producer keeps one sequence per producer and partition), which shrinks dedup state to one integer per channel but requires ordered channels that MillWheel deliberately avoided.",
+     "refs": [
+      "consistency-and-completeness-rethinking-distribu-2021"
+     ]
+    },
+    {
+     "page": 6,
+     "quote": "slack value (typically on the order of a few hours)",
+     "kind": "limitation",
+     "note": "The dedup window is a correctness parameter disguised as a garbage-collection setting. A duplicate arriving after its ID has been collected is applied twice, so exactly-once holds only for retries within the slack. Internal senders retry within minutes, but injectors replaying from an external source after an outage can exceed hours, and the user then gets silent double counting. The paper does not say how the slack is chosen or monitored."
+    },
+    {
+     "page": 6,
+     "quote": "or deterministic, we checkpoint produced records before delivery",
+     "kind": "key",
+     "note": "Strong productions are needed because MillWheel has no global rollback. In Flink, a crash rolls every operator back to the same snapshot, so a downstream operator never keeps the effect of an upstream output that is later recomputed differently. In MillWheel the downstream computation has already committed the first version, so the upstream must resend the identical bytes. The price is that every output is written to storage before it is sent, roughly doubling storage traffic per stage.",
+     "refs": [
+      "apache-flink-2017",
+      "distributed-snapshots-1985"
+     ]
     },
     {
      "page": 7,
      "quote": "for a pipeline of depth 5, a given production could have nearly a 5%",
-     "kind": "method",
-     "note": "Weak productions skip the checkpoint and send optimistically, which is fine for idempotent computations such as a stateless filter. But waiting on downstream ACKs couples stages, so stragglers are checkpointed after a delay to free the sender."
-    },
+     "kind": "result",
+     "note": "The arithmetic explains why weak productions are not simply strong productions without the write. Without a durable checkpoint, a sender must hold each record until every downstream stage has ACKed, so stages become coupled and a failure anywhere in the chain stalls everything above it. With a 1% per-minute failure rate per machine, five stages give roughly 5% per minute. Checkpointing only productions that are slow to ACK (after one second in Figure 11) breaks the chain where it matters and keeps the common path write-free."
+    }
+   ]
+  },
+  {
+   "title": "6.2 State manipulation: atomic per-key writes and sequencers",
+   "page": 7,
+   "summary": "All per-key updates (user state, timers, production checkpoints, dedup IDs) go into one atomic write, so persisted state is always internally consistent. Because key ranges move between workers, a slow or partitioned former owner (a zombie) could still issue writes; each write carries a sequencer token that the store's mediator rejects once a new owner has invalidated it. The section argues that transactions alone are not enough: soft state such as the in-memory timer heap is built by a scan when a worker takes ownership, and a zombie write landing after that scan would leave a timer or checkpointed production the new owner never learns about, which could wrongly advance the irreversible watermark. With single-writer guarantees, scans are needed only on ownership changes, and checkpointing can be per record.",
+   "notes": [
     {
      "page": 7,
-     "quote": "we attach a sequencer token to each write",
-     "kind": "key",
-     "note": "A zombie process or delayed network packet could write stale state after a key interval has moved. A sequencer works like a lease and is invalidated when ownership changes, so only one worker can write a key at a time."
+     "quote": "The sequencer is functioning as a lease enforcement mechanism",
+     "kind": "hindsight",
+     "note": "This is a fencing token, the same idea as Chubby's sequencers (2006): a monotonically newer token invalidates older ones and the storage layer checks it on every write. It became standard advice after Martin Kleppmann's 2016 critique of lock services without fencing and his 2017 book, and Flink's checkpoint IDs, Kafka's producer epochs and Kubernetes leader-election resource versions all apply the same rule. MillWheel is one of the earliest published streaming systems to make it a first-class correctness mechanism.",
+     "refs": [
+      "chubby-2006"
+     ]
     },
     {
      "page": 7,
      "quote": "This single-writer guarantee is also critical to the maintenance",
-     "kind": "limitation",
-     "note": "Database transactions alone do not suffice, because workers keep in-memory soft state such as timer heaps. A late transaction could add a timer after the new owner scanned, orphaning it, or hide a pending production and push the low watermark too far, which cannot be undone because watermarks are monotonic."
+     "kind": "key",
+     "note": "The subtle argument of the paper. A serialisable store would order a zombie's transaction correctly relative to other writes, yet still corrupt the system, because the new owner's in-memory timer heap was built from a read-only scan that preceded the zombie's commit. The problem is not write ordering but the assumption that the cache equals the store from the scan onwards. Fencing makes that assumption true by ensuring no write from anyone else can land after the scan, which is a stronger property than transaction isolation gives."
+    },
+    {
+     "page": 7,
+     "quote": "watermarks are monotonically increasing, we are unable to correct",
+     "kind": "critique",
+     "note": "The irreversibility of the watermark means that every subsystem contributing to it must be exact, and the paper shows how one missed timer or production can fire windows early with no repair. Yet the same monotonic watermark is seeded by injectors whose estimates are admittedly heuristic. So the system is precise about internal pending work and approximate about external input, and the two errors look the same downstream. Users cannot tell whether a late record came from a bad injector estimate or an internal bug."
     }
    ]
   },
   {
-   "title": "7 System implementation",
+   "title": "7 System implementation: architecture and the watermark authority",
    "page": 7,
-   "summary": "A replicated master assigns key intervals to machines, Bigtable or Spanner holds per-key state, and a central authority tracks low watermarks.",
+   "summary": "A replicated master partitions each computation into lexicographic key intervals, assigns them to machines, and splits, merges or moves them on CPU or memory pressure, issuing a fresh sequencer each time. Timers, pending productions and state for a key share one Bigtable or Spanner row, so one single-row atomic write covers everything. Low watermarks are computed by a central authority that collects per-interval reports, journals them, treats any missing interval as stuck at its last value, and broadcasts per-computation values; consumers take the minimum over their inputs themselves so the authority never runs ahead of workers. The authority is sharded and handled 500,000 key intervals; it can also publish percentile watermarks such as a 99% watermark for consumers that prefer speed to completeness.",
    "notes": [
-    {
-     "page": 8,
-     "quote": "Load distribution and balancing is handled by a replicated mas-",
-     "kind": "method",
-     "note": "Each computation's key space is divided into lexicographic intervals owned by machines. The master moves, splits and merges them on load, and every change invalidates the interval's sequencer.",
-     "refs": [
-      "bigtable-2006"
-     ]
-    },
     {
      "page": 8,
      "quote": "Timers, pending productions, and persistent state for a given key are all",
      "kind": "method",
-     "note": "Putting everything for a key in one row lets a single-row atomic update cover the whole checkpoint. On a new owner, one scan rebuilds in-memory timer heaps and queues, which are then trusted for the life of the assignment."
+     "note": "Putting everything for a key in one row is what lets MillWheel get atomicity from a store that only offers single-row transactions. It also explains the data model's rigidity: user code may touch only its own key's state, because touching another key would need a cross-row transaction that Bigtable did not offer. Flink makes the same restriction for a different reason (keyed state is partitioned by key group), so the per-key model outlived the storage constraint that motivated it."
     },
     {
      "page": 8,
-     "quote": "we have implemented this as a central authority",
-     "kind": "method",
-     "note": "A central authority tracks and journals low watermarks so values cannot move backwards after failures. Workers compute the minimum over their input computations themselves, so the authority is never ahead of a worker. It can be sharded and scaled to 500,000 key intervals."
-    },
-    {
-     "page": 8,
-     "quote": "offer heuristic low watermark",
-     "kind": "context",
-     "note": "A 99% watermark ignores stragglers and gives lower latency at the cost of accuracy for pipelines that want speed."
+     "quote": "We have implemented this as a central authority (similar to OOP",
+     "kind": "critique",
+     "note": "A central, journaled authority is simple to reason about, but it is a dependency on the path of every event-time timer in the system, and the paper reports no availability or failover numbers for it. Flink chose the opposite: watermarks travel in-band with the data and each operator takes the minimum of its inputs, which needs no coordinator but costs per-channel bookkeeping. The Watermarks paper (VLDB 2021) compares the two designs and finds the centralised approach handles key-level progress and dynamic rebalancing better, while in-band propagation has lower lag.",
+     "refs": [
+      "watermarks-in-stream-processing-systems-2021",
+      "apache-flink-2017"
+     ]
     }
    ]
   },
   {
-   "title": "8 Evaluation and 9 Discussion",
+   "title": "8 Evaluation",
    "page": 8,
-   "summary": "Measures latency, scaling, watermark lag and cache effects, describes uses at Google and the limits of the model.",
+   "summary": "Four measurements on Google's production infrastructure. A single-stage bucket-and-sort pipeline on 200 CPUs, a many-to-many shuffle, gives median record delay of 3.6 ms and 95th percentile 30 ms with strong productions and exactly-once off, rising to 33.7 ms and 93.8 ms with both on. Scaling from 20 to 2,000 CPUs keeps the median flat while the 99th percentile worsens to around 100 ms. In a three-stage pipeline the first stage's watermark lags real time by about 1.8 s, each later stage adding under 200 ms. A framework-level cache tuned to the buffer-until-watermark pattern halves combined CPU of workers and storage, with numbers normalised for secrecy.",
    "notes": [
     {
      "page": 8,
-     "quote": "Median record delay",
+     "quote": "once disabled. With both of these features enabled, median latency",
      "kind": "result",
-     "note": "In a worst-case shuffle over 200 CPUs, with exactly-once and strong productions off, median latency is 3.6 ms and the 95th percentile 30 ms. With both on, median becomes 33.7 ms and the 95th percentile 93.8 ms, so the guarantees cost roughly ten times at the median."
+     "note": "The most informative number in the paper: the median goes from 3.6 ms to 33.7 ms, roughly ten times, when the headline guarantees are on. That is the cost of a dedup check plus a replicated storage write before every ACK and send. The paper presents it as an argument for disabling guarantees in idempotent pipelines; read the other way, it says exactly-once MillWheel is a tens-of-milliseconds system, still far below D-Streams' second-scale floor, but not the 3.6 ms in the abstract's spirit."
     },
     {
      "page": 9,
-     "quote": "Figure 14 shows that median latency",
-     "kind": "result",
-     "note": "From 20 to 2000 CPUs median latency stays roughly flat, while 99th percentile latency worsens (to about 100 ms). The authors expect tail latency to degrade as machine count grows."
+     "quote": "latency does get significantly worse (though still on the order of",
+     "kind": "critique",
+     "note": "Only medians and selected percentiles are reported, and Figure 14 has no failure events, no key-range moves and no stated configuration for the guarantees. There is also no throughput figure at all: records per second per core, storage writes per record, and the throughput at which latency starts rising are what determine cost. A reader cannot tell whether these latencies hold at 10% or 90% utilisation, which makes the scaling claim hard to compare with any other system."
     },
     {
      "page": 9,
-     "quote": "the first stage’s watermark lagged real time",
+     "quote": "ure 15, we can see that the first stage’s watermark lagged real time",
      "kind": "result",
-     "note": "In a three-stage pipeline the first stage lags real time by 1.8 seconds, and each later stage adds under 200 ms. Watermark-driven aggregates are only as fresh as this lag."
+     "note": "This is the number that bounds freshness for any windowed result. A system with millisecond record latency still cannot emit a completed window less than about 1.8 s after its end at the first stage, and about 2.1 s at the third. Most of the lag sits at the injector, where external sources are estimated, rather than in propagation, which is consistent with the central authority's reporting period dominating. The authors flag reducing it as active work but give no breakdown."
     },
     {
      "page": 9,
-     "quote": "This usage pattern is hostile to the LRU caches commonly found in storage",
-     "kind": "result",
-     "note": "Data buffered until a window closes is the least likely to be read soon, which defeats LRU. A framework-aware cache cut combined CPU of MillWheel and the store by a factor of two."
-    },
+     "quote": "This usage pattern is hostile to the LRU",
+     "kind": "context",
+     "note": "A neat point about storage that applies well beyond streaming. Records buffered for a window are written and then not read until the watermark passes, so the most recently written row is the least likely to be read soon, the reverse of LRU's assumption. Only the framework knows which windows are about to fire, so it can cache by expected fire time. Flink sidesteps the issue by keeping state local in RocksDB, and Flink 2.0's disaggregated state brings the same cache-placement question back.",
+     "refs": [
+      "disaggregated-state-management-in-apache-flink-2-2025"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "8.4 Real-world deployments and limitations; 9 Related work",
+   "page": 10,
+   "summary": "MillWheel runs Ads streaming joins, billing, a turnkey anomaly-detection service, network and cluster health monitoring, and Street View image processing. The authors list what it handles badly: long monolithic operations that resist checkpointing and conflict with load balancing, keys hot enough to swamp one machine (fix with two-phase aggregation), and watermark-driven aggregations whose buffered state grows with event-time skew when inputs are delayed, which they cap by holding back injection. Related work positions MillWheel against S4, Storm, Sonora and Spark Streaming, credits OOP for global low watermarks and punctuations and heartbeats as precedents, and claims the microbatch model is untenable without restricting operators.",
+   "notes": [
     {
      "page": 10,
      "quote": "If 90% of a pipeline’s traffic is assigned",
      "kind": "limitation",
-     "note": "Hot keys concentrate load on one machine, and operations that cannot be checkpointed interfere with load balancing. Long watermark delays also grow memory in proportion to the skew, so the authors recommend limiting skew at injection."
+     "note": "Per-key serialisation is what makes user code simple, and it is also a hard throughput ceiling for any single key. The advised fix, a two-phase aggregator, means salting the key, pre-aggregating in parallel and combining in a second stage, which only works for associative and commutative aggregates. Beam later built this into Combine with hot-key fanout, and Flink SQL added two-phase and split-distinct aggregation, so the burden moved from users to planners."
+    },
+    {
+     "page": 10,
+     "quote": "times memory usage is proportional to skew, because an application",
+     "kind": "critique",
+     "note": "This is the low watermark's operational cost stated honestly. When one input is delayed, the watermark stalls, every window after it stays open, and buffered state grows with the delay, for hours if necessary. The suggested remedy, slowing injection until watermarks catch up, is backpressure on event time, and it couples the freshness of healthy inputs to the slowest one. Flink later added watermark alignment across sources (1.15, 2022) for the same reason, which shows the problem is inherent to watermark-driven windows, not a MillWheel quirk."
+    },
+    {
+     "page": 10,
+     "quote": "the microbatch model is not tenable without restricting users to",
+     "kind": "hindsight",
+     "note": "Half right. D-Streams did require deterministic, rollback-capable operators, and Spark's DStream API was eventually replaced. But Structured Streaming (2018) kept micro-batches, added arbitrary per-key state with mapGroupsWithState, and won wide adoption on throughput and simplicity, so the microbatch model proved tenable for most analytics. Where MillWheel was right is latency: Spark's continuous mode stayed experimental, and sub-second Spark came only with real-time mode in 2025.",
+     "refs": [
+      "structured-streaming-2018",
+      "discretized-streams-2013"
+     ]
     }
    ]
   }
  ],
+ "evaluation": "The evaluation is four small experiments run on Google infrastructure, plus a list of production uses. It establishes three things credibly: record delivery latency through a shuffle is single-digit milliseconds at the median when guarantees are off and around 34 ms when they are on; median latency does not grow from 20 to 2,000 CPUs with proportionally scaled input; and watermark lag is about 1.8 s at the first stage with under 200 ms added per stage.\n\nHow to read the key figures. Figure 13 is a histogram for the guarantees-off configuration; the guarantees-on numbers appear only in the text, so the distribution that matters for billing users is not shown. Figure 14 plots median and 99th percentile against CPUs on a log scale; the flat median is the claim, and the rising tail is the caveat. Figure 15 is a time series of watermark lag per stage, where the mean and spread per stage in the caption are more useful than the plot. Figure 16 is normalised CPU against cache size, with an obvious knee at 550 MB when the working set fits.\n\nWhat is missing:\n- **Throughput and cost.** No records per second, no storage operations per record, no measurement of how checkpoint grouping trades latency for write volume. For a design whose main cost is storage traffic, this is the central omission.\n- **Failures.** No recovery time after a worker crash, no measurement of a key-range move, no data on zombie writes rejected, no injector failure. Fault tolerance is in the title.\n- **Comparisons.** Storm, S4 and Spark Streaming are dismissed in the introduction but never measured, even on a toy workload.\n- **Late data and skew.** One figure for dropped late records (0.001% in Zeitgeist) and no experiment on watermark stalls or buffered-state growth, which Section 8.4 admits are real problems.\n- **Realistic pipelines.** All experiments are one to three stages of synthetic work; the production pipelines are described, not measured.\n\nThe claims that follow from the evidence are the latency claims at a stated configuration. The broader claim that MillWheel is a uniquely scalable, fault-tolerant combination rests on design argument and on internal adoption, which is real evidence of usefulness but not of efficiency.",
+ "strengths": [
+  {
+   "point": "One mechanism, applied uniformly",
+   "detail": "State, timers, dedup IDs and outputs all go through the same atomic per-key write, so there is one recovery path and one consistency argument rather than a special case per feature. Timers inherit exactly-once for free, and watermark accounting falls out of the same in-memory structures. This uniformity is why the design could be explained in two pages."
+  },
+  {
+   "point": "No determinism requirement on user code",
+   "detail": "Strong productions let user code read wall clocks, call random number generators or depend on arrival order and still be retried safely, because the first committed output is the one that is resent. D-Streams and replay-based systems need deterministic operators or accept divergent outputs. For a framework meant for arbitrary teams' C++ code, this is a large practical gain."
+  },
+  {
+   "point": "Event time and completeness as system concepts",
+   "detail": "The paper separates event time from arrival time, defines a composable low watermark over the dataflow graph, and gives event-time timers built on it. Every major engine since has adopted these ideas, and the Dataflow model's what, where, when and how framing is a direct extension."
+  },
+  {
+   "point": "Careful treatment of zombies and soft state",
+   "detail": "Section 6.2 explains why transactional storage alone cannot keep caches consistent and why storage-side fencing is needed, with a concrete timeline in Figure 12. Many systems papers still assume a failed worker stops writing; this one names the failure mode and fixes it at the right layer."
+  },
+  {
+   "point": "Honest limits",
+   "detail": "The paper reports the tenfold latency cost of its own guarantees, admits tail latency grows with scale and watermark lag is unsolved, and lists workloads it handles poorly (hot keys, monolithic operations, skew-driven memory growth). That candour makes it more useful to a designer than a paper with only favourable numbers."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Per-record durability is expensive",
+   "detail": "Every processed group of records costs a replicated write, often a read for dedup, and a second write for strong productions, so storage traffic scales with records rather than with time. Flink's asynchronous snapshots amortise durability over seconds of input and became the default outside Google; Google itself later moved state and shuffle into the managed Streaming Engine backend to cut the cost."
+  },
+  {
+   "point": "No throughput or cost evaluation",
+   "detail": "The paper never reports records per second, per-core efficiency or storage operations per record, and the only resource figure is normalised for secrecy. Readers cannot compare MillWheel with any other engine or reason about the price of exactly-once beyond its latency. Later work, such as the Watermarks paper of 2021, still had to compare designs qualitatively."
+  },
+  {
+   "point": "Late data left to the application",
+   "detail": "The watermark is heuristic for external inputs, yet the paper's only policy for records behind it is for user code to drop or amend. There is no notion of allowed lateness, retractions or how refinements reach downstream consumers. The Dataflow model (2015) had to add triggers and accumulation modes to make late data a first-class, declared concern."
+  },
+  {
+   "point": "A central watermark authority on the critical path",
+   "detail": "Every event-time timer depends on a journaled central service whose availability, failover time and reporting latency are not measured. Its reporting period is a plausible cause of the 1.8 s first-stage lag. Flink's in-band watermarks avoid the coordinator at the cost of per-channel tracking."
+  },
+  {
+   "point": "Exactly-once stops at the framework boundary",
+   "detail": "External side effects from user code are explicitly excluded and the paper offers no sink protocol. Systems that wrote results to external stores had to rely on idempotent keys or an extra stage. Flink's two-phase-commit sinks and Kafka transactions (both 2017) are the later answers."
+  },
+  {
+   "point": "Dedup correctness depends on a time window",
+   "detail": "Record IDs are garbage-collected after a slack period, so a duplicate replayed after that window is applied twice. The slack is a few minutes internally and a few hours for late injectors, with no monitoring described. Sequence-number schemes such as Kafka's idempotent producer keep constant-size dedup state per sender and avoid the window."
+  },
+  {
+   "point": "Per-key serialisation caps hot keys",
+   "detail": "A single key's work cannot be parallelised, so skewed workloads bottleneck on one machine and the user must restructure the pipeline with two-phase aggregation. Later planners (Beam's hot-key fanout, Flink SQL's split aggregation) automated this, but only for associative aggregates."
+  }
+ ],
+ "hindsight": "**What it became.** MillWheel was the streaming engine inside Google Cloud Dataflow when that service launched in 2014 and 2015, and its ideas, merged with FlumeJava's pipeline API, became the Dataflow model paper (VLDB 2015) and then Apache Beam (2016). Tyler Akidau's Streaming 101 and 102 essays (2015 and 2016) and the book Streaming Systems (Akidau, Chernyak and Lax, 2018) turned low watermarks, event-time timers and the distinction between event and processing time into common knowledge. The Watermarks in Stream Processing Systems paper (VLDB 2021), written jointly by Google and Flink engineers, compares MillWheel-lineage Dataflow watermarks with Flink's in-band ones in detail.\n\n**What the rest of the industry chose instead.** Flink (Carbone et al., 2015 and 2017) took the opposite durability bet: keep state local in memory or RocksDB, take asynchronous Chandy-Lamport-style snapshots every few seconds, and on failure roll the whole job back and replay from a replayable log such as Kafka. That costs more replay on recovery and needs a global rollback, but it amortises durability over thousands of records and needs no per-record dedup. For analytics at most companies, without a Bigtable to absorb per-record writes, that trade won. Kafka Streams (2017) is the interesting middle: its exactly-once mode commits the state changelog, the output records and the consumed offsets in one Kafka transaction per commit interval, which is MillWheel's strong production plus dedup expressed over a log and batched by time.\n\n**What Google itself changed.** Dataflow's Streaming Engine (around 2018) moved state storage and shuffle out of worker VMs into a managed backend service, which keeps MillWheel's architecture of remote durable state while tuning the storage for it. Around 2023 Dataflow added an at-least-once streaming mode as a cheaper option for pipelines that tolerate duplicates, a direct echo of the paper's own finding that the guarantees cost an order of magnitude in latency and much more in resources.\n\n**Claims that turned out too narrow.** The paper's dismissal of micro-batching did not hold for analytics: Structured Streaming kept micro-batches and was widely adopted. The 99% percentile watermark gave way to triggers. Leaving late data to the application proved untenable and was replaced by declared lateness policies. The central watermark authority survives in Dataflow but was not copied elsewhere.\n\n**What aged best.** Fencing writes at the storage layer, per-key state as the unit of consistency, and event-time timers driven by a composable progress measure are now textbook. Even systems that reject per-record commits, such as Flink 2.0 with disaggregated state, are again asking MillWheel's question of how to keep remote state fast enough for streaming.",
+ "future": "**Keep** the semantics: event time as data, a monotonic watermark as the completeness signal, timers on both clocks, per-key state as the consistency boundary, and storage-side fencing of stale owners. These are correct and every successor converged on them.\n\n**Change** the cost model. Commit per key range per short interval (tens of milliseconds) rather than per record group, with output and dedup metadata folded into the same commit, so storage traffic scales with time and key ranges rather than with records. Replace random record IDs plus a Bloom filter with per-sender, per-epoch sequence numbers so dedup state is constant per channel and never expires. Keep hot state in a local LSM on NVMe with an asynchronous durable changelog to object storage, as Flink 2.0's disaggregated state does, so reads on window fire are local and recovery does not need a full scan.\n\n**Change** completeness handling: declare allowed lateness and accumulation modes, propagate watermarks in-band with per-source idleness detection and cross-source alignment, and track lateness distributions per source so watermark estimates and dedup windows are set from data rather than guessed.\n\n**Add** an end-to-end sink protocol (transactional or idempotent-by-construction writes keyed by commit epoch) so the guarantee reaches external systems, and automatic hot-key splitting for associative aggregates.\n\n**Open problems** remain: recovering or rescaling large keyed state without pausing, choosing the watermark heuristic for sources with heavy-tailed delay (mobile and IoT), and verifying exactly-once end to end in production, which the 2025 PGVal study showed is still not routine.",
+ "refs": [
+  "the-dataflow-model-2015",
+  "apache-flink-2017",
+  "discretized-streams-2013",
+  "structured-streaming-2018",
+  "percolator-2010",
+  "bigtable-2006",
+  "spanner-2012",
+  "chubby-2006",
+  "watermarks-in-stream-processing-systems-2021",
+  "consistency-and-completeness-rethinking-distribu-2021",
+  "disaggregated-state-management-in-apache-flink-2-2025",
+  "how-reliable-are-streams-2025",
+  "the-tail-at-scale-2013",
+  "distributed-snapshots-1985",
+  "flumejava-2010",
+  "mapreduce-2004",
+  "kafka-2011"
+ ],
  "terms": [
   {
    "term": "Computation",
-   "meaning": "A user-defined node in the MillWheel graph whose code runs per record or timer, scoped to one key."
+   "meaning": "A user-defined node in the dataflow graph, implemented as ProcessRecord and ProcessTimer hooks that run in the context of one key at a time."
+  },
+  {
+   "term": "Key extractor",
+   "meaning": "A function chosen by each consumer of a stream that assigns a key to every record; different consumers can key the same stream differently."
   },
   {
    "term": "Low watermark",
-   "meaning": "A monotonic bound on the timestamps of records that may still arrive at a computation."
-  },
-  {
-   "term": "Strong production",
-   "meaning": "An output record checkpointed in the same atomic write as the state change before it is sent downstream."
-  },
-  {
-   "term": "Weak production",
-   "meaning": "An output sent optimistically before persisting, used by idempotent computations to save latency."
+   "meaning": "For a computation, the minimum of the timestamp of its oldest unfinished work and the low watermarks of all computations that send to it; a bound below which no further records are expected."
   },
   {
    "term": "Injector",
-   "meaning": "A source that brings external data into MillWheel and seeds low watermarks."
+   "meaning": "A component that brings external data into MillWheel and publishes an estimated watermark for that data, which seeds the watermarks of the rest of the pipeline."
+  },
+  {
+   "term": "Late record",
+   "meaning": "A record whose timestamp is behind the current low watermark, possible only because injector estimates are heuristic; handling it is left to user code."
+  },
+  {
+   "term": "Timer",
+   "meaning": "A per-key callback set to fire at a wall-clock time or when the low watermark passes a value; journaled in state and delivered exactly once, in timestamp order per key."
+  },
+  {
+   "term": "Strong production",
+   "meaning": "An output record checkpointed in the same atomic write as the state change that produced it, before it is sent, so a retry resends the identical record."
+  },
+  {
+   "term": "Weak production",
+   "meaning": "An output sent before state is persisted, used for idempotent computations; MillWheel checkpoints it only if the downstream ACK is slow."
+  },
+  {
+   "term": "Exactly-once delivery (in MillWheel's sense)",
+   "meaning": "At-least-once retries plus deduplication by record ID inside the atomic per-key commit, giving one effect on MillWheel state per record; it does not cover external systems."
   },
   {
    "term": "Sequencer",
-   "meaning": "A token attached to each store write that acts as a lease, so writes from a former owner are rejected."
+   "meaning": "A token issued per key interval assignment and checked by the storage mediator on every write, so writes from a previous owner are rejected; a fencing token."
+  },
+  {
+   "term": "Zombie writer",
+   "meaning": "A worker that has lost ownership of a key range but is still running and may issue stale writes, for example after a GC pause or partition."
+  },
+  {
+   "term": "Soft state",
+   "meaning": "In-memory structures such as the pending timer heap and checkpointed production queue, built by scanning storage when a worker takes ownership and assumed consistent thereafter."
+  },
+  {
+   "term": "Percentile low watermark",
+   "meaning": "A heuristic watermark that tracks, say, 99% of record timestamps and ignores stragglers, offered to consumers that prefer lower latency to completeness."
+  },
+  {
+   "term": "Key interval",
+   "meaning": "A lexicographic range of keys of one computation, the unit the master assigns, splits, merges and moves between machines."
   }
  ],
  "questions": [
-  "Why does the Zeitgeist dip detector need a low watermark and not just wall-clock timers?",
-  "How do record ids, a Bloom filter and atomic per-key commits together give exactly-once processing?",
-  "What failure does checkpointing outputs before sending (strong productions) prevent, and why can idempotent computations disable it?",
-  "Why are database transactions not enough to protect state, and what do sequencers add?",
-  "What does the latency evaluation say about the cost of exactly-once and the effect of scale, and where is the model a poor fit?"
+  {
+   "q": "Exactly-once delivery over an unreliable network is impossible. What does MillWheel actually guarantee and how?",
+   "a": "It guarantees that each record's effect on MillWheel-managed state, timers and outputs happens once. Delivery is at-least-once: senders retry until ACKed. The receiver checks the record ID against IDs stored in the key's row (with a Bloom filter fast path) and commits the new state, the record ID and any outputs in one atomic write before ACKing, so a retry after the commit is recognised and discarded. External side effects in user code are not covered, and duplicates arriving after the dedup window has been garbage-collected would be reapplied."
+  },
+  {
+   "q": "If records are already deduplicated, why does MillWheel also need strong productions?",
+   "a": "Deduplication stops the same input being applied twice, but it does not make the output of a retry identical. If user code is non-deterministic (wall-clock windows, arrival-order dependence, randomness) and the worker crashes after sending an output but before saving state, the retry can produce a different output for the same logical event, and downstream has already committed the first one. Checkpointing outputs in the same write as state means the retry resends the stored bytes. Flink avoids this differently by rolling back downstream state too on recovery, which needs a global snapshot."
+  },
+  {
+   "q": "Compare MillWheel's recovery model with Flink's checkpoints. When would you pick each?",
+   "a": "MillWheel makes every edge durable: each stage commits state and outputs per key and never rolls back, so recovery touches only failed key ranges and latency stays in milliseconds, but storage writes scale with record rate and exactly-once costs about ten times median latency in the paper. Flink keeps state local and snapshots it asynchronously every few seconds; recovery rolls the whole job back and replays from Kafka, so writes scale with time but recovery is coarser. Pick per-record commits when you have a cheap, fast transactional store, need low latency with non-deterministic code, or cannot afford whole-job rollback; pick snapshots for high throughput with large state on commodity infrastructure."
+  },
+  {
+   "q": "What does the low watermark guarantee, and where can it be wrong?",
+   "a": "Internally it is exact: it is the minimum timestamp of all pending work, including records in flight, buffered in state, pending timers and checkpointed outputs, in the computation and everything upstream, and it never decreases. Its weak point is the injectors, which estimate pending work in external systems, so some records arrive behind it (0.001% in Zeitgeist). Because it is monotonic, an erroneous advance cannot be undone, so late records must be dropped or used to amend results by application code. Downstream consumers cannot tell a bad estimate from a genuine late arrival."
+  },
+  {
+   "q": "Why are sequencer tokens needed if Bigtable or Spanner already provides atomic writes?",
+   "a": "Atomic writes order transactions but do not stop a stale owner from writing. A worker that lost a key range during a GC pause can still have a write in flight; if it lands after the new owner scanned the row to build its timer heap, the new owner's cache silently misses a timer or pending output, which can delay output indefinitely or let the watermark advance too early. Sequencers are fencing tokens: the storage mediator rejects any write with an invalidated token, so after the new owner starts nothing from the old one can land."
+  },
+  {
+   "q": "The paper reports 3.6 ms median latency. Is that a fair headline?",
+   "a": "Only for idempotent pipelines. That figure is with exactly-once and strong productions disabled; with both enabled the median is 33.7 ms and the 95th percentile 93.8 ms. It is also a single-stage shuffle with no failures, and no throughput or utilisation is given, so we do not know the load point. For windowed results the binding number is watermark lag, about 1.8 s at the first stage, which dwarfs record latency."
+  },
+  {
+   "q": "A pipeline's watermark is stuck and memory is growing. What is happening and what can you do?",
+   "a": "Some input, often one injector or one partition, is delayed or idle, so the minimum across inputs does not advance, every event-time window after the stall stays open, and buffered state grows with the skew. Options: detect idle sources and exclude them from the minimum, as Flink's idleness timeout does; align sources so fast ones pause until the slow one catches up, which is the paper's own remedy and Flink's watermark alignment; bound lateness and emit early results with triggers; or move buffered state to cheaper storage. Each trades freshness, completeness or cost."
+  },
+  {
+   "q": "How would you handle a key that receives most of the traffic?",
+   "a": "Per-key serialisation means one key's work runs on one machine, so you cannot simply add workers. If the aggregate is associative and commutative, salt the key into N sub-keys, pre-aggregate in parallel, then combine by the real key in a second stage; this is the paper's two-phase aggregator and Beam's hot-key fanout. If the logic is order-dependent per key, you must either accept the bottleneck or redesign the key. Detecting hot keys early, through per-key-interval load metrics from the master, matters as much as the fix."
+  },
+  {
+   "q": "What would you add to the evaluation to make it convincing today?",
+   "a": "Throughput per core and storage operations per record with guarantees on, and how checkpoint grouping trades latency for write volume. Recovery time after worker failure and key-range moves, with tail latency during them. A comparison with Flink using RocksDB state and exactly-once checkpoints on the same workload. Watermark lag and late-record rates under realistic source delays, and memory growth during a watermark stall."
+  }
  ],
  "related": [
   {
-   "id": "discretized-streams-2013",
-   "why": "A contemporary alternative that gets fault tolerance by running streams as small deterministic batches with lineage recovery."
-  },
-  {
    "id": "the-dataflow-model-2015",
-   "why": "Google's follow-up that generalises event time, windows and watermarks from MillWheel."
+   "why": "Written by many of the same authors; generalises MillWheel's watermarks and timers into windows, triggers and accumulation modes, and fills the late-data gap."
   },
   {
    "id": "apache-flink-2017",
-   "why": "An open-source engine with keyed state and event-time processing in the same spirit."
+   "why": "The opposite durability bet: local state with asynchronous global snapshots and rollback, instead of per-record remote commits."
   },
   {
-   "id": "kafka-2011",
-   "why": "A log system that feeds ordered, replayable streams to processors like this."
-  },
-  {
-   "id": "naiad-2013",
-   "why": "A timely dataflow system with a different take on progress tracking."
-  },
-  {
-   "id": "bigtable-2006",
-   "why": "The store used for MillWheel's per-key checkpoints."
+   "id": "discretized-streams-2013",
+   "why": "The contemporary competitor MillWheel dismisses: exactly-once through deterministic micro-batch recomputation with a second-scale latency floor."
   },
   {
    "id": "watermarks-in-stream-processing-systems-2021",
-   "why": "A later survey of how watermarks are implemented across systems."
+   "why": "Compares the MillWheel-lineage central watermark design in Cloud Dataflow with Flink's in-band watermarks."
+  },
+  {
+   "id": "percolator-2010",
+   "why": "Google's earlier incremental processing system over Bigtable, with minute-scale latency, which MillWheel positions itself against."
+  },
+  {
+   "id": "consistency-and-completeness-rethinking-distribu-2021",
+   "why": "Kafka Streams' exactly-once commits state changelog, outputs and offsets atomically per interval, a log-based version of MillWheel's strong productions."
+  },
+  {
+   "id": "chubby-2006",
+   "why": "Introduced sequencers as fencing tokens for lock holders, the same mechanism MillWheel uses to reject zombie writes."
+  },
+  {
+   "id": "structured-streaming-2018",
+   "why": "Shows the micro-batch model MillWheel called untenable succeeding at scale with arbitrary per-key state."
   }
  ]
 }

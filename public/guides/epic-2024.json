@@ -1,252 +1,392 @@
 {
  "id": "epic-2024",
- "tldr": "Epic is a deterministic, multi-versioned, GPU-accelerated OLTP database. It processes transactions in batches, and because the order and read-write sets are known up front, it pre-computes where every read and write will go, so execution needs no version search and almost no garbage collection.",
- "why": "MVCC avoids read-write conflicts and handles contention, but costs allocation, version search and garbage collection, so single-version systems often win under low contention. Deterministic databases already batch transactions and know their read-write sets, which removes the need to discover versions at run time. Epic exploits this and runs the heavy but regular set-up work on a GPU, getting good results at both low and high contention.",
+ "version": 2,
+ "tldr": "Epic is an in-memory, deterministic, multi-versioned OLTP engine that runs on a GPU. Because a deterministic database knows each batch's serial order and every transaction's read and write sets before execution, Epic computes in bulk, with a GPU sort and a few segmented prefix sums, exactly which version slot every read and write will use; execution then needs no version search, intermediate versions live in a scratchpad freed wholesale at the end of the epoch, and only true read-after-write dependencies require waiting. On one A6000 it reaches 14.75 million TPC-C transactions per second against about 4.5 million for the best 32-core CPU engine. Verdict: a clever and portable planning idea, demonstrated by an engine benchmark with no clients, no durability and batch latencies of several to tens of milliseconds.",
+ "why": "Epic is the clearest statement of a recurring lesson in transaction processing: if you know the order and the access sets in advance, much of concurrency control's per-operation bookkeeping can be replaced by bulk planning. It also tests two questions interviewers like to push on, whether multi-versioning has to cost twice as much as single-versioning, and whether GPUs have any place in OLTP, and it gives concrete numbers on both.",
+ "context": "In-memory OLTP engines of the 2010s (Hekaton, Silo, HyPer, Cicada, ERMIA) made transactions fast on many cores, and multi-version concurrency control became the default in commercial engines because it lets readers and writers proceed without blocking each other. Its price is bookkeeping. Versions are allocated dynamically, linked into per-record lists, searched on every read for the one visible at the reader's timestamp, and garbage-collected with careful synchronisation. Wu et al.'s 2017 evaluation found these costs, not the protocol, decided scalability, and Huang et al. (STOv2, VLDB 2020) showed that carefully tuned single-version engines (OCC in the style of Silo, TicToc) beat a tuned Cicada-style MVCC by about 2x at low contention, while MVCC wins only when contention is high. Nobody had a design that won in both regimes.\n\nIn parallel, deterministic databases had developed a different structure. **Calvin** (2012) sequences transactions into batches before running them, so replicas and partitions agree on the order without commit coordination; it needs each transaction's read and write sets in advance, obtained by reconnaissance queries when they depend on data. **Bohm** (Faleiro and Abadi, VLDB 2015) used the known write sets to create placeholder versions in a separate concurrency-control phase, partitioned by core, so execution never conflicted. PWV (2017) made writes visible early by forbidding aborts after the first write. **Caracal** (SOSP 2021, from the same Toronto group as Epic) moved version allocation to a shared-memory initialisation phase and stored versions in sorted arrays searched by binary search. Aria (VLDB 2020) removed the need for known read and write sets by executing against a snapshot and aborting conflicts deterministically.\n\nGPU transaction processing had been tried twice. GPUTx (VLDB 2011) grouped conflict-free transactions into sets, and Epic's authors found its K-Set algorithm does not actually guarantee conflict freedom. GaccO (SIGMOD 2022) ran Calvin-style deterministic locking on a GPU, single-versioned, batching transactions by type to avoid branch divergence.\n\nQian and Goel's bet combines these threads. With order and access sets known, the version each operation touches is a pure function of the sorted list of operations, so version search can be removed entirely, and since only the last write in a batch survives into the next, intermediate versions never need individual collection. The planning step is heavy but consists of sorts and scans, which GPUs do very well, and the execution phase is memory-bound, which suits GPU bandwidth. The result is pitched as a multi-versioned engine without multi-versioning's usual tax.",
  "contributions": [
-  "A multi-version scheme for deterministic databases where version locations are computed ahead of execution, so reads never search a chain",
-  "A split of versions into temporary versions (in a per-epoch scratchpad reclaimed wholesale) and two permanent versions per record, removing per-version GC",
-  "A parallel GPU algorithm for concurrency-control initialisation using sort, prefix sums and scans",
-  "Warp-cooperative transaction execution, plus an option to execute on the CPU while the GPU does indexing and initialisation",
-  "An evaluation on TPC-C and YCSB against Caracal, STOv2 (Silo, TicToc, Cicada variants), GaccO and Aria"
+  "A multi-version initialisation algorithm that, given a batch's serial order and read/write sets, computes every operation's exact version location with a sort and segmented prefix and suffix sums, removing version search from execution.",
+  "A storage scheme with two in-table versions per record (previous and current, told apart by epoch ID) plus a per-epoch scratchpad for intermediate versions, so garbage collection reduces to resetting the scratchpad.",
+  "An execution model in which only read-after-write dependencies require synchronisation, by spinning on a version's epoch ID, with write-after-read and write-after-write handled by separate version slots.",
+  "Warp-cooperative GPU execution (one transaction per 32-thread warp) with transactions dispatched in serial order, avoiding branch divergence and a scheduling deadlock while keeping about 4,000 transactions in flight.",
+  "A CPU execution mode in which the GPU only indexes and plans, which still beats single-version CPU engines by 3.2 to 7.9x under high contention.",
+  "An evaluation against STOv2's OCC, TicToc and MVCC engines, Caracal, Aria and a reimplementation of GaccO on TPC-C, TPC-C NP and YCSB, including throughput-latency trade-offs across epoch sizes."
  ],
  "sections": [
   {
-   "title": "1 Introduction and 2 Background",
+   "title": "1 Introduction",
    "page": 2,
-   "summary": "MVCC costs (version lists, search, GC, memory) hurt at low contention. Deterministic databases batch transactions and know read-write sets, which lets Epic avoid those costs. The related work covers MVCC studies, deterministic systems (Calvin, Bohm, Caracal) and earlier GPU OLTP.",
+   "summary": "Multi-versioning removes most read-write conflicts but costs allocation, list traversal, larger working sets and garbage collection, so tuned single-version engines often beat it. The authors observe that deterministic databases, which batch transactions and know their read and write sets, can plan version allocation and version locations before execution, eliminating search and making collection trivial. The planning is expensive but parallel, so they run it, and optionally execution too, on a GPU.",
    "notes": [
+    {
+     "page": 2,
+     "quote": "tention, a multi-version system has roughly half the through",
+     "kind": "context",
+     "note": "The number comes from Huang et al.'s STOv2 study (VLDB 2020, journal version 2022), where the same team implemented Silo-style OCC, TicToc and a Cicada-like MVCC in one framework with the same optimisations. Its conclusion was more nuanced than this sentence: much of the classic gap between OCC and MVCC under contention closed once OCC got timestamp splitting and commit-time updates, while MVCC still paid for version management at low contention. Epic's goal is to keep MVCC's contention advantage while removing that low-contention tax, so this baseline is the right one, and STOv2's engines appear in every comparison.",
+     "refs": [
+      "an-empirical-evaluation-of-in-memory-mvcc-2017",
+      "silo-2013"
+     ]
+    },
     {
      "page": 2,
      "quote": "Our key insight is that deterministic databases employing",
      "kind": "key",
-     "note": "Version search exists because a transaction does not know in advance which version it should read. If the serial order and read-write sets are known up front, that question can be answered before execution starts."
-    },
-    {
-     "page": 2,
-     "quote": "under low contention, a multi-version system has roughly half the through",
-     "kind": "context",
-     "note": "The motivating gap: tuned multi-version systems lose to single-version ones when conflicts are rare, because every access pays for chains, caches misses and garbage collection.",
+     "note": "The whole paper follows from this. A conventional MVCC engine searches for versions because it does not know, when a read happens, which writes precede it in the serial order; that order is decided as transactions commit. A deterministic engine fixes the order before execution, and if it also knows the access sets, the answer to every visibility question is already determined. So the work moves from per-operation pointer chasing during execution to a bulk computation beforehand. The same idea appears in Bohm and Caracal; Epic's contribution is pushing it to the limit, so execution does no search at all, and making the planning cheap enough with data-parallel primitives.",
      "refs": [
-      "an-empirical-evaluation-of-in-memory-mvcc-2017"
+      "calvin-2012"
      ]
     },
     {
      "page": 3,
-     "quote": "Bohm and Caracal allocate versions scalably during the concurrency control initialization phase",
+     "quote": "to a record is visible to the transactions in the next epoch",
+     "kind": "critique",
+     "note": "This is what makes garbage collection free, and it also shows that multi-versioning here means something narrower than usual. Versions exist only to let transactions inside one batch avoid write-after-read and write-after-write conflicts. Across epochs a record has just two versions, so there are no older snapshots for a long-running read-only query to use, and no time travel. The classic reason to choose MVCC, letting analytics read a consistent past state without blocking writers, does not apply. Every query, however long, must go through the batch, which matters when the mix includes reports."
+    },
+    {
+     "page": 3,
+     "quote": "bound workloads. In addition, they perform zero-overhead",
+     "kind": "hindsight",
+     "note": "The case for GPUs here is bandwidth and latency hiding, and both are real. What has changed since is the economics. From 2023 data-centre GPUs became the scarcest and most expensive hardware in the cloud because of demand for AI training and inference, which makes dedicating one to OLTP hard to justify unless it is many times more cost-effective than CPUs, a comparison the paper never makes. On the other side, coherent CPU-GPU designs such as Grace Hopper (NVLink-C2C at about 900 GB/s) and GPUs with 141 to 192 GB of memory would ease the two practical limits the paper hits: plan transfer to the CPU and data that must fit in 48 GB."
+    }
+   ]
+  },
+  {
+   "title": "2 Background",
+   "page": 3,
+   "summary": "Reviews MVCC from the disk era to in-memory engines (Hekaton, Cicada, Wu et al.'s evaluation, STOv2), then deterministic databases: Calvin and PWV are single-versioned; Bohm creates placeholder versions in a partitioned initialisation phase with reads walking lists; Caracal uses shared-memory initialisation, batched allocation for hot records, and sorted version arrays with binary search. GPU OLTP work is sparse because OLTP is short, random and synchronisation-heavy; GPUTx's grouping is shown to be incorrect, and GaccO is a Calvin-like single-version GPU engine.",
+   "notes": [
+    {
+     "page": 3,
+     "quote": "Bohm and Caracal allocate versions",
      "kind": "context",
-     "note": "Both already split an epoch into initialisation and execution. Bohm partitions records across cores, Caracal shares memory and uses sorted version arrays with binary search. Epic keeps the shared-memory approach but removes the search entirely.",
+     "note": "Read Epic as the third step in a line. Bohm (2015) showed versions could be allocated before execution, but its partitioned initialisation and linked-list reads still left search in the hot path. Caracal (2021) used shared-memory initialisation so skewed records do not overload one partition, batched allocation for contended keys, and replaced lists with sorted arrays, which made search a binary search. Epic computes the exact slot instead, so search disappears, and collapses version storage to two table slots plus a scratchpad. Each step removed a cost the previous one still paid, which is why Epic beats Caracal everywhere in the evaluation."
+    }
+   ]
+  },
+  {
+   "title": "3 Design",
+   "page": 4,
+   "summary": "Transactions are one-shot stored procedures batched into epochs and ordered by transaction ID. Each epoch runs optional read/write-set identification (reconnaissance on the GPU), indexing (keys to record IDs, inserts first), initialisation (the concurrency control), and execution on GPU or CPU. Records keep previous and current versions in the table, identified by epoch IDs; intermediate versions go to a scratchpad. Initialisation sorts all operations by record and transaction, counts writes before and after each operation, classifies each as a previous, current or temporary read or write, and assigns scratchpad slots. Execution reads and writes those slots directly, spinning only on read-after-write. Logic aborts must happen before the first write, and an aborted writer copies the previous value forward. Optional field splitting versions fields separately. Durability is proposed, not built.",
+   "notes": [
+    {
+     "page": 4,
+     "quote": "Epic assumes that transactions are one-shot and",
+     "kind": "hindsight",
+     "note": "This is the assumption that has kept deterministic databases in research. Every transaction must arrive as a complete stored-procedure call with its parameters, so interactive sessions, ORMs that issue statements one at a time, and client-side logic between reads are all excluded. VoltDB built a business on a similar model but never became mainstream, and Fauna, the most visible commercial descendant of Calvin, announced in 2025 that it would shut down its service. Epic's throughput is real for workloads that fit, but the set of applications willing to move all logic into deterministic procedures has not grown since Calvin.",
      "refs": [
       "calvin-2012"
      ]
     },
     {
      "page": 4,
-     "quote": "GPU-based transaction processing is relatively unexplored",
-     "kind": "context",
-     "note": "GPUs suit analytics with regular operators. OLTP has short transactions, random access and heavy synchronisation, which fit the GPU model badly, so the paper must show where the GPU actually helps."
-    }
-   ]
-  },
-  {
-   "title": "3 Design and 3.1 Storage scheme",
-   "page": 4,
-   "summary": "Each epoch runs indexing, initialisation and execution. Transactions are one-shot stored procedures with known keys, with an optional reconnaissance phase. Temporary versions live in a scratchpad and each record keeps two table versions.",
-   "notes": [
-    {
-     "page": 4,
-     "quote": "Epic assumes that transactions are one-shot and",
-     "kind": "limitation",
-     "note": "Stored procedures with declared read and write sets are required. When keys depend on data, as in TPC-C order-status, a reconnaissance phase finds them first."
-    },
-    {
-     "page": 4,
-     "quote": "All writes to a record within an epoch, except the last one, are",
-     "kind": "key",
-     "note": "Later epochs are serialised after everything in this epoch, so they can only see each record's last write. Every earlier write is temporary, read only within the epoch, and can be thrown away in bulk."
-    },
-    {
-     "page": 5,
-     "quote": "the scratchpad is reclaimed and used in the next epoch, completely eliminating per-version garbage collection",
-     "kind": "method",
-     "note": "No chain is walked and no version is freed individually. The whole scratchpad is reused after the epoch, which is both cheap and cache friendly."
+     "quote": "order-status transaction requires a secondary index to locate a",
+     "kind": "critique",
+     "note": "Reconnaissance is where deterministic designs hide complexity, and Epic is no exception. For TPC-C the identification phase computes each NewOrder's order ID from a per-district counter, scans a secondary index for OrderStatus, and finds the oldest undelivered order for Delivery, all before execution. In effect the planner executes part of every transaction's logic, written by hand per transaction type. That works for a benchmark with five fixed procedures, but a real application would need either automatic derivation of these phases or a fallback, such as Aria-style execution followed by deterministic aborts, for transactions whose access sets cannot be predicted cheaply."
     },
     {
      "page": 5,
      "quote": "Epic addresses this problem by storing two versions for each",
      "kind": "method",
-     "note": "The last write goes straight into the table, so it could overwrite what earlier-epoch readers still need. Keeping prevVer and currVer, told apart by an epoch ID, avoids that without copying."
-    }
-   ]
-  },
-  {
-   "title": "3.2 and 3.3 Initialisation and execution",
-   "page": 5,
-   "summary": "Initialisation sorts all operations by record and transaction, counts writes before and after each, and from that assigns each operation its exact version location. Execution then reads and writes those locations, synchronising only on read-after-write by spinning on an epoch ID.",
-   "notes": [
-    {
-     "page": 5,
-     "quote": "To avoid the expensive version search required in previous multi-versioned systems",
-     "kind": "key",
-     "note": "Knowing the order and the sets, the position of each read among the writes to its record can be computed in advance. The result is an execution plan of direct addresses."
+     "note": "Why two slots are needed: the last write to a record in an epoch goes straight into the table so nothing survives in the scratchpad, but earlier transactions in the same epoch may still need the value from before the epoch. Overwriting in place would destroy it. So each record has two slots, and which is previous and which is current is decided by comparing their epoch IDs, with no pointer to update. The same structure makes checkpoints cheap, since the previous slots form a consistent snapshot of the last epoch, but the cost is doubled memory for every record, including the many that are never written."
     },
     {
      "page": 5,
-     "quote": "Then, Epic counts the number of write operations to each",
-     "kind": "method",
-     "note": "After sorting by record and transaction, a segmented prefix sum and postfix sum give writes before and after each operation. A write with none after it is the final write, and a read with no write before it reads the previous epoch's value."
+     "quote": "Epic calculates the read-write version locations for",
+     "kind": "key",
+     "note": "The algorithm in Figure 3 is a group-by done with sorting. Pack each operation into a 64-bit key, sort by record then transaction, and each record's operations become a contiguous segment in serial order. A segmented prefix count of writes tells a read whether anything before it in this epoch wrote the record, a suffix count tells a write whether it is the last one; a final prefix sum over temporary writes numbers the scratchpad slots. Every step is a standard GPU primitive with no data-dependent branching. Its cost is proportional to the total number of operations in the batch, independent of contention, which is why Figure 9 shows the same initialisation time at 1 and 64 warehouses."
     },
     {
      "page": 6,
-     "quote": "Due to multi-versioning, write-after-read (WAR) and write-after-write (WAW) depen",
-     "kind": "method",
-     "note": "Each write has its own version slot, so only read-after-write needs coordination. A reader spins until the version's epoch ID equals the current epoch, and the writer puts a memory fence between writing data and updating the ID."
+     "quote": "write-after-read (WAR) and write-after-write (WAW) depen",
+     "kind": "key",
+     "note": "This is what multi-versioning actually buys inside a deterministic batch. In a single-version scheme like Calvin's or GaccO's deterministic locking, a writer must wait for every earlier reader of the record to finish, and readers cannot share a lock in GaccO, so hot records serialise everyone who touches them. With a separate slot per write, only true dependencies remain: a read waits only for the specific write it must observe. That is why Epic's advantage over GaccO grows with contention and why read-heavy YCSB stays fast under skew while GaccO collapses even on a read-only workload."
+    },
+    {
+     "page": 6,
+     "quote": "A transaction read waits for a version to be written",
+     "kind": "critique",
+     "note": "Spinning on an epoch ID after a fenced write is cheap on a CPU, where the waiting core sees the update through the cache in about a hundred nanoseconds. On a GPU the writer's fence and the reader's poll go through the memory hierarchy and the round trip is far slower, and while a warp spins it occupies a scheduler slot. A chain of dependent updates to one hot record therefore advances at GPU latency, one link at a time, with thousands of threads idle. The paper's own single-warehouse results confirm it: CPU execution of the same plan beats GPU execution there."
     },
     {
      "page": 7,
-     "quote": "Epic eliminates concurrency-control related aborts",
+     "quote": "Instead, the aborted write operations must copy the",
      "kind": "method",
-     "note": "Order is fixed, so only application-level aborts remain, and those must happen before any write. An aborted write must copy the earlier version forward, because there is no search to skip it."
+     "note": "Because readers' plans already point at the slot an aborting transaction would have written, the slot cannot simply be left empty or marked dead as in a version-list design, where readers skip aborted versions during search. Instead the aborting transaction fills it with the previous value, so the plan stays correct. This requires planning a read location for every write that might abort and forces the PWV discipline that all logic aborts happen before the first write. Concurrency-control aborts cannot occur at all, which is the usual deterministic-database property."
     },
     {
      "page": 8,
-     "quote": "Epic implements a field splitting optimization by storing",
-     "kind": "method",
-     "note": "Whole-record versions make every field update a read-modify-write and add copying. Splitting fields removes that dependency, at the cost of multiplying read operations when a whole record is read."
+     "quote": "tain a full copy of all of its fields",
+     "kind": "limitation",
+     "note": "Without version search there is no way to assemble a record from partial versions, so every update copies the whole record and turns into a read-modify-write that depends on the previous writer. With YCSB's 1,000-byte records that is ten times the data of a 100-byte field update, and under skew it builds long dependency chains, which explains the YCSB-A collapse. Field splitting removes the dependency but multiplies initialisation work tenfold for full-record reads. The choice is static and global per table; a column-group split based on observed access patterns, as row stores with vertical partitioning do, would avoid paying either cost everywhere."
+    },
+    {
+     "page": 8,
+     "quote": "Currently, Epic does not support recovery and replica",
+     "kind": "critique",
+     "note": "The proposed design, logging each epoch's inputs before releasing results and replaying deterministically after a crash, is sound and proven in Calvin and VoltDB's command logging. But its costs are absent from every number in the paper. Results can be released only once a batch's inputs are durable, which adds a log flush to every epoch's latency; checkpoints copy every record's previous slot and the next epoch must wait for that copy; and after a crash, the GPU hash table, B-tree and allocation state must be rebuilt before replay. For an engine that claims 15 to 25 million transactions per second, the log bandwidth alone deserves a measurement."
+    },
+    {
+     "page": 8,
+     "quote": "Currently, Epic batches transactions when they are generated",
+     "kind": "critique",
+     "note": "Transactions are generated inside the engine process, so the evaluation has no network, no clients, no request parsing and no sequencer. At 15 to 25 million transactions per second, receiving requests is itself a major systems problem: several 100 Gb/s NICs and many CPU cores just for RPC and batching, and a sequencing layer if more than one machine feeds the engine. The numbers are therefore upper bounds on the engine alone, as the STOv2 and Caracal numbers also are, but the relative cost of the missing front end is much larger when the engine is a GPU."
     }
    ]
   },
   {
-   "title": "3.5 Recovery and 4 Implementation",
+   "title": "4 Implementation",
    "page": 8,
-   "summary": "Recovery by logging inputs and replay is described but not built. Implementation covers batching, GPU hash and B-tree indexing with record allocation, the sort-based initialisation using CUB and Thrust, warp-cooperative execution and scheduling in serial order.",
+   "summary": "Indexing uses cuCollections' GPU hash table and a modified GPU B-tree for range scans in the identification phase; inserts are indexed first, with a ring buffer of free record IDs and deletes freed at epoch end. Initialisation uses CUB and Thrust, per table. Execution is warp-cooperative: all 32 threads of a warp run one transaction, avoiding branch divergence and coalescing record accesses, with 4,032 transactions concurrently resident on an A6000. Transactions are dispatched to warps in serial order through a global counter. Data transfers overlap with execution; pipelining GPU planning with CPU execution is described but not implemented.",
    "notes": [
-    {
-     "page": 8,
-     "quote": "Currently, Epic does not support recovery and replication",
-     "kind": "limitation",
-     "note": "The design relies on deterministic replay of logged inputs, as in Calvin, and two-version tables give cheap checkpoints. None of this is implemented or measured."
-    },
     {
      "page": 9,
      "quote": "We implemented an optimized CPU-based initialization",
-     "kind": "result",
-     "note": "A TBB CPU version of initialisation is at least ten times slower than the GPU version, which is the justification for using a GPU at all."
+     "kind": "critique",
+     "note": "The case for a GPU rests largely on this paragraph, and it gives no numbers. A TBB implementation was at least an order of magnitude slower; there is no description of the sort used, the thread count, or a breakdown by step. A 32-core EPYC has roughly a quarter of an A6000's memory bandwidth, so some gap is expected, but a well-tuned parallel radix sort with SIMD scans might land closer to 3 to 5x than 10x. If it did, a CPU-only Epic, planning on some cores and executing on others, could be the more deployable design, and the paper's own CPU-execution results suggest execution would not be the problem."
     },
     {
      "page": 9,
-     "quote": "Instead of running a different transaction on each thread of",
+     "quote": "can execute 84 × 48 = 4032 transactions concurrently",
      "kind": "method",
-     "note": "One warp, 32 threads, runs one transaction so threads never diverge and accesses to a record coalesce into one memory request. With 84 SMs and 48 warps each, about 4,032 transactions run at once, enough since dependencies limit useful parallelism."
+     "note": "Warp-cooperative execution gives up most of the GPU's thread parallelism on purpose. Transaction logic is scalar, so during branches and arithmetic 31 of 32 lanes do nothing useful; the payoff comes on memory accesses, where 32 lanes fetch 128 contiguous bytes in one coalesced transaction, and from never diverging. That only pays off because OLTP is memory-bound and records are reasonably large. The authors argue 4,032 in-flight transactions is enough because dependencies limit useful parallelism anyway, a plausible claim the paper does not test by varying occupancy."
     },
     {
      "page": 9,
-     "quote": "Since Epic assigns a serial order to each transaction before execution",
-     "kind": "method",
-     "note": "The GPU gives no control over block scheduling, so a later transaction could hold the hardware while waiting for an earlier one that never runs. Epic hands out transactions from a global counter in serial order as threads become free, which avoids this deadlock."
+     "quote": "an earlier transaction, which never gets to run because the",
+     "kind": "key",
+     "note": "A subtle liveness problem specific to GPUs. The hardware scheduler gives no control over which thread blocks run first, but resident threads are never preempted. If later transactions in the serial order occupy all warp slots and spin waiting for an earlier transaction's write, and that earlier transaction has not been scheduled, the GPU deadlocks. Handing out transactions from a global counter in serial order as warps become active guarantees that whatever a running transaction waits for has already been dispatched. CPU deterministic engines face the same issue with thread pools and solve it the same way."
     }
    ]
   },
   {
    "title": "5 Evaluation",
-   "page": 10,
-   "summary": "On an A6000 GPU against a 32-core CPU, Epic is compared on TPC-C, a NewOrder and Payment subset, and YCSB at varying skew. It also looks at CPU-side execution, time breakdown, latency and aborts.",
+   "page": 9,
+   "summary": "On a 32-core EPYC with 512 GB and an Nvidia A6000 (48 GB), Epic is compared with STOv2 (OSTO, TSTO, MSTO), Caracal, Aria and a reimplemented GaccO. TPC-C (Payment and OrderStatus by customer ID only): Epic runs 2.15 to 14.75 million transactions per second from 1 to 64 warehouses, best CPU engine at most 4.54 million. TPC-C NP: Epic reaches 24.48 million, but GaccO with a commutative-update optimisation reaches 50 to 61 million. YCSB with 1,000-byte records: Epic leads, but falls sharply on update-heavy workloads at high skew. CPU execution with GPU planning matches OCC engines at low contention and beats them by 3.2 to 7.9x at high contention. Average latency is 1.5 times the epoch run time; Epic wins beyond about 2 ms average latency. Throughput falls linearly with the abort rate when access sets are mispredicted.",
    "notes": [
     {
+     "page": 10,
+     "quote": "Since GaccO’s implementation is not pub",
+     "kind": "critique",
+     "note": "The only other GPU OLTP baseline is the authors' own reimplementation of GaccO's GPU execution path, from the paper's description, without its CPU co-execution. Reimplemented baselines tend to be weaker than the originals, and GaccO's batching by transaction type made it impossible to run full TPC-C at all. So the GPU-against-GPU comparison rests on TPC-C NP and YCSB, and the one configuration where GaccO wins (with its commutative optimisation) is set aside as not general. The CPU baselines, by contrast, are the original public implementations, which is to the paper's credit."
+    },
+    {
+     "page": 10,
+     "quote": "We use an epoch size of 100K transactions for Epic because",
+     "kind": "result",
+     "note": "Do the latency arithmetic before quoting throughput. At 64 warehouses Epic runs 14.75 million transactions per second, so a 100,000-transaction epoch takes about 6.8 ms and average latency, at 1.5 epochs, is about 10 ms. At one warehouse it runs 2.15 million, so an epoch takes about 46 ms and average latency is around 70 ms. Non-deterministic engines like STOv2 commit a TPC-C transaction in microseconds. Epic is a throughput engine; its headline numbers are not available to a latency-bound OLTP service, and Figure 10 shows how much throughput disappears at 1 to 2 ms."
+    },
+    {
      "page": 11,
-     "quote": "Epic outperforms the other systems under all contention levels",
+     "quote": "simplified Payment and OrderStatus to only use the customer",
+     "kind": "critique",
+     "note": "The TPC-C specification has 60% of Payment and OrderStatus transactions look up the customer by last name, which means a range scan over a secondary index with variable-length keys, and a scan whose result determines the access set. Existing GPU range indexes could not do this, so every system ran the simplified version. That is fair across systems but removes precisely the kind of data-dependent access that strains deterministic designs, and together with the hand-written reconnaissance for order IDs, it makes this TPC-C friendlier to Epic than the real benchmark would be."
+    },
+    {
+     "page": 11,
+     "quote": "Epic outperforms the other systems under all",
      "kind": "result",
-     "note": "On TPC-C Epic wins at both low and high contention. Multi-version CPU systems (MSTO, Caracal) are slow at low contention because of version overhead, while Epic keeps the benefit of multi-versioning without that cost."
+     "note": "Read Figure 4 at both ends. At 64 warehouses Epic is about 3.2x the best CPU engine (14.75 against OSTO's 4.54 million). At one warehouse, the high-contention case Epic's design is meant for, it is 2.15 million against MSTO's 1.44, only 1.5x, and Epic's own CPU-execution mode does better still at 2.94. The low-contention win comes largely from GPU memory bandwidth and parallelism; the high-contention win from avoiding version search. Neither is normalised for cost or power: one GPU plus a 32-core host against the same host alone."
     },
     {
      "page": 12,
-     "quote": "However, this optimization is not general-purpose",
-     "kind": "limitation",
-     "note": "GaccO with commutative atomic updates beats everyone on the TPC-C subset, but only because it drops concurrency control for updates whose values are never read. A generic engine cannot assume that."
+     "quote": "not general-purpose, e.g., it doesn’t allow reading the District",
+     "kind": "context",
+     "note": "GaccO with commutative updates reaches 50 to 61 million on TPC-C NP, two to four times Epic, by turning counter and balance updates into atomic adds that need no ordering. The authors are right that it is not general, but the result says something important: on TPC-C NP, the dominant cost is ordering updates to a handful of hot counters, and semantic techniques remove it outright. Doppel's phase reconciliation (OSDI 2014) and escrow-style transactions make the same point. A production design would combine Epic's planning with commutativity detection for blind updates, rather than treat them as alternatives."
     },
     {
      "page": 12,
-     "quote": "In YCSB-A, Epic’s performance drops significantly under high contention",
-     "kind": "limitation",
-     "note": "Updates copy the whole 1000 byte record, so updates to one hot record form a long read-modify-write chain. Field splitting helps this case but hurts read-heavy workloads."
+     "quote": "the read-modify-write operations form",
+     "kind": "result",
+     "note": "The YCSB-A and YCSB-F collapse at high skew is the clearest weakness in the evaluation. Each update copies a whole 1,000-byte record from the version before it, so with Zipf 0.99 a few hot records accumulate long chains in which every link waits for the previous warp's fenced write. The multi-versioned CPU engines show the same shape for the same reason, while Epic with field splitting recovers on YCSB-A but loses on the read-heavy workloads. Under high write skew, GPU parallelism cannot help much: the critical path is the chain length times the per-link latency."
     },
     {
      "page": 14,
-     "quote": "Under high contention, Epic outperforms OSTO by",
+     "quote": "6.2x and TSTO by 7.9x for TPC-C single warehouse and",
      "kind": "result",
-     "note": "Epic with CPU-side execution beats Silo-style OSTO by 6.2x and TicToc-style TSTO by 7.9x on single-warehouse TPC-C, since multi-versioning removes read-write conflicts. It also beats the other multi-version systems at all loads."
-    },
-    {
-     "page": 14,
-     "quote": "Epic’s average transaction latency is 1",
-     "kind": "result",
-     "note": "Latency is about 1.5 times the epoch run time because transactions wait for the next batch. Epic matches others at small epochs and wins beyond about 2 ms average latency, so the design suits throughput-focused systems."
+     "note": "This is the most portable result in the paper. With the GPU only planning and the CPU executing, Epic matches OCC engines at low contention and beats them by 6.2 to 7.9x on single-warehouse TPC-C and 3.2x on YCSB-F at skew 0.99, while beating both CPU MVCC engines everywhere. So the gain under contention comes from the planning idea, not from GPU execution. The caveats: planning still runs on a GPU, the 4 to 6 ms plan transfer is not overlapped with execution, and Figure 9 shows transfer is a large share of each epoch, so a pipelined or CPU-planned version is needed to know the real figure."
     },
     {
      "page": 15,
-     "quote": "As the abort rate increases, Epic’s throughput decreases and",
-     "kind": "limitation",
-     "note": "Aborts caused by wrongly predicted read-write sets are rerun in the next epoch, so throughput falls and latency rises roughly linearly with the abort rate."
+     "quote": "However, beyond roughly 2 ms aver",
+     "kind": "result",
+     "note": "Figure 10 is the honest plot in the paper. Each point is an epoch size, and the curves show that at small epochs, where average latency is under about 2 ms, GaccO's cheaper single-version planning wins, because Epic's sort-based initialisation cannot amortise its fixed cost over few transactions. Above 2 ms Epic wins. Only averages are shown; transactions that arrive just after an epoch begins wait almost two epoch lengths, and aborted transactions wait another, so tail latency is markedly worse. Caracal crashing below 5,000-transaction epochs is a reminder that all these systems are research prototypes."
+    },
+    {
+     "page": 15,
+     "quote": "read-set and write-set are known after a transaction executes",
+     "kind": "critique",
+     "note": "The abort experiment assumes a mispredicted transaction succeeds on its second attempt, borrowing Aria's assumption. That holds when the misprediction came from a stale guess, but under contention the access set of a transaction like take-the-next-job or read-the-latest-order can change again before the next epoch, and the transaction can be pushed back repeatedly. Each retry also costs a full epoch of latency. The linear decline in Figure 11 is therefore a best case, and the paper reports no misprediction rates for its real benchmarks, where TPC-C's reconnaissance is exact by construction."
     }
    ]
   }
  ],
+ "evaluation": "The setup is a single server: a 32-core AMD EPYC, 512 GB DRAM, and an Nvidia A6000 with 10,752 CUDA cores and 48 GB of GDDR6. CPU baselines are the public STOv2 engines (OSTO, TSTO, MSTO, with timestamp splitting and deferred updates on), Caracal and Aria; GaccO is reimplemented from its paper. Epic uses 100,000-transaction epochs except in the latency study. Workloads are TPC-C from 1 to 64 warehouses with Payment and OrderStatus simplified to customer-ID lookups, TPC-C NP (NewOrder and Payment), and YCSB A, B, C and F with a million 1,000-byte records, ten operations per transaction, and Zipf skew from 0 to 0.99.\n\nNumbers to keep: TPC-C 2.15 to 14.75 million transactions per second against at most 4.54 million on CPU; TPC-C NP up to 24.48 million, against 50 to 61 million for GaccO with commutative updates; CPU execution with GPU planning 3.2 to 7.9x the OCC engines under high contention; average latency 1.5 times the epoch run time; a crossover with GaccO at about 2 ms average latency.\n\nHow to read it. The low-contention advantage is mostly hardware: a GPU's memory bandwidth against a single CPU socket. The high-contention advantage is the design: no version search and only true dependencies. The single-warehouse TPC-C point separates them, and there Epic on GPU is only 1.5x a CPU MVCC engine, and slower than Epic's own CPU execution. Figure 9's breakdown shows initialisation time independent of contention and execution time ballooning under contention, which is the signature of dependency chains at GPU latency.\n\nWhat is missing. Every result is engine-only: transactions are generated in process, with no network, no client, no sequencer, no logging and no replication. The latency numbers are averages only, and at 100,000-transaction epochs they are roughly 10 to 70 ms, three to four orders of magnitude above what non-deterministic engines deliver per transaction. Throughput is not normalised for cost or energy. Data must fit in GPU memory for the fast path. TPC-C is simplified in ways that remove the hardest data-dependent accesses, and reconnaissance for order IDs is hand-written. There is no workload with long read-only queries, no variation of warp occupancy, and no measurement of the claim that CPU initialisation is ten times slower. The claims that follow: precomputing version locations removes MVCC's low-contention penalty and keeps its high-contention benefit for one-shot, batched, in-memory workloads, and a GPU makes that planning cheap.",
+ "strengths": [
+  {
+   "point": "A simple, correct core idea",
+   "detail": "Turning visibility into a sort and segmented scans over a batch's operations is elegant, easy to verify, and maps onto standard data-parallel primitives. It removes version search entirely rather than making it cheaper, which Bohm and Caracal did not."
+  },
+  {
+   "point": "Garbage collection disappears",
+   "detail": "Because only the last write in an epoch survives, intermediate versions live in a scratchpad that is reset wholesale, and table records have exactly two slots. That eliminates the per-version collection costs that Wu et al. found decisive for MVCC engines."
+  },
+  {
+   "point": "Breaks the MVCC versus single-version trade-off",
+   "detail": "Against tuned STOv2 engines, Epic and especially Epic's CPU-execution mode match single-version OCC at low contention and keep MVCC's advantage at high contention, the pattern no previous engine achieved."
+  },
+  {
+   "point": "Careful GPU engineering",
+   "detail": "Warp-cooperative execution avoids divergence and coalesces accesses, serial-order dispatch prevents a GPU-specific deadlock, and transfers overlap with computation. These are the details that make or break GPU systems."
+  },
+  {
+   "point": "Strong, honest baselines and trade-off plots",
+   "detail": "Public implementations of the best CPU engines are used, the case where GaccO wins is shown rather than hidden, and Figure 10 lays out the latency-throughput trade-off across epoch sizes, including where Epic loses."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Engine-only numbers",
+   "detail": "No clients, network, sequencer, logging or replication. At tens of millions of transactions per second the missing front end and log are major systems in their own right, so the throughput figures are upper bounds far from a deployable system."
+  },
+  {
+   "point": "Batch latency",
+   "detail": "Average latency is 1.5 epochs: about 10 ms at 64 warehouses and about 70 ms at one warehouse with the default epoch. Below about 2 ms average latency Epic loses its advantage, and tail latency, especially with aborts, is not reported."
+  },
+  {
+   "point": "Deterministic-model restrictions",
+   "detail": "One-shot stored procedures, known or reconnoitred access sets, aborts only before the first write, and side-effect-free deterministic logic. Interactive transactions and long read-only queries have no place, and cross-epoch snapshots do not exist."
+  },
+  {
+   "point": "Contention on hot records runs at GPU latency",
+   "detail": "Dependency chains on hot records advance one fenced write at a time through GPU memory, so update-heavy skewed workloads collapse, and CPU execution beats GPU execution at one warehouse. Whole-record copies make chains longer unless field splitting is chosen up front."
+  },
+  {
+   "point": "Unnormalised and simplified comparison",
+   "detail": "One GPU plus host is compared with the host alone, with no cost or energy normalisation; GaccO is reimplemented; TPC-C omits last-name lookups. The key claim that CPU planning is ten times slower is stated without data."
+  },
+  {
+   "point": "Capacity and transfer limits",
+   "detail": "The fast path needs the database, indexes and doubled record slots in 48 GB of GPU memory. The CPU mode removes the capacity limit but pays a 4 to 6 ms unpipelined plan transfer per epoch."
+  }
+ ],
+ "hindsight": "The paper appeared at OSDI 2024, so its long-term fate is open, but it can be placed in context.\n\nThe planning idea fits a pattern that has held for over a decade: knowing the order first makes other costs disappear. Calvin used it to remove commit coordination, Bohm and PWV to remove conflicts during execution, Caracal to batch version allocation, and Epic to remove version search and garbage collection. Each step is a real improvement on the last, and the CPU-execution results show the gain does not depend on GPUs. Chardonnay (OSDI 2023) applies a cousin of the idea to non-deterministic, on-disk distributed transactions, running a transaction once against a snapshot to learn its access set before taking locks, which suggests the planning half of deterministic databases can be separated from their programming model.\n\nThe GPU half looks less durable. GPU OLTP has now had three serious attempts (GPUTx in 2011, GaccO in 2022, Epic in 2024) without industry uptake, while GPUs have found a firm place in analytics and vector search, where operators are bulk and latency budgets are looser. Since 2023 data-centre GPUs have been among the most expensive and contended resources in the cloud because of AI demand, which raises the bar for using one as an OLTP coprocessor. Hardware may help: Grace Hopper's coherent CPU-GPU link and GPUs with well over 100 GB of memory address the two limits the paper ran into, plan transfer and capacity.\n\nThe deterministic model itself remains the main barrier. One-shot stored procedures with predictable access sets fit some high-throughput niches (exchanges, telecom charging, game state, ledger systems) but not most applications, and commercial descendants have struggled: Fauna, the most prominent Calvin-based database, announced in 2025 that it would shut down its service. Aria showed that known read and write sets can be dropped at the cost of deterministic aborts; combining that with Epic's planning would widen its reach.\n\nOn MVCC specifically, the paper sharpens a finding from Wu et al. (2017) and STOv2: version management, not the protocol, is the cost to attack. Epic shows that cost can be removed entirely when order is known; for non-deterministic engines, where order emerges at commit time, the best available answers remain cheaper version storage and precise garbage collection.",
+ "future": "Keep the core: batch, fix the serial order, compute every operation's version location with sort and scans, and reset intermediate versions per epoch. Keep warp-cooperative execution where GPU execution is used.\n\nChange where the work runs. First try planning on CPUs with vectorised radix sort and scans and publish the comparison; if the gap is a few times rather than ten, a CPU-only engine that plans on some cores and executes on others is far easier to deploy. If a GPU is used, pipeline planning of epoch n+1 with execution of epoch n, which the paper describes but does not build, and consider coherent CPU-GPU systems so plans and records need no explicit copies.\n\nMake epochs adaptive. Size each batch to a latency target rather than a fixed count, split long read-only queries out of the batch so they read the previous epoch's slots as a snapshot instead of stalling the epoch barrier, and route latency-sensitive transactions through a small fast lane. Detect commutative blind updates (counters, balances) and apply them as atomics outside the dependency chains, as GaccO's optimisation shows is worth up to 2 to 4x on TPC-C NP. Replace static field splitting with column groups chosen from observed update patterns.\n\nBuild the missing system: input logging to NVMe in parallel with execution, replication of ordered input batches, a networked front end that can actually deliver millions of requests per second, and Aria-style fallback for transactions whose access sets cannot be predicted. Open problems are whether any of this survives realistic tail-latency targets, and whether the deterministic programming model can be made palatable to ordinary application developers.",
+ "refs": [
+  "calvin-2012",
+  "an-empirical-evaluation-of-in-memory-mvcc-2017",
+  "silo-2013",
+  "hekaton-2013",
+  "chardonnay-2023"
+ ],
  "terms": [
   {
    "term": "Deterministic database",
-   "meaning": "A database that fixes a serial order before execution, so replicas given the same inputs reach the same state without coordination."
+   "meaning": "A database that fixes a serial order for a batch of transactions before executing them, so every replica or run produces the same result without commit-time coordination."
   },
   {
    "term": "Epoch",
-   "meaning": "A batch of transactions processed together through indexing, initialisation and execution."
+   "meaning": "In Epic, a batch of transactions (100,000 by default) that is indexed, planned and executed together; transactions in later epochs are serialised after all of it."
   },
   {
-   "term": "Temporary version",
-   "meaning": "A non-final write to a record within an epoch, stored in the scratchpad and discarded when the epoch ends."
+   "term": "Read/write-set identification",
+   "meaning": "An optional phase that runs reconnaissance logic on the GPU to find keys a transaction will access when they depend on data, such as an order ID or a customer's latest order."
+  },
+  {
+   "term": "Initialisation phase",
+   "meaning": "Epic's concurrency control: sorting all of an epoch's operations and computing, for each, which version slot it reads or writes."
   },
   {
    "term": "prevVer and currVer",
-   "meaning": "The two versions in a record's table slot: the value from before this epoch and the slot that takes the epoch's last write."
+   "meaning": "The two in-table slots of a record: the value as of the end of the previous epoch, and the slot the last write of the current epoch fills; distinguished by their stored epoch IDs."
+  },
+  {
+   "term": "Temporary version",
+   "meaning": "A version written by a non-final write to a record within an epoch, stored in the scratchpad and visible only to later transactions in the same epoch."
+  },
+  {
+   "term": "Scratchpad",
+   "meaning": "Per-epoch memory holding all temporary versions in planned order, reclaimed wholesale when the epoch ends instead of collected version by version."
+  },
+  {
+   "term": "Version search",
+   "meaning": "In conventional MVCC, traversing a record's versions at read time to find the one visible at the reader's timestamp; Epic eliminates it by planning."
+  },
+  {
+   "term": "Segmented prefix sum",
+   "meaning": "A parallel scan that restarts at each group boundary; Epic uses it on operations sorted by record to count writes before and after each operation."
   },
   {
    "term": "Warp-cooperative execution",
-   "meaning": "Using all 32 threads of a GPU warp to run one transaction, avoiding divergence and giving coalesced memory access."
+   "meaning": "Running one transaction on all 32 threads of a GPU warp, trading thread-level concurrency for no branch divergence and coalesced memory access."
   },
   {
-   "term": "Reconnaissance query",
-   "meaning": "A preliminary query that finds the keys a dependent transaction will read and write."
+   "term": "Field splitting",
+   "meaning": "An option that versions each field of a record separately, so single-field updates avoid copying the record and depending on other fields, at extra planning cost for full-record reads."
+  },
+  {
+   "term": "One-shot transaction",
+   "meaning": "A transaction submitted as a single stored-procedure call with all its inputs, with no client interaction between its statements."
+  },
+  {
+   "term": "Commutative optimisation",
+   "meaning": "GaccO's technique of applying blind increments to hot counters with atomic instructions instead of ordered locking, valid only when the transaction never reads the value."
   }
  ],
  "questions": [
-  "Why does knowing the serial order and read-write sets in advance remove the need for version search?",
-  "Why can Epic reclaim all temporary versions by resetting a scratchpad, and what is the purpose of keeping two versions per record in the table?",
-  "How does the initialisation algorithm use sorting and prefix sums to assign version locations, and why does it suit a GPU?",
-  "Why does Epic's performance on YCSB-A collapse under high skew, and what does field splitting change?",
-  "What does Epic give up compared with non-deterministic systems such as Silo or Cicada?"
+  {
+   "q": "Why can Epic eliminate version search entirely, when Caracal still needed binary search?",
+   "a": "Both know the serial order and the write sets before execution, but Caracal only uses that to allocate versions into sorted arrays, leaving each read to find its version at run time. Epic also uses the read sets: after sorting all reads and writes by record and transaction, a segmented count tells each read exactly which write precedes it, and a prefix sum assigns each intermediate write a scratchpad slot. So each operation carries its exact location into execution. The cost is a heavier initialisation that scales with the total number of operations, which is why Epic runs it on a GPU."
+  },
+  {
+   "q": "What does multi-versioning buy inside a deterministic batch if there are no long-running snapshot readers?",
+   "a": "It removes false dependencies. In single-version deterministic locking, as in Calvin or GaccO, a writer must wait for all earlier readers of a record and readers may be serialised behind each other, so hot records serialise every transaction touching them. Giving each write its own slot means a read waits only for the one write it must observe, and write-after-read and write-after-write need no coordination. That is why Epic's lead over GaccO grows with contention. It does not give classic MVCC's benefit of consistent past snapshots, since only two versions survive across epochs."
+  },
+  {
+   "q": "Why is garbage collection free in Epic, and what is the hidden cost?",
+   "a": "Every transaction in the next epoch is ordered after all of this one, so only the final write to each record can ever be read again. Intermediate versions go to a scratchpad that is reset at the end of the epoch, and the table holds just previous and current slots, so nothing needs to be traced or unlinked. The costs are doubled memory per record for the two slots, whole-record copies on every update, and the loss of any snapshot older than one epoch, which rules out long read-only queries running alongside updates."
+  },
+  {
+   "q": "Epic reports 14.75 million TPC-C transactions per second. What would you ask before believing it applies to a real deployment?",
+   "a": "What the latency is: with 100,000-transaction epochs, average latency is about 10 ms at that throughput and about 70 ms at one warehouse, and tails are worse. Where the transactions come from: they are generated in process, so there is no network, client or sequencer cost. Whether it is durable: there is no logging or replication, so the log bandwidth and flush latency are missing. And what the comparison costs: one GPU plus host against the host alone, on a TPC-C variant without last-name lookups. The design's contribution is real, but these are engine-only upper bounds."
+  },
+  {
+   "q": "Why does Epic sometimes run faster with CPU execution than with GPU execution?",
+   "a": "Under high contention, as in single-warehouse TPC-C, most transactions are linked by read-after-write dependencies on a few hot records. Each link requires a writer's fenced store and a reader's poll to propagate through memory; on a CPU that happens through the cache hierarchy in around a hundred nanoseconds, on a GPU it is much slower, and spinning warps waste scheduler slots. Throughput is then bounded by chain length times per-link latency, and the GPU's parallelism cannot help. With many warehouses dependencies are rare and the GPU's bandwidth wins."
+  },
+  {
+   "q": "Why does Epic dispatch transactions to warps from a global counter in serial order?",
+   "a": "The GPU does not let software control which thread blocks are scheduled first, but resident threads run to completion without preemption. If later transactions filled all the warp slots and spun waiting on writes from an earlier transaction that had not been scheduled, the GPU would deadlock. Handing out transactions in serial order as warps become active guarantees that anything a running transaction waits for has already been dispatched, so progress is assured. The counter is incremented once per block to keep contention on it low."
+  },
+  {
+   "q": "GaccO with commutative updates beats Epic by 2 to 4x on TPC-C NP. What does that tell you?",
+   "a": "That on TPC-C NP the binding cost is ordering updates to a few hot counters and balances, not version management. Turning blind increments into atomic adds removes those dependencies entirely, which no concurrency-control scheme can match. The optimisation is not general, since it fails when a transaction reads the value it updates, but the lesson is that semantic techniques (commutativity, escrow, Doppel-style split phases) are complementary to Epic's planning. A production design would detect blind updates and apply them outside the dependency chains."
+  },
+  {
+   "q": "How would you make Epic durable, and what would it cost?",
+   "a": "Use deterministic input logging as Calvin does: write each epoch's ordered transaction inputs to stable storage in parallel with execution, release results only once the inputs are durable, and recover by replaying from a checkpoint. Checkpoints are cheap to define because the previous slots of all records form the state as of the last epoch, but copying them must finish before the next epoch starts writing. The costs are a log flush added to every epoch's latency, log bandwidth proportional to transaction inputs at tens of millions per second, and on recovery a rebuild of GPU-resident indexes and allocation state before replay."
+  }
  ],
  "related": [
   {
    "id": "calvin-2012",
-   "why": "The original deterministic database, with batching, known read-write sets and a centralised lock manager."
+   "why": "The deterministic database design whose batching, ordering and reconnaissance queries Epic builds on."
   },
   {
    "id": "an-empirical-evaluation-of-in-memory-mvcc-2017",
-   "why": "Catalogues the version storage, search and garbage collection costs that Epic removes."
+   "why": "Found that version storage and garbage collection dominate MVCC costs, the overheads Epic removes by planning."
   },
   {
    "id": "silo-2013",
-   "why": "Single-version OCC baseline, used through STOv2, that Epic beats under contention."
+   "why": "The single-version OCC design behind STOv2's OSTO baseline, which Epic must match at low contention."
   },
   {
    "id": "hekaton-2013",
-   "why": "A multi-version in-memory engine facing the same version search and GC costs."
-  },
-  {
-   "id": "a-critique-of-ansi-sql-isolation-levels-1995",
-   "why": "Background for the isolation levels that multi-versioning supports."
+   "why": "A conventional in-memory MVCC engine with version chains, search and cooperative GC, the costs Epic plans away."
   },
   {
    "id": "chardonnay-2023",
-   "why": "Another recent design using epochs and pre-computed read and write sets to cut contention."
+   "why": "Applies a related plan-before-execute idea, a snapshot dry run that learns access sets, to non-deterministic on-disk distributed transactions."
   }
  ]
 }

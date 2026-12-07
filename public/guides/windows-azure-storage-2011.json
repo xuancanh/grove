@@ -1,366 +1,520 @@
 {
  "id": "windows-azure-storage-2011",
- "tldr": "Windows Azure Storage (WAS) is Microsoft's cloud storage service offering blobs, tables and queues with strong consistency and high availability. It is built as three layers in each cluster ('stamp'): an append-only stream layer that replicates data, a partition layer that adds objects and transactions, and stateless front ends. Splitting the work this way is what lets it claim consistency and availability together.",
- "why": "In 2008 cloud storage meant eventually consistent stores such as Dynamo-style systems, while enterprise customers wanted strong consistency, conditional updates and geo-redundancy. WAS shows a design where a single stamp gives all three of consistency, availability and partition tolerance for the failures that actually occur there, with asynchronous geo-replication between stamps. Its append-only stream layer and range-partitioned, LSM-based object layer influenced later cloud storage designs.",
+ "version": 2,
+ "tldr": "Windows Azure Storage serves blobs, tables and queues from storage stamps of 10 to 20 racks, each with three layers: stateless front ends, a range-partitioned partition layer that orders transactions and runs an LSM tree per partition, and an append-only stream layer that replicates extents three ways. The idea that makes it work is that the stream layer never repairs an extent in place: on any write failure it seals the extent at a length every replica agrees on and continues on new nodes, so strong consistency costs little availability. Geo-replication is asynchronous and lives in the partition layer. Verdict: an architecture that aged very well, wrapped in a CAP claim that did not and backed by almost no measurement.",
+ "why": "It is the most complete public description of a strongly consistent public cloud store from the era when competitors (S3, SimpleDB, Dynamo) offered eventual consistency, and its layering of a structured, range-partitioned layer over a sealed, append-only, shared log is the template for much of what followed: Azure's own later systems, log-structured cloud databases and block stores. Interviewers use it for sealing, layered replication, range versus hash partitioning, and the question of whether it beats CAP.",
+ "context": "In 2008 Microsoft launched Windows Azure with storage as a core service, and by 2011 the service held about 70 PB raw with a few hundred more on order. It had to serve three very different abstractions at once: **Blobs** (large opaque files, the bulk of capacity), **Tables** (schemaless entities with a two-part key, the bulk of requests) and **Queues** (small messages for workflow). Customers were both internal (Bing's near-real-time Facebook and Twitter ingestion, Xbox saves and telemetry, Zune media) and external enterprises moving line-of-business applications to the cloud.\n\nThe competing designs of the day made a different bet. Amazon's Dynamo (SOSP 2007) and SimpleDB, and S3 for overwrites and deletes, offered eventual consistency for availability, leaving conflict handling to applications. Google's GFS (SOSP 2003) gave a relaxed consistency model where replicas need not be byte-identical and record append is at least once; Bigtable (OSDI 2006) built strongly consistent tablets on top of it but did not expose a public multi-tenant service, and wrote each server's shared commit log to two GFS files to dodge GFS latency hiccups. Megastore (CIDR 2011) offered synchronous Paxos across datacenters at a heavy latency cost. Chain replication (OSDI 2004) had shown strong consistency and high availability were compatible inside a cluster.\n\nMicrosoft's customers asked for strong consistency and for conditional writes for optimistic concurrency, which only make sense on consistent data. They also wanted one global namespace addressable by URL, disaster recovery across regions hundreds of miles apart, and low cost through multitenancy. The authors' bet was to separate concerns into layers that each solve one problem well: a stream layer that only appends, replicates synchronously and never mutates committed data; a partition layer that owns ordering and semantics for key ranges, using leases from a Paxos lock service so exactly one server serves a range; and DNS plus a Location Service to place accounts on stamps and move them. Durability within a stamp would be synchronous and local, geo-redundancy asynchronous and off the write path. Scaling would come from adding stamps, each bounded so its stream metadata fits in one Paxos group's memory.\n\nThe paper was written by the engineering team after almost three years in production. It reads as a design document plus lessons, not as a research evaluation, and its most valuable parts are the replication protocol, the partition-management machinery and the design-choices section.",
  "contributions": [
-  "A layered architecture (stream, partition, front end) in which one stack serves blobs, tables and queues.",
-  "A stream layer with append-only extents, sealing on failure, primary-driven three-way replication and later erasure coding of sealed extents.",
-  "A partition layer with range-partitioned object tables, per-partition LSM storage, and automatic split, merge and load balancing.",
-  "Two replication levels (synchronous within a stamp, asynchronous across stamps) and a clear argument about CAP, plus operational lessons from production."
+  "A stamp-based architecture with a Location Service that maps accounts to stamps through DNS, making the stamp the unit of scaling, failure and migration.",
+  "An append-only stream layer whose extents have a fixed primary and two secondaries for their unsealed life, acknowledge only after all three replicas are durable, and are sealed at an agreed commit length on any failure so writers move on immediately.",
+  "A range-partitioned partition layer built as one LSM tree per RangePartition stored in stream-layer streams, with load balance, split and merge done by checkpoint and pointer manipulation rather than data copying.",
+  "Separation of synchronous intra-stamp replication (stream layer, blocks) from asynchronous inter-stamp geo-replication (partition layer, objects and transactions), each optimised for its own failure class.",
+  "Operational lessons with numbers: journal drives cutting append latency from 30 ms to 6 ms, spindle anti-starvation, erasure coding of sealed extents to 1.3x to 1.5x, sample-and-hold throttling, and fault-injection pressure points."
  ],
  "sections": [
   {
-   "title": "1 Introduction and 2 Namespace",
+   "title": "1 Introduction",
    "page": 1,
-   "summary": "Introduces blobs, tables and queues, customer-driven requirements (strong consistency, global namespace, disaster recovery, multi-tenancy), and the account, partition and object naming scheme with DNS locating the primary stamp.",
+   "summary": "WAS has been in production since November 2008, serving internal services and thousands of external customers through blobs, tables and queues. A Bing ingestion pipeline illustrates the typical pattern: data arrives in blobs, queues drive the workflow, tables hold intermediate state. Customer feedback drove four design goals: strong consistency with conditional operations, a global scalable namespace, disaster recovery across distant datacenters, and low cost through multitenancy. The introduction already claims all three CAP properties, deferring the argument to Section 8.",
    "notes": [
     {
      "page": 1,
-     "quote": "A common usage pattern we see",
-     "kind": "context",
-     "note": "A typical application ships data as blobs, coordinates work with queues and keeps state in tables. The Bing ingestion engine for social posts runs at about 40,000 transactions a second on this pattern."
+     "quote": "applications to the cloud. They also want the ability to perform",
+     "kind": "key",
+     "note": "Conditional reads, writes and deletes (ETag-based optimistic concurrency) are the feature that makes strong consistency matter to customers. A compare-and-swap on an object is only meaningful if every reader and writer sees the latest version; on an eventually consistent store a conditional write can succeed against a stale version. Azure shipped this in 2008. Amazon S3 became strongly consistent only in December 2020 and added conditional writes in 2024, which is a measure of how far ahead this design choice was.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "2 Global Partitioned Namespace",
+   "page": 2,
+   "summary": "Every object is addressed by AccountName, PartitionName and ObjectName in a URL. The account name is a DNS host name, so DNS resolution picks the primary stamp; the partition name spreads load inside the stamp; the object name distinguishes objects within a partition. Atomic transactions are allowed across objects that share a PartitionName. For blobs the blob name is the partition; for tables each row's key is PartitionName plus ObjectName, so applications choose what can be updated atomically; for queues the queue is the partition.",
+   "notes": [
+    {
+     "page": 2,
+     "quote": "The AccountName is the customer selected account name for",
+     "kind": "key",
+     "note": "Using DNS as the top level of the namespace is the quiet trick behind both scale and failover. The Location Service can move an account to another stamp, or fail it over to its geo-secondary, by changing one DNS record, and the URL customers hold never changes. The costs are DNS's: failover is gated by client resolver caching and TTLs, and an account must fit within one stamp, which is why the paper later caps accounts at 100 TB. Cell-based architectures at AWS and elsewhere use the same idea of a thin routing layer in front of independent cells.",
+     "refs": []
     },
     {
-     "page": 1,
-     "quote": "especially enterprise customers moving their line of business",
+     "page": 2,
+     "quote": "supports atomic transactions across objects with the same",
      "kind": "key",
-     "note": "Customer feedback pushed Microsoft to strong consistency with conditional operations for optimistic concurrency, which many contemporaries gave up for availability.",
+     "note": "Exposing the transaction boundary as part of the key is a deliberate design choice, the same one Megastore made with entity groups the same year and DynamoDB later made with partition keys. Applications get atomic multi-row batches for free if they put related rows under one PartitionName, because one partition server owns that key range and can order the batch locally. The price is that the developer must design keys around both transaction scope and load spreading, and a single PartitionName can never be split across servers, so its throughput is capped by one partition server.",
      "refs": [
-      "dynamo-2007"
+      "megastore-2011",
+      "dynamodb-2022"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "3 High Level Architecture",
+   "page": 2,
+   "summary": "The Fabric Controller manages hardware and deployment; WAS manages replication and placement. A storage stamp is 10 to 20 racks of 18 disk-heavy nodes, 2 PB raw in the first generation and up to 30 PB in the next, run at about 70% utilisation with 20% held back for short stroking and rack failures. The Location Service, itself replicated across two regions, assigns accounts to stamps and migrates them. Inside a stamp sit three layers: stream (bits and replication), partition (data abstractions, namespace, ordering, caching) and front ends (stateless auth and routing). Replication is split into synchronous intra-stamp replication of disk blocks in the stream layer and asynchronous inter-stamp replication of objects in the partition layer.",
+   "notes": [
+    {
+     "page": 4,
+     "quote": "Performing intra-stamp replication at the stream layer allows the",
+     "kind": "key",
+     "note": "The reason for two replication engines is as much about metadata scope as about latency. Synchronous replication at block level needs per-extent state for every replica, and confining it to one stamp keeps that state small enough to hold in the Stream Manager's memory. Geo-replication needs to understand objects and transactions so it can batch, compact and replay them at another stamp, which only the partition layer can do. Putting both in one layer would either drag WAN latency onto every write or force the stream layer to understand objects. This split reappears in almost every later cloud store.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "4 Stream Layer and 4.1 to 4.2 Stream Manager, Extent Nodes, Appends",
+   "page": 4,
+   "summary": "The stream layer is an internal append-only filesystem for the partition layer. A stream is an ordered list of pointers to extents; an extent (target 1 GB, stored as an NTFS file) is a sequence of checksummed blocks and the unit of replication; only the last extent is appendable. Streams can be built by concatenating existing extents, which only rewrites pointers. A Paxos-replicated Stream Manager tracks streams and extents, not blocks, places replicas across fault and upgrade domains, re-replicates lazily and schedules erasure coding; stamp limits of 50 million extents and 100,000 streams keep its state within 32 GB. Appends are atomic multi-block operations that may be duplicated on retry, and the partition layer deduplicates.",
+   "notes": [
+    {
+     "page": 4,
+     "quote": "concatenating extents from existing streams, which is a fast",
+     "kind": "key",
+     "note": "Pointer-only concatenation looks like a minor API feature, but it is what lets the partition layer split, merge and checkpoint without copying data. A RangePartition's streams can be cloned into two new partitions that reference the same extents, and blob bytes written into a commit log can later be moved into a blob data stream by appending extent pointers. The cost appears later: extents become shared by many streams, so garbage collection must track references across partitions, and data locality degrades until compaction rewrites it.",
+     "refs": []
+    },
+    {
+     "page": 5,
+     "quote": "This parameterization can comfortably fit into 32GB of memory",
+     "kind": "critique",
+     "note": "The Stream Manager is a GFS-style in-memory master, made fault tolerant with Paxos and kept off the data path, and the stamp is sized so its state fits in memory. That is a perfectly good engineering choice, but it means stamp size is bounded by one master's memory and the system scales only by adding stamps, which in turn bounds accounts to what one stamp holds. Tectonic's authors later cite WAS as a federated design for exactly this reason: a single namespace across stamps exists only at the DNS level, and moving data between stamps is a copy.",
+     "refs": [
+      "gfs-2003",
+      "tectonic-2021"
      ]
     },
     {
-     "page": 1,
-     "quote": "WAS provides three properties that the CAP theorem [2] claims are",
+     "page": 5,
+     "quote": "expect the same block to be appended more than once in face of",
      "kind": "key",
-     "note": "The paper claims consistency, availability and partition tolerance together. Section 8 explains the claim is scoped to the failures seen within one stamp."
-    },
-    {
-     "page": 2,
-     "quote": "A key goal of our storage system is to provide a single global",
-     "kind": "definition",
-     "note": "The URI is account name (a DNS host that finds the primary stamp), partition name and object name. The partition name is the unit of scale-out and of atomic transactions."
-    },
-    {
-     "page": 2,
-     "quote": "The system supports atomic transactions across objects with the same",
-     "kind": "method",
-     "note": "Transactions are limited to one partition name. A blob's full name is its partition; a table row uses PartitionName plus ObjectName; a queue name is its partition. Choosing that key is the main design decision for an application."
-    }
-   ]
-  },
-  {
-   "title": "3 Architecture overview",
-   "page": 2,
-   "summary": "A global Location Service allocates accounts to storage stamps, each stamp being 10 to 20 racks of storage nodes with three layers, and two separate replication systems.",
-   "notes": [
-    {
-     "page": 2,
-     "quote": "A storage stamp is a cluster of N racks of",
-     "kind": "definition",
-     "note": "Each rack is its own fault domain with separate power and networking. The stamp, not the whole fleet, is the unit in which strong consistency is maintained and metadata is kept in memory."
-    },
-    {
-     "page": 3,
-     "quote": "Our goal is to keep a storage stamp around 70% utilized in terms of",
-     "kind": "method",
-     "note": "A stamp runs near 70% and avoids 80%, keeping reserve for short-stroking disks and for rack failure. When it hits 70%, the Location Service migrates accounts to another stamp."
-    },
-    {
-     "page": 3,
-     "quote": "This layer stores the bits on disk and is in charge",
-     "kind": "definition",
-     "note": "The stream layer is a distributed append-only file system that knows streams and extents but nothing about objects. Partition servers and stream servers share the same machines."
-    },
-    {
-     "page": 3,
-     "quote": "synchronous replication and is focused on making sure all the",
-     "kind": "key",
-     "note": "Intra-stamp replication is synchronous and on the write's critical path for durability against disk, node and rack failures. It is done by the stream layer."
-    },
-    {
-     "page": 3,
-     "quote": "provides asynchronous replication and is focused on replicating",
-     "kind": "key",
-     "note": "Inter-stamp replication is asynchronous, done by the partition layer at the object level for disaster recovery and account migration. Splitting the two keeps the latency-critical path small and the bandwidth-critical path flexible."
-    }
-   ]
-  },
-  {
-   "title": "4 Stream layer",
-   "page": 4,
-   "summary": "Streams are ordered lists of extents, extents are sequences of blocks, and only the last extent can be appended to. A Paxos-backed Stream Manager tracks extents and Extent Nodes store them.",
-   "notes": [
-    {
-     "page": 4,
-     "quote": "is an ordered list of extent pointers, and an extent is a sequence of",
-     "kind": "definition",
-     "note": "Blocks are the unit of read and checksum, extents (target 1 GB) are the unit of replication, and streams are lists of extents. Concatenating streams is just a pointer operation."
-    },
-    {
-     "page": 4,
-     "quote": "Paxos cluster [13] as used in prior storage systems [3], and is off",
-     "kind": "method",
-     "note": "The Stream Manager keeps only stream and extent state, not blocks, and is off the critical path. The layers are co-designed to stay under 50 million extents so it fits in memory.",
+     "note": "The stream layer gives at-least-once appends, like GFS record append, but unlike GFS it guarantees that replicas are byte-identical up to the commit length, so duplicates are identical on every replica rather than divergent. The partition layer then makes the duplicates harmless: log records carry sequence numbers, and for row and blob data only the last write's location is referenced, so earlier copies become garbage. Exactly-once is achieved end to end by a layer that understands the data, which is the right place for it.",
      "refs": [
       "gfs-2003"
      ]
-    },
-    {
-     "page": 5,
-     "quote": "Streams can only be appended to; existing data cannot be",
-     "kind": "key",
-     "note": "Append-only plus atomic multi-block appends removes the hard cases of in-place update. The client must retry after a timeout, so duplicates are possible and the partition layer deals with them using sequence numbers and pointers."
-    },
-    {
-     "page": 5,
-     "quote": "The stream layer and partition layer are co-designed to provide",
-     "kind": "key",
-     "note": "Strong consistency rests on two stream layer guarantees: acknowledged appends are immutable and read the same from any replica, and a sealed extent reads the same everywhere."
-    },
+    }
+   ]
+  },
+  {
+   "title": "4.3 Intra-Stamp Replication and Sealing",
+   "page": 5,
+   "summary": "The stream layer promises that an acknowledged record reads identically from any replica and that all sealed replicas of an extent are identical. Each extent gets a primary and two secondaries chosen by the Stream Manager and fixed while unsealed, so no leases are needed. The primary picks offsets, orders concurrent appends, forwards to the secondaries and acknowledges only when all three have written to disk, committing in offset order. On any failure the client asks the Stream Manager to seal the extent; it seals at the smallest commit length among reachable replicas and allocates a new extent elsewhere, in about 20 ms on average. Unreachable replicas are later forced to the sealed length. Partition loads check commit lengths and read only sealed replicas of the last log extent, so repeated loads see the same records.",
+   "notes": [
     {
      "page": 5,
      "quote": "Therefore, no leases are used to represent the primary EN for an",
-     "kind": "method",
-     "note": "The primary for an unsealed extent never changes, so no lease protocol is needed. The primary picks offsets and replies only after all three replicas have written to disk, in order."
-    },
-    {
-     "page": 6,
-     "quote": "To seal an extent, the SM asks all three ENs their current length.",
-     "kind": "method",
-     "note": "On any failure the client asks the SM to seal the extent at the smallest commit length among reachable replicas. That length covers everything acknowledged, and a new extent is allocated in about 20 ms, so writes continue."
-    },
-    {
-     "page": 6,
-     "quote": "To reduce the cost of storage, WAS erasure codes sealed extents",
-     "kind": "method",
-     "note": "Sealed extents are immutable, so they can be Reed-Solomon coded, cutting three full copies to 1.3 to 1.5 times the data with better durability. Reads use deadlines to try another replica or reconstruct from fragments.",
+     "kind": "key",
+     "note": "This is the protocol's central simplification. GFS and most primary-backup systems must handle primary failover inside a live replica set, which needs leases, epochs and recovery of in-flight writes. WAS never changes the primary of an unsealed extent; if anything goes wrong, the extent stops accepting writes and a new extent with a new primary takes over. Failover is replaced by sealing, a one-shot metadata operation in a Paxos group. Apache BookKeeper's ledger fencing and closing, and CORFU's sealed log segments, use the same idea: never repair a mutable replica set, end it.",
      "refs": [
-      "f4-2014"
+      "gfs-2003",
+      "chain-replication-2004"
+     ]
+    },
+    {
+     "page": 5,
+     "quote": "for the append to the client after a successful append has occurred",
+     "kind": "critique",
+     "note": "Acknowledging only when all three replicas are durable is stronger than a majority quorum, and it is what makes the sealing rule safe. It also means every append waits for the slowest of three disks, so a single slow but not failed extent node drags tail latency until something trips a seal. The paper's answers are the journal drive (Section 4.7) and seal-and-move-on, but it gives no percentile data, and a node that is slow rather than dead is exactly the gray failure that such designs handle worst. Tectonic later chose two-of-three quorum appends for the same latency reason.",
+     "refs": [
+      "gray-failure-2017",
+      "tectonic-2021"
+     ]
+    },
+    {
+     "page": 6,
+     "quote": "This process of sealing by the SM and allocating the new extent is",
+     "kind": "result",
+     "note": "Twenty milliseconds on average to seal and reallocate is the number behind the availability claim: a failed extent node costs writers one brief pause, not a recovery. It is an average only. The paper gives no distribution and no figure for the worse case where the Stream Manager itself is slow or a whole rack is lost and many extents need sealing at once. Since this is the mechanism that converts failures into short blips, its tail is the most important missing measurement in the paper.",
+     "refs": []
+    },
+    {
+     "page": 6,
+     "quote": "When sealing the extent, the SM will choose the smallest commit",
+     "kind": "key",
+     "note": "The safety argument is short and worth reproducing in an interview. Every acknowledged append is on all three replicas, so it is within the commit length of every replica, including the shortest reachable one. Sealing at the minimum therefore never loses an acknowledged write; it may drop or keep unacknowledged tail blocks, which the writer either retries or ignores. Choosing the maximum would be unsafe, because a longer replica may hold blocks other replicas lack. Once sealed, lagging replicas are forced to the chosen length, so sealed extents are bitwise identical.",
+     "refs": []
+    },
+    {
+     "page": 6,
+     "quote": "two streams. This checks whether all the replicas are available and",
+     "kind": "method",
+     "note": "This handles the subtle case where a partition server can still reach a replica that the Stream Manager could not reach while sealing, and that replica holds extra unacknowledged blocks. Data streams are safe because the partition layer only ever reads them at offsets returned by successful appends. The commit log and metadata streams are read sequentially to the end on load, so their last extent is sealed first and read only from sealed replicas. Every load of a partition therefore replays the same records, which is the property log-based recovery needs.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "4.4 to 4.7 Erasure Coding, Read Load-Balancing, Anti-Starvation, Journaling",
+   "page": 6,
+   "summary": "Sealed blob extents are Reed-Solomon coded at block boundaries, cutting storage from 3x to 1.3x to 1.5x while raising durability. Reads carry deadlines so an overloaded extent node refuses at once and the client tries another replica, or reconstructs from code fragments. Disks that lock onto sequential streams for up to 2.3 seconds are tamed by a custom scheduler that stops issuing IO when a spindle has 100 ms of pending work or a request has waited 200 ms. Each extent node dedicates a disk or SSD to a sequential journal and acknowledges when either journal or data disk write completes, cutting small-append latency from 30 ms to 6 ms.",
+   "notes": [
+    {
+     "page": 6,
+     "quote": "actually increases the durability of the data when compared to",
+     "kind": "hindsight",
+     "note": "Coding only sealed, immutable extents is the clean way to combine erasure codes with appends: no partial-stripe updates, no read-modify-write of parity. The follow-up paper, Huang et al.'s Erasure Coding in Windows Azure Storage (USENIX ATC 2012), introduced Local Reconstruction Codes, which add local parities so a single lost fragment is rebuilt from about half as many fragments as Reed-Solomon needs at similar overhead. LRC became widely used across the industry. This paper gives none of the reconstruction cost that motivated it.",
+     "refs": []
+    },
+    {
+     "page": 6,
+     "quote": "the deadline cannot be met. This mechanism allows the client to",
+     "kind": "context",
+     "note": "Deadline-tagged reads are a form of tail-latency control two years before Dean and Barroso's The Tail at Scale (2013) popularised hedged requests. Rather than sending duplicates and cancelling, the client asks the server to refuse work it cannot finish in time, so no capacity is wasted on slow replicas. The same reasoning applied to coded data, reconstructing from other fragments rather than waiting on a busy spindle, is the ancestor of Tectonic's reservation-based hedged writes and its cap on reconstructed reads.",
+     "refs": [
+      "the-tail-at-scale-2013",
+      "tectonic-2021"
+     ]
+    },
+    {
+     "page": 7,
+     "quote": "sequential IO for as long as 2300 milliseconds. To avoid this",
+     "kind": "result",
+     "note": "A 2.3-second stall of random IO behind a sequential stream is the kind of number only production teams publish, and it shows why multitenant storage needs its own IO scheduler rather than trusting disk firmware, which optimises throughput, not fairness. The fix, bounding expected pending work and age per spindle, trades a little sequential throughput for bounded latency. Tectonic's rules a decade later, limiting in-flight non-Gold IO and stopping scheduling when a Gold request ages, are the same idea with priority classes added.",
+     "refs": [
+      "tectonic-2021"
      ]
     }
    ]
   },
   {
-   "title": "4.5-4.7 Disk scheduling and journaling",
+   "title": "5 Partition Layer: data model, architecture, RangePartitions",
    "page": 7,
-   "summary": "A custom IO scheduler keeps long sequential IO from starving other requests, and a dedicated journal drive makes append latency consistent.",
+   "summary": "All data lives in a few system-defined Object Tables (accounts, blobs, entities, messages, schemas, partition map), each split into non-overlapping RangePartitions by key. A Partition Manager, elected through a Paxos lock service, assigns each RangePartition to exactly one Partition Server, which holds a lease. Each RangePartition is an LSM tree persisted in its own streams: metadata, commit log, row data and, for blobs, blob data, with a memtable, index cache, row cache and Bloom filters in memory. Writes go to the commit log and memtable; checkpoints flush to row data and are merged over time. Blob bytes go into the commit log and are later moved into the blob data stream by extent concatenation.",
    "notes": [
     {
-     "page": 7,
-     "quote": "Many hard disk drives are optimized to achieve the highest",
-     "kind": "method",
-     "note": "Some disks locked out non-sequential IO for 2.3 seconds. WAS stops scheduling to a disk with over 100 ms of pending IO or any request waiting over 200 ms."
-    },
-    {
-     "page": 7,
-     "quote": "As part of maintaining the durability contract while still achieving",
-     "kind": "method",
-     "note": "A whole drive on each extent node is reserved as a sequential journal. An append is acknowledged when either the journal or the data disk write finishes, and reads are served from memory meanwhile."
-    },
-    {
-     "page": 7,
-     "quote": "end-to-end stream append latency of 30ms. With journaling we",
-     "kind": "result",
-     "note": "Small commit-log appends fell from an average of 30 ms to 6 ms, with much lower variance. The write cost is an extra, off-critical-path write."
-    }
-   ]
-  },
-  {
-   "title": "5 Partition layer",
-   "page": 7,
-   "summary": "Object Tables are split into RangePartitions served by partition servers, with a Partition Manager, leases from a Paxos lock service, and an LSM-tree built on streams per partition.",
-   "notes": [
-    {
-     "page": 7,
-     "quote": "The partition layer provides an important internal data structure",
-     "kind": "definition",
-     "note": "Blob, entity, message, account, schema and partition map tables are all Object Tables. Blobs, tables and queues are views over a few system-defined tables."
-    },
-    {
-     "page": 7,
-     "quote": "The BlobType is a special property used to store large amounts of data",
-     "kind": "method",
-     "note": "Blob bytes go into a separate blob data stream and the row keeps pointers (extent, offset, length). Large data stays out of the queryable row index."
+     "page": 8,
+     "quote": "The system guarantees that no two partition servers",
+     "kind": "critique",
+     "note": "Single-server ownership is what gives the partition layer strong consistency without consensus on each write: one server orders all transactions on a key range. It rests on leases from a Chubby-like lock service, so correctness assumes bounded clock drift and that a server stops serving before its lease expires. Availability rests on how quickly the Partition Manager notices a dead or isolated server and reassigns its ranges; until then those keys are unavailable. The paper never reports reassignment time, which is the real availability number for the consistent half of the system.",
+     "refs": [
+      "chubby-2006"
+     ]
     },
     {
      "page": 8,
-     "quote": "The PM ensures that each RangePartition is",
-     "kind": "key",
-     "note": "A RangePartition is served by exactly one partition server at a time, enforced with leases from the lock service. That single-writer rule is what gives strongly ordered transactions on a partition."
-    },
-    {
-     "page": 8,
-     "quote": "A RangePartition uses a Log-Structured Merge-Tree [17,4] to",
-     "kind": "method",
-     "note": "A commit log and memory table absorb writes, checkpoints go to a row data stream, and Bloom filters limit searches. It is the Bigtable recipe with streams as the storage substrate.",
+     "quote": "A RangePartition uses a Log-Structured Merge-Tree",
+     "kind": "context",
+     "note": "This is Bigtable's tablet design over a shared append-only log rather than GFS files, and it is what makes the layering pay off: an LSM tree only ever appends, which is exactly what the stream layer offers, and every immutable checkpoint can later be erasure coded. Because state lives in the shared stream layer, moving a partition between servers means writing a checkpoint and replaying a short log, not copying data. The later log-is-the-database architectures (Aurora, Socrates) push the same idea down to database pages.",
      "refs": [
       "bigtable-2006",
-      "the-lsm-tree-1996"
+      "the-lsm-tree-1996",
+      "socrates-2019"
      ]
     },
     {
      "page": 9,
-     "quote": "Loading a partition involves reading the metadata stream of the",
-     "kind": "method",
-     "note": "Failover means loading the metadata stream, finding checkpoints and replaying the commit log. Because the storage is shared, another server can take over without copying data."
-    },
-    {
-     "page": 9,
-     "quote": "WAS keeps the total number of partitions between a low",
-     "kind": "method",
-     "note": "Partition count is kept at roughly ten times the number of partition servers, bounded by how much stream metadata fits in memory. Many small partitions spread a failed server's load widely."
+     "quote": "bits directly into the commit log stream (to minimize the number",
+     "kind": "hindsight",
+     "note": "Writing blob bytes once into the log and later reassigning the log's extents to a blob data stream is key-value separation: large values stay out of the LSM tree, which stores only pointers, so compaction never rewrites them. WiscKey (FAST 2016) made this idea well known for SSD key-value stores five years later, and it is now standard in RocksDB's BlobDB and similar designs. Here it falls out naturally from the stream layer's pointer-only concatenation.",
+     "refs": [
+      "wisckey-2016"
+     ]
     }
    ]
   },
   {
-   "title": "5.5-5.6 Load balancing, split and merge, geo-replication",
+   "title": "5.5 to 5.6 Load Balancing, Split, Merge and Inter-Stamp Replication",
    "page": 9,
-   "summary": "The Partition Manager splits hot partitions, merges cold ones and offloads partitions between servers. Inter-stamp replication keeps a secondary copy about 30 seconds behind.",
+   "summary": "The Partition Manager keeps the RangePartition count between watermarks of roughly one to ten times the number of partition servers, bounded by Stream Manager memory. It load-balances by asking a server to checkpoint and offload a partition, then assigns it elsewhere; it splits hot or large partitions at a key chosen by adaptive range profiling, using MultiModify to create child streams that share the parent's extents; it merges cold adjacent partitions by concatenating their extents. A stamp sees about 75 splits and merges and 200 load balances a day. Geo-replication replays committed transactions asynchronously to a secondary stamp, typically within 30 seconds; failover flips DNS and may lose recent updates.",
    "notes": [
     {
-     "page": 9,
-     "quote": "RangePartitions than partition servers enables us to quickly",
-     "kind": "context",
-     "note": "A stamp sees about 75 splits and merges and 200 load balances a day. Failures are handled by the same reassignment mechanism as load balancing."
-    },
-    {
      "page": 10,
-     "quote": "creates new sets of streams for C and D respectively with the same",
-     "kind": "method",
-     "note": "A split makes two stream lists pointing at the same extents, using a MultiModify operation, so no data is copied and the pause is brief. Merge is concatenation of extent lists."
-    },
-    {
-     "page": 10,
-     "quote": "Since the inter-stamp replication is done asynchronously, recent",
-     "kind": "limitation",
-     "note": "A disaster failover can lose updates not yet geo-replicated, typically about 30 seconds' worth. A planned migration does a clean failover with no loss. The URI stays the same after failover because DNS is repointed."
+     "quote": "committed on the secondary stamp within 30 seconds on average",
+     "kind": "critique",
+     "note": "Thirty seconds on average is a statement about typical lag, not about how much data a disaster loses. The recovery point depends on the lag at the moment of failure, which grows exactly when networks or the secondary are struggling, and the paper gives no tail. Failover was also decided by Microsoft, not the customer, and the paper notes there is unavailability during it. Azure later added read access to the secondary, customer-initiated failover and synchronous zone-redundant storage, each addressing a limit visible here.",
+     "refs": []
     }
    ]
   },
   {
-   "title": "6-7 Performance and workloads",
+   "title": "6 Application Throughput and 7 Workload Profiles",
    "page": 10,
-   "summary": "Throughput scaling for tables and blobs, then usage breakdowns for internal services such as Bing ingestion, Xbox and Zune.",
+   "summary": "One account on live shared production stamps is driven by 1 to 16 extra-large VMs with 1 Gbps NICs. Table gets and puts of 1 KB entities scale linearly with VMs, batch inserts of 100 entities give about three times the throughput of single puts, and 4 MB blob throughput scales linearly to eight VMs before hitting client network limits. Workload profiles show that across all services blobs are 18% of requests but 70% of capacity, tables 47% of requests and 30% of capacity, queues 35% of requests and almost no capacity, with very different mixes per service.",
    "notes": [
     {
      "page": 11,
-     "quote": "These results show a linear increase in scale is achieved for",
-     "kind": "result",
-     "note": "Table throughput scales linearly with client VMs, and blob throughput scales to eight VMs before the client network saturates. Batches of 100 entities give about three times the throughput of single puts."
+     "quote": "off as the aggregate throughput reaches the network capacity on",
+     "kind": "critique",
+     "note": "The blob experiment saturates the clients' 1 Gbps NICs, so it measures the test harness, not WAS. More generally the section reports throughput for one account and at most 16 clients, with no latency, no percentiles, no failure runs and no comparison with S3 or Bigtable. None of the paper's availability mechanisms (sealing, reassignment, split) appears in a measurement. This is best read as a sanity check that a single account can scale out, not as evidence for the design's claims.",
+     "refs": []
     },
     {
      "page": 11,
-     "quote": "Notice that, the percentage of requests for all services shows that",
+     "quote": "about 17.9% of all requests are Blob requests, 46.88% of the",
      "kind": "result",
-     "note": "By requests, 46.88% are table, 35.22% queue and 17.9% blob. By capacity, 70.31% is blobs and 0.01% queues. Mixed-use shows why a single stack for all three helps."
+     "note": "Table 1 is the most informative data in the paper because it justifies the single-stack design. Blobs dominate capacity and egress, tables dominate requests, queues are request-heavy but use almost no space; individual services are extreme (Xbox GameSaves almost all blobs, Bing almost all table requests). Mixing them on the same nodes uses both spindles and capacity, the same complementary-bottleneck argument Tectonic made a decade later for blobs and warehouse data.",
+     "refs": [
+      "tectonic-2021"
+     ]
     }
    ]
   },
   {
-   "title": "8 Design choices and lessons learned",
+   "title": "8 Design Choices and Lessons Learned",
    "page": 11,
-   "summary": "Compute is separate from storage, range partitioning beats hashing for isolation, throttling uses sampled history, append-only simplifies recovery, and CAP is addressed through layering.",
+   "summary": "The longest and most useful section. Compute and storage are separated, betting on a flat full-bisection network. Range partitioning is preferred over hashing for per-account isolation and enumeration, at the cost of hot tails for sequential keys. Overloaded servers throttle accounts using sample-and-hold tracking of the busiest keys. Load balancing moved from a single latency-times-rate metric to multiple metrics and separate split triggers, with scriptable policies. Per-partition logs isolate recovery, journals rescue latency, append-only simplifies replication and diagnosis, end-to-end checksums catch bad hardware, upgrades proceed by upgrade domain, accounts are capped at 100 TB, and pressure points inject faults in testing. The CAP discussion claims all three properties within a stamp for the partition types actually seen.",
    "notes": [
     {
      "page": 12,
-     "quote": "partitioning/indexing instead of hash-based indexing (where the",
-     "kind": "key",
-     "note": "Range partitioning keeps an account's objects together for isolation, throttling and enumeration. The cost is sequential-key hot spots, which customers avoid by hashing or bucketing their PartitionName."
-    },
-    {
-     "page": 12,
-     "quote": "Each partition server keeps track of the request rate for",
-     "kind": "method",
-     "note": "A sample-and-hold algorithm tracks the busiest accounts and partitions, and an overloaded server throttles each account by probability, so heavy users are throttled first."
-    },
-    {
-     "page": 12,
-     "quote": "We started with a system that used a single number to quantify",
-     "kind": "limitation",
-     "note": "Load as latency times rate missed scan-heavy CPU use and network saturation. The load balancer now uses request, CPU and network load, with separate split triggers."
+     "quote": "Range Partitions vs. Hashing",
+     "kind": "critique",
+     "note": "The argument for range partitioning is per-account locality: an account's objects sit in a few RangePartitions, so listing is efficient and an abusive account can be isolated and throttled as a unit. The cost, which the paper admits, is that monotonically increasing keys (timestamps) send every write to the last partition, and the advice is for customers to hash or bucket their own keys. That pushes a storage problem onto every application developer, and it is the classic hot-tail problem Bigtable and HBase users also hit. Tectonic chose hashing a decade later for the opposite reason.",
+     "refs": [
+      "tectonic-2021",
+      "bigtable-2006"
+     ]
     },
     {
      "page": 13,
-     "quote": "Journaling – When we originally released WAS, it did not have",
-     "kind": "context",
-     "note": "Separate commit logs per RangePartition aid isolation, unlike Bigtable's one log per server. Journaling was added to keep that without writing two logs. This is a deliberate departure from Bigtable.",
+     "quote": "streams for each RangePartition, whereas BigTable [4] uses a",
+     "kind": "key",
+     "note": "Bigtable puts all tablets on a server into one shared commit log to keep writes sequential, but then recovering one tablet means sorting and filtering the whole log, and a noisy tablet affects everyone sharing it. WAS gives each RangePartition its own log stream, so a moved partition replays only its own recent updates and tenants are isolated. Many small logs would normally mean random writes on disk, which is why the journal drive is the enabling piece. Bigtable also wrote two logs (six replicas) to dodge GFS hiccups; WAS avoided that with journaling.",
      "refs": [
       "bigtable-2006"
      ]
     },
     {
      "page": 13,
-     "quote": "Append-only System – Having an append-only system and",
-     "kind": "key",
-     "note": "Never overwriting and sealing on failure makes replicas bit-identical and simplifies failure handling. It also gives cheap snapshots, easy erasure coding and good forensics, at the cost of garbage collection."
+     "quote": "consistent state. When operating a system at this scale, we cannot",
+     "kind": "hindsight",
+     "note": "The strongest operational lesson in the paper. Because nothing committed is overwritten, history is available for diagnosis and for recovery to a previous consistent state, snapshots are almost free, and erasure coding needs no update path. The costs named here, garbage collection IO and on-disk layout diverging from logical order, are real, but the industry has broadly agreed: log-structured, immutable-segment designs dominate cloud storage, from Azure's own later systems to Alibaba's EBS and the log-is-the-database architectures.",
+     "refs": [
+      "ebs-2024",
+      "aurora-2018"
+     ]
+    },
+    {
+     "page": 13,
+     "quote": "amount of storage for an account to be no more than 100TB",
+     "kind": "critique",
+     "note": "The 100 TB cap is where the stamp boundary leaks into the product. Because an account lives on one stamp and a stamp is bounded by Stream Manager memory, large customers had to shard their own data across accounts, the same burden HDFS federation imposed on Facebook's warehouse. The paper treats it as a reasonable trade, but it is a direct cost of scaling by independent stamps rather than by one large namespace. Azure later raised per-account limits by orders of magnitude as stamps grew.",
+     "refs": [
+      "tectonic-2021"
+     ]
     },
     {
      "page": 14,
-     "quote": "CAP Theorem – WAS provides high availability with strong",
-     "kind": "key",
-     "note": "The stream layer stays available under partitions by sealing and moving to new extents. The partition layer provides consistency by having one server per range. The layering targets node and top-of-rack failures, not every possible partition."
+     "quote": "However, our system, in practice, provides all three of these",
+     "kind": "critique",
+     "note": "This is not a refutation of CAP, and later commentary, including Brewer's own CAP Twelve Years Later (2012), would not accept it as one. During a partition that separates a client from the single partition server owning its key range, or a server from the lock service, those keys are unavailable until reassignment; WAS chooses consistency. What layering buys is that the common partitions in their fault model (a dead node or top-of-rack switch) are survived quickly by sealing extents and moving ranges. The defensible claim is strong consistency with high availability under a stated fault model.",
+     "refs": [
+      "cap-twelve-years-later-how-the-rules-have-change-2012",
+      "brewer-s-conjecture-and-the-feasibility-of-cap-2002"
+     ]
+    },
+    {
+     "page": 14,
+     "quote": "in practice. For example, the type of network partitioning we",
+     "kind": "critique",
+     "note": "The fault model is clean failures: a node dies or a rack's switch fails and the rack disappears. Microsoft's own later study, Gray Failure (HotOS 2017), describes the cases this model omits: partial failures where a component looks healthy to its monitor but fails for some clients, such as asymmetric reachability or a slow disk. Those are precisely what defeat a lease-and-reassign design, because the Partition Manager believes the server is fine while clients time out. The availability argument holds only as well as failure detection does.",
+     "refs": [
+      "gray-failure-2017"
+     ]
+    },
+    {
+     "page": 14,
+     "quote": "Pressure Points to aid in capturing these complex behaviors and",
+     "kind": "hindsight",
+     "note": "A programmable interface to force checkpoints, splits, garbage collection, erasure coding, crashes and injected latency at chosen moments is deterministic-ish fault injection, years before chaos engineering became a discipline. The idea matured into FoundationDB's deterministic simulation testing and Amazon's lightweight formal methods for S3's ShardStore (SOSP 2021), both of which go further by controlling all nondeterminism or checking against executable specifications. The insight is the same: rare interleavings must be produced on demand, not waited for.",
+     "refs": [
+      "shardstore-2021"
+     ]
     }
    ]
   }
  ],
+ "evaluation": "The paper has two pages of measurements, and they are not the evidence for its claims. Section 6 drives one storage account from 1 to 16 extra-large VMs with 1 Gbps NICs on live shared production stamps. Table operations on random 1 KB entities in a 100 GB table scale linearly; batches of 100 entities give about three times the throughput of single puts because they save round trips and stream writes; 4 MB blob gets and puts scale to eight VMs and then flatten at the clients' network limit. Section 7's Table 1 gives the request, capacity, ingress and egress mix of blobs, tables and queues across all services and four internal ones.\n\nHow to read it: the throughput figures show that one account is not bottlenecked at modest scale, and that the client network, not WAS, limited the blob test. Table reads are slightly slower than writes because random reads over a large key space miss the cache while writes go sequentially to the journal, which is a hint about where the partition layer's costs lie. Table 1 is the one piece of data that supports a design decision, the single stack for complementary workloads.\n\nWhat is missing is everything the design argues for:\n\n- **Latency distributions.** Not one percentile, despite all-three-replica acknowledgement making tail latency the obvious concern.\n- **Failure behaviour.** No measurement of sealing under load, partition reassignment time, rack loss, or Stream Manager failover. The 20 ms seal is an average quoted in passing.\n- **The CAP claim.** No experiment of any partition inside a stamp.\n- **Geo-replication.** A 30-second average lag, with no tail and no failover timeline.\n- **Erasure coding.** A space ratio, but no reconstruction traffic or degraded read latency.\n- **Comparisons.** No baseline against S3, Bigtable or a quorum-based alternative.\n\nThe numbers that do matter are scattered through the design sections and come from production: 30 ms to 6 ms append latency with journals, 2.3-second IO stalls without anti-starvation, 75 splits and merges and 200 load balances per stamp per day, and 70 PB raw in service. These are credible because they are operational, but they are single numbers without methodology. Overall the paper supports the claim that the architecture works at its 2011 scale; it does not support any quantitative claim about availability.",
+ "strengths": [
+  {
+   "point": "Sealing replaces failover",
+   "detail": "A fixed primary per unsealed extent and seal-at-minimum-length on any failure give a replication protocol with no leases, no in-place repair and a short safety argument. Writers resume on fresh extents within about 20 ms, so hardware failures rarely become client-visible outages."
+  },
+  {
+   "point": "Layering that separates ordering from durability",
+   "detail": "The stream layer only appends and replicates; the partition layer only orders and interprets. That lets partitions move, split and merge by pointer manipulation over shared storage, and lets every immutable byte be erasure coded later. The pattern has been reused in cloud databases and block stores ever since."
+  },
+  {
+   "point": "Replication matched to failure class",
+   "detail": "Synchronous block replication within a stamp handles frequent hardware failures cheaply; asynchronous transactional geo-replication handles rare disasters without WAN latency on writes. Each engine sits in the layer that has the metadata it needs."
+  },
+  {
+   "point": "Strong consistency as a product decision",
+   "detail": "Offering strongly consistent reads and conditional writes in 2008, when competitors were eventually consistent, proved right: S3 became strongly consistent in 2020 and added conditional writes in 2024."
+  },
+  {
+   "point": "Unusually concrete operational lessons",
+   "detail": "Journal drives, spindle anti-starvation, sample-and-hold throttling, multi-metric load balancing, end-to-end checksums, upgrade domains and pressure-point fault injection are each described with the problem that forced them. Practitioners still cite this section."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "A CAP claim the paper cannot support",
+   "detail": "Providing consistency, availability and partition tolerance within a stamp holds only for the partitions in its fault model. A client cut off from the single server owning its range, or a gray failure the monitor cannot see, makes those keys unavailable until reassignment. No experiment tests any of this."
+  },
+  {
+   "point": "Almost no evaluation",
+   "detail": "Sixteen client VMs, one account, throughput only, and a blob test limited by client NICs. There are no latency percentiles, failure experiments, reassignment times or comparisons with other stores, so the mechanisms that justify the design are never measured."
+  },
+  {
+   "point": "Stamp-bounded scale leaks into the product",
+   "detail": "The Stream Manager's in-memory state bounds a stamp, an account must fit in a stamp, and accounts were capped at 100 TB. Large customers had to shard across accounts, and moving accounts between stamps is a copy. Tectonic later cited WAS as federated for exactly this reason."
+  },
+  {
+   "point": "Range partitioning pushes hot-key work to users",
+   "detail": "Sequential keys pile onto the last RangePartition, a single PartitionName can never exceed one server, and the paper's advice is for customers to hash their own keys. Automatic splitting helps only when load spreads across many keys."
+  },
+  {
+   "point": "Tail latency of all-three acknowledgement",
+   "detail": "Every append waits for the slowest of three disks, and a slow but alive node does not trigger sealing. The journal hides much of this, but no tail data are given; later systems such as Tectonic moved to two-of-three quorums for latency."
+  },
+  {
+   "point": "Asynchronous geo-replication with operator-controlled failover",
+   "detail": "Average lag of 30 seconds says little about loss during a real disaster, and failover was Microsoft's decision. Azure later added readable secondaries, customer-initiated failover and synchronous zone-redundant replication to close these gaps."
+  }
+ ],
+ "hindsight": "The architecture aged very well. The idea of a shared, append-only, sealed-extent log underneath a range-partitioned layer that owns ordering and semantics has become the default shape of cloud storage. Azure's own later services were built on it: Azure Data Lake Store (SIGMOD 2017) and the hierarchical-namespace ADLS Gen2 reuse the stamp and stream machinery, and SQL Server's Socrates (SIGMOD 2019) keeps its page server backups and log in Azure Storage. Log-is-the-database systems such as Aurora (SIGMOD 2017) and Alibaba's EBS (FAST 2024) adopt the same separation of an ordered log from where pages or blocks are materialised.\n\nThe erasure coding thread matured quickly. Huang et al.'s Erasure Coding in Windows Azure Storage (USENIX ATC 2012) introduced Local Reconstruction Codes, which halve the reads for the common single-fragment repair at about 1.33x overhead, and LRC-style codes are now widely deployed. Facebook's f4 (OSDI 2014) and Tectonic (FAST 2021) both use the same principle of coding only sealed, immutable data, and Tectonic's replicate-then-re-encode is the WAS pipeline applied to blobs.\n\nStrong consistency was vindicated as a product decision. Amazon S3 moved to strong read-after-write consistency for all operations in December 2020 and added conditional writes in 2024, ending the era in which object stores were assumed to be eventually consistent. The stamp concept anticipated the cell-based architecture vocabulary AWS and others now use for limiting blast radius.\n\nSome things did not age well. The CAP framing drew criticism immediately and is now taught as an example of overstating a result; Brewer's CAP Twelve Years Later (2012) gives the more careful framing, and Microsoft's Gray Failure (HotOS 2017) describes the partial failures that the paper's clean fault model leaves out. The 100 TB account cap and stamp-bounded namespace were lifted as stamps grew, but the federated structure remained a point of comparison: Tectonic's authors cite WAS as the federated design they chose not to build. Geo-redundancy evolved from one operator-controlled asynchronous secondary into a menu of options, including zone-redundant storage that replicates synchronously across three availability zones, read access to the geo-secondary, and customer-initiated failover.\n\nThe transport changed too. Empowering Azure Storage with RDMA (NSDI 2023) describes moving intra-region storage traffic, including stream-layer replication, onto RDMA, a direct descendant of the 2011 bet that compute and storage could be separated if the network was flat and fast enough. That bet, disaggregated compute and storage over a full-bisection network, is now universal.",
+ "future": "Keep the layering, sealed extents, single-writer streams and the separation of synchronous local durability from asynchronous geo-replication. These remain the right decomposition.\n\nChange the replication quorum and media. With NVMe and RDMA, a journal disk per node is unnecessary; persistent buffers or NVMe write caches give the same latency. Consider acknowledging at two of three replicas with immediate sealing of the laggard, trading a short window of reduced redundancy for much better tail latency, and make availability zones the fault domains so a stamp spans a region's zones by default.\n\nUse locality-aware codes from the start (LRC or wider codes for cold data) and measure reconstruction traffic and degraded-read latency as first-class metrics, which the paper never did.\n\nRethink the namespace boundary. Rather than bounding an account by a stamp, put the partition map and account metadata in a regional, horizontally scalable metadata service so a single account can span stamps without customer-side sharding, as Colossus and Tectonic do for their namespaces.\n\nHarden the consistency half against gray failure: shorter leases tied to client-observed health, not just heartbeats; automatic hot-key splitting below the PartitionName level for reads (read replicas of a range) while keeping one writer; and admission control at front ends.\n\nOpen problems remain in proving availability under partial failures, bounding geo-replication loss rather than reporting averages, and giving customers multi-partition transactions without losing the simplicity of one owner per range.",
+ "refs": [
+  "gfs-2003",
+  "bigtable-2006",
+  "dynamo-2007",
+  "megastore-2011",
+  "chain-replication-2004",
+  "socrates-2019",
+  "aurora-2018",
+  "ebs-2024",
+  "f4-2014",
+  "tectonic-2021",
+  "cap-twelve-years-later-how-the-rules-have-change-2012",
+  "gray-failure-2017",
+  "empowering-azure-storage-with-rdma-2023"
+ ],
  "terms": [
   {
    "term": "Storage stamp",
-   "meaning": "A cluster of 10 to 20 racks of storage nodes running all three layers, the unit of capacity and of strong consistency."
-  },
-  {
-   "term": "Stream, extent, block",
-   "meaning": "A stream is an ordered list of extents; an extent is the unit of replication; a block is the unit of read, write and checksum."
-  },
-  {
-   "term": "Sealed extent",
-   "meaning": "An extent that can no longer be appended to and has a fixed, identical content on all replicas."
-  },
-  {
-   "term": "RangePartition",
-   "meaning": "A contiguous key range of an Object Table, served by exactly one partition server at a time."
-  },
-  {
-   "term": "Intra-stamp vs inter-stamp replication",
-   "meaning": "Synchronous replication of extents within a stamp, versus asynchronous replication of objects between stamps."
+   "meaning": "A cluster of 10 to 20 racks that is the unit of deployment, scaling and failure. Each account has one primary stamp at a time."
   },
   {
    "term": "Location Service",
-   "meaning": "The global service that assigns accounts to stamps and updates DNS for the account name."
+   "meaning": "The global service that assigns accounts to stamps, sets DNS so the account's host name resolves to that stamp, and drives migration and geo-failover."
+  },
+  {
+   "term": "Stream",
+   "meaning": "An append-only file in the stream layer, represented as an ordered list of pointers to extents. New streams can be built by concatenating existing extents without copying."
+  },
+  {
+   "term": "Extent",
+   "meaning": "The unit of replication: a sequence of checksummed blocks stored as an NTFS file on three extent nodes, targeted at 1 GB. Only a stream's last extent is unsealed."
+  },
+  {
+   "term": "Sealing",
+   "meaning": "Making an extent immutable at a commit length chosen by the Stream Manager, the smallest among reachable replicas. Used on every write failure and when an extent fills."
+  },
+  {
+   "term": "Commit length",
+   "meaning": "The offset up to which a replica has committed appends in order. Because acknowledged appends are on all three replicas, every replica's commit length covers all acknowledged data."
+  },
+  {
+   "term": "Stream Manager",
+   "meaning": "The Paxos-replicated master of the stream layer that tracks streams, extents and replica placement, but not blocks, and stays off the append path."
+  },
+  {
+   "term": "RangePartition",
+   "meaning": "A contiguous key range of an Object Table, served by exactly one partition server under a lease, and stored as an LSM tree in its own set of streams."
+  },
+  {
+   "term": "Object Table",
+   "meaning": "One of a fixed set of system-defined, petabyte-scale tables (Blob, Entity, Message, Account, Schema, Partition Map) on which all user abstractions are built."
+  },
+  {
+   "term": "MultiModify",
+   "meaning": "A stream operation that creates new streams referencing existing extents, used to split and merge RangePartitions without copying data."
+  },
+  {
+   "term": "Intra-stamp and inter-stamp replication",
+   "meaning": "Synchronous three-way block replication inside a stamp in the stream layer, versus asynchronous replication of committed transactions to another stamp in the partition layer."
+  },
+  {
+   "term": "Journal drive",
+   "meaning": "A disk or SSD per extent node dedicated to a sequential log of all appends, so appends complete without contending with reads on data disks."
+  },
+  {
+   "term": "Upgrade domain",
+   "meaning": "A set of servers taken offline together during a rolling upgrade, orthogonal to fault domains; replicas and layers are spread across both."
   }
  ],
  "questions": [
-  "Why does WAS split replication into a synchronous intra-stamp layer and an asynchronous inter-stamp layer?",
-  "How does sealing an extent at the smallest commit length avoid losing acknowledged data?",
-  "How does the layered design let WAS claim consistency, availability and partition tolerance, and what failures does that claim cover?",
-  "Why did WAS choose range partitioning over hashing, and what problem does that create for sequential keys?",
-  "What did a dedicated journal drive improve, and why did the team choose it over Bigtable's two-log approach?"
+  {
+   "q": "Does WAS violate the CAP theorem?",
+   "a": "No. If a network partition separates clients from the one partition server serving their key range, or that server from the lock service, those keys are unavailable until the range is reassigned, so the system chooses consistency. What the layering achieves is that the partitions it actually sees, dead nodes and failed top-of-rack switches, are handled quickly: the stream layer seals and moves on and the partition layer reassigns ranges. The accurate claim is strong consistency with high availability under a specific fault model, which is valuable but not a CAP exception."
+  },
+  {
+   "q": "Why seal an extent on failure instead of repairing the replica set in place?",
+   "a": "Repairing a live replica set means changing the primary or membership while writes are in flight, which needs leases, epochs and careful recovery of partially replicated appends. Sealing turns failure into a one-time metadata decision: fix the length, make the extent immutable, and continue writing to a new extent on healthy nodes in about 20 ms. Repair of the sealed extent then happens in the background on immutable data, which is easy to reason about and can be erasure coded later."
+  },
+  {
+   "q": "How does the Stream Manager choose the sealed length, and why is it safe?",
+   "a": "It asks reachable replicas for their commit lengths and picks the smallest. The primary acknowledges an append only after all three replicas have it durably, so every acknowledged append lies within every replica's commit length, including the shortest. Unacknowledged blocks beyond that point may be dropped, which is fine because the writer retries and the partition layer tolerates duplicates. Picking the longest would be unsafe, because blocks on only one replica would become part of the sealed extent without the others holding them."
+  },
+  {
+   "q": "Why put synchronous and asynchronous replication in different layers?",
+   "a": "They protect against different failures with different cost models. Hardware failures are frequent, so durability within a stamp must be synchronous and low latency, and per-extent replica state must fit in one master's memory, which a stamp-scoped stream layer provides. Disasters are rare, so geo-replication can be asynchronous to keep WAN latency off writes, and it needs object and transaction semantics to batch and replay, which only the partition layer has. The price is a non-zero recovery point on disaster failover."
+  },
+  {
+   "q": "How can a partition be split without copying data?",
+   "a": "Each RangePartition's state lives in streams, and a stream is just a list of pointers to immutable extents. To split, the server checkpoints, briefly pauses, uses MultiModify to create child streams that reference the same extents in the same order, and writes each child's key range into its metadata stream. Children ignore keys outside their range until compaction rewrites data. The cost is shared extents that garbage collection must reference-count and temporary read amplification."
+  },
+  {
+   "q": "Range or hash partitioning for a multitenant table service: what does WAS choose and what does it cost?",
+   "a": "Range partitioning, so each account's objects sit together, enumeration is efficient, and an abusive account can be isolated and throttled. The cost is hot tails: monotonically increasing keys send all writes to the last range, and one PartitionName can never exceed one server. WAS mitigates with automatic splitting and tells customers to hash or bucket keys. Hash partitioning would spread sequential writes but lose locality for listing and per-account isolation, which is the trade Tectonic later made the other way."
+  },
+  {
+   "q": "Why does each RangePartition have its own commit log, unlike Bigtable?",
+   "a": "A shared per-server log keeps writes sequential, but recovering or moving one tablet means reading and filtering everyone's log, and one noisy tenant affects all tablets on the server. Per-partition logs make a move or recovery replay only that partition's recent updates and isolate tenants. The downside, many small logs causing random writes, is solved by the journal drive, which turns all appends into one sequential stream on a dedicated device."
+  },
+  {
+   "q": "What would you measure to validate this paper's claims?",
+   "a": "Latency percentiles for appends and table operations, especially with one slow extent node. Seal time and partition reassignment time under node, rack and Stream Manager failures, since those determine availability. Geo-replication lag distribution and data lost in a simulated abrupt failover. Degraded read latency and reconstruction traffic for erasure-coded extents. And availability during injected partial failures, which would test the CAP claim rather than argue it."
+  },
+  {
+   "q": "What does the 100 TB account limit tell you about the architecture?",
+   "a": "An account lives on one stamp, and a stamp is bounded by how much stream and extent metadata one Paxos-replicated Stream Manager can hold in memory. So the scaling unit is the stamp, and anything larger than a stamp must be sharded by the customer across accounts. It is the same federation burden HDFS imposed, and the reason Tectonic describes WAS as federated. Lifting it requires a metadata service that spans stamps, or much larger stamps."
+  }
  ],
  "related": [
   {
-   "id": "bigtable-2006",
-   "why": "The partition layer follows Bigtable's LSM and range-partition model, with per-partition logs on a shared stream layer."
+   "id": "gfs-2003",
+   "why": "The closest predecessor; WAS replaces GFS's relaxed replica consistency with bitwise-identical replicas and sealing."
   },
   {
-   "id": "gfs-2003",
-   "why": "Related append-oriented distributed file system; WAS adds sealing, primary-driven replication and strong consistency."
+   "id": "bigtable-2006",
+   "why": "The partition layer is a Bigtable-like LSM tablet design, but with per-partition logs and journaling instead of a shared double-written log."
   },
   {
    "id": "f4-2014",
-   "why": "Also erasure codes cold, immutable data to cut replication cost."
+   "why": "Applies the same code-only-sealed-data principle to warm blobs and adds XOR across regions."
   },
   {
-   "id": "dynamo-2007",
-   "why": "The eventual-consistency alternative that WAS deliberately did not follow."
+   "id": "tectonic-2021",
+   "why": "Cites WAS as a federated design and chooses hash-partitioned, datacenter-wide metadata instead, while reusing replicate-then-encode."
   },
   {
-   "id": "ceph-2006",
-   "why": "A contemporary storage system with a different split between metadata, placement and replication."
+   "id": "cap-twelve-years-later-how-the-rules-have-change-2012",
+   "why": "Brewer's own reframing of CAP, the right lens for evaluating WAS's claim to provide all three properties."
   },
   {
-   "id": "spanner-2012",
-   "why": "Another Paxos-based system that combines strong consistency with geographic replication, using synchronous replication across sites."
+   "id": "gray-failure-2017",
+   "why": "Microsoft's later account of partial failures that fall outside the clean fault model on which WAS's availability argument rests."
+  },
+  {
+   "id": "socrates-2019",
+   "why": "A cloud database built on Azure Storage that applies the same separation of log, page storage and compute."
+  },
+  {
+   "id": "empowering-azure-storage-with-rdma-2023",
+   "why": "Describes how Azure Storage's intra-region traffic, descended from this design, moved onto RDMA."
   }
  ]
 }

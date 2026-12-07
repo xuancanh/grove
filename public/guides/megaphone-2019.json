@@ -1,276 +1,419 @@
 {
  "id": "megaphone-2019",
- "tldr": "Megaphone moves operator state between workers in small, planned pieces while a streaming dataflow keeps running, instead of pausing everything and moving all state at once. It uses logical timestamps and frontiers from timely dataflow to decide exactly when each key's state should hand over. Max latency during migration drops by orders of magnitude, with little steady-state cost.",
- "why": "Rescaling, code updates and skew fixes all need state migration, and most stream processors either stop the job, stop part of it, or run two copies side by side. Stopping gives huge latency spikes when state is large, and duplicating costs extra resources. Database systems have finer live migration, but it relies on locks and transactions that high-throughput streaming engines do not have. Megaphone shows that the structure of streaming computation, with logical time and progress tracking, is enough to plan fine-grained migration without extra machinery.",
+ "version": 2,
+ "tldr": "Megaphone is a library on Rust timely dataflow that migrates keyed operator state between workers while the job keeps running. Its one idea is to treat the key-to-worker assignment as a timestamped data stream, so a routing operator can hand each bin of keys to its new owner at an exact logical time, once progress tracking proves every earlier record has been applied. Splitting a migration into many such small hand-offs turns one long stall into many short ones. Verdict: the right way to frame rescaling, and a clean mechanism, but evaluated against its own all-at-once emulation on a counting benchmark, with no failure story and no production engine that adopted it directly.",
+ "why": "Every stateful streaming engine has to rescale, rebalance skew and drain machines, and most still do it by stopping and restoring from a snapshot. Megaphone is the clearest statement of the alternative: migration as part of the dataflow, coordinated by logical time, with latency during reconfiguration as the metric. It gives you the vocabulary (all-at-once, fluid, batched; duration versus maximum latency) that interview questions about rescaling stateful jobs expect.",
+ "context": "By 2018 stateful stream processing was a production workload. Flink, Spark Structured Streaming, Kafka Streams and Samza kept per-key state (windows, joins, aggregates) partitioned across workers, often gigabytes or terabytes of it, and the jobs ran for months. Load did not stay still: input rates changed by the hour, keys became hot, machines were drained. Auto-scaling controllers had just appeared, notably **DS2** (OSDI 2018, from the same ETH group) and Twitter's **Dhalion** (VLDB 2017), and Microsoft's **Chi** (VLDB 2018) offered a control plane for reconfiguration. All of them decided *when* and *where* to move work; none made the move itself cheap.\n\nThe move was the problem. The dominant mechanism was **stop-and-restart**: take a checkpoint, kill the job, restart it at a new parallelism and redistribute state on restore. Flink did this with key groups and savepoints, Spark Structured Streaming with its checkpoint directory. The pause lasts as long as it takes to snapshot, ship and reload the affected state, and every key waits, not just the moving ones. **Partial pause-and-resume** (Flux in 2002, then SEEP, StreamCloud, Chi) halts only the affected operators, which helps, but the operators that do pause still stall for the full transfer. **Dataflow replication** (ChronoStream, Gloss) runs old and new configurations side by side, which avoids the stall but needs x+y workers to go from x to y and needs input duplication and output de-duplication.\n\nDatabases had solved a harder version years earlier. Albatross and Zephyr (2011) did live migration of tenants; **Squall** (SIGMOD 2015) migrated fine-grained ranges of an H-Store partition while transactions ran, pulling missing tuples on demand inside transactions. Squall's ideas were the inspiration, but its tools (locks, reactive pulls on the critical path, a global lock at initialisation) do not fit a pipeline processing millions of records a second.\n\nThe authors' bet was that a streaming engine already has a better coordination tool than locks: logical timestamps and progress tracking. Naiad's timely dataflow (SOSP 2013) tells every operator, passively, which timestamps can still arrive. If the reassignment of a key is itself a record with a timestamp, then the engine can determine exactly when that key's state is final up to that time and can move it then, with no barrier and no lock. Because the plan is data, it can be split into as many small steps as you like. The paper extends a 2018 workshop version (BeyondMR) and builds everything as a library on the Rust timely dataflow implementation, which is both a strength (no engine changes) and the reason no mainstream engine picked it up as-is.",
  "contributions": [
-  "Fluid and batched migration: moving state a key or bin at a time, interleaved with normal processing",
-  "A formal statement of correct and live migration (correctness, migration and completion properties) and a proof sketch for the mechanism",
-  "A two-operator construction (F routes and initiates, S hosts state) driven by a configuration update stream, as a library on unmodified timely dataflow",
-  "A migrateable operator API that makes state and pending work explicit, with bins to keep routing tables small",
-  "An evaluation with NEXMark and microbenchmarks showing orders of magnitude lower latency spikes and lower memory spikes"
+  "A formal statement of correct live migration for keyed, deterministic streaming operators: correctness, migration (each update applied at the worker the configuration names for its time) and completion (liveness).",
+  "A mechanism that splits each migrateable operator into a router F and a state host S, with configuration updates carried on a timestamped stream and migrations triggered by S's output frontier.",
+  "Fluid and batched migration strategies that bound the maximum latency during reconfiguration by the size of one migration step rather than the total state.",
+  "An implementation purely as a library over unmodified timely dataflow, with an operator API (state_machine, unary, binary) and an extended notificator that makes pending future work migrateable.",
+  "An evaluation on all eight NEXMark queries and counting microbenchmarks up to 32 billion keys, showing one to two orders of magnitude lower maximum latency and much smaller memory spikes than all-at-once migration."
  ],
  "sections": [
   {
-   "title": "1. Introduction",
+   "title": "1 Introduction",
    "page": 1,
-   "summary": "Explains why online reconfiguration needs state migration, how current systems do it all at once, and what Megaphone offers instead.",
+   "summary": "Online reconfiguration is needed for rescaling, isolation, code updates and skew mitigation, and for keyed stateful operators it means moving state. Existing streaming systems either pause the affected part of the dataflow or start a parallel copy, so state always moves all at once, paying in latency or in resources. Database live migration (Squall above all) shows fine-grained migration is possible but relies on transactions and locks. The paper's claim is that logical timestamps let a stream processor plan fine-grained migrations ahead of time, and Figure 1 previews the effect on a billion-key workload.",
    "notes": [
     {
      "page": 1,
-     "quote": "Streaming dataflow operators are often stateful, partitioned across",
-     "kind": "context",
-     "note": "State is partitioned by key across workers, so any change in the key-to-worker assignment (rescaling, balancing, upgrades) means moving data over a network while the job keeps serving."
+     "quote": "that migrates one billion keys consisting of 8 GiB of data",
+     "kind": "result",
+     "note": "Figure 1 is the paper's argument in one picture, so read its axes. Latency is on a log scale from 1 ms to 100 s, and the all-at-once maximum climbs by roughly three orders of magnitude while the median barely moves for fluid migration. Note what the 8 GiB is: one billion tiny counters, so the cost is dominated by serialising and shipping many small entries, not by a few large values. The all-at-once curve is Megaphone's own mechanism with a single timestamp, not Flink or Spark, so the figure compares strategies, not systems."
     },
     {
      "page": 1,
-     "quote": "parts of the dataflow (as in Flink [10], Dhalion [16], and SEEP [15])",
-     "kind": "limitation",
-     "note": "Pausing and resuming stalls the affected part of the dataflow, and launching a replica needs double the resources. Either way, state moves all-at-once, so latency or cost spikes.",
-     "refs": [
-      "apache-flink-2017",
-      "streamops-2023"
-     ]
-    },
-    {
-     "page": 1,
-     "quote": "Notably, Squall [12] uses transactions to mul-",
-     "kind": "context",
-     "note": "Databases already do fine-grained live migration, but with locks and transactions that streaming engines avoid for throughput reasons."
-    },
-    {
-     "page": 1,
-     "quote": "Our main contribution is fluid migration for stateful streaming",
+     "quote": "observation that a stream processor’s structured computation and",
      "kind": "key",
-     "note": "The contribution is a way to plan small migrations ahead of time using logical timestamps, with no extra resources and no global lock."
+     "note": "This is the central idea. A database cannot know which rows the next transaction will touch, so Squall must react when a transaction hits a row that has not arrived yet. A streaming operator's inputs are keyed and timestamped, so the system can decide in advance that key k belongs to worker w from time t, and every worker can route correctly without asking anyone. Planning replaces locking. The price is that the operator must fit that structure: state isolated per key and updates applied in timestamp order."
     }
    ]
   },
   {
-   "title": "2. Background: state migration in practice",
+   "title": "2 Background and Motivation",
    "page": 2,
-   "summary": "Defines good migration (non-disruptive, short-lived, resource-efficient), surveys stop-and-restart, partial pause and replication, then database live migration.",
+   "summary": "The section defines what a good migration is (non-disruptive, short-lived, resource-efficient) and sorts existing streaming systems into stop-and-restart, partial pause-and-resume and dataflow replication, each failing one of the three goals. It surveys database live migration (Albatross, Prorea, Zephyr, Squall) and argues those methods cannot be copied directly: streaming jobs are long-running, Squall's global lock at start-up is not acceptable, and its reactive fetching adds latency on the critical path. Megaphone's answer is proactive migration coordinated by logical time.",
    "notes": [
     {
      "page": 2,
-     "quote": "A good state migration technique should be non-disruptive (minimal",
-     "kind": "definition",
-     "note": "Three criteria: low latency impact during migration, short duration, and few extra resources. Existing methods trade one for another."
-    },
-    {
-     "page": 2,
-     "quote": "Stop-and-restart A straight-forward way to realize state migra-",
+     "quote": "x + y instances are required during the migration",
      "kind": "context",
-     "note": "Stop and restart reuses the system's own checkpoint mechanism, which is simple but pauses everything. Partial pause-and-resume pauses only affected operators but still moves all keys together."
+     "note": "The paper uses this cost to dismiss replication, and for a 2019 research setting that is fair. Industry later chose a bounded form of it anyway. Kafka Streams' warm-up replicas (KIP-441, 2020) restore a task's state on the new host from the changelog and only flip ownership when it has caught up, and Materialize, McSherry's company, resizes clusters by hydrating a new replica before dropping the old one. Spare capacity for a few minutes turned out cheaper in the cloud than the engineering to make in-place migration safe."
     },
     {
      "page": 2,
-     "quote": "For example, for ChronoStream to move from a configuration with x instances to a new one with y",
-     "kind": "limitation",
-     "note": "Replication-based migration needs x + y instances during the move, plus input duplication and output deduplication."
-    },
-    {
-     "page": 2,
-     "quote": "The core idea behind Megaphone’s migration mechanism is to",
-     "kind": "key",
-     "note": "Unlike Squall, which reacts when a record needs unmigrated data, Megaphone is proactive: it plans where each key lives at each timestamp, so data rendezvous without global locks."
+     "quote": "not yet available, Squall introduces a transaction to acquire the",
+     "kind": "context",
+     "note": "Squall is the closest relative and the contrast matters. Squall is pull-based and reactive: when a transaction needs a tuple still on the old partition, it fetches it on the critical path. Megaphone is push-based and proactive: the old owner sends a bin when the frontier says it is complete, and records for that bin wait in queues until it lands. Neither avoids waiting for the moving keys. What Megaphone removes is locking and the unpredictability of on-demand fetches; Meces (USENIX ATC 2022) later brought on-demand fetching of hot keys back into a streaming setting."
     }
    ]
   },
   {
-   "title": "3. Migration mechanism",
+   "title": "3.1 Timely dataflow concepts",
    "page": 3,
-   "summary": "Reviews timely dataflow (timestamps, frontiers, capabilities), states the migration properties formally, and describes the operator pair F and S driven by configuration updates.",
+   "summary": "A primer on the substrate. Records carry logical timestamps from a partially ordered set, workers each run a full copy of the dataflow graph on a partition of the data, and the system circulates counts of produced and consumed timestamps so that every operator can see a frontier: the set of earliest timestamps that might still arrive. Operators hold capabilities that keep downstream frontiers from advancing. Frontiers are observed rather than imposed, which is what lets Megaphone coordinate without pausing anything.",
    "notes": [
     {
      "page": 3,
-     "quote": "Definition 1. A frontier F is a set of logical timestamps such that",
+     "quote": "a frontier must be set-valued rather than a single timestamp",
      "kind": "definition",
-     "note": "A frontier says which timestamps may still arrive on an input. It is like a watermark but set-valued, since timestamps can be partially ordered. It is passive information, so operators can use it for fine-grained coordination without interrupting execution.",
-     "refs": [
-      "naiad-2013",
-      "watermarks-in-stream-processing-systems-2021"
-     ]
+     "note": "For integer event time a frontier is just Flink's watermark. It becomes a set when timestamps are partially ordered, for example (epoch, iteration) pairs inside a loop, where two times can both be possible and neither earlier than the other. Megaphone's mechanism only needs the in-advance-of test, so it works for iterative dataflows too, something watermark-based engines cannot express. The evaluation never uses that generality: every experiment has totally ordered time."
     },
     {
      "page": 3,
-     "quote": "We consider stateful dataflow operators that are data-parallel",
-     "kind": "method",
-     "note": "The model: an operator is a function from (state, value) to new state, outputs and future post-dated values, applied per key in timestamp order. Migration must move state and pending future records together."
-    },
-    {
-     "page": 4,
-     "quote": "Property 2 (Migration) . A computation is migrated according to",
-     "kind": "definition",
-     "note": "A configuration function maps (time, key) to a worker. Correct migration means every update to a key at time t runs at the worker the function names. Completion (liveness) means output progress is not blocked once inputs advance."
-    },
-    {
-     "page": 4,
-     "quote": "As configuration updates are simply data, the user has the ability",
+     "quote": "passive and does not interrupt the system execution",
      "kind": "key",
-     "note": "Migration is driven by an ordinary timestamped stream of (time, key, worker) updates, so the user, or a controller such as DS2, picks the strategy simply by how it feeds that stream."
+     "note": "This sentence explains why Megaphone needs no barrier. Flink's checkpoint barriers and its stop-and-restart rescaling are in-band and active: something must flow through, or everything must halt. Timely's progress tracking runs out of band, and each operator decides for itself whether it can act yet. So a migration of one bin stalls only the records for that bin, while other keys keep flowing. The cost is the progress protocol's own traffic, which timely already pays for every job."
+    }
+   ]
+  },
+  {
+   "title": "3.2 Migration formalism and guarantees",
+   "page": 3,
+   "summary": "The model is a deterministic, data-parallel operator that, for each key, applies values in timestamp order to per-key state, emits outputs and may schedule post-dated values for itself. A configuration function maps (time, key) to a worker. Three properties define success: outputs equal those of a sequential per-key execution (correctness), every update at a time is applied at the worker the configuration names (migration), and if data and configuration frontiers reach F, the output frontier eventually does (completion). Configuration changes travel as a timestamped stream so frontiers coordinate them.",
+   "notes": [
+    {
+     "page": 3,
+     "quote": "may schedule further per-key changes at",
+     "kind": "critique",
+     "note": "The model quietly excludes a lot. State must be partitioned by key, pending timers must be per key, and the operator must be deterministic given timestamp order. Operators that keep worker-level state (a per-worker pre-aggregate, a shared index, an external connection) do not fit, nor do non-deterministic user functions. The paper treats the post-dated values as part of the state precisely because forgetting them would lose window firings after a move; Flink's key-group timers solve the same problem the same way."
     },
     {
      "page": 4,
-     "quote": "All-at-once migration To simultaneously migrate all keys from C 1",
-     "kind": "definition",
-     "note": "Three strategies: all-at-once sends all changes at one time, fluid sends one key at a time and waits, and batched sends groups. Fluid has the lowest latency but longest duration, and batched sits in between."
+     "quote": "configuration changes bear the logical timestamp of their migration",
+     "kind": "key",
+     "note": "Everything else follows from this choice. Because a reassignment has a timestamp, every F instance can independently compute where any record goes: records before t go to the old owner, records at or after t to the new one, with no agreement round. Because the configuration is a stream with a frontier, the system knows when it can no longer change for a given time. Later engines adopted the same principle in a coarser form: RisingWave applies vnode remapping at a barrier, which is a logical time shared by the whole graph."
+    }
+   ]
+  },
+  {
+   "title": "3.3 Configuration updates",
+   "page": 4,
+   "summary": "Because configuration is data, the user or a controller chooses the migration strategy. All-at-once issues every changed (time, key, worker) triple at one timestamp and reproduces partial pause-and-resume. Fluid migration issues one key at a time and waits for each to finish. Batched migration groups triples into batches with a common time, trading latency against duration. The authors also note migrations can be prepared for future times and driven by dataflows over system metrics.",
+   "notes": [
+    {
+     "page": 4,
+     "quote": "Most users will certainly need",
+     "kind": "limitation",
+     "note": "This is an honest admission that the hard policy question is left open. Choosing which bins to move, in which order, how big each batch is, and when to pause between batches determines whether migration helps or hurts, and the paper supplies no controller. DS2 can say how many workers each operator needs but not which bins to send where to minimise disruption. Later work such as Meces (2022) prioritised hot keys during migration, showing that order matters as much as granularity."
+    }
+   ]
+  },
+  {
+   "title": "3.4-3.5 Megaphone's mechanism and example",
+   "page": 4,
+   "summary": "Each migrateable operator L becomes two operators. F reads data and the configuration stream, routes each record by the configuration at its time, buffers records whose time the configuration frontier has not yet passed, and initiates migrations. S hosts L's state per bin and applies records in timestamp order once data and state frontiers allow. F starts moving a bin at time t only when t appears in S's output frontier, which proves all earlier updates were applied. A proof sketch argues the old owner applies exactly the records in its interval and ships exactly the state at its end. The word-count example walks through buffering, a reassignment of key b at time 45, and frontiers held back by a slow input.",
+   "notes": [
+    {
+     "page": 4,
+     "quote": "advance of the frontier of the configuration input",
+     "kind": "critique",
+     "note": "This creates a dependency the paper underplays. F cannot route any record until the configuration frontier has passed its time, so the control stream's frontier sits on the critical path of every record, migrating or not. If the controller is slow to advance its input, or crashes holding a capability, the whole operator stops. In practice the controller must tick its frontier forward continuously, as data sources do. Figure 4a shows exactly this: records at 43 and 44 queue because the control frontier is at 42."
     },
     {
      "page": 4,
-     "quote": "Operator F routes ( key , val ) pairs according to the",
+     "quote": "F initiates a migration once time is present",
      "kind": "method",
-     "note": "F buffers records until the configuration frontier passes their time, so the destination is certain. It starts a migration only when S's output frontier shows all earlier-time records are applied."
+     "note": "This is the safety condition. If t is in S's output frontier, nothing earlier than t can still be in flight to S, so the bin's state is exactly its value just before t. Moving earlier would lose updates; waiting for an explicit acknowledgement would need a protocol. Note the consequence for latency: a migration cannot start until the slowest upstream input has reached t, so a lagging source delays every planned move."
     },
     {
      "page": 5,
-     "quote": "Operator F initiates a migration by uninstalling the current state for key",
+     "quote": "pending ( val , time ) records produced by operator for future times",
      "kind": "method",
-     "note": "State and the list of pending post-dated records move together to the new worker's S, which installs it immediately and applies records in timestamp order."
+     "note": "Moving the scheduled future work with the state is what makes migration correct for windows and timers. If a five-minute window's firing were left behind on the old worker, it would fire there with no state, or never. Making these pending records explicit is also why Megaphone's API asks users to declare state and use its notificator instead of hiding state in closures, a requirement the paper turns into an argument about cleaner code in Section 4."
     }
    ]
   },
   {
-   "title": "4. Implementation",
+   "title": "4 Implementation",
+   "page": 5,
+   "summary": "Megaphone exposes state_machine, unary and binary operators that mirror timely's own, with one extra control input. Keys map statically to bins taken from the top bits of the exchange hash, and the number of bins is a power of two fixed at start-up. F reaches S's bins through a shared pointer, which works because timely runs all operators of a worker on one thread. Probes on S's output give F the frontier it needs, and an extended notificator keeps future (time, key, val) triples in a priority queue so they can be migrated. Section 4.4 discusses porting to other engines, fault tolerance, alternatives to static bins and controller integration.",
+   "notes": [
+    {
+     "page": 6,
+     "quote": "at startup but cannot be changed during run-time",
+     "kind": "hindsight",
+     "note": "Fixed bins chosen at start-up are the same compromise Flink made with key groups, whose count (the maximum parallelism) cannot change without a full state rewrite, and RisingWave made with 256 virtual nodes per table. The granularity of migration is capped at deployment, so a job that later grows tenfold has bins ten times heavier and migration steps ten times longer. Splitting and merging bins, suggested in 4.4, is what range-partitioned stores such as CockroachDB and TiKV do with ranges, but no streaming engine of the period offered it."
+    },
+    {
+     "page": 6,
+     "quote": "be executed by the same process (or thread to avoid synchronization),",
+     "kind": "critique",
+     "note": "The library-only claim depends on this detail. In timely, F and S for a worker run on the same thread, so F can reach into S's state through a shared pointer without locks. Flink runs each subtask in its own thread with operator chains, and Kafka Streams assigns tasks to stream threads, so a port would need a separate channel to extract state from the host, plus synchronisation. Section 4.4 acknowledges this, but it is why the mechanism did not transfer cheaply."
+    },
+    {
+     "page": 7,
+     "quote": "systems with in-band watermaks like Flink would need to provide",
+     "kind": "hindsight",
+     "note": "Flink never added the out-of-band progress view this would need, and its rescaling stayed stop-and-restart through 1.x, including the reactive mode and adaptive scheduler of 2021. Flink 2.0 (2025) attacked the problem from the other side: with state already in remote storage, a restart no longer downloads it, so the pause shrinks without fine-grained migration. Research ports to Flink such as Rhino (SIGMOD 2020) and Meces (ATC 2022) had to modify the runtime, which is the cost this sentence predicts."
+    },
+    {
+     "page": 7,
+     "quote": "provides system-wide consistent snapshots",
+     "kind": "critique",
+     "note": "The fault tolerance argument is borrowed and thin. The Rust timely dataflow that Megaphone actually runs on had no checkpointing, so a worker failure during a migration, with a bin serialised and in flight, is simply not handled. On an engine with snapshots, a migration spanning a checkpoint must capture in-flight bins and queued records consistently, which is the genuinely hard part. The remark that migrations are programmable fine-grained snapshots is suggestive but untested."
+    },
+    {
+     "page": 7,
+     "quote": "reduces the maximum latency from two",
+     "kind": "method",
+     "note": "Two practical tricks hide here. Inserting a gap between steps lets records queued behind a migrating bin drain before the next step starts, otherwise they pay for two migrations. Bipartite matching groups moves that share no source or destination so they can run concurrently without stacking on one worker or link. These are the beginnings of a scheduling policy, and they show that the strategy, not only the mechanism, decides the latency."
+    }
+   ]
+  },
+  {
+   "title": "5 Evaluation setup and 5.1 NEXMark",
    "page": 7,
-   "summary": "Describes the migrateable operator interface, state binning, how F and S are built, and notes on other systems, fault tolerance and controllers.",
+   "summary": "Four machines, each running one timely process of four workers pinned to a socket, driven by an open-loop harness at a fixed rate with latency sampled every 250 ms into log-scale histograms. Each experiment migrates a quarter of the state into an imbalanced layout at 400 s and back at 800 s, reporting the second move. All eight NEXMark queries run at 4 million events per second with 4096 bins, comparing all-at-once with batched migration. Stateless Q1 and Q2 and tiny-state Q7 show nothing; Q4, Q5, Q6 and Q8 show multi-second all-at-once spikes against around 100 ms or less for batched.",
    "notes": [
     {
-     "page": 6,
-     "quote": "For Megaphone to isolate and migrate state and pending work",
-     "kind": "method",
-     "note": "Users give up some of timely dataflow's generality: state and pending records must be explicit so they can be serialised and moved. The extended notificator keeps future (time, key, value) triples in a priority queue."
-    },
-    {
-     "page": 6,
-     "quote": "be large in the order of million or billions of keys. Managing each",
-     "kind": "method",
-     "note": "Tracking billions of keys one by one is costly, so keys are grouped into bins, a power-of-two count fixed at startup. The configuration function maps (time, bin) to a worker, and bin granularity sets migration granularity."
-    },
-    {
      "page": 7,
-     "quote": "Specifically, Megaphone relies on the ability of F",
-     "kind": "limitation",
-     "note": "Porting needs two things from a host system: seeing progress elsewhere in the graph, and extracting state from downstream operators. In-band watermark systems like Flink would need an extra mechanism."
+     "quote": "Our open-loop testing harness supplies the input",
+     "kind": "method",
+     "note": "Open-loop load is the detail that makes the latency numbers believable. A closed-loop driver slows its sending when the system stalls, so a pause shows up as a short gap rather than as the backlog real producers would create; this is the coordinated-omission trap. Here records keep arriving during a migration and their latency includes time spent queued behind it. The flip side is that 250 ms sampling of maxima hides how many records were affected, which a per-record CDF during migration would show."
     },
     {
-     "page": 7,
-     "quote": "Independently, we have observed and implemented several details",
-     "kind": "method",
-     "note": "Bipartite matching groups migrations that do not interfere, and a gap between migrations lets queues drain, which cuts the worst latency from about two migration durations to one."
+     "page": 8,
+     "quote": "partial pause-and-restart strategy adopted by existing systems, and",
+     "kind": "critique",
+     "note": "The baseline is Megaphone itself with every move at one timestamp, not Flink, Spark or any real engine. That isolates the effect of granularity well, but it flatters the comparison with real systems in one direction and understates it in another. Real stop-and-restart also pays for checkpointing, rescheduling and restore, so it is slower than this baseline; but it also needs no routing layer or bins in steady state. The orders-of-magnitude claim is about strategy within one mechanism."
+    },
+    {
+     "page": 8,
+     "quote": "they are more pronounced in Megaphone, whose tail",
+     "kind": "critique",
+     "note": "This is easy to skip and worth noticing: in steady state, Megaphone's Q3 shows larger latency spikes than the hand-written native join. The interposed routing table and binned state cost something at the tail, and Section 5.2 confirms it. The abstract's claim of no significant steady-state overhead holds for medians and for 4096 bins on simple operators, less so for p99 and above, which is where latency SLOs live."
+    },
+    {
+     "page": 9,
+     "quote": "at-once migration strategy causes a latency spike of more than",
+     "kind": "result",
+     "note": "Q4 is the cleanest NEXMark result: a spike over two seconds all-at-once against about 100 ms batched, with bounded state from the fixed number of open auctions. Two caveats. The state migrated is in-memory Rust structures on a fast cluster network, so absolute times would grow with RocksDB-backed state that must be read and serialised from disk. And Q5 and Q8 use time dilation to make 60-minute and 12-hour windows fit the run, which changes how much state exists at the moment of migration."
     }
    ]
   },
   {
-   "title": "5. Evaluation",
+   "title": "5.2 Overhead of the interface",
    "page": 9,
-   "summary": "NEXMark queries compare all-at-once and batched migration, microbenchmarks measure steady-state overhead, and parameter sweeps show how bins, keys, load and memory interact.",
+   "summary": "A counting microbenchmark with 256 million or 8 billion keys at 4 million updates per second compares native timely operators with Megaphone at bin counts from 2^4 to 2^20, using either hash maps or dense arrays per bin. Up to about 2^12 bins latency stays within a small factor of native; from 2^14 to 2^16 it rises sharply, and at 2^18 to 2^20 it reaches hundreds of milliseconds to seconds. The authors fix 4096 bins for the rest of the evaluation.",
    "notes": [
-    {
-     "page": 9,
-     "quote": "The all-at-once migration strategy causes a latency spike of more than",
-     "kind": "result",
-     "note": "For Q4, all-at-once gives a spike above two seconds and batched migration about 100 ms. In general all-at-once latency grows with state size, while batched stays low."
-    },
-    {
-     "page": 9,
-     "quote": "Because the state is so small,",
-     "kind": "result",
-     "note": "Q7 has one value of state and Q1/Q2 have none, so migration style makes no difference. Benefits depend on state size."
-    },
     {
      "page": 10,
      "quote": "For small bin counts, the latencies remain a small constant factor",
-     "kind": "limitation",
-     "note": "Megaphone adds a routing table lookup, so steady-state latency is a small factor above native code, noticeably worse near 2^16 bins. Up to 2^12 bins is largely indistinguishable, which is the setting used elsewhere."
-    },
-    {
-     "page": 11,
-     "quote": "Both fluid and batched migration achieve lower maximum latency as we increase",
      "kind": "result",
-     "note": "More bins means smaller steps. Fluid and batched maximum latency falls without lengthening duration, while all-at-once is unaffected by bin count."
-    },
+     "note": "Read the tables, not the prose. For hash count at 4096 bins the p99 is 7.08 ms against 2.88 ms native, about 2.5 times, and p90 is 4.98 against 1.64, three times. For key count the gap is smaller (2.88 against 1.70). So the overhead is modest in absolute terms but not negligible relative to native. The collapse beyond 2^16 bins suggests per-bin bookkeeping that scales poorly, which caps how fine migration can get and therefore how low the migration spike can go."
+    }
+   ]
+  },
+  {
+   "title": "5.3 Migration micro-benchmarks",
+   "page": 10,
+   "summary": "On the counting workload the authors plot maximum latency against migration duration for each strategy. More bins lower the maximum latency of fluid and batched migration without lengthening it; more keys at fixed bins raise both; scaling keys and bins together keeps per-bin state constant, and then fluid and batched latency stays flat while duration grows. Latency is insensitive to offered load until saturation near 32 million records per second, and all-at-once migration allocates about 30 GiB extra per process, which also makes it slower than batched for large state.",
+   "notes": [
     {
      "page": 11,
-     "quote": "We conclude that fluid and batched migration bound the latency",
-     "kind": "key",
-     "note": "With state per bin fixed, fluid and batched latency stays constant as total state grows, and only duration increases. All-at-once latency and duration both grow."
+     "quote": "which should have a fixed maximum latency even as the number of",
+     "kind": "result",
+     "note": "Figure 18 is the paper's strongest result. With per-bin state held at 4 million keys, the worst latency of fluid and batched migration stays fixed while the total state grows to 32 billion keys; only the duration grows. That is the scaling property you want: disruption bounded by step size, not job size. It holds only because the bin count grew with the data, which the fixed-at-start-up bin count does not allow in a real long-running job."
     },
     {
      "page": 12,
-     "quote": "migration strategies can satisfy latency targets 10-100x lower than",
+     "quote": "Megaphone’s migration strategies can satisfy latency targets 10-100x lower than",
      "kind": "result",
-     "note": "At up to 4 million records per second, fluid and batched migration meet a 1 second latency target, where all-at-once needs a latency target 10 to 100 times higher."
+     "note": "This is the practical headline, and it is fair as far as it goes: at the same sustained throughput, fluid and batched migration meet a one-second latency target that all-at-once misses by one to two orders of magnitude. What is not measured is throughput lost during a long fluid migration on a nearly saturated job, or how long the system runs in a mixed configuration. If you migrated because a worker was overloaded, a slow migration means that worker stays overloaded for longer."
     },
     {
      "page": 12,
-     "quote": "The experiment gives us evidence that a all-at-once migration",
+     "quote": "all-at-once migration shows significant allocations",
      "kind": "result",
-     "note": "All-at-once adds about 30 GiB of memory during migration against a steady 35 GiB, because every worker serialises and queues all outgoing state. Small migrations act as flow control."
+     "note": "An unexpected and useful finding. All-at-once serialises every moving bin at once and queues it behind the network threads, adding about 30 GiB per process on top of 35 GiB of steady state, nearly doubling memory. Fluid and batched migration act as flow control because each step waits for the last. This also explains why all-at-once was slower than batched for large state despite doing less coordination: memory pressure and network queueing, not CPU. In a container with a memory limit, the all-at-once spike would be an out-of-memory kill."
+    }
+   ]
+  },
+  {
+   "title": "6 Conclusion",
+   "page": 12,
+   "summary": "Megaphone shows that fine-grained, minimally disruptive migration can be built from two things a timely dataflow engine already has: timestamp frontiers for coordination and ordinary dataflow channels for moving state. The code is open source under the Strymon project.",
+   "notes": [
+    {
+     "page": 12,
+     "quote": "flow channels themselves are sufficient to implement minimally",
+     "kind": "hindsight",
+     "note": "The claim is right in principle and has held up: migration does not need a special runtime path if the engine exposes progress. What changed is what migration has to move. Engines that put state in shared remote storage, RisingWave from 2022 and Flink 2.0 with ForSt in 2025, reassign ownership of key ranges at a barrier and let the new owner fetch or cache-warm, so the bytes on the critical path shrink to almost nothing. Megaphone's logical-time cutover remains the coordination half of that story."
     }
    ]
   }
  ],
+ "evaluation": "The evaluation answers one question well: for a given mechanism, how does migration granularity trade maximum latency against duration? It answers the question practitioners care about, how this compares with what their engine does today, only indirectly.\n\n**Setup.** Four large Xeon machines (40 cores, 512 GiB each) but only one four-worker process per machine pinned to a socket, so 16 workers in total. Load is open-loop, which is right for latency work, at 4 million records per second for NEXMark. Every experiment moves a quarter of the state off half the workers and then back, reporting the second move. State is in-memory Rust hash maps or arrays.\n\n**Baselines.** The only baseline for migration is all-at-once implemented inside Megaphone. There is no run of Flink's savepoint-and-restore, no partial pause-and-resume from SEEP or Chi, and no replication baseline. The native timely implementations serve only as a steady-state overhead reference.\n\n**What the numbers say.** On NEXMark, stateful queries with large state (Q4, Q5, Q6, Q8) show all-at-once spikes of seconds and batched spikes of tens to around a hundred milliseconds; queries with no or tiny state show no difference, as expected. The microbenchmarks give the cleanest evidence: Figure 16 shows latency falling with more bins at constant duration, Figure 18 shows latency flat as total state grows when per-bin state is fixed, and Figure 20 shows all-at-once nearly doubling resident memory. The overhead tables (Figures 13 to 15) show steady-state p99 rising 1.5 to 2.5 times over native at 4096 bins and collapsing beyond 2^16.\n\n**What is missing.**\n- Failures during migration, since the underlying engine had no fault tolerance.\n- Disk-backed state, where serialisation is reading from an LSM tree rather than walking a hash map.\n- Heavy per-key state, such as large windows or join buffers, where one hot bin dominates.\n- Throughput lost during migration on a nearly saturated job, and the time spent in a mixed configuration.\n- Skewed key distributions: every microbenchmark draws keys uniformly, so bins are equal in size; real rebalancing is triggered by skew.\n- Any controller: migration plans are fixed, hand-chosen patterns.\n\n**Do the claims follow?** The claim that fine-grained migration bounds the latency spike is well supported. The claim of orders of magnitude over existing systems is supported only against an emulation, and the claim of negligible steady-state overhead holds for medians more than tails.",
+ "strengths": [
+  {
+   "point": "Coordination by logical time, with no locks or barriers",
+   "detail": "Treating reassignment as timestamped data lets every router decide independently where each record goes, and progress tracking gives the exact moment a bin is complete. This removes the global pause and the locking that database approaches such as Squall needed. The proof sketch is short because the mechanism is simple."
+  },
+  {
+   "point": "The right metric and the right frame",
+   "detail": "The paper evaluates maximum latency and duration together and plots one against the other, which makes the trade-off between a short sharp stall and a long gentle migration visible. This framing, latency during reconfiguration rather than time to finish, is how rescaling should be discussed and has become standard in later work such as Rhino and Meces."
+  },
+  {
+   "point": "Scales with step size, not job size",
+   "detail": "Figure 18 shows maximum latency staying flat while total state grows to 32 billion keys, as long as per-bin state is fixed. That is the property an operator needs for a job whose state will keep growing."
+  },
+  {
+   "point": "Unexpected memory result",
+   "detail": "Measuring resident memory exposed that all-at-once migration nearly doubles memory per process, because everything is serialised and queued at once. Fine-grained steps act as flow control, a benefit beyond latency that matters under container memory limits."
+  },
+  {
+   "point": "No engine changes and reusable idioms",
+   "detail": "Everything is a library over unmodified timely dataflow, and NEXMark queries written against the Megaphone API were often shorter than the hand-tuned native versions. The explicit state and pending-work structure is a good discipline for any engine that wants movable state."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Baseline is a self-emulation",
+   "detail": "All-at-once is Megaphone with one timestamp, so the headline comparison never touches a production engine's actual rescaling path, with its checkpoint, scheduling and restore costs. The paper cannot say how much of the gain survives against Flink or Kafka Streams as deployed."
+  },
+  {
+   "point": "No fault tolerance",
+   "detail": "Rust timely dataflow had no checkpointing, so a failure while bins are in flight is unaddressed, and the paper only gestures at inheriting Naiad's snapshots. Making a migration and a consistent checkpoint coexist is the hard engineering problem, and Rhino (SIGMOD 2020) spent much of its design on it for Flink."
+  },
+  {
+   "point": "Static bin count",
+   "detail": "Bins are fixed at start-up as a power of two, and latency collapses beyond about 2^16 bins. A job whose state grows ten times gets bins ten times heavier, so migration steps lengthen, the same trap as Flink's maximum parallelism. Splitting bins is mentioned but not built."
+  },
+  {
+   "point": "Restricted operator model",
+   "detail": "Only deterministic operators with per-key state and per-key timers fit. Worker-level state, non-deterministic functions and operators that hold external resources do not, and the shared-pointer trick depends on timely running F and S on one thread."
+  },
+  {
+   "point": "Control stream on the critical path",
+   "detail": "Records cannot be routed until the configuration frontier passes their time, so a slow or failed controller stalls the whole operator, not just migrations. The paper does not discuss how the controller keeps its frontier moving or what happens if it dies."
+  },
+  {
+   "point": "No policy, uniform keys",
+   "detail": "Which bins to move, in what order and how big the batches should be are left to an unnamed controller, and the microbenchmarks use uniformly distributed keys. Rebalancing in practice is triggered by skew, where one heavy bin can dominate the spike regardless of strategy; Meces (2022) addressed this by migrating hot keys first."
+  }
+ ],
+ "hindsight": "**Adoption.** No mainstream engine adopted Megaphone's mechanism. Flink kept rescaling by savepoint or checkpoint restore with key groups through the 1.x line; the reactive mode and adaptive scheduler added in Flink 1.13 (2021) automate when to rescale but still restart the job. Spark Structured Streaming has no live state migration at all. Kafka Streams took a different route: cooperative incremental rebalancing (KIP-429, 2019) stopped the stop-the-world rebalance, and warm-up replicas (KIP-441, 2020) restore state on the new host in the background and move a task only once it has caught up. That is bounded replication, the strategy Megaphone dismissed on cost, and it won because cloud capacity is cheap for a few minutes and the mechanism is simple. Materialize, built on timely and differential dataflow by McSherry's company, also resizes by hydrating a new replica alongside the old one.\n\n**Research successors.** **Rhino** (Del Monte et al., SIGMOD 2020) targeted very large state in Flink with proactive, incremental replication of state to standby workers and a handover protocol coordinated with checkpoints, reporting reconfiguration far faster than Flink's restore. **Trisk** (SoCC 2021) offered a task-centric reconfiguration API on Flink. **Meces** (USENIX ATC 2022) combined gradual migration with on-demand fetching of hot keys, prioritising what the incoming data actually needs. All of them accept Megaphone's framing of latency during migration; most add what it lacked: fault-tolerance integration, skew-awareness and a real engine.\n\n**What changed the problem.** Disaggregated state. RisingWave (from 2022) keeps state in Hummock on object storage and maps keys to virtual nodes; scaling changes the vnode mapping at a barrier, and the new owner reads from shared storage and warms its cache. Flink 2.0 (2025) moved to ForSt with remote storage as the primary copy, so restore no longer copies bytes. In both, the expensive part Megaphone fought, shipping gigabytes between workers, mostly disappears, and what remains is exactly Megaphone's coordination problem: switching ownership of a key range at a consistent logical time without stalling other keys. The bins-plus-timestamped-cutover idea survived; the push of serialised state did not.\n\n**What the paper did not anticipate.** Rebalancing at scale is driven by skew and by failures more than by planned elasticity, so a mechanism must interact with checkpoints and handle uneven bins. And the operational preference for simple, restart-based mechanisms is strong: engineers will accept a predictable pause of seconds that a well-understood checkpoint path gives, rather than a library that changes every stateful operator's API.",
+ "future": "**Keep** the core: reassignment as timestamped control data, cutover at a frontier, and fine-grained steps so that disruption scales with step size. Keep the explicit separation of state and pending timers from operator logic, which every movable-state design needs.\n\n**Change** three things. First, put the durable copy of state in shared storage (as Flink 2.0 and RisingWave do), so a migration moves ownership and a cache rather than bytes; the old owner can stream recently written deltas while the new one reads the base from object storage. Second, make the bin count elastic with split and merge, as range-partitioned databases do, so step size stays bounded as state grows. Third, make migration a participant in checkpointing, so a failure mid-move rolls back to a consistent configuration, and make the controller's frontier advance automatically with a timeout so a dead controller cannot stall the data path.\n\n**Policy** deserves as much work as mechanism. A controller should move hot or overloaded bins first, use pull-on-demand for keys that arrive before their bin, and apply hysteresis so it does not oscillate. Per-bin load metrics, exposed cheaply, are the input it needs.\n\n**Open problems.** Migration for operators with large per-key state (a single key with gigabytes of join buffer cannot be split by binning), migration across heterogeneous resources such as serverless workers, and bounding the cost of the mixed configuration period when a migration is slow by design.",
+ "refs": [
+  "naiad-2013",
+  "apache-flink-2017",
+  "structured-streaming-2018",
+  "consistency-and-completeness-rethinking-distribu-2021",
+  "disaggregated-state-management-in-apache-flink-2-2025",
+  "samza-2017",
+  "millwheel-2013"
+ ],
  "terms": [
   {
-   "term": "State migration",
-   "meaning": "Changing which worker owns each key and moving the associated state to the new owner."
-  },
-  {
-   "term": "Timely dataflow",
-   "meaning": "A dataflow model where every record has a logical timestamp and the system tracks which timestamps may still arrive."
-  },
-  {
    "term": "Frontier",
-   "meaning": "A set of timestamps bounding what can still arrive on a stream; operators use it to know when it is safe to act."
+   "meaning": "The set of earliest logical timestamps that may still arrive at a point in the dataflow; a set rather than a single value because timestamps may be partially ordered. For integer event time it coincides with a low watermark."
   },
   {
    "term": "Configuration function",
-   "meaning": "A mapping from (time, key or bin) to the worker that owns it, updated by timestamped configuration records."
+   "meaning": "A mapping from (time, key), or (time, bin) in the implementation, to the worker responsible for that key at that time. Megaphone represents changes to it as a timestamped stream."
   },
   {
-   "term": "Fluid, batched and all-at-once migration",
-   "meaning": "Strategies that move one bin, a group of bins, or every bin at the same time."
+   "term": "Fluid migration",
+   "meaning": "Moving one bin at a time, each at a fresh timestamp, waiting for each to complete before the next. Lowest maximum latency, longest duration."
+  },
+  {
+   "term": "Batched migration",
+   "meaning": "Moving groups of bins at a common timestamp, waiting between groups. The paper's recommended middle ground between fluid and all-at-once."
+  },
+  {
+   "term": "All-at-once migration",
+   "meaning": "Moving every changed bin at one timestamp, which reproduces partial pause-and-resume. Shortest duration in theory, largest latency and memory spike."
   },
   {
    "term": "Bin",
-   "meaning": "A group of keys that share a migration unit; the number of bins sets migration granularity."
+   "meaning": "A group of keys selected by the top bits of the exchange hash; the unit of migration. The count is a power of two fixed at start-up, like Flink's key groups."
   },
   {
    "term": "Operators F and S",
-   "meaning": "F routes records and initiates migration; S holds the state and applies the user's operator logic."
+   "meaning": "F routes records by the configuration at their time, buffers what it cannot yet route, and extracts and ships bins; S hosts the per-bin state and applies records in timestamp order."
+  },
+  {
+   "term": "Capability",
+   "meaning": "A timely dataflow token allowing an operator to emit records at a timestamp; holding it keeps downstream frontiers from advancing past that time."
+  },
+  {
+   "term": "Pending records",
+   "meaning": "Post-dated values an operator schedules for itself, such as window firings; Megaphone migrates them with the state so timers follow their keys."
+  },
+  {
+   "term": "Open-loop load",
+   "meaning": "A load generator that sends at a fixed rate regardless of how the system responds, so stalls create real backlogs and appear in measured latency."
+  },
+  {
+   "term": "Stop-and-restart",
+   "meaning": "Rescaling by checkpointing, stopping the job and restarting it with a new assignment, as Flink and Spark do; every key pauses for the whole transfer."
   }
  ],
  "questions": [
-  "Why are logical timestamps and frontiers enough to coordinate migration without global locks?",
-  "Compare all-at-once, fluid and batched migration on latency, duration and memory. Why does batched often get the best of both?",
-  "What do F and S each do, and why must F wait for S's output frontier before it starts a migration?",
-  "How do bins reduce overhead, and what is the cost of using too many?",
-  "What would a system like Flink need to provide to host this mechanism?"
+  {
+   "q": "Why does all-at-once migration cause a latency spike proportional to state size, and why does fluid migration avoid it?",
+   "a": "Records for a moving key cannot be processed until its state arrives, so when every moving bin goes at once, all their records queue for the time to serialise, ship and install all the state, which grows linearly with state. Fluid migration moves one bin at a time, so only that bin's records wait, and only for that bin's transfer. The worst latency is then bounded by per-bin size, which Figure 18 confirms by holding it flat to 32 billion keys. The cost is a longer total migration and more time in a mixed configuration."
+  },
+  {
+   "q": "What exactly makes it safe for F to ship a bin's state at time t?",
+   "a": "F waits until t appears in S's output frontier. Progress tracking guarantees that nothing earlier than t can still arrive at S, so the state reflects every update before t and none after. Meanwhile F has already been routing records at t or later to the new owner, which holds them until the state lands. Without the frontier you would need an acknowledgement protocol or a barrier; with it, coordination is passive."
+  },
+  {
+   "q": "How would you port Megaphone to Flink?",
+   "a": "Flink's watermarks are in-band, so there is no out-of-band view of whether an operator has finished all records before t; you would need either a new progress channel or to piggyback reassignments on checkpoint barriers, as Flink's own aligned checkpoints do. Flink subtasks also run in separate threads, so the router cannot reach the state host through a shared pointer and would need an explicit extraction channel with synchronisation. Key groups already serve as bins. Rhino and Meces show the port is feasible but needs runtime changes, not a library."
+  },
+  {
+   "q": "Megaphone dismisses dataflow replication as too resource-hungry. Was that right?",
+   "a": "For a fixed cluster, yes: x+y workers for the duration is real cost. In the cloud the trade-off flipped: renting extra capacity for minutes is cheap, and replicating then flipping is easier to make correct with failures. Kafka Streams' warm-up replicas and Materialize's replica hydration both do this. The best of both is probably bounded replication at bin granularity: warm a few bins at a time on the new owner, then cut over each at a logical time."
+  },
+  {
+   "q": "How does disaggregated state change the migration problem?",
+   "a": "If the durable state lives in shared storage, moving a key range means changing who owns it and letting the new owner read or cache-warm it, not shipping bytes from the old worker. The pause shrinks to the cutover plus the latency of cold reads. What remains is the coordination problem Megaphone solved: cutting over at a consistent logical time without stopping other keys. RisingWave's vnode remapping at barriers and Flink 2.0's file-sharing restore are two answers."
+  },
+  {
+   "q": "What limits how fine-grained Megaphone's migration can be?",
+   "a": "The bin count, fixed at start-up and capped in practice near 2^14 to 2^16 because steady-state latency rises sharply beyond that (seconds at 2^20). Per-bin size therefore grows with state, and so does the per-step spike. Skew makes it worse: one heavy key cannot be split across bins. Elastic bins with split and merge would fix the first problem; hot-key-first or on-demand migration addresses the second."
+  },
+  {
+   "q": "What happens if the migration controller is slow or crashes?",
+   "a": "F cannot route a record until the configuration frontier has passed its time, so every record, migrating or not, waits for the controller's frontier. A slow controller adds latency to the whole operator and a crashed one holding a capability stalls it. A production design needs the control input to advance automatically, for example tied to the data frontier with a timeout, and needs controller state to be recoverable."
+  },
+  {
+   "q": "Why did all-at-once migration take longer than batched for large state, even though it coordinates less?",
+   "a": "All-at-once serialises every bin immediately and queues the result for the network threads, which drain at network speed. Figure 20 shows this adds about 30 GiB per process, nearly doubling memory, and the resulting memory pressure slows everything. Batched and fluid steps wait for the previous one, which acts as flow control. The lesson is that bulk transfers need backpressure, not just bandwidth."
+  }
  ],
  "related": [
   {
    "id": "naiad-2013",
-   "why": "Megaphone is built on timely dataflow, whose timestamps and progress tracking it relies on."
+   "why": "Megaphone is built on Naiad's timely dataflow model and depends on its out-of-band progress tracking and partially ordered timestamps."
   },
   {
    "id": "apache-flink-2017",
-   "why": "Uses stop-and-restart through checkpoints for rescaling, the baseline Megaphone improves on."
+   "why": "Flink's stop-and-restart rescaling with key groups is the dominant approach Megaphone argues against, and its in-band watermarks are why the mechanism does not port directly."
   },
   {
-   "id": "streamops-2023",
-   "why": "An auto-scaling control plane whose rescaling pauses could use fine-grained migration."
+   "id": "disaggregated-state-management-in-apache-flink-2-2025",
+   "why": "Flink 2.0 makes rescaling cheap by putting state in remote storage, attacking the same pause from the storage side rather than through fine-grained migration."
   },
   {
    "id": "samza-2017",
-   "why": "Host Affinity is another way to cut state-movement cost on restart."
+   "why": "Samza's local state with changelogs and host affinity is the other classic answer to moving state: avoid moving it, and restore from a log when you must."
+  },
+  {
+   "id": "consistency-and-completeness-rethinking-distribu-2021",
+   "why": "Kafka Streams, described there, later used warm-up replicas to move tasks without stalls, the replication strategy Megaphone dismissed."
+  },
+  {
+   "id": "structured-streaming-2018",
+   "why": "Cited as a stop-and-restart system; it reassigns state only through its checkpoint directory on restart."
   },
   {
    "id": "millwheel-2013",
-   "why": "Out-of-band progress tracking that could support the same migration scheme."
-  },
-  {
-   "id": "the-dataflow-model-2015",
-   "why": "Source of the event-time and progress ideas that frontiers generalise."
+   "why": "Named as a system with out-of-band progress tracking (low watermarks computed centrally) that could host Megaphone-style migration."
   }
  ]
 }

@@ -1,270 +1,523 @@
 {
  "id": "percolator-2010",
- "tldr": "Percolator adds multi-row snapshot-isolation transactions and change notifications on top of Bigtable, so Google could update its web index one document at a time instead of re-running giant MapReduce batches. Transactions are a client-side two-phase commit whose locks and commit records live in Bigtable columns, with a timestamp oracle supplying start and commit times.",
- "why": "Rebuilding the web index with a chain of MapReduces meant every crawled document waited days, because small updates still forced a pass over the whole repository. A database could keep invariants under small updates but could not hold tens of petabytes, and Bigtable scaled but had only single-row atomicity. Percolator fills the gap, and shows how to build distributed transactions as a library over a store that has none, without a central transaction manager.",
+ "version": 2,
+ "tldr": "Percolator adds cross-row, cross-table snapshot-isolation transactions and change-triggered observers to Bigtable, so Google could update its web index document by document instead of rerunning about 100 MapReduces over the whole repository. Transactions are a client library: a timestamp oracle orders them, locks and commit records live in extra Bigtable columns, one primary lock per transaction is the single place where commit and cleanup race, and stranded locks are cleaned up lazily by whoever trips over them. It cut indexing latency a hundredfold and halved the average age of search results, at about twice the resources of the batch system and roughly 30 times the CPU per transaction of a conventional database. Verdict: the protocol became the template for transactions over a sharded key-value store (TiKV is the best-known copy), while its seconds-scale latency, central oracle and observer model were tuned for a background pipeline and needed rework everywhere else.",
+ "why": "If an interviewer asks you to add multi-row transactions to a key-value store, this is the reference design: start and commit timestamps from an oracle, prewrite and commit phases, a primary lock as the commit record, roll-forward and roll-back by readers. It is also an unusually frank account of what layering costs, and a case study in when incremental processing beats batch and when it does not.",
+ "context": "By the late 2000s Google built its web search index as a chain of roughly 100 MapReduce jobs over the whole document repository: duplicate clustering, link inversion, anchor-text attachment and so on. Batch processing made invariants easy, because every document finished one stage before any started the next, and MapReduce made it scale to tens of petabytes. But a recrawled page could not be indexed alone. Links connect new pages to old ones, so each refresh reran the pipeline over the entire repository, a document waited two to three days to appear in results, and work from the previous run was thrown away. Latency scaled with the repository, not with the update. Google kept a smaller, faster index on the side for fresh content, which added its own complexity.\n\nThe obvious alternative, storing the repository in a database and updating documents transactionally, did not fit. Parallel databases of the time scaled to hundreds of machines, not thousands, and Google's indexing data was too large for any shared-memory machine. Bigtable (2006) held the data at that scale but offered atomicity only within a row, and the indexing invariants span rows and tables: the content-hash table must agree with the duplicates table, inverted links must point to the canonical copy of a page. Without multi-row transactions, a crash between two writes leaves a permanent inconsistency in a repository that is never rebuilt from scratch.\n\nResearch systems had pieces of the answer. Sinfonia (SOSP 2007) offered mini-transactions whose read and write sets must be declared up front. CloudTPS and ElasTraS put transaction managers in front of HBase or Bigtable. Megastore, published in 2011 but in use at Google, gave serializable transactions within Paxos-replicated entity groups with slow cross-group commits. None offered general interactive transactions over an existing petabyte store with thousands of concurrent clients.\n\nPeng and Dabek's bet was that the indexing workload tolerates latency of seconds, so the transaction layer can be a thin client library with no coordinator: put locks and commit metadata in the same Bigtable as the data, take snapshot isolation rather than serializability so reads need no locks, get ordering from a single batched timestamp oracle, and clean up after crashed clients lazily. Notifications then turn the repository into a work queue. The resulting system, Caffeine, began serving Google's index in 2010.",
  "contributions": [
-  "Cross-row, cross-table snapshot-isolation transactions implemented purely as a client library over Bigtable row transactions",
-  "A lock and commit-record layout (lock, write and data columns) with a primary lock that makes commit and failure cleanup atomic",
-  "A timestamp oracle handing out strictly increasing timestamps, with batching so one machine serves about two million per second",
-  "Observers and notifications to structure incremental computation, with a distributed scan for dirty cells",
-  "A production deployment (Caffeine) with measured results: 100 times lower document latency and a 50 percent drop in the age of search results"
+  "A snapshot-isolation transaction protocol implemented entirely as a client library over Bigtable, using single-row transactions as the only atomic primitive and storing locks, data and commit records in extra columns.",
+  "The primary lock as the commit point: one designated cell per transaction where commit and cleanup race under a row transaction, which makes lazy, coordinator-free roll-forward and roll-back safe.",
+  "A timestamp oracle that serves about 2 million strictly increasing timestamps per second from one machine by preallocating ranges and batching requests, with an argument for why it makes committed writes visible to every later snapshot.",
+  "Observers and notifications: a way to structure an incremental computation as a chain of transactions triggered by column writes, with at-most-one-commit per change and message collapsing.",
+  "A production report on replacing MapReduce indexing: 100 times lower document latency, 50% fresher results, three times the index size, at about twice the resources, plus a 30 times CPU overhead estimate against a conventional database."
  ],
  "sections": [
   {
    "title": "1 Introduction",
    "page": 1,
-   "summary": "Describes why batch indexing is slow for small updates and why neither a DBMS nor Bigtable fits. Percolator offers random access to a very large repository, transactions and observers.",
+   "summary": "The introduction frames a gap between databases, which cannot hold tens of petabytes on thousands of machines, and MapReduce, which cannot process small updates individually. Index maintenance needs both: random access to a huge repository and invariants across rows that concurrent updates must not break. Rerunning the batch pipeline makes latency proportional to repository size. Percolator offers transactions with snapshot isolation and observers on top of Bigtable, and the authors scope it narrowly: only for computations that can be broken into small updates, need strong consistency and are very large.",
    "notes": [
     {
      "page": 1,
-     "quote": "reprocessing the entire web discards the work done in",
-     "kind": "context",
-     "note": "With MapReduce, latency is proportional to repository size, not to the size of the update. This is the cost Percolator is designed to remove.",
-     "refs": [
-      "mapreduce-2004"
-     ]
+     "quote": "reducing the average age of documents in Google search",
+     "kind": "result",
+     "note": "Read the two headline numbers together. Indexing latency per document fell by a factor of 100, yet the average age of a result fell by only about half, because age also counts the time between a page changing and being recrawled, which Percolator does not touch. Once indexing is fast, crawl scheduling dominates freshness. The 50% figure is a production outcome, not a benchmark, and no other number in the paper has that standing, but it comes without a distribution or a definition of age.",
+     "refs": []
     },
     {
      "page": 1,
-     "quote": "Distributed storage systems like",
-     "kind": "context",
-     "note": "Bigtable scales but gives atomicity only within one row. The index invariants (a content hash must agree with the duplicates table, for example) span rows and need multi-row transactions.",
+     "quote": "makes latency proportional to the size of",
+     "kind": "key",
+     "note": "This is the core argument, and it is about asymptotics rather than constant factors. A batch pipeline's latency is set by a full pass over the repository, so it grows with the repository no matter how small the change; an incremental pipeline does work proportional to the change. The same reasoning later drove streaming systems and incremental view maintenance. The flip side, shown in Figure 7, is that per unit of work random access is far more expensive than a sequential scan, so incremental wins only while updates are a small fraction of the data.",
      "refs": [
-      "bigtable-2006"
+      "mapreduce-2004",
+      "millwheel-2013",
+      "dbsp-2023"
      ]
-    },
-    {
-     "page": 2,
-     "quote": "Percolator was built specifically for incremental processing and is not intended to supplant existing solutions",
-     "kind": "limitation",
-     "note": "The authors scope the system carefully: results that cannot be split into small updates (sorting) belong to MapReduce, weak-consistency tasks to Bigtable, and small jobs to a DBMS."
     }
    ]
   },
   {
-   "title": "2.1-2.2 Design and transactions",
+   "title": "2 Design and 2.1 Bigtable overview",
    "page": 2,
-   "summary": "Percolator runs as three binaries on every machine: a worker, a Bigtable tablet server and a GFS chunkserver, plus a timestamp oracle and a lock service. Transactions use two-phase commit coordinated by the client, with locks stored in Bigtable.",
+   "summary": "A Percolator deployment runs a worker, a Bigtable tablet server and a GFS chunkserver on every machine, plus two small services: the timestamp oracle and a lightweight lock service used only to make the notification scan efficient. Observers are linked into the worker, which scans for changed columns and runs them. The design is explicitly shaped by scale and by relaxed latency: lazy lock cleanup can delay commits by tens of seconds and there is no global deadlock detector. Building on Bigtable fixes the data model and API, so the real work is adding what Bigtable lacks: multi-row transactions and observers.",
    "notes": [
     {
      "page": 2,
-     "quote": "The design of Percolator was influenced by the requirement to run at massive scales and the lack of a",
+     "quote": "This delay would not be acceptable in a DBMS",
      "kind": "key",
-     "note": "Latency is traded for scale. Lazy lock cleanup and no global deadlock detector add seconds of delay to conflicting transactions, which suits indexing and would not suit OLTP."
-    },
+     "note": "This sentence is the design's licence, and nearly every later critique traces back to it. Because nobody is waiting on an indexing transaction, the protocol can block readers behind stale locks until a heuristic times them out, batch lock operations for seconds, and abort rather than wait on any conflict. Systems that adopted the protocol for interactive OLTP, TiKV above all, spent years removing exactly these delays: lock TTLs with heartbeats, readers pushing a lock's minimum commit timestamp so they can proceed, and commit acknowledged after prewrite.",
+     "refs": [
+      "tidb-2020"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "2.2 Transactions",
+   "page": 3,
+   "summary": "Transactions are written as ordinary C++ against a Get/Set API and offer snapshot isolation, so reads at the start timestamp need no read locks and concurrent writes to the same cell conflict. Because Percolator is a library and any client writes Bigtable directly, locks must be stored explicitly, durably and at high throughput; Bigtable itself is the lock service. Each logical column becomes data, lock and write columns. Commit is client-coordinated two-phase commit: prewrite locks every written cell and writes data at the start timestamp, one lock being the primary; commit gets a commit timestamp and replaces the primary lock with a write record in one row transaction, which is the commit point, then does the same for secondaries. Readers that find a lock wait, and a reader that suspects the owner has died rolls the transaction forward or back by inspecting the primary.",
+   "notes": [
     {
      "page": 3,
-     "quote": "Snapshot isolation does not provide",
-     "kind": "limitation",
-     "note": "The authors name write skew openly. They choose snapshot isolation because any timestamp is a consistent snapshot, so reads need no locks beyond checking for pending ones.",
+     "quote": "has conflicted (in this case, because two URLs with",
+     "kind": "context",
+     "note": "Figure 2 is safe under snapshot isolation for a specific reason worth noticing. Two documents with the same hash both read 'no canonical URL' and both try to write the same cell, so first-committer-wins aborts one. Had the code checked one cell and written a different one, the two transactions could both commit with no conflict detected. Percolator programmers had to know which invariants SI protects, exactly the burden the SSI paper of 2008 removed for single-node databases.",
      "refs": [
-      "a-critique-of-ansi-sql-isolation-levels-1995",
       "serializable-isolation-for-snapshot-databases-2008"
      ]
     },
     {
      "page": 3,
-     "quote": "By contrast, any node in Percolator can (and does) is-",
+     "quote": "snapshot isolation are subject to write skew",
+     "kind": "critique",
+     "note": "The paper names the anomaly and moves on, without saying whether any indexing invariant was exposed to it or how programmers were told to guard against it. In a pipeline that is never rebuilt from scratch, a write skew is as permanent as the crash the transactions were introduced to prevent. Serializability over this design would need read sets checked at commit or read locks written to Bigtable, both of which would multiply the already high RPC count. Most Percolator descendants, TiKV included, also stop at snapshot isolation.",
+     "refs": []
+    },
+    {
+     "page": 3,
+     "quote": "no convenient place to intercept traffic and assign locks",
      "kind": "key",
-     "note": "Because Percolator is a library and not the storage layer, nothing sits in front of the data to grant locks. So locks must be stored durably as data, and Bigtable's replicated row transactions provide that."
+     "note": "Locks become data. Every lock is a durable Bigtable write logged to three GFS chunkservers, so committing one cell costs a read, a lock-and-data write, a write record and a lock erase, all replicated. This is the root of the 30 times CPU figure in Section 3.3. Later systems reversed the layering: TiKV and CockroachDB keep the Percolator-style metadata but run the transaction logic inside the storage nodes, where locks can be checked and written in one local step under latches, rather than across RPCs from a library.",
+     "refs": [
+      "cockroachdb-2020",
+      "tidb-2020"
+     ]
     },
     {
      "page": 4,
-     "quote": "In the first phase of commit (“prewrite”), we try to",
+     "quote": "for the transaction and contains a reference to the primary lock",
      "kind": "method",
-     "note": "Prewrite writes data and a lock at the start timestamp in every cell. It aborts if it sees a write record newer than the start timestamp (write-write conflict) or any lock at all, preferring a spurious abort to waiting."
+     "note": "Every secondary lock points to the primary, so the fate of the whole transaction is the state of one cell: a lock means undecided, a write record means committed, neither means rolled back. This replaces a coordinator's log. The choice of primary is arbitrary (the first write), and nothing is gained by choosing well, but later systems made the idea explicit: CockroachDB keeps a transaction record at an anchor key that plays the same role, and TiKV's primary key carries the transaction's status and, with async commit, the list of secondaries.",
+     "refs": [
+      "cockroachdb-2020"
+     ]
+    },
+    {
+     "page": 4,
+     "quote": "slow to release its lock after having already committed",
+     "kind": "critique",
+     "note": "Prewrite aborts on a lock at any timestamp, even one that belongs to a transaction that has already committed and is merely slow cleaning up. No-wait is the price of having no deadlock detector, and it is fine at the low contention of web indexing. Under real contention it produces repeated aborts and retries with exponential backoff, which the TPC-E experiment hits on its first hot row. TiDB added a pessimistic mode in 2019 that locks rows as statements execute, and made it the default for new clusters, because MySQL applications did not tolerate optimistic aborts.",
+     "refs": [
+      "tidb-2020"
+     ]
     },
     {
      "page": 5,
-     "quote": "Once the primary’s write is visible (line 58),",
+     "quote": "the transaction must commit since it has made a write",
      "kind": "key",
-     "note": "One lock is designated primary. Commit swaps the primary lock for a write record in a single Bigtable row transaction, and that is the commit point. Secondary cells are then updated, and can be finished by anyone because they point to the primary."
+     "note": "The commit point is a single-row transaction on the primary, and once it succeeds the transaction is committed even if the client dies before touching any secondary, because any reader that finds a secondary lock will roll it forward. So the client could acknowledge as soon as the primary commits. A commit still costs two oracle round trips and two sequential rounds of Bigtable writes. TiKV's async commit (TiDB 5.0, 2021) moved the commit point to the moment all prewrites succeed, acknowledging a round earlier, at the cost of a more delicate way to choose the commit timestamp.",
+     "refs": []
     },
     {
      "page": 5,
-     "quote": "Percolator handles this by designating one cell in every",
-     "kind": "method",
-     "note": "A cleaner and a slow committer both have to modify the primary lock, and a row transaction lets only one win. That prevents a falsely suspected client from committing while someone erases its locks."
+     "quote": "so the reading transaction must wait",
+     "kind": "critique",
+     "note": "Snapshot isolation is usually sold on non-blocking reads, but here a reader blocks. A lock with a start timestamp below the reader's might belong to a transaction that will commit with a timestamp still below the reader's, so the reader cannot know which version to return until the lock resolves. If the writer is alive this waits for its second phase; if it crashed, it waits for the liveness heuristic, potentially tens of seconds. TiKV mitigates this by letting the reader raise the lock's minimum commit timestamp above its own snapshot, so it can safely read the older version.",
+     "refs": []
+    },
+    {
+     "page": 5,
+     "quote": "It is very difficult for A to be perfectly confident in",
+     "kind": "key",
+     "note": "This is the most reusable idea in the paper. Failure detection is unreliable, so safety must not depend on it: A may wrongly decide B is dead. Both B's commit and A's rollback must change the same primary cell inside a Bigtable row transaction, so exactly one wins, and a falsely suspected B simply finds its primary lock gone and fails. The liveness heuristic only affects performance. It is the same pattern as fencing tokens or a compare-and-swap on a lease: put the decision on one linearizable location.",
+     "refs": []
     },
     {
      "page": 6,
-     "quote": "if the primary lock has been replaced by a",
-     "kind": "method",
-     "note": "A stranded secondary lock is rolled forward if its primary has a write record and rolled back otherwise. Liveness is judged by a Chubby token and a wall time in the lock, which tolerates slow-but-alive workers.",
+     "quote": "we additionally write the wall time into the lock; a lock",
+     "kind": "critique",
+     "note": "Liveness is judged by a Chubby token, which proves the process exists, plus a wall-clock time in the lock, which catches a process that exists but is stuck. Clock skew between workers or a long pause only costs performance, because safety rests on the primary. But the paper gives no timeout values, no rate of false cleanups and no data on how long readers actually wait behind dead locks, which is the tail latency that matters most for anyone reusing the design. TiKV later replaced this with explicit lock TTLs refreshed by transaction heartbeats.",
      "refs": [
-      "zookeeper-2010"
+      "chubby-2006"
      ]
     }
    ]
   },
   {
-   "title": "2.3-2.4 Timestamps and notifications",
+   "title": "2.3 Timestamps",
    "page": 6,
-   "summary": "A timestamp oracle gives snapshot isolation its ordering and is made cheap by batching. Observers run when a watched column changes, found by a scan of a notify column.",
+   "summary": "The oracle hands out strictly increasing timestamps. It persists only the top of each preallocated range, so it serves requests from memory and jumps forward after a restart, and each worker keeps one outstanding RPC to it, batching requests across transactions so that load increases batching rather than RPC count. One machine serves about 2 million timestamps per second. The section then shows why a transaction with a start timestamp later than another's commit timestamp sees its writes: the writer placed its locks before asking for the commit timestamp, so the reader finds either the write record or a lock it must wait on.",
    "notes": [
     {
      "page": 6,
-     "quote": "The oracle periodically allocates",
-     "kind": "method",
-     "note": "The oracle persists only the high end of a timestamp range and serves from memory, so after a restart timestamps jump forward but never back. Workers batch requests into one pending RPC, which scales the service to about two million timestamps per second.",
+     "quote": "Our oracle serves around 2 million timestamps",
+     "kind": "critique",
+     "note": "Throughput was never the oracle's real problem; batching makes it almost unlimited. The problems are elsewhere. It is a single point of failure the paper does not discuss, every transaction pays two round trips to one machine, and batching adds latency. In one data centre that is acceptable. Across regions it puts a wide-area round trip on every transaction for clients far from the oracle. TiDB runs its oracle in a Raft-replicated placement driver to fix availability, while Spanner replaced the oracle with TrueTime and CockroachDB with hybrid logical clocks.",
      "refs": [
-      "spanner-2012"
+      "spanner-2012",
+      "cockroachdb-2020"
      ]
     },
     {
      "page": 6,
-     "quote": "The transaction protocol uses strictly increasing times-",
-     "kind": "method",
-     "note": "A reader with start timestamp T_R always sees a writer with commit timestamp T_W below it, because the writer's locks were placed before it asked the oracle for T_W. The reader either sees the write or waits on its lock."
-    },
+     "quote": "and that W wrote locks before requesting",
+     "kind": "key",
+     "note": "This ordering is what makes Percolator respect real time: if W commits before R starts, then W's commit timestamp is below R's start timestamp and R sees W. It depends on two facts together, a single source of timestamps and locks written before the commit timestamp is drawn. Any optimisation that computes commit timestamps locally must rebuild this property, and the NCC paper (2023) catalogues protocols that lost it, calling the failure timestamp inversion. TiKV's async commit computes the commit timestamp from per-key minimums and needs an extra oracle fetch when strict real-time order is required.",
+     "refs": [
+      "ncc-2023"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "2.4 Notifications",
+   "page": 6,
+   "summary": "Observers are functions registered on columns; a write to an observed column causes the observer to run later in a separate transaction, and applications are chains of about ten observers. Unlike database triggers, observers are not atomic with the triggering write and cannot maintain invariants. The guarantee is that at most one observer transaction commits per change, enforced by an acknowledgement column that conflicts under snapshot isolation, while several changes may collapse into one run. Dirty cells are found by scanning a non-transactional notify column kept in its own locality group, with workers starting at random positions, taking advisory row locks and jumping elsewhere when they catch up with another scanner. Weak notifications, which write only the notify column, were added to avoid conflicts on hot cells.",
+   "notes": [
     {
      "page": 6,
-     "quote": "Notifications are similar to database triggers or events",
-     "kind": "definition",
-     "note": "An observer runs in a separate transaction from the write that triggered it, so notifications structure the computation but do not preserve integrity. Percolator guarantees at most one observer commit per change, and may collapse several writes into one run."
+     "quote": "they cannot be used to maintain database invariants",
+     "kind": "critique",
+     "note": "Because each observer runs in its own transaction, the pipeline as a whole is only eventually consistent: a reader of downstream tables can see a document whose clustering has been updated but whose exported index entry has not. Transactions protect each step, not the chain. That was acceptable for an index that converges continuously, but it is the main reason the observer model did not spread. Dataflow systems such as Naiad, MillWheel and later DBSP track progress with timestamps or watermarks, so a consumer can ask for a state consistent across stages.",
+     "refs": [
+      "naiad-2013",
+      "millwheel-2013"
+     ]
     },
     {
      "page": 7,
-     "quote": "To make this scan efficient, Percolator stores the notify",
+     "quote": "transaction will commit for each change of an observed",
+     "kind": "key",
+     "note": "The acknowledgement column turns snapshot isolation's write-write check into deduplication: two concurrent runs both write the ack cell, so only one commits. Combined with message collapsing, the semantics are level-triggered, not edge-triggered. An observer is told that a column changed, not what each change was, so it must recompute from current state rather than apply a delta. That makes observers idempotent and cheap under bursts, and it is why message collapsing is a feature: a popular page gets reprocessed once, not once per new inbound link.",
+     "refs": []
+    },
+    {
+     "page": 7,
+     "quote": "it has no transactional properties and serves only as",
      "kind": "method",
-     "note": "Trillions of cells exist but only millions are dirty, so notify marks sit in their own locality group and are scanned at random starting points with an advisory lock to avoid duplicates. The bus-clumping fix, where threads jump to a random place, is a nice operational detail."
+     "note": "The notify column is a hint and the acknowledgement column is the truth, a split that makes the scan simple and self-healing: a lost or duplicated notify entry costs work, never correctness, and a crashed worker loses nothing because the state lives in the table. Putting notify in its own locality group means a scan reads the millions of dirty cells rather than the trillions of data cells. The price is that discovery is polling, so latency depends on how fast scanners sweep the table rather than on an event being pushed.",
+     "refs": []
     },
     {
      "page": 7,
-     "quote": "important feature for managing conflicts",
-     "kind": "context",
-     "note": "Weak notifications write only the notify column, avoiding transactional conflicts on hot rows, at the price of allowing several observer runs for one notification."
+     "quote": "We implement this weak notification by writing only to",
+     "kind": "critique",
+     "note": "This is a quiet admission that the transactional model breaks down at hotspots. When many duplicates of a page trigger the same cluster, the transactions conflict on the notify path, so the fix is a non-transactional notification, and the advice is to split an observer in two across the hot cell. The TPC-E experiment makes the same concession by deleting the broker update. A no-wait snapshot-isolation protocol with seconds-long transactions cannot absorb contention, so the application is reshaped to avoid it.",
+     "refs": []
     }
    ]
   },
   {
-   "title": "2.5 Discussion and 3.1 Conversion from MapReduce",
+   "title": "2.5 Discussion",
    "page": 8,
-   "summary": "Percolator spends about 50 Bigtable operations per document and recovers efficiency through batching, conditional mutations and prefetching. Replacing the MapReduce pipeline with Caffeine cut latency while using more resources.",
+   "summary": "Processing one document takes about 50 Bigtable operations, where MapReduce reads many documents in one sequential read. To cut RPCs, Bigtable gained conditional mutations that perform the lock check and write in one call, and lock operations and reads are delayed by seconds to form batches per tablet server; prefetching columns predicted from past behaviour reduces reads tenfold. All calls block, and parallelism comes from thousands of threads per machine, which kept application code simple and stack traces useful but needed Linux kernel fixes.",
    "notes": [
     {
      "page": 8,
-     "quote": "Prefetching, combined with a cache of items that",
-     "kind": "method",
-     "note": "Batching reads and writes to the same tablet server hides RPC cost, and prefetching columns of the same row cuts Bigtable reads by a factor of 10. Locks wait for a few seconds to form batches, which adds latency but gives throughput."
+     "quote": "batches by delaying lock operations for several seconds",
+     "kind": "critique",
+     "note": "Deliberately adding seconds of latency per lock round is only sensible when nobody waits for the answer, and it widens the window in which other transactions can conflict, which the authors dismiss because contention is low. It also explains the 2 to 5 second average transaction latency in the TPC-E experiment. Any design reusing Percolator for user-facing work must drop this batching first, and then the RPC count it was hiding comes back, which is why later systems moved the transaction logic next to the data.",
+     "refs": []
     },
     {
      "page": 8,
-     "quote": "Early in the implementation of Percolator, we decided",
-     "kind": "context",
-     "note": "Calls are blocking and parallelism comes from thousands of threads per machine. The authors report simpler application code and better crash debugging, at the cost of kernel scalability work."
-    },
-    {
-     "page": 9,
-     "quote": "The immediate advantage, and main design",
-     "kind": "result",
-     "note": "The median document moves through Caffeine over 100 times faster than the 2 to 3 days of the old pipeline. The number of stages falls from 100 MapReduces to about 10 observers."
-    },
-    {
-     "page": 9,
-     "quote": "Compared to the system it replaced, Caffeine uses",
-     "kind": "limitation",
-     "note": "It costs about twice the resources for the same crawl rate. The argument is that the extra resources buy low latency and a larger repository, which more MapReduce capacity could not."
+     "quote": "to make all API calls blocking and rely on running",
+     "kind": "hindsight",
+     "note": "Thread-per-request at thousands of threads per machine was unfashionable in 2010, when event-driven servers were the received wisdom, and the authors report it worked: simple code, readable stack traces, good utilisation, with kernel fixes for high thread counts. Industry later converged on the same conclusion from another direction. Google worked on cheap user-level threads with kernel support, and languages added lightweight threads (Go's goroutines, Java's virtual threads in 2023) so straight-line blocking code could scale without callbacks.",
+     "refs": []
     }
    ]
   },
   {
-   "title": "3.1-3.3 Evaluation",
-   "page": 9,
-   "summary": "A synthetic clustering benchmark against MapReduce, microbenchmarks against raw Bigtable, and a TPC-E style workload that measures scaling and overhead against a conventional DBMS.",
+   "title": "3.1 Converting from MapReduce",
+   "page": 8,
+   "summary": "Caffeine, the Percolator-based indexer, crawls as many documents as the old system but moves the median document through indexing over 100 times faster, replaces about 100 MapReduces with about 10 observers, is immune to stragglers in batch passes, indexes a repository three times larger and is easier to operate. It uses about twice the resources. A synthetic clustering benchmark on 240 machines with a billion documents compares the two approaches as the crawl rate grows: at 1% of the repository per hour Percolator clusters a document in about 2 seconds against about 30 minutes for MapReduce, but Percolator saturates at about 40% per hour while MapReduce sustains over 100%.",
+   "notes": [
+    {
+     "page": 9,
+     "quote": "roughly twice as many resources to process the same",
+     "kind": "result",
+     "note": "The authors argue the extra resources buy something money could not buy in the old system: doubling MapReduce resources would at best halve latency or double index size, not both, and stragglers set a floor no hardware removes. That argument is sound, and it is the right way to evaluate incremental systems: by the latency and freshness achievable at a given cost, not by throughput. What is missing is how the resource cost scales with crawl rate and index size, which would tell another team whether the trade holds for their workload.",
+     "refs": []
+    },
+    {
+     "page": 10,
+     "quote": "in two seconds on average, or about 1000x faster",
+     "kind": "critique",
+     "note": "The authors say themselves that the ratio can be made arbitrarily large by growing the repository, so the 1000x is a property of the setup, not of Percolator. The MapReduce side is a 20 minute floor set largely by stragglers in three small jobs, and the keys are drawn uniformly, which avoids the very large clusters seen in practice. The useful content of Figure 7 is its shape: flat latency for Percolator until saturation, and a step function for MapReduce.",
+     "refs": []
+    },
+    {
+     "page": 10,
+     "quote": "increases to effectively infinity at a crawl rate of 40%",
+     "kind": "result",
+     "note": "This is the most informative point on the graph. On the same 240 machines, Percolator saturates at 40% of the repository per hour while MapReduce sustains more than 100%, so per document incremental processing costs at least two and a half times as much as streaming the data. The crossover marks where each design belongs. Real crawls refresh a small percentage per hour, so incremental wins in production, but a workload that rewrites most of its data, such as recomputing a model's features after a schema change, belongs in batch.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "3.2 Microbenchmarks",
+   "page": 10,
+   "summary": "Against raw Bigtable on a single tablet server with everything cached and Percolator's batching turned off, Percolator reads run at 94% of Bigtable's rate and single-cell write transactions at 23%. The write overhead comes from the read that checks for conflicting locks and writes, the write that adds the lock and the write that removes it; the read is the most expensive. Oracle cost is not measured because the tablet server was the bottleneck.",
    "notes": [
     {
      "page": 10,
-     "quote": "At very large crawl rates where",
+     "quote": "roughly a factor of four overhead on this benchmark",
      "kind": "result",
-     "note": "At a 1 percent hourly crawl rate Percolator clusters a document in about two seconds, about 1000 times faster than MapReduce. But above roughly 40 percent of the repository per hour the lookups saturate the cluster, while MapReduce can keep up past 100 percent, since streaming is cheaper per byte than random lookups."
-    },
+     "note": "A single-cell transaction is the worst case, because the fixed commit cost is spread over one write, so the factor of four is an upper bound for write-heavy transactions with one cell and an overestimate for large ones. Reads cost little extra because a Percolator read is still one Bigtable row operation that also looks at the metadata columns. What the table does not show is latency: the write path is two sequential rounds plus two oracle calls, and with batching on, as in production, each round waits seconds.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "3.3 Synthetic Workload",
+   "page": 11,
+   "summary": "A TPC-E-like brokerage workload, implemented with hand-built indexes and query plans over the Get/Set API, scales almost linearly from 11 to 15,000 cores and reaches 11,200 transactions per second, more than three times the best audited TPC-E result of the day. Average latency is 2 to 5 seconds with outliers of minutes, and the broker-commission update was removed because it caused repeated conflicts. The authors estimate about 30 times more CPU per transaction than the record system, attribute it to RPCs, replication and compaction in the layered stack, and show throughput recovering after a third of the tablet servers are killed.",
+   "notes": [
     {
-     "page": 10,
-     "quote": "When doing a write, Percolator in-",
-     "kind": "result",
-     "note": "A single-cell write transaction costs about four times a raw Bigtable write, since commit adds a lock read, a lock write and a lock removal. Reads cost about 0.94 of raw reads."
+     "page": 11,
+     "quote": "for the benchmark, we choose to simply omit this write",
+     "kind": "critique",
+     "note": "Look at the arithmetic: each broker row is updated about once every 5 seconds, and transactions last 2 to 5 seconds, so almost every update overlaps another and the no-wait protocol aborts them repeatedly. A row updated once every five seconds is a very mild hotspot by OLTP standards, and a lock-based database handles it easily. Omitting the write makes the throughput result possible and also makes it incomparable with audited TPC-E. The side-table aggregation the authors propose is sound, but it is a change to the application that the benchmark should have measured.",
+     "refs": []
     },
     {
      "page": 11,
-     "quote": "The relationship between performance and resource usage is essentially",
+     "quote": "uses roughly 30 times more CPU per transaction than",
      "kind": "result",
-     "note": "On a TPC-E style benchmark throughput grows linearly with cores from 11 to 15,000, reaching 11,200 transactions per second. Scalability is the point."
+     "note": "This candid estimate is the number most often quoted from the paper. It compares 15,000 commodity cores at 11,200 transactions per second with 64 Nehalem cores at 3,183, corrected for per-core speed. Part of the gap is the benchmark (no SQL engine, hand-written plans) and part is hardware price, which the authors note favours commodity machines on cost. Most of it is layering: a mutation that a database applies with a function call and a log force becomes several RPCs, three replicated log writes and later compactions.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "4 Related Work and 5 Conclusion",
+   "page": 12,
+   "summary": "Related work places Percolator between MapReduce variants that reuse previous runs or allow random reads (DryadInc and others), parallel databases it resembles in shared-nothing layout but exceeds in scale, and transactional layers over distributed stores such as Sinfonia, CloudTPS and ElasTraS, from which it differs in offering general transactions directly to applications. It notes that cross-data-centre replication is limited because Bigtable replicates each tablet independently, which would break transactional invariants. The conclusion asks how much of the 30 times overhead is fundamental.",
+   "notes": [
+    {
+     "page": 13,
+     "quote": "support for replication of tables across data centers",
+     "kind": "hindsight",
+     "note": "This limitation is the gap Spanner was built to fill. Bigtable replicated each tablet asynchronously and independently, so after a failover one region could hold half of a committed transaction. Percolator chose a single data centre and lower availability. Spanner (OSDI 2012) put each shard in a Paxos group across regions and replaced the oracle with TrueTime, so transactions could span regions with external consistency, and F1 moved Google's ads database onto it. Percolator-style designs that followed outside Google, such as TiKV, replicate each region with Raft from the start.",
+     "refs": [
+      "spanner-2012",
+      "megastore-2011",
+      "f1-2013"
+     ]
     },
     {
-     "page": 11,
-     "quote": "However, we estimate that Percolator uses roughly 30 times more CPU per transaction than",
-     "kind": "limitation",
-     "note": "A single shared-memory commercial system gets 3,183 tpsE on 64 cores. The roughly 30 times CPU overhead is the cost of layering over RPCs, replicated logs and compaction. Percolator buys capacity by adding machines, not efficiency."
+     "page": 13,
+     "quote": "is fundamental to distributed storage systems, and how",
+     "kind": "hindsight",
+     "note": "The decade since gave a partial answer: much of the overhead was not fundamental. Moving the transaction logic into storage nodes, replicating with Raft or Paxos instead of logging through a separate file system, one-phase commit for single-region transactions, and async or parallel commit reduced both CPU and latency. TiDB, CockroachDB and FoundationDB all run OLTP workloads with millisecond latencies. What remains fundamental is the network: a distributed commit needs at least one replicated round, and cross-shard reads cost RPCs that a single machine avoids.",
+     "refs": [
+      "tidb-2020",
+      "cockroachdb-2020",
+      "foundationdb-2021"
+     ]
     }
    ]
   }
+ ],
+ "evaluation": "The evaluation has three parts, and they answer different questions. The production comparison with the MapReduce indexer answers whether the system was worth building: 100 times lower median document latency, results about 50% fresher, a three times larger index, 10 observers instead of 100 MapReduces, easier operation, at roughly twice the resources. These are the most valuable numbers in the paper and the least reproducible, given as single figures with no distributions or definitions.\n\nThe synthetic clustering benchmark (240 machines, one billion documents, three clustering keys drawn uniformly from 750 million values) maps the regime boundary. Figure 7 should be read by its shape. Percolator's median latency stays near two seconds until the cluster saturates at a crawl rate of 40% of the repository per hour; MapReduce's latency is a floor of about 30 minutes set by a full pass and its stragglers, but it sustains over 100% per hour. The 1000x latency ratio is an artefact of repository size, as the authors say; the 40% versus 100% capacity gap is the real measure of what random access costs.\n\nThe microbenchmark and TPC-E-like experiment measure the price of transactions. Single-cell write transactions run at 23% of raw Bigtable on one cached tablet server with batching off; reads at 94%. TPC-E-like throughput scales almost linearly from 11 to 15,000 cores, reaching 11,200 transactions per second, with average latency of 2 to 5 seconds and outliers of minutes, and about 30 times the CPU per transaction of the leading audited system. Figure 10 shows recovery after a third of the tablet servers are killed.\n\nWhat is missing: any latency distribution; time readers spend blocked behind locks, especially locks from failed workers; abort rates under contention (the one hotspot in TPC-E was deleted rather than measured); the oracle's latency contribution and behaviour on failure; storage I/O and write amplification, hidden because the test cell shared disks with production; and version garbage collection. Baselines are thin: no comparison with Megastore, Sinfonia-style mini-transactions or a parallel database on the same hardware. The claims about incremental processing follow from the evidence. The claim that the transaction protocol is efficient enough is true only for a latency-tolerant, low-contention pipeline, which is exactly what the authors claim and no more.",
+ "strengths": [
+  {
+   "point": "A minimal, reusable commit protocol",
+   "detail": "Snapshot isolation over any store that offers linearizable single-row transactions and multi-version cells, with no coordinator to scale or recover. The primary-lock idea is simple enough to reason about and has been reimplemented many times, most prominently in TiKV."
+  },
+  {
+   "point": "Safety independent of failure detection",
+   "detail": "Commit and cleanup race on one cell under a row transaction, so a wrongly suspected client simply fails to commit. Heuristics for liveness affect only latency, which is the right division for a system on thousands of unreliable machines."
+  },
+  {
+   "point": "Honest about cost",
+   "detail": "The paper reports the 4 times write overhead, twice the resources of MapReduce, 50 RPCs per document and the 30 times CPU gap against a database, and says where MapReduce remains the better tool. Few industrial papers state their losing regime so plainly."
+  },
+  {
+   "point": "Proven at production scale",
+   "detail": "Percolator produced Google's web index from 2010, on tens of petabytes and thousands of machines, and the headline result is a production freshness improvement rather than a benchmark."
+  },
+  {
+   "point": "Notifications that tolerate failure",
+   "detail": "Storing dirty markers and acknowledgements in the table makes work discovery self-healing: lost or duplicated hints cost work, never correctness, and level-triggered semantics with message collapsing absorb bursts."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Seconds of latency by design",
+   "detail": "Batched lock and read operations, two sequential commit rounds and two oracle calls give 2 to 5 second transactions with minute-long outliers. Fine for indexing, unusable for interactive work without the changes TiKV later made, such as async commit and one-phase commit."
+  },
+  {
+   "point": "Readers block on locks, sometimes for a long time",
+   "detail": "A reader that meets a lock below its snapshot must wait, and if the writer died it waits for a Chubby check or a wall-clock timeout. The paper does not measure this tail; TiKV added lock TTLs with heartbeats and let readers push a lock's commit timestamp."
+  },
+  {
+   "point": "No tolerance for contention",
+   "detail": "No-wait aborts on any lock and seconds-long transactions mean even a row updated every five seconds causes repeated conflicts, as the TPC-E experiment shows. The responses, weak notifications and deleting the hot write, change the application rather than the protocol."
+  },
+  {
+   "point": "A central oracle",
+   "detail": "Throughput is fine, but the oracle is a single point of failure and every transaction pays two round trips to it, which is costly across regions. Spanner replaced it with TrueTime, CockroachDB with hybrid logical clocks, and TiDB replicated it with Raft."
+  },
+  {
+   "point": "Snapshot isolation only",
+   "detail": "Write skew is acknowledged and left to programmers, in a long-lived repository where any corruption is permanent. The paper does not discuss which invariants were at risk or how they were protected."
+  },
+  {
+   "point": "Expensive layering",
+   "detail": "Locks as replicated Bigtable writes, logged to three chunkservers and later compacted, plus about 50 RPCs per document, produce the 30 times CPU gap. Later systems moved the transaction logic into the storage nodes."
+  },
+  {
+   "point": "Observers give no cross-stage consistency",
+   "detail": "Each observer is a separate transaction, so downstream state is only eventually consistent with upstream, and infinite notification cycles are left to the programmer. Dataflow systems with progress tracking give stronger guarantees for multi-stage pipelines."
+  },
+  {
+   "point": "Gaps in the operational story",
+   "detail": "Garbage collection of old versions, oracle failover, cross-data-centre replication and the rate of false lock cleanups are not described, though every reimplementation had to solve them."
+  }
+ ],
+ "hindsight": "The transaction protocol aged far better than the system it was built for. **TiKV**, the storage layer of TiDB (described in the TiDB paper, VLDB 2020), adopted Percolator almost verbatim: lock, write and data column families, a primary key that decides the transaction, a timestamp oracle in its Raft-replicated placement driver. It then spent years undoing the latency assumptions: pessimistic locking (TiDB 3.0, 2019) because MySQL applications could not tolerate optimistic aborts under contention; lock TTLs with heartbeats in place of wall-clock guesses; readers that push a lock's minimum commit timestamp rather than wait; async commit and one-phase commit (TiDB 5.0, 2021) to acknowledge after prewrite. Async commit computes commit timestamps without the oracle, which reopened the real-time ordering question that Percolator's design had settled implicitly, the same pitfall NCC (2023) later called timestamp inversion. Xiaomi's Themis brought the protocol to HBase, and Yahoo's Omid took a different route on HBase with a central conflict-detecting status oracle.\n\nThe primary lock as commit record recurs widely. CockroachDB's transaction records and write intents, and its parallel commits (2019), are a close relative, and DynamoDB's transactions (2023) also encode transaction state alongside items rather than in a coordinator log. Inside Google, Spanner (2012) supplanted the design for new transactional systems: Paxos-replicated shards instead of a single-data-centre Bigtable, TrueTime instead of an oracle, two-phase locking for read-write transactions and lock-free snapshot reads, and external consistency across regions. F1 moved AdWords onto it in 2013. Percolator's limit to one data centre and its seconds-scale latency were exactly what Spanner removed.\n\nThe observer model did not spread. Incremental computation moved to streaming and dataflow systems: MillWheel (2013) and the Dataflow model (2015) at Google, Naiad's differential dataflow, and later incremental view maintenance engines such as DBSP (2023). These give explicit progress tracking and consistent multi-stage outputs that observers never had. The broader lesson, that incremental processing wins when updates are a small fraction of state and loses past a crossover point, holds and is the right way to frame any batch versus streaming decision.\n\nThe 30 times CPU figure aged as a warning more than a law. Later systems showed most of it came from layering on a file system and a storage API not designed for transactions, not from distribution itself.",
+ "future": "**Keep** the primary-record commit protocol, the principle that safety must not depend on failure detection, and lazy resolution by readers. They remain the simplest way to add transactions to a sharded, replicated key-value store.\n\n**Change:**\n- **Put the transaction logic in the storage nodes.** Check and write locks locally under latches, replicate with Raft or Paxos per shard, and avoid logging every lock through a separate file system.\n- **Replace the oracle.** Use a replicated timestamp service for single-region deployments, and hybrid logical clocks or bounded-uncertainty clocks (TrueTime, cloud clock services) across regions, while keeping the real-time ordering that the oracle gave for free.\n- **Acknowledge after prewrite.** Async or parallel commit and one-phase commit for single-shard transactions cut a round trip from every commit.\n- **Explicit liveness.** Lock TTLs refreshed by heartbeats, and readers that push writers' commit timestamps instead of waiting, to bound read tail latency.\n- **Choose isolation per workload.** Offer serializable via read-timestamp tracking per key range, so write skew is not left to programmers, and pessimistic locking for contended rows.\n- **Use a dataflow engine for the pipeline.** Keep transactions for state updates but run the incremental computation on a streaming system with watermarks and consistent outputs across stages.\n\nOpen problems: hot keys under optimistic distributed protocols, cheap serializability across shards, and version garbage collection in the presence of long-running readers.",
+ "refs": [
+  "mapreduce-2004",
+  "bigtable-2006",
+  "gfs-2003",
+  "chubby-2006",
+  "megastore-2011",
+  "spanner-2012",
+  "f1-2013",
+  "tidb-2020",
+  "cockroachdb-2020",
+  "foundationdb-2021",
+  "dynamodb-transactions-2023",
+  "ncc-2023",
+  "serializable-isolation-for-snapshot-databases-2008",
+  "millwheel-2013",
+  "the-dataflow-model-2015",
+  "naiad-2013",
+  "dbsp-2023"
  ],
  "terms": [
   {
-   "term": "Snapshot isolation",
-   "meaning": "Each transaction reads a consistent snapshot at its start timestamp and writes at a later commit timestamp; concurrent writers of the same cell cannot both commit."
-  },
-  {
-   "term": "Primary lock",
-   "meaning": "The one lock in a transaction that acts as the synchronisation point for commit and for cleanup, referenced by all secondary locks."
+   "term": "Incremental processing",
+   "meaning": "Updating derived data in proportion to the change in input, rather than recomputing it from the whole repository as a batch pipeline does."
   },
   {
    "term": "Timestamp oracle",
-   "meaning": "A service handing out strictly increasing timestamps, used for start and commit times."
+   "meaning": "A single server handing out strictly increasing timestamps, used for every transaction's start and commit timestamps. It preallocates ranges durably and batches requests."
+  },
+  {
+   "term": "Start timestamp",
+   "meaning": "The snapshot a transaction reads from, obtained from the oracle when it begins. Data written in prewrite is also stored at this timestamp."
+  },
+  {
+   "term": "Commit timestamp",
+   "meaning": "Obtained from the oracle after all prewrites succeed; the write records that make the transaction visible are stored at this timestamp."
+  },
+  {
+   "term": "Prewrite",
+   "meaning": "The first commit phase: for each written cell, in a Bigtable row transaction, check for newer write records or any lock, then write the lock and the data."
+  },
+  {
+   "term": "Primary lock",
+   "meaning": "One lock per transaction, chosen arbitrarily, whose replacement by a write record is the commit point. Secondary locks point to it, and every cleanup decision consults it."
+  },
+  {
+   "term": "Write record",
+   "meaning": "An entry in the write column at the commit timestamp that marks committed data and points to the start timestamp where the data is stored."
+  },
+  {
+   "term": "Roll-forward and roll-back",
+   "meaning": "Lazy cleanup of a stranded lock by another transaction: complete the commit if the primary has a write record, or erase the locks if the primary lock is still present and its owner looks dead."
   },
   {
    "term": "Observer",
-   "meaning": "User code invoked by Percolator when a watched column changes, running in its own transaction."
+   "meaning": "Application code registered on a column and run in its own transaction after that column is written, used to chain the stages of an incremental computation."
   },
   {
-   "term": "Write column / lock column",
-   "meaning": "Percolator metadata stored beside data in Bigtable: lock marks an uncommitted write, write points from a commit timestamp to the data's start timestamp."
+   "term": "Notify column",
+   "meaning": "A non-transactional Bigtable column marking dirty cells, scanned by workers to find observers to run; a hint only."
+  },
+  {
+   "term": "Acknowledgement column",
+   "meaning": "Per observer and observed column, the start timestamp of the observer's last successful run; conflicts on it ensure at most one run commits per change."
   },
   {
    "term": "Message collapsing",
-   "meaning": "Several changes to an observed column may trigger only one observer run."
+   "meaning": "Several writes to an observed column may trigger a single observer run, making notifications level-triggered rather than per-event."
+  },
+  {
+   "term": "Weak notification",
+   "meaning": "A notification written only to the notify column, with no transactional conflict, introduced to avoid aborts on hot cells at the cost of possibly running observers more than once."
+  },
+  {
+   "term": "Caffeine",
+   "meaning": "Google's Percolator-based web indexing system, which replaced the MapReduce indexing pipeline in 2010."
   }
  ],
  "questions": [
-  "Why does Percolator store its locks in Bigtable columns instead of a separate lock service, and what does that cost per write?",
-  "How does the primary lock make commit atomic across rows and allow safe cleanup of a crashed client's locks?",
-  "How does the timestamp oracle guarantee that a reader sees every write committed before its start timestamp?",
-  "In what regime does Percolator beat MapReduce, and what limit does the paper show beyond which MapReduce wins?",
-  "What does snapshot isolation allow that serializable isolation would not, and why do the authors accept it?"
+  {
+   "q": "What is the commit point in Percolator, and why does it make coordinator-free cleanup safe?",
+   "a": "The single-row Bigtable transaction that checks the primary lock is still present, writes the primary's write record at the commit timestamp and erases the lock. Every secondary lock points to the primary, and any cleanup must also modify the primary under a row transaction, so commit and rollback are mutually exclusive: exactly one succeeds. A reader that finds a secondary lock checks the primary and rolls forward if it committed, or rolls back if the primary lock is still there and the owner seems dead."
+  },
+  {
+   "q": "A client crashes after committing the primary but before updating any secondary. What happens?",
+   "a": "The transaction is committed, because the primary's write record exists. The secondaries still hold locks, and the next reader to meet one consults the primary, sees the write record and replaces the secondary lock with a write record at the same commit timestamp. Until then readers of those cells wait or perform the roll-forward themselves. The cost is latency for those readers, not correctness."
+  },
+  {
+   "q": "Why must a Percolator reader wait when it sees a lock, when snapshot isolation is supposed to make reads non-blocking?",
+   "a": "A lock with a start timestamp below the reader's belongs to a transaction that has not yet chosen its commit timestamp, which might still be below the reader's start timestamp. If so, the reader must see that write, so it cannot safely return the older version until the lock resolves. TiKV later let the reader raise the lock's minimum commit timestamp above its own, which guarantees the write will be invisible to it and lets it proceed."
+  },
+  {
+   "q": "Why does Percolator need a timestamp oracle, and what replaced it in later systems?",
+   "a": "It provides a single total order of start and commit timestamps that respects real time: because a writer places its locks before drawing its commit timestamp, any transaction starting afterwards sees either the write or a lock. The costs are a single point of failure and two round trips per transaction, painful across regions. TiDB replicated the oracle with Raft; Spanner used TrueTime's bounded clock uncertainty with commit wait; CockroachDB used hybrid logical clocks with uncertainty intervals and read restarts."
+  },
+  {
+   "q": "What does the 30 times CPU overhead mean, and is it fundamental?",
+   "a": "It means a transaction costs about thirty times the CPU in the layered stack (client library, RPCs, Bigtable, GFS with triple replication and compaction) as in a single shared-memory database applying the change with a function call and a log write. Part is the benchmark and hardware comparison, most is layering. Later systems such as TiDB, CockroachDB and FoundationDB put transaction logic in the storage nodes and replicate with consensus, cutting most of it; the irreducible part is network round trips for distributed commit."
+  },
+  {
+   "q": "Would you use Percolator's protocol for a user-facing OLTP service?",
+   "a": "Not as published. Seconds of batching, two sequential commit rounds, reads blocking behind locks from dead clients, and no-wait aborts under contention all hurt interactive latency. With TiKV's changes it works: no batching delay, async or one-phase commit, lock TTLs with heartbeats, readers pushing commit timestamps, and pessimistic locking for contended rows. The protocol's skeleton survives; its tuning was specific to indexing."
+  },
+  {
+   "q": "How do observers differ from database triggers, and what does that cost?",
+   "a": "A trigger runs inside the triggering transaction, so it can maintain invariants atomically. An observer runs later in its own transaction, so the triggering write and the observer's writes are not atomic and a multi-stage pipeline is only eventually consistent. In return observers are decoupled, retryable and cheap to collapse under bursts. Readers of downstream tables can see partially propagated updates, and the system offers no way to ask for a consistent cut across stages."
+  },
+  {
+   "q": "When should you choose batch processing over incremental processing, according to the paper's own data?",
+   "a": "When updates are a large fraction of the data. In Figure 7 Percolator saturates at a crawl rate of 40% of the repository per hour while MapReduce sustains over 100%, because a sequential scan costs much less per byte than random lookups with transactions. Incremental wins on latency at low update fractions and when stragglers dominate batch runs; batch wins on efficiency once most of the data changes per cycle."
+  },
+  {
+   "q": "How would you make Percolator serializable, and what would it cost?",
+   "a": "Either take read locks, which would add a replicated Bigtable write per read and make readers conflict with writers, or validate the read set at commit by checking for newer write records on every cell read, as optimistic concurrency control does, which adds a read per cell and aborts on any rw conflict. A cheaper modern route records the maximum read timestamp per key range at the storage nodes, so a write below it is pushed to a later timestamp and the writer refreshes its reads. All add RPCs to a protocol whose main cost is already RPCs."
+  }
  ],
  "related": [
   {
    "id": "bigtable-2006",
-   "why": "The storage system Percolator runs on, whose row transactions and timestamped cells make the protocol possible."
+   "why": "The storage layer Percolator extends; its single-row transactions and timestamped cells are the only primitives the protocol needs."
   },
   {
    "id": "mapreduce-2004",
-   "why": "The batch system Percolator replaces for incremental indexing."
+   "why": "The batch system Percolator replaced for indexing, and the right tool past the crossover crawl rate."
   },
   {
    "id": "spanner-2012",
-   "why": "Gives externally consistent distributed transactions with TrueTime instead of an oracle and snapshot isolation."
+   "why": "Google's successor for transactional storage: Paxos-replicated shards, TrueTime instead of an oracle, and cross-region external consistency."
   },
   {
-   "id": "a-critique-of-ansi-sql-isolation-levels-1995",
-   "why": "Defined snapshot isolation and the write-skew anomaly Percolator inherits."
-  },
-  {
-   "id": "serializable-isolation-for-snapshot-databases-2008",
-   "why": "A way to remove the write skew that Percolator's snapshot isolation permits."
-  },
-  {
-   "id": "dynamodb-transactions-2023",
-   "why": "Another distributed transaction layer built over a scalable key-value store."
+   "id": "tidb-2020",
+   "why": "Its TiKV storage layer is a direct implementation of the Percolator protocol, extended for OLTP latency and contention."
   },
   {
    "id": "cockroachdb-2020",
-   "why": "Uses a Percolator-like intent and commit-record scheme over a key-value store with serializable isolation."
+   "why": "Uses transaction records and write intents that resolve like Percolator's primary and secondary locks, with hybrid logical clocks instead of an oracle."
   },
   {
-   "id": "foundationdb-2021",
-   "why": "A transactional key-value store with a central sequencer for ordering, in contrast to Percolator's oracle over a loose store."
+   "id": "ncc-2023",
+   "why": "Names timestamp inversion, the real-time ordering failure that Percolator's oracle and lock-before-commit-timestamp order avoid."
+  },
+  {
+   "id": "millwheel-2013",
+   "why": "Google's later low-latency streaming system, which took over incremental computation with explicit progress tracking."
+  },
+  {
+   "id": "serializable-isolation-for-snapshot-databases-2008",
+   "why": "Shows how to close the write-skew gap that Percolator's snapshot isolation leaves to programmers, on a single node."
   }
  ]
 }

@@ -1,312 +1,501 @@
 {
  "id": "styx-2025",
- "tldr": "Styx runs workflows of stateful functions as serializable transactions on a streaming dataflow engine. It borrows deterministic-database ideas to avoid two-phase commit, and borrows dataflow checkpointing for exactly-once recovery. Three additions make it practical: acknowledgement shares to find where a transaction ends, a cache for re-running function chains, and early commit replies.",
- "why": "Cloud functions are stateless, so state goes to an external database, and workflows spanning several functions need their own transaction logic. Existing transactional systems (Beldi, Boki, T-Statefun) log every function call or run two-phase commit, which costs latency and throughput. Meanwhile dataflow engines give exactly-once processing but not general transactions or call graphs. Styx joins the two worlds: state lives next to the function, and a deterministic protocol gives serializability without locking in the common case.",
+ "version": 2,
+ "tldr": "Styx is a Python runtime for stateful functions that runs each client request, including every function it calls across partitions, as one serializable, exactly-once transaction. It does this by grafting a deterministic, Aria-style batch protocol onto a streaming dataflow with colocated state: a coordination-free sequencer orders requests read from Kafka, each epoch executes optimistically to discover read/write sets, non-conflicting transactions commit without locks and the rest commit in TID order under locks. Because replaying the same log reproduces the same state, Styx can reply before its snapshot is durable. Verdict: a clean synthesis with large measured gains, but the gains come mostly from colocated state against DynamoDB-backed baselines, and the determinism it depends on is assumed rather than enforced.",
+ "why": "Every microservice team eventually writes a saga, an outbox table or a pile of idempotency keys to get atomic updates across services; Styx is a serious argument that the runtime should own that problem instead. It also connects two literatures interviewers like to probe together, stream-processor fault tolerance (snapshots plus replay) and deterministic databases (Calvin, Aria), and shows exactly where each one's assumptions bite.",
+ "context": "By the early 2020s two halves of a solution existed in different communities. Stream processors such as Flink (2015 to 2017) had shown that a dataflow with **partitioned state colocated with operators**, asynchronous Chandy-Lamport-style snapshots and a replayable Kafka input gives exactly-once effects on state without any per-record logging. But they offered that guarantee for analytics pipelines written in a functional dataflow API, and their notion of a transaction stopped at a single operator's state.\n\nMeanwhile the serverless world wanted stateful functions with transactions. AWS Step Functions and Azure Durable Functions orchestrate workflows but give no isolation across them. The research systems that did give serializability paid heavily for it. **Beldi** (OSDI 2020) and **Boki** (SOSP 2021) log every function step to DynamoDB-backed logs and coordinate cross-function updates with locking and a two-phase-commit variant, so each step costs a round trip to a remote store. **T-Statefun** (2021, by the same Delft group) runs 2PC coordinators inside Flink Stateful Functions and ships state out to remote function containers. Cloudburst (2020) offered only causal consistency. All of them keep state away from the code and pay a commit protocol per transaction.\n\nThe second half came from databases. **Calvin** (SIGMOD 2012) showed that if a sequencing layer fixes the order of transactions before execution, every partition can execute deterministically and reach the same decision without a commit vote, and recovery becomes replay rather than undo. **Aria** (VLDB 2020) removed Calvin's need to know read/write sets in advance by executing a batch optimistically against a snapshot, then committing the conflict-free subset deterministically. Both assume a transaction is one stored procedure that can read and write remote partitions; neither has to discover where a transaction ends.\n\nThe Styx bet is that these fit together: a dataflow already moves events forward without rollback, and a deterministic protocol is forward-only too. What stood in the way were three gaps the paper names explicitly. Function call graphs are dynamic, so the runtime cannot know when a transaction has finished executing. Call-and-return creates cycles in what is supposed to be an acyclic dataflow. And dataflow systems expose no programming model that looks like ordinary object-oriented service code. Styx answers with entity-and-function Python APIs, an acknowledgement-share scheme for termination, and a protocol whose only global coordination is a per-epoch exchange of conflict information.",
  "contributions": [
-  "A deterministic, epoch-based transaction protocol on a dataflow runtime that gives serializable multi-function transactions with exactly-once state effects",
-  "A function acknowledgement scheme using fractional shares to detect when a transaction with an unknown call graph has finished",
-  "A function-execution cache that lets the lock-based phase re-run call chains in parallel",
-  "Early commit replies: clients get an answer before the snapshot is durable, safe because replay is deterministic",
-  "A Python object-style programming model that hides locking, retries and rollback",
-  "Evaluation on YCSB-T, Deathstar and TPC-C showing at least 10X the throughput of Beldi, Boki and T-Statefun"
+  "A runtime that executes arbitrary, dynamically formed call graphs of stateful Python functions as serializable transactions with exactly-once state effects and no transaction or retry code in the application.",
+  "A Mencius-style sequencer that assigns globally ordered transaction IDs with no messages between sequencers, plus a per-epoch counter rebalance so a busy partition's requests are not perpetually deprioritised.",
+  "An acknowledgement-share scheme, exact fractions split among asynchronous calls, that tells the root function when a call graph of unknown shape has completed.",
+  "A two-phase commit path borrowed from Aria (lock-free commit of the lowest-TID transaction per conflict, then TID-ordered locking for the rest) extended with call-graph caching so deferred chains re-run in parallel rather than hop by hop.",
+  "Early commit replies: clients learn of a commit before the snapshot covering it is durable, justified by deterministic replay from a replicated input log.",
+  "Barrier-free incremental snapshots aligned with epoch boundaries, using per-worker delta maps with background compaction, and output deduplication by deterministic TID on recovery."
  ],
  "sections": [
   {
-   "title": "1. Introduction",
+   "title": "1 Introduction",
    "page": 1,
-   "summary": "Argues that Stateful Functions-as-a-Service needs serializable transactions, low latency and a high-level model, and that no existing system provides all three. Styx combines dataflow exactly-once with deterministic transactions.",
+   "summary": "The paper frames the problem as stateful cloud applications (payments, reservations, inventory) that need cross-function transactions but are built on stateless FaaS plus external databases. It lists three requirements: end-to-end serializability across functions, low latency with high throughput, and a programming model free of locks and coordination code, and claims no prior system meets all three. It blames the slowness of Beldi, Boki and T-Statefun on two things, separating state from function logic and using locking with 2PC, and proposes Styx as a dataflow runtime that borrows from deterministic databases. Figure 1 sets the headline: an order of magnitude better median latency and throughput, two orders better p99.",
    "notes": [
     {
      "page": 1,
-     "quote": "current FaaS solutions are stateless, relying",
-     "kind": "context",
-     "note": "Stateless functions push state into external stores, so every call pays a network trip, and cross-function atomicity is left to the application. That is the source of the consistency bugs in microservices."
+     "quote": "separation of state storage and function logic, as well as the use",
+     "kind": "critique",
+     "note": "Two causes are named here, remote state and 2PC, and the rest of the paper never separates them. The latency breakdown in Table 3 suggests the first dominates: Styx's networking time (14.3 ms) is close to Boki's (16.1 ms), while state access differs by a factor of fifty. A fair reading is that colocated state buys most of the order of magnitude, and the deterministic protocol buys freedom from aborts under contention. An ablation running Styx's protocol against remote state, or 2PC against colocated state, would have told us which idea earns which share.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "2 Motivation: dataflows, determinism and the open challenges",
+   "page": 2,
+   "summary": "Section 2 argues that streaming dataflows already have three properties transactional functions need: exactly-once processing inside a closed system, state colocated with code, and coarse-grained fault tolerance through asynchronous snapshots instead of logging every function step. It then argues that deterministic database protocols are a natural fit because, like dataflows, they never roll back: once order is fixed, transactions run forward to completion. The challenges listed are the programming model, transactions without blocking the flow of data, unknown transaction boundaries in arbitrary call graphs, and cycles created by call-and-return.",
+   "notes": [
+    {
+     "page": 2,
+     "quote": "However, in the closed world of dataflow systems, exactly-",
+     "kind": "critique",
+     "note": "The closed world is doing a lot of work. Exactly-once holds from the moment a request is durably in Kafka until a reply is durably in the output topic; outside that, a client that times out and resubmits creates a second request with a new offset and a new TID, and Styx will happily execute both. So the developer is freed from idempotency inside the application but still needs a request ID at the edge, either through Kafka's idempotent producer (scoped to one producer session) or a dedup table at the gateway. The paper does not discuss this boundary.",
+     "refs": [
+      "kafka-2011"
+     ]
     },
     {
-     "page": 1,
-     "quote": "The main reason behind their inefficiency is the",
-     "kind": "limitation",
-     "note": "Beldi, Boki and T-Statefun separate state from logic and coordinate with locking and two-phase commit, so commit latency is high and throughput low. Styx attacks both causes.",
+     "page": 2,
+     "quote": "co-locating state and computation is the primary vehicle for high",
+     "kind": "hindsight",
+     "note": "This runs against the direction the stream-processing mainstream took at almost the same moment. Flink 2.0 (2025) moved operator state toward disaggregated storage on object stores precisely because colocated state made rescaling and recovery slow and tied state size to local disks. Styx sidesteps that tension by keeping everything in memory and not yet supporting rescaling. Both positions are defensible; the honest summary is that colocation wins latency and throughput while disaggregation wins elasticity and fast recovery, and Styx measures only the first pair.",
      "refs": [
+      "disaggregated-state-management-in-apache-flink-2-2025",
       "apache-flink-2017"
      ]
     },
     {
-     "page": 1,
-     "quote": "antee transactional SFaaS orchestrations. Second, deterministic",
+     "page": 2,
+     "quote": "are \"forward-only\": once the locking",
      "kind": "key",
-     "note": "Two observations drive the design: dataflow engines already give exactly-once by transparently handling failure, and deterministic database protocols avoid 2PC but were never built for arbitrary function call graphs."
+     "note": "This is the core reason determinism removes two-phase commit. In 2PC each participant may independently fail to apply its part, so the coordinator must collect votes before anyone commits, and a failure mid-protocol needs undo. If every partition sees the same ordered batch and runs deterministic code, each one computes the same commit or abort decision for every transaction locally, so there is nothing to vote on, and a crash is repaired by re-running the same input. The price is that the order must be fixed before execution and the code must be deterministic, which become the two assumptions everything else in Styx rests on.",
+     "refs": [
+      "calvin-2012"
+     ]
     }
    ]
   },
   {
-   "title": "2-3. Why dataflows, and the programming model",
-   "page": 2,
-   "summary": "Lists what dataflows provide (exactly-once, state co-location, coarse-grained fault tolerance) and what needs fixing (programming model, transactions, deterministic protocol for call graphs, cycles). Then introduces entities, functions and operators in Python.",
+   "title": "3 Programming model",
+   "page": 3,
+   "summary": "Developers define operators that own partitioned entities addressed by an application key, and async Python functions that read and write their own entity's state through a context and call other entities' functions synchronously or asynchronously. A client request starts a transaction that spans every function it transitively calls; raising an uncaught exception aborts the whole thing and rolls back writes made anywhere in the call graph. Exactly-once function calling means the application contains no retries, timeouts or idempotency logic.",
    "notes": [
     {
-     "page": 2,
-     "quote": "Coarse-Grained Fault Tolerance. To ensure atomicity at the",
-     "kind": "method",
-     "note": "Existing SFaaS logs each function call before the next, which costs a round trip per call. Dataflows snapshot asynchronously, so the common path has no extra logging."
-    },
-    {
-     "page": 2,
-     "quote": "Deterministic Transactions on Streaming Dataflows. Unlike",
-     "kind": "key",
-     "note": "A deterministic database ends in the same state for the same ordered transactions. The protocols are forward-only: once the order or read and write sets are known, transactions run and are never rolled back, which matches how data moves through a dataflow."
-    },
-    {
      "page": 3,
-     "quote": "Functions calling other functions and receiving responses introduce cycles in the dataflow graph.",
-     "kind": "limitation",
-     "note": "Calls that return values create cycles, and cycles in a dataflow can deadlock. Styx must handle that rather than assume a DAG."
-    },
-    {
-     "page": 3,
-     "quote": "Each entity directly maps to a dataflow operator",
-     "kind": "definition",
-     "note": "An entity is an object with a unique key and its own state, partitioned across workers by key. Functions run next to the entity's state, and state names are namespaced, for example entities://Hotel/hotel53."
+     "quote": "Functions calling other functions and receiving",
+     "kind": "critique",
+     "note": "The cycle problem is named here but never really solved as a dataflow problem. In the implementation workers call each other's functions directly over TCP and the coordinator handles cross-worker commit decisions, so the dataflow graph is closer to a set of partitioned actors with an epoch-based commit layer than to a Flink-style DAG of operators. That is a reasonable engineering choice, but readers expecting a dataflow technique for cycles (Naiad's timestamps for loops, or Faucet-style flow control) will not find one, and the 'streaming dataflow' framing claims more continuity with Flink than the architecture has.",
+     "refs": [
+      "naiad-2013"
+     ]
     },
     {
      "page": 4,
-     "quote": "Styx’s programming model allows transaction aborts by raising an uncaught exception.",
+     "quote": "allows transaction aborts by raising an uncaught exception.",
      "kind": "method",
-     "note": "A function raises an exception and Styx rolls back the whole transaction, including state changes already made by other functions in the call graph, then replies with the message."
+     "note": "Application aborts are cheap in a deterministic design because they are also deterministic: every worker that executes the function on the same state raises the same exception, so no vote is needed to agree on the abort. The rollback of a remote function's writes (the flight reservation in the example) is equally simple because nothing is written to committed state until the epoch's commit phase; the paper also removes aborted transactions from the read/write sets so they do not block others. Contrast Beldi and Boki, where an abort after some steps have logged writes to DynamoDB requires compensating work.",
+     "refs": []
     }
    ]
   },
   {
-   "title": "4. Architecture and the transaction pipeline",
+   "title": "4 Architecture",
+   "page": 4,
+   "summary": "A coordinator manages workers, health, partition placement and the per-epoch exchange; each worker runs two coroutines, a sequencer that ingests requests for its partitions from Kafka and a function executor that processes sequenced batches. Entities are hash-partitioned by key. Kafka is both the durable, replayable input and the output channel for replies; MinIO (an S3 clone) stores incremental snapshots. The transaction pipeline runs in epochs with four steps: sequencing, call-graph discovery, lock-free commit and lock-based commit.",
+   "notes": [
+    {
+     "page": 4,
+     "quote": "queue to be able to deterministically replay messages based on",
+     "kind": "key",
+     "note": "Kafka is Styx's write-ahead log. Every durability argument in the paper, including early replies and replay recovery, reduces to the request being replicated in Kafka before Styx acts on it, which in practice means producers writing with acks=all and enough in-sync replicas. That moves the durable-commit latency to the produce path, outside Styx's own accounting, and it means Styx has no internal replication at all: losing a worker loses its in-memory state until replay. Calvin made the same move, replicating the input rather than the state, but replicated its sequencer itself.",
+     "refs": [
+      "kafka-2011",
+      "calvin-2012"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "5 Sequencing and function execution",
    "page": 5,
-   "summary": "A coordinator manages workers, a replayable Kafka queue feeds requests, and a durable store keeps snapshots. Each epoch runs sequencing, execution, a lock-free commit and a lock-based commit.",
+   "summary": "Sequencers assign TIDs as sid + lc * n_seq, interleaving their sequences into one global order with no communication, after Mencius. Because a busy sequencer's counter runs ahead, the coordinator raises every counter to the maximum at the end of each epoch. The sequence itself is not logged because the input is already in Kafka. Each epoch (1 ms or 1,000 transactions by default) executes all its transactions against the epoch's starting state to discover read/write sets, and an acknowledgement-share scheme with exact fractions tells each root function when its call graph has finished.",
    "notes": [
     {
-     "page": 4,
-     "quote": "systems (e.g., from a REST gateway API). Styx requires the input",
-     "kind": "definition",
-     "note": "A replayable input queue is essential: after a failure the same requests are replayed in the same order, which is what lets the sequencer reproduce the same transaction order and enables early replies."
+     "page": 5,
+     "quote": "allowing Styx to acquire a global sequence",
+     "kind": "method",
+     "note": "The trick is that a total order does not require agreement if each sequencer owns a residue class of the integers: sequencer 1 issues 1, 4, 7, sequencer 2 issues 2, 5, 8, and so on. The order is fixed the moment a request is stamped. Two consequences follow. TID order reflects arrival position within each sequencer, not real time across sequencers, so the paper claims serializability, not strict serializability (the per-epoch counter bump probably gives real-time order across epochs, but the paper does not argue it). And at equal counters sequencer 1 always wins, a small systematic bias under contention.",
+     "refs": []
     },
     {
-     "page": 4,
-     "quote": "Styx employs an epoch-based transactional protocol that concur-",
-     "kind": "method",
-     "note": "Four phases per epoch: sequence transactions and give them IDs, execute them while recording read and write sets and the call graph, commit the non-conflicting ones without locks, then commit the conflicting ones with locks in ID order."
+     "page": 5,
+     "quote": "Mitigating Sequence Imbalance",
+     "kind": "critique",
+     "note": "The fix for imbalance needs the coordinator to see every sequencer's counter at the end of every epoch, so sequencing is coordination-free only within an epoch. Combined with the conflict exchange in the commit phase, every epoch involves a global round through one coordinator, every millisecond. That is the real scalability ceiling of the design: a slow or paused worker delays the epoch for all, and the coordinator is a single point through which 2 x |W| messages flow per epoch. The scaling experiment stops at 32 one-CPU workers, which is too small to show where this bites.",
+     "refs": []
     },
     {
-     "page": 4,
-     "quote": "The worker consists of two primary coroutines.",
+     "page": 6,
+     "quote": "is either set by a time interval (by default, one millisecond) or by",
+     "kind": "context",
+     "note": "Epoch length is the main tuning knob, and it pulls two ways. Longer epochs amortise the coordinator round and raise throughput, but they also raise the latency floor and, because every transaction in an epoch reads the same starting snapshot, they increase the number of conflicts that must fall through to the slower lock-based phase. Calvin used 10 ms batches; Aria showed throughput rising with batch size until contention dominated. The paper reports no sensitivity study, so the 1 ms and 1,000-transaction defaults should be read as chosen for these workloads rather than general.",
+     "refs": [
+      "calvin-2012"
+     ]
+    },
+    {
+     "page": 6,
+     "quote": "if we used floats instead of fractions",
+     "kind": "context",
+     "note": "The scheme is an old one: it is weight-throwing termination detection (Huang, 1989; Mattern's credit recovery is the same idea), where the root holds weight 1, splits it among spawned work and detects termination when all weight has returned. Using exact rationals is right, though dyadic fractions would also be exact if fan-out were split in powers of two. The paper's first justification, that otherwise the root cannot know how many acks to expect, is weaker than stated: Dijkstra-Scholten style counting, where each node reports how many children it spawned, also works. Weights win because they need only one message per terminal call.",
+     "refs": []
+    },
+    {
+     "page": 6,
+     "quote": "executes all the sequenced transactions on a",
      "kind": "method",
-     "note": "One coroutine sequences incoming requests and another processes them. Coroutines let a single thread make progress on other transactions while one waits for a network or state call."
+     "note": "This is Aria's execution phase: every transaction in the batch reads the epoch's starting state and writes only into a private buffer, so no transaction sees another's writes and execution needs no locks. The cost is that two transactions touching the same key in one epoch will always conflict even if a serial order would have been harmless. Aria softens this with deterministic reordering, which commits some transactions with only read-after-write dependencies by placing them earlier in the logical order. Styx states a stricter rule (any write-read or write-write overlap defers the higher TID) and does not mention reordering, so it likely defers more transactions than Aria would.",
+     "refs": []
     }
    ]
   },
   {
-   "title": "5. Sequencing and function execution",
+   "title": "6 Committing transactions",
    "page": 6,
-   "summary": "Sequencers assign transaction IDs without coordinating, an imbalance fix keeps priorities fair, and a fractional acknowledgement scheme finds where each transaction ends.",
+   "summary": "After discovery, the lowest-TID transaction in each conflict commits without locks, and workers exchange their local conflict sets through the coordinator so every worker has the same global view of which transactions were deferred. Deferred transactions then acquire locks in TID order and re-run; if a transaction's read/write set changes on re-execution it is aborted and retried in the next epoch. Call-graph caching lets a deferred chain whose parameters and read/write sets are unchanged re-run its functions locally and in parallel instead of sequentially. Determinism then justifies replying to clients as soon as an epoch commits in memory.",
    "notes": [
     {
-     "page": 5,
-     "quote": "allowing Styx to acquire a global sequence with-",
-     "kind": "method",
-     "note": "Calvin's sequencers exchange O(n^2) messages. Styx, like Mencius, gives each sequencer an interleaved ID space (sid + counter * number of sequencers), so no communication is needed."
-    },
-    {
-     "page": 5,
-     "quote": "Mitigating Sequence Imbalance. In case a single sequencer 𝑆 1 re-",
-     "kind": "method",
-     "note": "A busy sequencer's counter races ahead, giving its transactions larger IDs and lower priority. The coordinator broadcasts the maximum counter each epoch to rebalance, which reduces p99 latency."
-    },
-    {
-     "page": 6,
-     "quote": "Styx’s runtime executes all the sequenced transactions on a snapshot",
-     "kind": "method",
-     "note": "Epoch size defaults to 1 ms or 1000 transactions. Executing on a snapshot reveals the read and write sets, which the commit phases need."
-    },
-    {
-     "page": 6,
-     "quote": "each asynchronous function call of a given transaction is assigned an ack_share",
+     "page": 7,
+     "quote": "transaction with the lowest transaction ID will succeed to commit",
      "kind": "key",
-     "note": "In a function-based system nobody knows the call graph in advance. The root starts with a whole share (1) and each caller splits its share among callees. Leaves send theirs back, and when the root has shares summing to 1 the transaction is done."
+     "note": "This rule is what makes commit decisions local. Given the same global conflict information, every worker independently computes the same winner for every conflict, so the only coordination is the exchange of conflicts, not a vote per transaction. It also explains Styx's behaviour under contention: nothing ever aborts for concurrency reasons, but a hot key means most of an epoch loses the lock-free phase and runs a second time under locks, in TID order. That is graceful degradation in throughput rather than an abort storm, which is the property Table 2 rewards.",
+     "refs": []
     },
     {
-     "page": 6,
-     "quote": "we used floats instead of fractions",
+     "page": 7,
+     "quote": "read/write set changes in this phase, Styx aborts the",
+     "kind": "critique",
+     "note": "This is the dependent-transaction problem every deterministic database has. Calvin handled it with reconnaissance reads (OLLP) and a restart if the guess was wrong; Styx re-discovers in the next epoch. A transaction whose keys depend on data that hot transactions keep changing, for example reading a pointer or a queue head and then following it, can be pushed back epoch after epoch with no bound on its latency. None of the benchmarks have that shape: YCSB-T and the TPC-C transactions as rewritten touch keys known from their arguments. The paper neither measures how often re-scheduling happens nor caps it.",
+     "refs": [
+      "calvin-2012"
+     ]
+    },
+    {
+     "page": 7,
+     "quote": "can cache input parameters during the lock-free commit phase and",
      "kind": "method",
-     "note": "Three calls with floats would sum to 0.99, never 1. Using exact fractions avoids the rounding trap. Distributed futures were rejected because they either need the whole call graph or turn the calls synchronous."
+     "note": "Caching is speculation with validation. In the discovery phase Styx records each function's call arguments and read/write set; in the lock-based phase each worker re-invokes its functions directly with the recorded arguments, in parallel, and the transaction commits only if every function reproduces the same arguments and keys. A deep chain of five sequential calls becomes one parallel round. The idea is sound, but there is no ablation, so we do not learn how often the cache hits on real workloads or what it contributes to the TPC-C results, where NewOrder makes 20 to 50 calls and is exactly the case it targets.",
+     "refs": []
+    },
+    {
+     "page": 7,
+     "quote": "to give early commit replies: the client can receive the reply even",
+     "kind": "key",
+     "note": "Early replies are the paper's most consequential idea and its most fragile one. The argument: the request is durable in Kafka, the sequence is a deterministic function of the log, and functions are deterministic, so whatever was committed in memory will be recomputed identically after a crash. Each premise must hold exactly. A function that reads the clock, draws a random number, iterates a Python set of strings (whose order depends on per-process hash randomisation) or calls an external service can produce a different result on replay than the one the client was already told. Flink's transactional sinks hold output until the checkpoint precisely because Flink cannot assume this.",
+     "refs": [
+      "apache-flink-2017"
+     ]
     }
    ]
   },
   {
-   "title": "6. Conflict resolution, caching and early replies",
-   "page": 7,
-   "summary": "Non-conflicting transactions commit lock-free, and the rest commit under locks in ID order. A cache avoids re-running long chains, and determinism allows early replies.",
+   "title": "7 Fault tolerance",
+   "page": 8,
+   "summary": "Snapshots are taken at epoch boundaries, which are already consistent cuts, so no barrier markers are needed. Each worker writes a delta map of keys changed since the last snapshot together with Kafka input and output offsets and sequencer counters, asynchronously, and compacts deltas in the background. Recovery rolls every worker back to the last complete snapshot, rewinds Kafka, restores counters and the logged epoch sizes so the same sequence is regenerated, replays, and suppresses replies already present in the output topic by TID. A lemma argues exactly-once state effects, and a section sketches how a write-ahead log could make randomness and external calls deterministic.",
    "notes": [
     {
-     "page": 7,
-     "quote": "only the transaction with the lowest transaction ID will succeed to commit",
-     "kind": "method",
-     "note": "On a conflict the lowest transaction ID wins and the others are queued for the lock-based phase in their original order. Workers share conflict sets through the coordinator (2 times the number of workers in messages), so each can decide locally."
+     "page": 8,
+     "quote": "for a barrier to enter the system in order to take a snapshot since",
+     "kind": "context",
+     "note": "The claim of barrier-free snapshots is true but slightly misleading. Flink injects barriers because its operators run asynchronously and have no common point where all of them have processed the same input. Styx has such a point every millisecond because the epoch protocol is itself a global barrier, paid on every epoch rather than every checkpoint. The snapshot is free because synchronisation has already been bought for the commit protocol. This is the same reason Calvin and Aria could checkpoint cheaply, and it is the trade an epoch-based design always makes: a global sync point is a latency tax and a free consistent cut.",
+     "refs": [
+      "distributed-snapshots-1985",
+      "apache-flink-2017"
+     ]
     },
     {
-     "page": 7,
-     "quote": "Then, it reruns all transactions concurrently since",
+     "page": 8,
+     "quote": "map is a hash table that tracks the changes in a worker’s state",
      "kind": "method",
-     "note": "In the lock-based phase locks are taken in TID order and transactions rerun. If a re-run changes a read or write set, the transaction is aborted and retried next epoch."
+     "note": "Delta maps are a simple form of incremental checkpointing: only keys touched since the last snapshot are written, and the store compacts them like an LSM tree with one level. The paper notes the execution thread must pause briefly to copy the delta, which is why latency blips appear in Figure 13. Two limits are implied. All state lives in Python dictionaries in memory, so state size is bounded by RAM across workers (the 20 GB TPC-C run used 100 workers, roughly 200 MB each). And recovery must merge uncompacted deltas before resuming, so a long compaction interval trades steady-state cost for recovery time.",
+     "refs": []
     },
     {
-     "page": 7,
-     "quote": "Potential for Caching. During our early experiments, we noticed",
-     "kind": "method",
-     "note": "Re-running a chain such as F1, F2, F4, F6 is sequential and slow. If the call parameters and RW sets are unchanged, workers can re-invoke each function locally and concurrently from cached values, with only acknowledgements sent."
+     "page": 8,
+     "quote": "Logging the epoch sizes is needed due to",
+     "kind": "critique",
+     "note": "This detail carries more weight than its placement suggests. Epoch boundaries depend on timing (1 ms or 1,000 transactions), and which transactions share an epoch decides which conflicts occur and so which transactions commit in which phase. If a crash loses the record of an epoch's size, replay can group the same log differently and reach a different state, even with perfectly deterministic functions. Early replies are therefore safe only if each epoch size is durable before that epoch's replies leave. The paper does not say where this log lives or whether it is written synchronously, which is the one place the early-reply argument needs spelling out.",
+     "refs": []
     },
     {
-     "page": 7,
-     "quote": "This determinism enables Styx to give early commit replies",
-     "kind": "key",
-     "note": "Normally a client waits until a snapshot or log is durable. Here, replaying the same ordered requests gives identical effects, so the reply can go out right after commit. This depends on the input queue replaying in the same order."
+     "page": 9,
+     "quote": "The state mutations of committed transactions in Styx",
+     "kind": "critique",
+     "note": "The lemma's proof assumes FIFO input, deterministic requests, atomic updates and reliable communication, then concludes that replaying the same input from the same state gives the same state. That is a restatement of the assumptions rather than a proof about Styx's protocol. It never touches the parts that could break determinism: the lock-free and lock-based phases, caching, the conflict exchange, epoch-size logging or rebalanced counters. A model-checked specification (TLA+ is the usual tool for protocols of this size) or a deterministic-simulation test harness would have been far more convincing evidence.",
+     "refs": [
+      "foundationdb-2021"
+     ]
+    },
+    {
+     "page": 10,
+     "quote": "log the idempotency key and the TID in the WAL before calling the",
+     "kind": "critique",
+     "note": "The sketched handling of external calls has a gap that comes from Styx's own execution model. A function runs speculatively in the discovery phase, may run again in the lock-based phase against different state, and may be pushed to the next epoch. If the external call is keyed by TID, the second execution reuses the first call's logged response even when its arguments have changed; if it is keyed by arguments, the external system sees several calls for one transaction. Either way, side effects issued during speculative execution do not compose cleanly with optimistic re-execution. Durable-execution systems such as Temporal avoid this by never re-executing a step whose result is recorded.",
+     "refs": []
     }
    ]
   },
   {
-   "title": "7. Fault tolerance",
-   "page": 9,
-   "summary": "Snapshots are aligned to epoch ends, kept as incremental delta maps and compacted. Recovery rolls back to the last snapshot and replays deterministically, with output deduplication using transaction IDs.",
+   "title": "8 Evaluation",
+   "page": 10,
+   "summary": "Styx is compared with Beldi, Boki (with Halfmoon's logging) and T-Statefun on YCSB-T bank transfers over 10,000 keys, two DeathStarBench workloads (travel reservation, movie review) and TPC-C NewOrder and Payment rewritten as function calls, with 112 CPUs per system and external services replicated three times. It reports about 20x the throughput of T-Statefun on YCSB-T, 30x and 35x Boki on DeathStar, 3,000 TPS with sub-second p99 on TPC-C at 100 warehouses, abort rates of 40 to 70% for Beldi and Boki under skew, a latency breakdown, near-linear scaling to 32 workers, negligible snapshot overhead and about 2.5 s of recovery after a worker reboot.",
    "notes": [
     {
-     "page": 8,
-     "quote": "workers do not need to wait",
-     "kind": "method",
-     "note": "Unlike Chandy-Lamport style barriers, the end of an epoch is already a consistent cut. The snapshot holds committed state, queue offsets and sequencer counters, so no markers need to travel through the graph."
+     "page": 10,
+     "quote": "instance at AWS, which does not state the amount of resources",
+     "kind": "critique",
+     "note": "The 112-CPU budget is equal only on paper. DynamoDB for Beldi and Boki, and Kafka plus MinIO for Styx and T-Statefun, sit outside it and are not measured. More importantly, DynamoDB is a remote managed service with single-digit-millisecond request latency, while Styx's state is a dictionary lookup. The comparison therefore measures two architectures, not two transaction protocols, which the authors would say is the point. But it means the headline multiples say little about how Styx would fare against a system that also keeps state local.",
+     "refs": []
     },
     {
-     "page": 8,
-     "quote": "A delta map is a hash table that tracks the changes in a worker’s state",
-     "kind": "definition",
-     "note": "Only changes in the interval are written, and deltas are compacted in the background. Cost is linear in the number of changed keys, not the total state."
+     "page": 10,
+     "quote": "splitting the NewOrder transaction into 20-50",
+     "kind": "critique",
+     "note": "Rewriting NewOrder as one function call per order line is faithful to the SFaaS style but turns a stored procedure into dozens of messages, and only Styx can run it, so the result has no baseline. For scale, in-memory OLTP engines of a decade earlier ran TPC-C at hundreds of thousands of transactions per second on a single 32-core machine (Silo, SOSP 2013), and Calvin and Aria report far higher figures than 3,000 TPS. The missing comparison is the obvious one: a partitioned database with stored procedures, or Calvin itself, on the same hardware. Without it we cannot tell how much the function-call model and the Python runtime cost.",
+     "refs": [
+      "calvin-2012"
+     ]
     },
     {
-     "page": 8,
-     "quote": "Logging the epoch sizes is needed due to Styx ’s varying epoch sizes",
-     "kind": "method",
-     "note": "Epoch boundaries vary with load, so the epoch sizes are logged. After a crash the sequencer replays the same epochs and rebuilds the identical global order."
+     "page": 11,
+     "quote": "the rest by ~5-10x in terms of effective throughput",
+     "kind": "result",
+     "note": "This is the fairest number in the paper and smaller than the headline. Beldi and Boki use no-wait style locking and abort under contention, so their raw throughput overstates useful work; committed throughput (Table 2) is the right metric, and at Zipf 0.999 Styx leads by 5 to 10 times rather than the order of magnitude in Figure 1. T-Statefun, which like Styx never aborts for contention, is shown only at 700 TPS. Note also that the paper calls the policy 'no-wait-die', which conflates two different schemes; no-wait aborts immediately on a conflict, while wait-die lets older transactions wait.",
+     "refs": []
     },
     {
-     "page": 9,
-     "quote": "Lemma 7.1. The state mutations of committed transactions in Styx",
-     "kind": "key",
-     "note": "The proof rests on four assumptions: FIFO replayable input, deterministic requests, deterministic sequencing and atomic updates. Replay from the snapshot offsets then yields the same state exactly once."
+     "page": 12,
+     "quote": "location of processing and state led to minimal state access latency",
+     "kind": "result",
+     "note": "Table 3 is the most informative measurement and is worth reading against the headline. At 100 TPS Styx's median latency is about 15 ms, of which 14.3 ms is networking and 0.32 ms state access; Boki spends 16.1 ms on networking and 15.7 ms on state, Beldi 89.6 ms on state. So the protocols cost roughly the same network time and the difference is almost entirely where state lives. The 14 ms of networking for a transfer between two keys is also large for an in-memory system: it is Kafka in, a 1 ms epoch, coordinator rounds and Kafka out, which marks the floor this architecture can reach.",
+     "refs": []
     },
     {
-     "page": 9,
-     "quote": "does not send a reply again to the egress topic for",
-     "kind": "method",
-     "note": "On recovery Styx compares the egress topic's last offset with the snapshot's output offset and skips replies for transactions already answered. Deterministic TIDs make this deduplication possible."
-    },
-    {
-     "page": 9,
-     "quote": "Styx requires that the functions authored by developers are also deterministic",
+     "page": 12,
+     "quote": "Each worker is assigned 1 CPU each and",
      "kind": "limitation",
-     "note": "Randomness and external calls break determinism. The fix is a write-ahead log of random values and external call results with idempotency keys, cleared after each snapshot."
+     "note": "Scaling is shown from 2 to 32 workers with one CPU and one million keys each, varying the share of multi-partition transactions. Near-linear growth here is encouraging, but 32 single-core Python processes is a small cluster, and the per-epoch coordinator round grows with the number of workers. The experiment reports only peak throughput, not how latency or epoch duration changes as workers are added, which is where a global epoch design would show strain first. A run at a few hundred workers, or with one worker deliberately slowed, would test the design's real limits.",
+     "refs": []
+    },
+    {
+     "page": 12,
+     "quote": "It takes Styx’s coordinator roughly a",
+     "kind": "result",
+     "note": "Recovery takes about 2.5 seconds, of which roughly one second is failure detection, with four workers, one million keys and a 1-second snapshot interval. Two caveats. Every worker rolls back to the last snapshot, not just the failed one, so a single crash stalls the whole cluster; and the evaluation's default 10-second interval would mean replaying up to ten times as much input. With no state replicas, availability after a failure depends entirely on replay speed, which is why the authors list Calvin-style active replication as future work.",
+     "refs": [
+      "calvin-2012"
+     ]
     }
    ]
   },
   {
-   "title": "8. Evaluation",
-   "page": 12,
-   "summary": "Compares Styx with Beldi, Boki and T-Statefun on YCSB-T, Deathstar and TPC-C with 112 CPUs, then looks at skew, scaling, snapshots and recovery.",
+   "title": "9-10 Related and future work",
+   "page": 13,
+   "summary": "Related work groups transactional SFaaS (Beldi, Boki, Halfmoon, T-Statefun) against eventually consistent systems (Cloudburst, Netherite, Unum), places Styx near Ciel and Noria among dataflow systems, and names Aria as the protocol's source with Starry and Lotus as alternatives. Future work lists elasticity through state migration, Calvin-style replication for high availability, and support for nondeterministic functions.",
    "notes": [
     {
-     "page": 11,
-     "quote": "transaction latency. As depicted in Figure 10, Styx outperforms its",
-     "kind": "result",
-     "note": "At least an order of magnitude: about 20X over T-Statefun on YCSB-T, 30X over Boki on Deathstar travel and 35X on movie review. TPC-C, with 20 to 50 function calls per transaction, only runs on Styx and reaches 3K TPS at sub-second p99."
-    },
-    {
-     "page": 11,
-     "quote": "Beldi and Boki follow a no-wait-die con-",
-     "kind": "result",
-     "note": "Under high contention Beldi and Boki abort 40 to 70% of transactions, while Styx and T-Statefun run everything to completion. At Zipfian 0.999 Styx keeps at least 2000 TPS, about 5 to 10X their effective throughput."
-    },
-    {
-     "page": 12,
-     "quote": "Styx’s co-location of processing and state led to minimal state access latency",
-     "kind": "result",
-     "note": "The runtime breakdown explains the gap: Styx spends 2.2% of median latency on state access, against 47.7% for Boki and 60.9% for Beldi. Separating state from compute is the main cost."
-    },
-    {
-     "page": 12,
-     "quote": "Styx retains near-linear scalability.",
-     "kind": "result",
-     "note": "Throughput scales near-linearly with workers, with the expected drop as multi-partition transactions increase."
-    },
-    {
-     "page": 12,
-     "quote": "It takes Styx’s coordinator roughly a second to detect the failure.",
-     "kind": "result",
-     "note": "Recovery of a rebooted worker adds about 2.5 seconds of latency, then throughput catches up on the backlog. Snapshots barely affect throughput, but add a small latency bump from copying deltas."
+     "page": 13,
+     "quote": "cation is only applied in the snapshot store and the Input/Output",
+     "kind": "hindsight",
+     "note": "The two items listed as future work, replication and elasticity, are exactly the ones that decided the fate of the deterministic databases Styx builds on. Calvin's commercial descendant, FaunaDB, added geo-replication and a managed service, and still announced in 2025 that it was shutting the service down; SLOG and Detock (SIGMOD 2023) spent years on making deterministic ordering work across regions. Meanwhile the durable-execution products that won developers (Temporal, Restate, DBOS) offer weaker isolation but run on ordinary databases. Styx's challenge is less the protocol than everything operational around it.",
+     "refs": [
+      "detock-2023",
+      "calvin-2012"
+     ]
     }
    ]
   }
+ ],
+ "evaluation": "The evaluation asks four questions: comparison with serializable SFaaS systems, behaviour under skew, scalability and the cost of snapshots and recovery. Every system gets 112 CPUs with 2 GB each, data fits in memory, Styx and T-Statefun snapshot every 10 seconds, and external services (DynamoDB, Kafka, MinIO) are replicated three times but not counted. Latency is measured from Kafka ingress to Kafka egress for Styx and T-Statefun and gateway to gateway for Beldi and Boki.\n\nThe figures to read are these. **Figure 10** gives latency against offered load: Styx's p99 stays flat until roughly 20 times T-Statefun's saturation point on YCSB-T and 30 to 35 times Boki's on DeathStar. **Table 2 and Figure 11** handle contention honestly by separating abort-based systems from run-to-completion ones; at Zipf 0.999 Styx still commits at least 2,000 TPS, 5 to 10 times the others' committed rate, with latency rising only above Zipf 0.99. **Table 3** decomposes median latency at 100 TPS and is the key to interpreting everything else: Styx spends 0.32 ms on state access against 15.7 ms (Boki) and 89.6 ms (Beldi), and about the same time on networking as Boki.\n\nWhat is missing matters more than usual:\n\n- **No database baseline.** Calvin, Aria, VoltDB or a partitioned Postgres with stored procedures on the same 112 CPUs would show whether the SFaaS model and the Python runtime are cheap or expensive relative to the state of the art in OLTP. TPC-C at 3,000 TPS suggests the gap is large.\n- **No ablations.** Call-graph caching, early replies, ack shares and counter rebalancing are the paper's contributions, yet none is switched off to measure its effect.\n- **No sensitivity to epoch size,** which governs both the latency floor and the conflict rate.\n- **Small failure and scale tests:** one worker reboot with four workers, scaling to 32 one-CPU workers, and no slow-worker or network-partition experiment, which is where a global per-epoch round would hurt.\n- **Determinism is assumed by the workloads.** None of the benchmarks read time, draw randomness or call external services, so the early-reply guarantee is never stressed.\n\nThe claims that follow are that colocated state plus a deterministic protocol beats remote state plus 2PC by a wide margin, and that Styx does not collapse under contention. The claim of an order of magnitude over 'the state of the art' holds only relative to the SFaaS systems tested.",
+ "strengths": [
+  {
+   "point": "A real synthesis, not a port",
+   "detail": "Combining stream-processor fault tolerance with deterministic transactions is a natural idea once stated, but making it work needed new pieces: termination detection for dynamic call graphs, parallel re-execution of cached chains, and replay that also regenerates epoch boundaries. The paper identifies each gap and fills it."
+  },
+  {
+   "point": "No aborts under contention",
+   "detail": "Because conflicts are resolved by TID order rather than by abort and retry, Styx degrades gracefully as skew rises: Table 2 shows Beldi and Boki aborting 45 to 75% of transactions while Styx keeps committing. For reservation and inventory workloads with hot items this is the property that matters most."
+  },
+  {
+   "point": "Early replies remove the checkpoint latency tax",
+   "detail": "Stream processors that offer exactly-once output make clients wait for the next checkpoint, which is seconds. Styx's argument that determinism makes an in-memory commit as good as a durable one, given a replicated input log, cuts that to milliseconds and is the idea most worth carrying to other systems."
+  },
+  {
+   "point": "Honest metric choice under contention",
+   "detail": "The authors notice that latency curves are not comparable between abort-based and run-to-completion systems and report committed throughput and abort rates separately, which is more careful than many transaction papers."
+  },
+  {
+   "point": "A programming model developers would accept",
+   "detail": "Plain async Python with entity keys, synchronous or asynchronous calls and exceptions for aborts is close to how services are already written, and the open-source code makes the claims checkable."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Determinism is a precondition, not a feature",
+   "detail": "Every guarantee, including exactly-once and early replies, collapses if a function is nondeterministic, and Python makes accidental nondeterminism easy (time, randomness, set iteration under hash randomisation, external calls). The write-ahead log for such calls is sketched but not implemented, and its interaction with speculative re-execution is unresolved."
+  },
+  {
+   "point": "Baselines measure architecture, not protocol",
+   "detail": "All three baselines keep state remote; the latency breakdown shows that most of the gap is state access. Without a colocated-state baseline or a deterministic database on the same hardware, the contribution of the transaction protocol itself is not isolated."
+  },
+  {
+   "point": "A global round every epoch",
+   "detail": "Counter rebalancing and conflict exchange both go through the coordinator once per millisecond, so a slow worker or a GC pause delays every transaction in the system, and the coordinator is a scaling and availability bottleneck. Calvin's partitioned sequencer and Detock's regional ordering are attempts to avoid exactly this."
+  },
+  {
+   "point": "No availability story",
+   "detail": "There are no replicas of live state; any worker failure rolls the whole cluster back to the last snapshot and replays. The 2.5 s recovery was measured with a 1 s snapshot interval and four workers; at the default 10 s interval and realistic state it will be longer."
+  },
+  {
+   "point": "Dependent transactions can starve",
+   "detail": "A transaction whose read/write set changes on re-execution is pushed to the next epoch with no bound, the classic weakness of deterministic protocols with discovered read sets. None of the workloads exercise it, so its practical cost is unknown."
+  },
+  {
+   "point": "No elasticity and all state in memory",
+   "detail": "Rescaling and state migration are future work, and state must fit in RAM across workers. For a runtime pitched at serverless applications, where elasticity is the selling point, this is a large gap."
+  },
+  {
+   "point": "The correctness argument is informal",
+   "detail": "Lemma 7.1 restates the assumptions rather than proving properties of the two-phase commit path, caching or epoch-size logging. A specification or a deterministic simulation test would have been stronger evidence for a protocol with this many moving parts."
+  }
+ ],
+ "hindsight": "Styx is too recent for a settled verdict, so this section is about how it sits against the decade of work it draws on and what happened around it.\n\nThe **deterministic-database line** it borrows from has a mixed record outside research. Calvin (2012) inspired FaunaDB, which built a geo-replicated product around deterministic ordering and announced in 2025 that it was shutting down its service; VoltDB, from the H-Store lineage, made deterministic stored procedures work commercially in a niche. The research line continued with Aria (2020) removing the need for known read/write sets, Lotus (2022) for multi-partition workloads, and SLOG and Detock (2019 and 2023) for multi-region ordering. The lesson industry took is that determinism makes replication and recovery elegant but pushes hard constraints onto application code, and most teams preferred to pay for consensus and optimistic concurrency in systems such as Spanner and CockroachDB rather than audit their code for nondeterminism.\n\nThe **stream-processing line** moved partly the other way. Flink Stateful Functions, the closest existing system and the base of the authors' own T-Statefun, saw little development after 2022, and Flink 2.0 (2025) disaggregated operator state onto object storage to make rescaling and recovery cheap, the opposite of Styx's colocated in-memory state. Styx is betting that transactional application workloads justify a different point on that trade-off than analytics did.\n\nThe **application-developer line** is where the demand is visible. Durable-execution systems (Temporal, Restate, DBOS, Azure Durable Functions with Netherite, and similar features in the major clouds) became a mainstream category between 2022 and 2025. They give exactly-once workflow steps and recovery by journaling, usually without serializable isolation across workflows. Their success confirms the paper's diagnosis, that developers do not want to write retries and idempotency by hand. It also suggests the market will accept weaker isolation in exchange for running on ordinary databases and tolerating nondeterministic code, which is the opposite trade to Styx's.\n\nCompared with ExoFlow (2023), which lets each step declare whether it is deterministic and checkpoints around the ones that are not, Styx asks for determinism everywhere and in return needs no per-step logging. That is the cleanest statement of its position: maximum performance and strongest isolation, bought with the strictest requirement on application code. Whether that requirement can be enforced in a Python runtime, rather than assumed, is the open question that will decide whether the design leaves the lab.",
+ "future": "Keep the core: colocated partitioned state, a deterministic order fixed before execution, epoch-aligned incremental snapshots and early replies. Those are the parts that produce the measured gains and the elegant recovery story.\n\nChange five things.\n\n- **Enforce determinism in the runtime.** Route time, randomness and external calls through Styx-provided APIs that journal their results per transaction and step, refuse other side effects, and fix hash seeds in workers. Make external calls happen only in the final commit execution, not in speculative discovery, so a journaled response always matches the arguments that produced it.\n- **Remove the per-epoch global round.** Pipeline epochs so that discovery of epoch n+1 overlaps commit of epoch n, and replace the single coordinator with a replicated or partitioned exchange, so a slow worker delays its own partitions for a bounded number of epochs rather than the whole cluster.\n- **Replicate state actively** as Calvin does: replicas consume the same ordered input and stay identical without synchronisation, turning recovery from replay into failover.\n- **Add elasticity** with Megaphone-style migration of key ranges at epoch boundaries, which deterministic ordering makes easier because the migration point is a well-defined position in the log.\n- **Reimplement the hot path natively** (Rust or C++ executor, Python only for user functions) and benchmark against Aria and a partitioned SQL database with stored procedures, so the cost of the function-call model is visible.\n\nOpen problems remain: bounding the latency of dependent transactions whose read sets keep changing, combining serializable transactions with nondeterministic external services, and deciding where the line falls between colocated state for latency and disaggregated state for elasticity.",
+ "refs": [
+  "calvin-2012",
+  "apache-flink-2017",
+  "kafka-2011",
+  "distributed-snapshots-1985",
+  "cloudburst-stateful-functions-as-a-service-2020",
+  "exoflow-2023",
+  "detock-2023",
+  "disaggregated-state-management-in-apache-flink-2-2025",
+  "megaphone-2019",
+  "foundationdb-2021",
+  "naiad-2013",
+  "millwheel-2013"
  ],
  "terms": [
   {
    "term": "SFaaS",
-   "meaning": "Stateful Functions-as-a-Service: functions that own state and call each other, with the runtime managing storage and consistency."
+   "meaning": "Stateful Functions-as-a-Service: serverless functions that own persistent, partitioned state and call each other, as opposed to stateless functions backed by an external database."
   },
   {
-   "term": "Deterministic database",
-   "meaning": "A database where a fixed ordered set of transactions always yields the same final state, so no rollback or 2PC is needed on failure."
+   "term": "Entity",
+   "meaning": "A keyed unit of state owned by an operator, similar to an actor or object. Its key is an application identifier with no location information; the runtime hash-partitions entities across workers."
   },
   {
-   "term": "Sequencer and TID",
-   "meaning": "A component that orders incoming requests and assigns transaction IDs; lower IDs have priority in conflicts."
+   "term": "Deterministic transaction protocol",
+   "meaning": "A concurrency-control scheme in which the order of transactions is fixed before execution, so every replica or partition executing the same input reaches the same state and the same commit decisions without voting."
   },
   {
-   "term": "Read/write set",
-   "meaning": "The keys a transaction reads and writes, discovered during execution and used to find conflicts."
+   "term": "Epoch",
+   "meaning": "A batch of transactions (by default up to 1 ms or 1,000 transactions) that is sequenced, executed, committed and possibly snapshotted together; the end of an epoch is a global consistent cut."
+  },
+  {
+   "term": "TID",
+   "meaning": "Transaction ID, computed as sid + lc * n_seq so that sequencers' ID streams interleave into one total order without communication. Lower TIDs win conflicts."
+  },
+  {
+   "term": "Call-graph discovery",
+   "meaning": "The first execution of an epoch's transactions on the epoch's starting state, used only to record which keys each transaction reads and writes across all the functions it calls."
   },
   {
    "term": "Ack share",
-   "meaning": "A fraction of a transaction's completion token passed down the call graph; shares sum to 1 when every function has finished."
+   "meaning": "The fraction of the root's weight of 1 carried by an asynchronous function call; callers split their share among callees and terminal calls return theirs, so the root knows the call graph has finished when its shares sum exactly to 1."
+  },
+  {
+   "term": "Lock-free commit phase",
+   "meaning": "The phase in which every transaction that does not conflict with a lower-TID transaction applies its buffered writes and replies, with no locks taken."
+  },
+  {
+   "term": "Lock-based commit phase",
+   "meaning": "The phase in which deferred transactions acquire locks in TID order and re-execute with known read/write sets; a transaction whose read/write set changes is moved to the next epoch."
+  },
+  {
+   "term": "Call-graph caching",
+   "meaning": "Reusing the call arguments and read/write sets recorded during discovery so that, in the lock-based phase, each function of a chain can be re-invoked locally and in parallel; valid only if every function reproduces the same arguments and keys."
   },
   {
    "term": "Early commit reply",
-   "meaning": "Telling the client a transaction committed before the snapshot is durable, safe because replay reproduces the same effects."
+   "meaning": "Replying to the client as soon as an epoch commits in memory, before a durable snapshot covers it, on the grounds that deterministic replay of the replicated input will reproduce the same result."
   },
   {
    "term": "Delta map",
-   "meaning": "A hash table of state changes in one snapshot interval, used for incremental snapshots."
+   "meaning": "A per-worker hash table of keys changed since the last snapshot; each snapshot writes only the delta, and deltas are compacted in the background."
+  },
+  {
+   "term": "Replayable input queue",
+   "meaning": "A durable, offset-addressed log (Kafka in Styx) from which requests can be re-read in the same order after a failure; it serves as Styx's write-ahead log."
   }
  ],
  "questions": [
-  "Why do deterministic transaction protocols avoid two-phase commit, and what must Styx add for function call graphs?",
-  "How does the ack_share scheme detect the end of a transaction whose call graph is unknown, and why are fractions used instead of floats?",
-  "What does Styx do in its lock-free commit phase and its lock-based commit phase, and where does the function cache help?",
-  "Why is it safe to send an early commit reply, and what does that depend on?",
-  "Why does Styx's snapshot need no markers flowing through the graph, and what does recovery replay?"
+  {
+   "q": "Why can a deterministic system commit cross-partition transactions without two-phase commit?",
+   "a": "2PC exists because participants might independently fail or decide differently, so the coordinator must collect votes and possibly undo. If every partition sees the same ordered input and runs deterministic code against the same state, every partition reaches the same commit or abort decision on its own, so there is nothing to vote on. Failures are repaired by replaying the input rather than rolling back. The costs are that order must be fixed before execution, which adds a sequencing step and batching latency, and that application logic must be strictly deterministic."
+  },
+  {
+   "q": "Styx replies to clients before the snapshot is durable. Under what conditions is that safe, and what breaks it?",
+   "a": "It is safe if the request was durably replicated in Kafka before sequencing, the sequencer regenerates exactly the same TIDs and epoch boundaries on replay (which needs counters and epoch sizes to be recoverable), and every function is deterministic. Then the in-memory commit will be recomputed identically. It breaks if any function reads time or randomness, iterates an order-unstable structure, or calls an external service whose response differs on replay, and also if an epoch's size was not durably logged before its replies left. Flink cannot make this shortcut because its replay is not guaranteed to reproduce outputs, which is why its exactly-once sinks wait for the checkpoint."
+  },
+  {
+   "q": "Why does the acknowledgement-share scheme use exact fractions, and is there an alternative?",
+   "a": "The root must know exactly when every asynchronous call in a call graph of unknown shape has finished. Splitting weight 1 among callees and summing returned shares detects this with one message per terminal call, but floating-point thirds sum to 0.999..., so the root would never see exactly 1. Exact rationals avoid that. Alternatives are dyadic splits, which are exact in floating point, or Dijkstra-Scholten counting, where each node reports how many children it spawned and the root tracks outstanding counts; this is the classic weight-throwing termination detection problem."
+  },
+  {
+   "q": "What happens to Styx under a hot key, and how does that compare with Beldi and Boki?",
+   "a": "Transactions touching the hot key conflict within each epoch, so only the lowest TID commits in the lock-free phase and the rest are executed a second time under locks in TID order. Throughput degrades because work is partly serialised and done twice, but nothing aborts, and Table 2 shows Styx still committing at least 2,000 TPS at Zipf 0.999. Beldi and Boki use no-wait locking and abort 45 to 75% of transactions at that skew, so their committed throughput falls even though their raw throughput looks higher. Committed throughput, not offered load, is the right comparison."
+  },
+  {
+   "q": "How much of Styx's speedup comes from its transaction protocol versus colocated state?",
+   "a": "The paper does not isolate the two, but Table 3 is a strong hint: at 100 TPS Styx and Boki spend similar time on networking (14.3 versus 16.1 ms), while state access is 0.32 ms for Styx against 15.7 ms for Boki and 89.6 ms for Beldi. That suggests most of the latency gap is remote DynamoDB access, not 2PC. The protocol matters more under contention, where avoiding aborts is what keeps committed throughput up. A clean answer needs an ablation, for example Styx's protocol with remote state or a colocated-state 2PC baseline."
+  },
+  {
+   "q": "Why can Styx snapshot without Chandy-Lamport barriers?",
+   "a": "Barriers exist to find a consistent cut in a system whose operators run asynchronously. Styx's epoch protocol already forces all workers to a common point every epoch, where each has applied exactly the same set of committed transactions, so any epoch boundary is a consistent cut and the snapshot needs only each worker's delta plus Kafka offsets and sequencer counters. The synchronisation cost has not disappeared; it is paid every epoch by the commit protocol instead of every checkpoint by barrier alignment."
+  },
+  {
+   "q": "What is the weakest assumption in Styx, and how would you make it hold in production?",
+   "a": "Determinism of user functions. In Python it is easy to violate through time, randomness, set iteration order under hash randomisation, floating-point differences across machines, or external calls. To make it hold, expose runtime APIs for time, randomness and external calls that journal results by transaction and step, issue external calls only in the final commit execution rather than speculative discovery, fix hash seeds, and add a replay checker that re-executes logged epochs in testing and compares results, the way Temporal detects nondeterministic workflow code."
+  },
+  {
+   "q": "Where does the per-epoch coordinator become a problem, and how would you remove it?",
+   "a": "Every epoch needs a counter rebalance and an exchange of conflict sets through one coordinator, so the slowest worker gates every transaction and the coordinator is a throughput and availability bottleneck as workers grow. Remedies are pipelining epochs so communication overlaps execution, partitioning or replicating the coordinator, letting workers exchange conflicts peer to peer for only the partitions they share, and allowing a slow worker's partitions to lag a bounded number of epochs. Detock's approach of ordering per region and merging only for cross-region transactions shows a direction for wide deployments."
+  },
+  {
+   "q": "Compare Styx with durable-execution systems such as Temporal or Restate. When would you choose each?",
+   "a": "Durable-execution systems journal each workflow step so a crashed workflow resumes without re-running completed steps; they tolerate nondeterminism in steps, run on ordinary databases and scale with them, but give no serializable isolation between concurrent workflows, so concurrent updates still need application-level locking or sagas. Styx gives serializable, exactly-once transactions across functions with very low state-access latency, but requires deterministic code, keeps state in its own memory and lacks elasticity and replication. Choose Styx-style designs for contended, latency-sensitive state such as inventory or balances inside one system; choose durable execution for long-running workflows that call external services."
+  }
  ],
  "related": [
   {
+   "id": "calvin-2012",
+   "why": "The deterministic database that showed sequencing before execution removes 2PC; Styx replaces its communicating sequencer and adapts its replay recovery."
+  },
+  {
    "id": "apache-flink-2017",
-   "why": "The dataflow engine whose exactly-once checkpointing model Styx adapts, and the base of T-Statefun."
+   "why": "Supplies the colocated-state, asynchronous-snapshot and replayable-source model Styx builds on, and the checkpoint-bound exactly-once output that early replies avoid."
+  },
+  {
+   "id": "detock-2023",
+   "why": "A later deterministic database that tackles multi-region ordering, the replication and coordination problem Styx leaves as future work."
+  },
+  {
+   "id": "exoflow-2023",
+   "why": "A workflow system that checkpoints around declared nondeterministic steps, the opposite trade to Styx's determinism everywhere."
+  },
+  {
+   "id": "cloudburst-stateful-functions-as-a-service-2020",
+   "why": "An earlier stateful-functions system offering only causal consistency, part of the line Styx argues falls short."
   },
   {
    "id": "kafka-2011",
-   "why": "Provides the replayable input and output queues that determinism depends on."
+   "why": "The replicated, replayable log that serves as Styx's input write-ahead log and output channel."
   },
   {
-   "id": "millwheel-2013",
-   "why": "An earlier exactly-once streaming system, but without multi-key transactions."
+   "id": "megaphone-2019",
+   "why": "Latency-conscious state migration for dataflows, the kind of mechanism Styx needs for its missing elasticity."
   },
   {
-   "id": "how-reliable-are-streams-2025",
-   "why": "Tests the processing guarantees that dataflow engines like Flink claim, which Styx builds on."
-  },
-  {
-   "id": "naiad-2013",
-   "why": "A dataflow system with cycles and progress tracking, relevant to Styx's call cycles."
+   "id": "disaggregated-state-management-in-apache-flink-2-2025",
+   "why": "Flink's move to remote state for elasticity, the opposite architectural bet to Styx's colocated in-memory state."
   }
  ]
 }
