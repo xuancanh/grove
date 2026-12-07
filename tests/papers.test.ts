@@ -126,3 +126,23 @@ test('reading guides: every shipped guide is well formed and links only to catal
     }
   }
 });
+
+test('ReadableStream async iteration works with the polyfill (Safari lacks it)', async () => {
+  const saved = Object.getOwnPropertyDescriptor(ReadableStream.prototype, Symbol.asyncIterator);
+  const savedValues = Object.getOwnPropertyDescriptor(ReadableStream.prototype, 'values');
+  delete (ReadableStream.prototype as unknown as Record<PropertyKey, unknown>)[Symbol.asyncIterator];
+  delete (ReadableStream.prototype as unknown as Record<PropertyKey, unknown>).values;
+  try {
+    await import(`../src/lib/polyfills.ts?fresh=${Date.now()}`);
+    const stream = new ReadableStream<number>({ start(c) { c.enqueue(1); c.enqueue(2); c.enqueue(3); c.close(); } });
+    const got: number[] = [];
+    for await (const n of stream as unknown as AsyncIterable<number>) got.push(n);
+    assert.deepEqual(got, [1, 2, 3]);
+    const early = new ReadableStream<number>({ start(c) { c.enqueue(1); c.enqueue(2); } });
+    for await (const n of early as unknown as AsyncIterable<number>) { assert.equal(n, 1); break; }
+    assert.equal(early.locked, false);
+  } finally {
+    if (saved) Object.defineProperty(ReadableStream.prototype, Symbol.asyncIterator, saved);
+    if (savedValues) Object.defineProperty(ReadableStream.prototype, 'values', savedValues);
+  }
+});
