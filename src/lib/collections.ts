@@ -72,7 +72,8 @@ export const INTERVIEW_LIBRARY: BuiltIn = {
   count: '3,600+ articles',
   source: { label: 'interview.xuancanh.dev', url: 'https://interview.xuancanh.dev/library' },
 };
-BUILT_IN.push(INTERVIEW_LIBRARY);
+/** Collections that are not listed anywhere in Grove: they open only from a shared link (/c/<id>). */
+const UNLISTED: BuiltIn[] = [INTERVIEW_LIBRARY];
 
-export const builtInById = (id: string) => BUILT_IN.find((c) => c.id === id);
+export const builtInById = (id: string) => BUILT_IN.find((c) => c.id === id) ?? UNLISTED.find((c) => c.id === id);
 export const builtInFor = (c: Collection) => BUILT_IN.find((b) => b.collection === c);

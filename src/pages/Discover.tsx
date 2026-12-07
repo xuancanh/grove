@@ -70,8 +70,7 @@ export default function Discover() {
   const groups: [string, string, BuiltIn[], ReactNode?][] = [
     ['Curated reading', 'Papers and books chosen for engineers, most with a reading guide', BUILT_IN.filter(curated),
       <button key="g" type="button" className="press" onClick={() => navigate('/papers/graph')} style={sectionLink}><I.layers size={15} /> See how they connect</button>],
-    ['Interview library', 'Free articles read here; connect your interview account for the rest', BUILT_IN.filter((c) => c.kind === 'library')],
-    ['Free libraries', 'Search tens of thousands of free books', BUILT_IN.filter((c) => !curated(c) && c.kind !== 'library')],
+    ['Free libraries', 'Search tens of thousands of free books', BUILT_IN.filter((c) => !curated(c))],
   ];
 
   return (
