@@ -15,6 +15,9 @@
  *   ends are rejoined; reference lists keep one entry per paragraph.
  * - Size: the body text size comes from the whole document when the reader passes it (documentBodySize), so a page
  *   that is mostly references or footnotes still tells its prose from its headings.
+ * - First page: the title and the author block under it are read apart from the body's columns (see frontMatter):
+ *   one byline per author, or one list when the authors share their affiliation. Permission and copyright boxes,
+ *   ACM and PVLDB reference formats and venue banners go to the notes at the end of the page.
  */
 export type Region = [number, number, number, number];
 /** Inline style ranges within a block's text: [start, end, 'b' | 'i' | 'bi']. */
@@ -27,7 +30,7 @@ export interface Block { type: 'h' | 'p' | 'caption' | 'figure' | 'note' | 'byli
 
 interface Run { text: string; b: boolean; i: boolean }
 interface Item { x: number; y: number; w: number; size: number; text: string; b: boolean; i: boolean; font: string }
-interface Line { x: number; x2: number; y: number; size: number; runs: Run[]; text: string; font: string; fonts: Map<string, number> }
+interface Line { x: number; x2: number; y: number; size: number; runs: Run[]; text: string; font: string; fonts: Map<string, number>; its: Item[] }
 
 interface TextItemLike { str: string; transform: number[]; width: number; height: number; fontName: string }
 interface PageLike {
@@ -58,6 +61,8 @@ const PUA: Record<string, string> = { '\uF0B7': '•', '\uF0A7': '▪', '\uF0D8'
  * closes up words that OCR spelt out letter by letter ("s t r u c t u r e s").
  */
 const clean = (t: string) => t.replace(/\s+/g, ' ').replace(/[\uE000-\uF8FF]/g, (c) => PUA[c] ?? '')
+  // TeX accents set as a separate mark before the letter ("Universit ¨at"): put them on the letter.
+  .replace(/ ?([¨´]) ?(\p{L})/gu, (_m, a: string, c: string) => (c + (a === '¨' ? '\u0308' : '\u0301')).normalize('NFC'))
   .replace(/(^|[^\p{L}\p{N}])((?:\p{L} ){3,}\p{L})(?=$|[^\p{L}\p{N}])/gu, (_m, pre: string, word: string) => pre + word.replace(/ /g, ''));
 const median = (xs: number[]) => { const s = [...xs].sort((a, b) => a - b); return s.length ? s[Math.floor(s.length / 2)] : 0; };
 const mul = (m: number[], n: number[]) => [m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1], m[0] * n[2] + m[2] * n[3], m[1] * n[2] + m[3] * n[3], m[0] * n[4] + m[2] * n[5] + m[4], m[1] * n[4] + m[3] * n[5] + m[5]];
@@ -142,6 +147,313 @@ async function drawnBoxes(page: PageLike, ops: OpsLike, H: number): Promise<Regi
     }
   }
   return boxes;
+}
+
+// ── front matter: the title and author block of a paper's first page ──
+const ABSTRACT = /^\s*(a\s?b\s?s\s?t\s?r\s?a\s?c\s?t|summary)\b/i;
+/** Headings that start the body (or the keywords after the abstract): the author block ends above them. */
+const BODY_HEAD = /^((1|I)\.?\s+)?introduction\b|^(keywords?|key words|index terms|categories and subject descriptors|ccs concepts|general terms)\b/i;
+const EMAIL = /[\w.+-]+@[\w-]+(\.[\w-]+)+|\}\s?@|@[\w-]+\.[a-z]{2,}|^(e-?mail|https?:\/\/|www\.)/i;
+const AFFIL = /(?<![\p{L}])(Universit(y|ät|é|à|a|e|eit)|Institut(e|o)?|College|Laborator(y|ies|ium)|Labs?|Research|Inc|Corporation|Corp|LLC|Ltd|GmbH|Department|D[eé]partement|Departament|Dept|School|Faculty|Academy|Polytechnic|Center|Centre|Foundation|Hospital|Google|Microsoft|Facebook|Meta|Amazon|IBM|Intel|NVIDIA|Alibaba|ByteDance|Huawei|Tencent|Baidu|Oracle|VMware|Databricks|Berkeley|Stanford|MIT|CMU|ETH|EPFL|KAIST|USA|U\.S\.A|China|Germany|Switzerland|France|Japan|Canada|UK|Israel|Korea|India|Singapore|Netherlands|Italy|Spain|Sweden|Australia)(?![\p{L}])/u;
+/** Affiliation and footnote marks set small beside a name: digits, commas and the usual symbols. */
+const MARK = /^[\s\d,*∗†‡§¶#⋆✝♠♣♥♦♡♢♤♧♯♮⁎&?]+$/;
+const SUP = '⁰¹²³⁴⁵⁶⁷⁸⁹';
+/** A venue, track or version banner set among the authors. */
+const VENUE = /\b(track|session|industry paper|research paper|extended version|full version|technical report|preprint|accepted (at|to|for)|to appear|camera[- ]ready|invited (paper|talk|plenary)|plenary|regular paper|short paper|demo paper|keynote|artifact)\b/i;
+/** Permission and copyright boxes, reference-format blocks and venue banners: not part of the paper's text. */
+const BOILER = /^(permission to make digital|permission to copy|copyright|©|\(c\)\s*\d{4}|acm reference format|pvldb reference format|proceedings of the vldb endowment|this work is licensed|licensed under|publication rights licensed|request permissions|this paper is included in|open access to the proceedings|isbn\b|https?:\/\/doi\.org\/|[\d*∗†‡§¶]?\s*(the authors? can be reached|authors?[’'] (e-?mail )?addresses|authors? e-?mails?|e-?mail addresses|correspondence to|corresponding authors?\b))/i;
+
+/**
+ * The front of a paper's first page: the title, then the author block between it and the abstract (or the first
+ * heading, or the first paragraph of the body). The author block is read here and kept out of the column logic used
+ * for the body, because its columns (one per author: name, affiliation, email) are not the body's columns and read
+ * line by line they mix every author's details together.
+ *
+ * - The block is cut into rows (lines on one baseline) and each row into segments at clear gaps. A segment joins the
+ *   one above it when the two are aligned (same centre or edge) and close, and every pair that overlaps across the
+ *   two rows is aligned too: a column of name, affiliation and email. A grid of names, whose rows do not line up,
+ *   stays row by row; a list of names wrapped over several lines (the line ends with a comma) stays one list.
+ * - Affiliation marks (small digits and symbols) become superscripts on the name or affiliation they touch; a line
+ *   that starts with one is a legend ("¹UC Berkeley ²Stanford") and belongs to all the authors.
+ * - Each author with details becomes one byline ("Name\nAffiliation\nemail", the name in bold), in reading order: row
+ *   by row, left to right. Authors without details are listed together in one byline; legends, a shared
+ *   affiliation and emails follow as plain bylines. Five or more authors who share one affiliation become a list
+ *   of names, the affiliation once and the emails.
+ * - Old and scanned papers set every word apart: the space between words is measured on the line, so only a wider
+ *   space separates two authors.
+ * - Lines above the title (a venue banner, a permission note) move to the page's notes.
+ * - It gives up (null: the page is read as before) when it finds no title, no end to the author block, or a block
+ *   too tall or too long in its lines to be authors.
+ */
+function frontMatter(lines: Line[], body: number, W: number, H: number, drawn: Region[], pageNo: number): { blocks: Block[]; used: Set<Line>; notes: Line[] } | null {
+  const sorted = [...lines].sort((p, q) => p.y - q.y || p.x - q.x);
+  const letters = (t: string) => (t.match(/\p{L}/gu) ?? []).length;
+  const label = (l: Line) => { const t = l.text.trim(); return ABSTRACT.test(t) || (BODY_HEAD.test(t) && t.length < 60); };
+  // The title: the largest type in the top half of the page (not a numbered heading, a caption or the abstract's
+  // label), and the lines that follow it at nearly that size. Over an abstract, a title may be set only a little
+  // larger than the text (bold capitals at 12 points over 10).
+  const hasAbstract = sorted.some((l) => ABSTRACT.test(l.text.trim()));
+  const big = sorted.filter((l) => l.y < H * 0.5 && (l.size >= body * 1.3 || (hasAbstract && l.y < H * 0.25 && l.size >= body * 1.15))
+    && letters(l.text) >= 3 && !/^(\d+(\.\d+)*\.?|[IVX]+\.)\s/.test(l.text.trim()) && !CAPTION_LOOSE.test(l.text.trim()) && !label(l));
+  if (!big.length) return null;
+  const tSize = Math.max(...big.map((l) => l.size));
+  const first = big.find((l) => l.size >= tSize * 0.9)!;
+  const title: Line[] = [first];
+  // A title set in one column of the page (old journals) keeps to it: lines beside it (the other column, a badge in
+  // the margin) are passed over, and the author block is looked for under it in that column.
+  const overFirst = (l: Line) => l.x < first.x2 && l.x2 > first.x;
+  for (const l of sorted) {
+    // (Pieces of a title line split at the page's middle are on its baseline.)
+    if (l === first || l.y < first.y - 1 || (!overFirst(l) && !title.some((t) => Math.abs(t.y - l.y) < 2))) continue;
+    const last = title[title.length - 1];
+    // (A line a little smaller continues the title only in the title's weight and face, and at its line spacing:
+    // authors are set below it, smaller, usually not bold, and after a wider space.)
+    const like = l.font === first.font && l.runs.every((r) => r.b || !r.text.trim()) === first.runs.every((r) => r.b || !r.text.trim());
+    if ((l.size >= tSize * 0.92 ? l.y - last.y < tSize * 2 : l.size >= tSize * 0.8 && like && l.y - last.y < tSize * 1.45) && !label(l)) title.push(l);
+    else if (Math.abs(l.y - last.y) > tSize * 0.5) break;
+  }
+  // A title is a line or a few; a block of text set large (a scan's text layer) is not.
+  if (title.reduce((n, l) => n + l.text.length, 0) > 250) return null;
+  const titleBottom = Math.max(...title.map((l) => l.y));
+  const tx = Math.min(...title.map((l) => l.x)), tx2 = Math.max(...title.map((l) => l.x2));
+  const column = tx2 - tx < W * 0.55 && tx2 < W * 0.6;
+  const inColumn = (l: Line) => !column || (l.x < tx2 + body && l.x2 > tx - body && l.x2 < W * 0.62);
+  const above = sorted.filter((l) => l.y < first.y - first.size * 0.8 && inColumn(l));
+  if (above.length > 12 || above.some((l) => l.y > H * 0.4 || label(l))) return null;
+
+  // Where the body starts: the abstract, the first section or keywords, a caption, a figure, or a paragraph (three
+  // lines of body text sharing their left edge, two of them their right edge too).
+  const below = sorted.filter((l) => l.y > titleBottom + 1 && !title.includes(l) && inColumn(l));
+  let stop = Infinity, abstract = false;
+  for (const l of below) {
+    const t = l.text.trim();
+    if (label(l) || CAPTION_LOOSE.test(t) || BOILER.test(t)) {
+      stop = Math.min(stop, l.y - l.size);
+      if (ABSTRACT.test(t)) abstract = true;
+    }
+  }
+  const prose = (l: Line) => l.size > body * 0.6 && l.size < body * 1.2 && l.text.trim().length >= 35;
+  for (let k = 0; k < below.length; k++) {
+    const s = below[k];
+    if (s.y - s.size > stop) break;
+    if (!prose(s)) continue;
+    const run = [s];
+    for (const m of below.slice(k + 1)) {
+      const last = run[run.length - 1];
+      if (m.y - last.y > s.size * 1.9) break;
+      if (m.y > last.y + 1 && Math.abs(m.x - s.x) <= 2 && prose(m)) run.push(m);
+      if (run.length === 3) break;
+    }
+    if (run.length < 3 || !run.some((a, i) => run.some((b, j) => j > i && Math.abs(a.x2 - b.x2) <= 2))) continue;
+    // A first line set in by an indent starts the paragraph.
+    const lead = below.find((p) => p.y < s.y && s.y - p.y <= s.size * 1.9 && Math.abs(p.x2 - s.x2) <= 2 && p.x > s.x && p.x - s.x < body * 3);
+    stop = Math.min(stop, (lead ?? s).y - (lead ?? s).size);
+    break;
+  }
+  // A sentence: mostly words in lower case (names and affiliations are capitalised).
+  const sentence = (l: Line) => {
+    const t = clean(below.filter((o) => Math.abs(o.y - l.y) < 2).map((o) => o.text).join(' ')), ws = t.trim().split(/\s+/).filter((w) => /\p{L}/u.test(w));
+    return ws.length >= 8 && ws.filter((w) => /^\p{Ll}/u.test(w)).length >= ws.length * 0.55 && !EMAIL.test(t) && !AFFIL.test(t);
+  };
+  const firstSentence = below.find((l) => l.y - l.size < stop && sentence(l) && l.size > body * 0.6 && l.size < body * 1.25);
+  if (firstSentence) stop = Math.min(stop, firstSentence.y - firstSentence.size);
+  for (const d of drawn) {
+    const w = d[2] - d[0], h = d[3] - d[1];
+    // (Not a frame or a shaded band behind text: a figure's top is not covered by lines of text.)
+    const behindText = below.some((l) => l.size >= body * 0.85 && l.y > d[1] && l.y < d[1] + body * 3 && l.x >= d[0] - 2 && l.x2 <= d[2] + 2);
+    if (d[1] > titleBottom && w > W * 0.2 && h > body * 3 && w * h < W * H * 0.5 && !behindText) stop = Math.min(stop, d[1]);
+  }
+  // A page after the first is a paper's front only when it has an abstract (the first page was a cover).
+  // (A long list of authors may fill most of the page above its abstract.)
+  if (!Number.isFinite(stop) || (pageNo > 1 && !abstract) || stop - titleBottom > H * (abstract ? 0.75 : 0.5)) return null;
+  const region = below.filter((l) => l.y <= stop + 1);
+  if (region.length > 200 || region.some((l) => l.text.trim().length > 200)) return null;
+
+  // Rows, then segments.
+  interface Seg { x: number; x2: number; y: number; size: number; b: boolean; text: string; row: number; legend: boolean; commas: boolean; name: boolean; up?: Seg; down?: Seg }
+  const rows: { y: number; lines: Line[] }[] = [];
+  // (Type far smaller than the text is a badge or a logo's lettering, not an author: it is dropped.)
+  for (const l of region.filter((o) => o.size >= body * 0.55)) {
+    const r = rows.find((o) => Math.abs(o.y - l.y) < Math.max(2, l.size * 0.4));
+    if (r) r.lines.push(l); else rows.push({ y: l.y, lines: [l] });
+  }
+  rows.sort((p, q) => p.y - q.y);
+  // The space between words: measured where the block is set word by word (old and scanned papers), else about a
+  // third of the type size. Only a wider space between two names separates two authors.
+  // (Word by word: most pieces of text are single words. The space is then the commoner, smaller gap between them;
+  // names and columns are set further apart, and fewer.)
+  const pieces = rows.flatMap((r) => r.lines.flatMap((l) => l.its)).filter((i) => !MARK.test(i.text));
+  const wordByWord = pieces.length >= 6 && pieces.filter((i) => !/\s/.test(i.text.trim())).length >= pieces.length * 0.7;
+  const gaps = wordByWord ? rows.flatMap((r) => {
+    const ws = r.lines.flatMap((l) => l.its).filter((i) => !MARK.test(i.text)).sort((p, q) => p.x - q.x);
+    return ws.slice(1).map((i, k) => (i.x - (ws[k].x + ws[k].w)) / i.size).filter((g) => g > 0.05 && g < 8);
+  }).sort((p, q) => p - q) : [];
+  const wordSpace = gaps.length >= 3 ? gaps[Math.floor(gaps.length * 0.3)] : 0.28;
+  const segRows: Seg[][] = rows.map((r) => {
+    const its = r.lines.flatMap((l) => l.its).sort((p, q) => p.x - q.x);
+    const plain = its.filter((i) => !MARK.test(i.text));
+    const size = Math.max(...(plain.length ? plain : its).map((i) => i.size));
+    const isMark = (i: Item) => MARK.test(i.text) && i.size < size * 0.88;
+    const sup = (t: string) => t.replace(/\s+/g, '').replace(/\d/g, (d) => SUP[+d]).replace(/\?/g, '*');
+    const word = size * wordSpace;
+    const wide = Math.max(size * 0.45, word * 1.8), apart = Math.max(size * 0.9, word * 2.2);
+    const out: Seg[] = [];
+    let cur: Seg | null = null;
+    its.forEach((it, k) => {
+      const mark = isMark(it);
+      // A mark belongs to the text it touches: the name before it, or the affiliation after it (a legend).
+      const next = its.slice(k + 1).find((o) => !isMark(o));
+      const prefix = mark && !!next && next.x - (it.x + it.w) < (cur ? it.x - cur.x2 : Infinity);
+      const gap = cur ? it.x - cur.x2 : 0;
+      if (!cur || ((!mark || prefix) && gap > apart)) {
+        if (cur) out.push(cur);
+        cur = { x: it.x, x2: it.x + it.w, y: r.y, size, b: false, text: mark ? sup(it.text) : it.text, row: 0, legend: prefix, commas: false, name: false };
+        if (!mark && it.text.includes(',')) cur.commas = true;
+        return;
+      }
+      let sep = '';
+      if (!mark || prefix) {
+        const t = cur.text.trimEnd();
+        if (gap > wide && !/[,;&]$|\band$/.test(t) && !/^\s*([,;&]|and\b)/.test(it.text)) sep = ', ';
+        else if (gap > it.size * 0.15 && !cur.text.endsWith(' ') && !it.text.startsWith(' ')) sep = ' ';
+      }
+      cur.text += sep + (mark ? sup(it.text) : it.text);
+      if (!mark && it.text.includes(',')) cur.commas = true;
+      cur.x2 = Math.max(cur.x2, it.x + it.w);
+    });
+    if (cur) out.push(cur);
+    for (const s of out) {
+      s.text = clean(s.text).trim();
+      const sIts = its.filter((i) => i.x >= s.x - 0.5 && i.x + i.w <= s.x2 + 0.5 && !isMark(i));
+      s.b = sIts.filter((i) => i.b).reduce((n, i) => n + i.text.length, 0) > sIts.reduce((n, i) => n + i.text.length, 0) / 2;
+      if (sIts.length) s.size = Math.max(...sIts.map((i) => i.size));
+      // A venue or track banner ("Operational Systems Track") is not an author.
+      if (VENUE.test(s.text)) s.legend = true;
+    }
+    // A row of marks alone (they found no name to sit by) says nothing on its own.
+    return out.filter((s) => letters(s.text) > 0);
+  }).filter((r) => r.length);
+  // A subtitle: a first row set nearly as large as the title, or bold like it (author names are smaller, and not
+  // bold under a bold title).
+  const subtitle: Seg[] = [];
+  const titleBold = first.runs.every((r) => r.b || !r.text.trim());
+  const subtitleLike = (s: Seg) => s.size >= body * 1.2 && (s.size >= tSize * 0.75 || (titleBold && s.b)) && s.size >= median(segRows.slice(1).flat().map((o) => o.size)) * 1.15;
+  while (segRows.length > 1 && segRows[0].length === 1 && subtitleLike(segRows[0][0])) subtitle.push(segRows.shift()![0]);
+  segRows.forEach((r, i) => r.forEach((s) => { s.row = i; }));
+  const segs = segRows.flat();
+
+  // Names: set in the style of the first plain segment (not an email, affiliation or legend). A row of names holds
+  // nothing else; a row with an email or affiliation in it, or set in another style, holds details.
+  const look = (s: Seg) => (EMAIL.test(s.text) ? 'email' : s.legend ? 'legend' : AFFIL.test(s.text) ? 'affil' : 'text');
+  const nameSeg = segs.find((s) => look(s) === 'text' && letters(s.text) >= 3);
+  const sameStyle = (a: Seg, b: Seg) => Math.abs(a.size - b.size) <= Math.min(a.size, b.size) * 0.06 && a.b === b.b;
+  // (A scrap of much smaller type in a row of names, the lettering of a badge in the margin, is dropped.)
+  for (const r of segRows) {
+    if (!nameSeg || !r.some((s) => look(s) === 'text' && sameStyle(s, nameSeg))) continue;
+    for (let k = r.length - 1; k >= 0; k--) if (r[k].size < nameSeg.size * 0.8 && letters(r[k].text) < 12) { segs.splice(segs.indexOf(r[k]), 1); r.splice(k, 1); }
+  }
+  const namesRow = segRows.map((r) => !!nameSeg && r.every((s) => look(s) === 'text' && sameStyle(s, nameSeg)));
+  for (const s of segs) s.name = namesRow[s.row];
+
+  // Columns: link each segment to the aligned one above it, when the rows agree (every pair that overlaps across
+  // them is aligned, one to one).
+  const ys = segRows.map((r) => r[0].y);
+  const pitch = median(ys.slice(1).map((y, i) => y - ys[i]).filter((d) => d > 0)) || body * 1.2;
+  const overlaps = (a: Seg, b: Seg) => a.x < b.x2 - 1 && a.x2 > b.x + 1;
+  const aligned = (a: Seg, b: Seg) => {
+    const tol = Math.max(2.5, Math.min(a.size, b.size) * 0.25);
+    return Math.abs((a.x + a.x2) / 2 - (b.x + b.x2) / 2) <= tol || Math.abs(a.x - b.x) <= tol || Math.abs(a.x2 - b.x2) <= tol;
+  };
+  const centred = (r: Seg[]) => r.length === 1 && Math.abs((r[0].x + r[0].x2) / 2 - W / 2) < W * 0.04;
+  const rowsAgree = (ra: Seg[], rb: Seg[]) => {
+    // One line centred under (or over) three or more columns is shared by all of them (a common affiliation).
+    if ((centred(ra) && rb.length >= 3) || (centred(rb) && ra.length >= 3)) return false;
+    for (const a of ra) {
+      const hits = rb.filter((b) => overlaps(a, b));
+      if (hits.length > 1 || hits.some((b) => !aligned(a, b))) return false;
+    }
+    return rb.every((b) => ra.filter((a) => overlaps(a, b)).length <= 1);
+  };
+  // A list of names runs on to the next line when the line ends with a comma or "and", or breaks inside a name
+  // (after a comma, a single word: "…, Mofan Zhang, Kaihua" / "Jiang, Cheng Ren, …").
+  const runsOn = (a: Seg) => /(,|\band|&)$/.test(a.text) || (a.commas && !/\s/.test(a.text.replace(/^.*,\s*/, '').trim()));
+  for (let j = 1; j < segRows.length; j++) {
+    for (const b of segRows[j]) {
+      if (b.legend) continue;
+      let a: Seg | undefined;
+      for (let i = j - 1; i >= 0 && !a; i--) { const hits = segRows[i].filter((s) => overlaps(s, b)); if (hits.length === 1) a = hits[0]; else if (hits.length > 1) break; }
+      // (A legend takes the details set under it, "∗MIT CSAIL" / "Cambridge, MA", but no names.)
+      if (!a || a.down || (a.legend && b.name) || b.y - a.y > pitch * 1.6 || !aligned(a, b) || !rowsAgree(segRows[a.row], segRows[j])) continue;
+      // (A name that ends a list running on stays a name, though an affiliation shares its row.)
+      if (!b.name && a.name && runsOn(a) && look(b) === 'text' && !!nameSeg && sameStyle(b, nameSeg)) b.name = true;
+      if (b.name) {
+        // Names under names: the same list running on, or the next row of a grid of names. Names under details:
+        // a new author, unless the line sits as close as the lines of one author (a city under an institution).
+        if (a.name ? !(runsOn(a) && sameStyle(a, b)) : b.y - a.y > pitch * 1.15) continue;
+        if (!a.name) b.name = false;
+      }
+      a.down = b;
+      b.up = a;
+    }
+  }
+
+  // Authors in reading order, row by row and left to right: an author with details becomes a byline of its own;
+  // authors without are listed together, and the details shared by all of them follow.
+  const blocks: Block[] = [];
+  const lineText = (l: Line) => l.its.filter((i) => !(MARK.test(i.text) && i.size < l.size * 0.8))
+    .reduce((t, i, k, all) => t + (k && i.x - (all[k - 1].x + all[k - 1].w) > i.size * 0.15 && !t.endsWith(' ') && !i.text.startsWith(' ') ? ' ' : '') + i.text, '');
+  const titleText = clean([...title.map(lineText), ...subtitle.map((s) => s.text)].join(' ')).trim();
+  if (titleText) blocks.push({ type: 'h', text: titleText, level: 1 });
+  const join = (ss: Seg[]) => ss.reduce((t, s, k) => (!k ? s.text : `${t}${runsOn(ss[k - 1]) ? ' ' : ', '}${s.text}`), '').replace(/,$/, '');
+  let names: Seg[] = [], other: string[] = [];
+  const flush = () => {
+    if (names.length) { const t = join(names); blocks.push({ type: 'byline', text: t, styles: [[0, t.length, 'b']] }); }
+    if (other.length) blocks.push({ type: 'byline', text: other.join(' · ') });
+    names = [];
+    other = [];
+  };
+  for (const top of segs.filter((s) => !s.up).sort((p, q) => p.row - q.row || p.x - q.x)) {
+    const cell: Seg[] = [];
+    for (let s: Seg | undefined = top; s; s = s.down) cell.push(s);
+    let n = 0;
+    while (n < cell.length && cell[n].name) n++;
+    if (n === cell.length) { if (other.length) flush(); names.push(...cell); continue; }
+    if (!n) { if (names.length) flush(); other.push(cell.map((s) => s.text).join(', ')); continue; }
+    // The last author of a list, with the details shared by all ("…, Peter Vosshall" / "and Werner Vogels" /
+    // "Amazon.com"), closes the list.
+    const tail = names.length > 0 && !other.length && (/^and\b/.test(cell[0].text) || runsOn(names[names.length - 1]));
+    const lead = tail ? names : [];
+    if (tail) names = [];
+    flush();
+    const name = join([...lead, ...cell.slice(0, n)]);
+    // Detail lines that run on ("Amazon Web Services and" / "MIT") are one line.
+    const details = cell.slice(n).map((s) => s.text).reduce((out: string[], t) => { const last = out[out.length - 1]; if (last && /(,|\band|&)$/.test(last)) out[out.length - 1] = `${last} ${t}`; else out.push(t); return out; }, []);
+    blocks.push({ type: 'byline', text: [name, ...details].join('\n'), styles: [[0, name.length, 'b']] });
+  }
+  flush();
+  // Many authors with the same affiliation ("DeepSeek-AI" / "Beijing, China" twenty times): one list of names, the
+  // affiliation once, then the emails. An author who differs keeps their own in brackets.
+  for (let k = 0; k < blocks.length; k++) {
+    let end = k;
+    while (end < blocks.length && blocks[end].type === 'byline' && blocks[end].text.includes('\n')) end++;
+    if (end - k < 5) { k = end; continue; }
+    const cards = blocks.slice(k, end).map((b) => { const [who, ...rest] = b.text.split('\n'); return { who, mail: rest.filter((t) => EMAIL.test(t)), aff: rest.filter((t) => !EMAIL.test(t)).join(', ') }; });
+    const counts = new Map<string, number>();
+    for (const c of cards) counts.set(c.aff, (counts.get(c.aff) ?? 0) + 1);
+    const [shared, n] = [...counts.entries()].sort((p, q) => q[1] - p[1])[0];
+    if (!shared || n < cards.length * 0.8) { k = end; continue; }
+    const list = cards.map((c) => (c.aff === shared || !c.aff ? c.who : `${c.who} (${c.aff})`)).join(', ');
+    const mails = cards.flatMap((c) => c.mail);
+    // (The names in bold, the bracketed affiliations not.)
+    const styles: Style[] = [];
+    let from = 0;
+    for (const m of list.matchAll(/ \([^)]*\)/g)) { styles.push([from, m.index, 'b']); from = m.index + m[0].length; }
+    styles.push([from, list.length, 'b']);
+    const merged: Block[] = [{ type: 'byline', text: list, styles }, { type: 'byline', text: shared }, ...(mails.length ? [{ type: 'byline' as const, text: mails.join(' · ') }] : [])];
+    blocks.splice(k, end - k, ...merged);
+    k += merged.length - 1;
+  }
+  return { blocks, used: new Set([...title, ...region]), notes: above };
 }
 
 /** What the reader knows about the whole document: its body text size (see documentBodySize). */
@@ -241,7 +553,10 @@ export async function reflowPage(page: PageLike, ops?: OpsLike, hint?: ReflowHin
         const gap = it.x - x2;
         // Type of very different sizes side by side with a space between is two things (a pull quote by a column).
         const apart = Math.max(it.size, size) > Math.min(it.size, size) * 1.4 && gap > Math.min(it.size, size) * 0.5;
-        if (!crossesGutter(x2, it) && !apart && gap < Math.max(it.size, size) * 1.6 && gap > -it.size) { cur.push(it); x2 = Math.max(x2, it.x + it.w); size = Math.max(size, it.size); } else { out.push(cur); cur = [it]; x2 = it.x + it.w; size = it.size; }
+        // A section number set apart from its title ("1." … "Introduction", both bold) belongs with it (a bare
+        // number is more likely a page number beside a running head).
+        const number = cur.length === 1 && cur[0].b && it.b && /^(\d{1,2}\.(\d+\.?)*|[IVX]+\.)$/.test(cur[0].text.trim()) && gap < it.size * 3.5;
+        if (!crossesGutter(x2, it) && !apart && (number || gap < Math.max(it.size, size) * 1.6) && gap > -it.size) { cur.push(it); x2 = Math.max(x2, it.x + it.w); size = Math.max(size, it.size); } else { out.push(cur); cur = [it]; x2 = it.x + it.w; size = it.size; }
       }
       out.push(cur);
     }
@@ -250,7 +565,7 @@ export async function reflowPage(page: PageLike, ops?: OpsLike, hint?: ReflowHin
   const compose = (its: Item[], y?: number): Line => {
     const sorted = [...its].sort((p, q) => p.x - q.x);
     const first = sorted[0];
-    const line: Line = { x: first.x, x2: first.x + first.w, y: y ?? first.y, size: first.size, runs: [{ text: first.text, b: first.b, i: first.i }], text: first.text, font: first.font, fonts: new Map([[first.font, first.text.length]]) };
+    const line: Line = { x: first.x, x2: first.x + first.w, y: y ?? first.y, size: first.size, runs: [{ text: first.text, b: first.b, i: first.i }], text: first.text, font: first.font, fonts: new Map([[first.font, first.text.length]]), its: sorted };
     for (const it of sorted.slice(1)) {
       const gap = it.x - line.x2;
       const space = gap > it.size * 0.15 && !line.text.endsWith(' ') && !it.text.startsWith(' ') ? ' ' : '';
@@ -338,14 +653,20 @@ export async function reflowPage(page: PageLike, ops?: OpsLike, hint?: ReflowHin
   };
   peel(true);
   peel(false);
-  const kept = lines.filter((l) => {
+  const onPage = lines.filter((l) => {
     if (furniture.has(l)) return false;
     const band = l.y < H * 0.055 || l.y > H * 0.95;
     const margin = l.y < H * 0.09 || l.y > H * 0.88;
     // Running heads and footers in the outer bands; bare page numbers ("10", "Page 3", "- 4 -") anywhere in the margins.
     return !(band && l.text.trim().length < 90) && !(margin && /^\s*(page\s*)?[-–]?\s*\d{1,4}\s*[-–]?\s*$/i.test(l.text));
   });
-  if (!kept.length) return [];
+  if (!onPage.length) return [];
+  // A paper's first page: its title and author block are read on their own (see frontMatter), and the rest of the
+  // page is laid out without them.
+  const pageNo = page.pageNumber ?? 1;
+  const front = pageNo <= 2 ? frontMatter(onPage, body, W, H, drawn, pageNo) : null;
+  const kept = front ? onPage.filter((l) => !front.used.has(l) && !front.notes.includes(l)) : onPage;
+  if (!kept.length) return front ? [...front.blocks, ...(front.notes.length ? [{ type: 'note' as const, text: clean(front.notes.map((l) => l.text).join(' ')).trim() }] : [])] : [];
 
   // Two columns: enough lines sit wholly in each half, with a gutter around the middle.
   const left = kept.filter((l) => l.x2 <= mid + W * 0.02);
@@ -578,7 +899,7 @@ export async function reflowPage(page: PageLike, ops?: OpsLike, hint?: ReflowHin
     : twoCol ? (l.x2 <= mid + W * 0.02 ? leftX : l.x >= mid - W * 0.02 ? rightX : minX) : median(kept.map((x) => x.x)));
   const lineGap = median(ordered.slice(1).map((l, i) => l.y - ordered[i].y).filter((g) => g > 0 && g < body * 3)) || body * 1.2;
 
-  const blocks: Block[] = [];
+  const blocks: Block[] = front ? [...front.blocks] : [];
   /** Appends a line's runs to a block, keeping bold and italic as style ranges and rejoining hyphenated words. */
   const pushRuns = (blk: Block, runs: Run[]) => {
     let text = blk.text;
@@ -619,10 +940,11 @@ export async function reflowPage(page: PageLike, ops?: OpsLike, hint?: ReflowHin
     }
   }
   const footnote = (l: Line) => footLines.has(l) && l.y > H * 0.6;
-  const pageNo = page.pageNumber ?? 1;
   let codeLeft = 0;
-  const titles = new Set<Block>();
-  const notes: Line[] = [];
+  const titles = new Set<Block>(front ? blocks.filter((b) => b.type === 'h') : []);
+  // Notes gather at the end of the page: the footnotes together, each permission or copyright box on its own.
+  const noteGroups: Line[][] = [];
+  let footGroup: Line[] | null = null, boiler: Line[] | null = null;
   let prev: Line | null = null;
   const placed = new Set<Region>();
   for (const l of ordered) {
@@ -650,7 +972,22 @@ export async function reflowPage(page: PageLike, ops?: OpsLike, hint?: ReflowHin
     // Glyphs from fonts without a character map come out as symbols or replacement characters: unreadable, skip.
     const readable = (text.match(/[\p{L}\p{N}]/gu) ?? []).length;
     if (/\uFFFD/.test(text) || readable < text.replace(/\s/g, '').length * 0.45) continue;
-    if (footnote(l)) { notes.push(l); continue; }
+    // Permission and copyright boxes, reference-format blocks and banners on the first pages: the box's first line
+    // and the lines that follow it closely in the same column.
+    if (pageNo <= 2 && !captionLines.has(l)) {
+      const lastB = boiler?.[boiler.length - 1];
+      // (A reference-format block may run on into the next column until its page count and DOI.)
+      const unfinished = !!boiler && /reference format/i.test(boiler[0].text) && !/doi\.org|\bpages\b/i.test(boiler.map((b) => b.text).join(' '));
+      const below = !!lastB && ((l.y > lastB.y && span(l.x, l.x2)[0] === span(lastB.x, lastB.x2)[0]) || (unfinished && span(l.x, l.x2)[0] !== span(lastB.x, lastB.x2)[0]));
+      const cont = !!lastB && below && (l.y < lastB.y || l.y - lastB.y < Math.max(lineGap, lastB.size * 1.1) * 1.6) && Math.abs(l.size - lastB.size) < body * 0.12
+        && !/^(\d{1,2}(\.\d+)*\.?|[IVX]+\.)\s+[A-Z]/.test(text) && !REF_START.test(text);
+      if (cont || (BOILER.test(text) && l.size <= body * 1.1)) {
+        if (!cont) noteGroups.push(boiler = []);
+        boiler!.push(l);
+        continue;
+      }
+    }
+    if (footnote(l)) { if (!footGroup) noteGroups.push(footGroup = []); footGroup.push(l); continue; }
 
     if (captionLines.has(l)) {
       const last = blocks[blocks.length - 1];
@@ -659,6 +996,8 @@ export async function reflowPage(page: PageLike, ops?: OpsLike, hint?: ReflowHin
       prev = l;
       continue;
     }
+    // (Text ends a permission or reference-format box; a footnote or a caption read in between does not.)
+    boiler = null;
     // Reference lists: an entry starts "[12]" or "[Lam78]"; inside a list nothing is a heading or a byline.
     const refStart = REF_START.test(text);
     const lastBlock = blocks[blocks.length - 1];
@@ -696,7 +1035,7 @@ export async function reflowPage(page: PageLike, ops?: OpsLike, hint?: ReflowHin
       prev = l;
       continue;
     }
-    if (titleSeen && beforeBody && l.y < H * 0.45 && !numbered && !/^abstract\b/i.test(text) && (big || boldLine || allBold || otherFont)
+    if (!front && titleSeen && beforeBody && l.y < H * 0.45 && !numbered && !/^abstract\b/i.test(text) && (big || boldLine || allBold || otherFont)
       && !/[a-z]-$/.test(text) && !(lastBlock?.type === 'byline' && lastBlock.text.length > 600)) {
       const last = blocks[blocks.length - 1];
       if (last?.type === 'byline' && prev && l.y - prev.y < l.size * 2.2) last.text += ` · ${text}`;
@@ -706,7 +1045,9 @@ export async function reflowPage(page: PageLike, ops?: OpsLike, hint?: ReflowHin
     }
     // A heading has words: a row of numbers is a chart's axis, not a title.
     const wordy = (text.match(/\p{L}/gu) ?? []).length >= Math.max(2, text.replace(/\s/g, '').length * 0.5);
-    if (wordy && (big || (!inRefs && (numbered || (caps && startsBlock && !/[.,;]$/.test(text) && !/[a-z]-$/.test(text)) || boldLine)))) {
+    // A run-in label opens a paragraph ("Abstract—The web today…", IEEE's bold abstract): not a heading.
+    const runInLabel = /^(abstract|index terms|keywords|key words)\s*[—–:.-]+\s*\S/i.test(text) && text.length > 24;
+    if (wordy && !runInLabel && (big || (!inRefs && (numbered || (caps && startsBlock && !/[.,;]$/.test(text) && !/[a-z]-$/.test(text)) || boldLine)))) {
       // The numbering says how deep a heading is ("3" section, "3.1" sub-section, "3.1.1" deeper; "IV." and "A."
       // for IEEE style); without numbering, size decides, and a body-size bold line is a sub-section.
       const num = text.match(/^(\d+(?:\.\d+)*)\.?\s/)?.[1];
@@ -762,13 +1103,26 @@ export async function reflowPage(page: PageLike, ops?: OpsLike, hint?: ReflowHin
     // Author-year references hang: an entry starts at the margin after an indented line that ended one.
     const prevIndent = prev ? prev.x - colLeftOf(prev) : 0;
     const hanging = inRefs && !indented && prevIndent > body * 0.8 && prevIndent < body * 4 && /[.]["”)]?$/.test(last?.text ?? '');
-    const continues = !listItem && !hanging && last?.type === 'p' && !(spaced && /[.!?]["”)]?$/.test(last.text)) && !(indented && prevShort) && !(jumped && indented);
+    // On a first page, the classification and keyword lines after the abstract start paragraphs of their own.
+    const frontLabel = pageNo <= 2 && /^(categories and subject descriptors|general terms|additional key words|key words|keywords|index terms|ccs concepts)\b/i.test(text);
+    const continues = !listItem && !hanging && !frontLabel && last?.type === 'p' && !(spaced && /[.!?]["”)]?$/.test(last.text)) && !(indented && prevShort) && !(jumped && indented);
     if (continues) pushRuns(last, l.runs);
     else { const b: Block = { type: 'p', text: '' }; pushRuns(b, l.runs); blocks.push(b); }
     prev = l;
   }
   for (const r of looseFigs) if (!placed.has(r)) blocks.push({ type: 'figure', text: '', region: r });
-  if (notes.length) { const n: Block = { type: 'note', text: '' }; for (const l of notes) pushRuns(n, l.runs); blocks.push(n); }
+  if (front?.notes.length) noteGroups.push(front.notes);
+  for (const g of noteGroups) {
+    const n: Block = { type: 'note', text: '' };
+    for (const l of g) pushRuns(n, l.runs);
+    // An ACM reference format split by the column break ends in the other column ("…ACM, New York, NY, USA,
+    // 18 pages. https://doi.org/…"), often below a figure or a table: that paragraph joins it.
+    if (/^acm reference format/i.test(n.text) && !/doi\.org|\bpages\b/i.test(n.text)) {
+      const k = blocks.findIndex((b) => b.type === 'p' && b.text.length < 1500 && /\bACM, New York, NY, USA\b|\d+ pages\.\s*h?t?tps?:\/\/(dx\.)?doi\.org/.test(b.text));
+      if (k >= 0) { n.text += ` ${blocks[k].text}`; blocks.splice(k, 1); }
+    }
+    blocks.push(n);
+  }
   return blocks.filter((b) => b.type === 'figure' || b.text.trim().length > 1);
 }
 

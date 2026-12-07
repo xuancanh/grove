@@ -172,10 +172,33 @@ export function TextView({ doc, pages, marks, anns, showGuide, dark, prefs, flas
                 );
               }
               const afterBreak = bi === 0 || state.blocks[bi - 1].type !== 'p';
-              if (b.type === 'byline') return <p key={bi} style={{ margin: '0 0 0.6em', fontSize: 14.5 * scale, lineHeight: 1.45, color: theme.ink2, textAlign: 'center' }}>{content}</p>;
+              // The authors under the title, as one compact group: each author with details is a small card (name in
+              // bold, affiliation and email muted below), two or more to a row; a list of names, or the affiliations
+              // they share, takes a line of its own.
+              if (b.type === 'byline') {
+                if (bi > 0 && state.blocks[bi - 1].type === 'byline') return null;
+                let end = bi;
+                while (end + 1 < state.blocks.length && state.blocks[end + 1].type === 'byline') end++;
+                const group = state.blocks.slice(bi, end + 1);
+                const cards = group.filter((g) => g.text.includes('\n')).length;
+                const name: CSSProperties = { color: theme.ink, fontWeight: 600, fontSize: '1.1em' };
+                return (
+                  <div key={bi} className="paper-bylines" style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: '0.9em 1.2em', margin: '0.3em 0 1.4em', fontSize: 13.5 * scale, lineHeight: 1.4, color: theme.ink2, textAlign: 'center' }}>
+                    {group.map((g, k) => (
+                      <div key={k} style={g.text.includes('\n') ? { flex: '1 1 9.5em', maxWidth: cards > 1 ? '16em' : '100%', minWidth: 0, whiteSpace: 'pre-line' } : { flex: '1 1 100%', minWidth: 0 }}>
+                        {highlight(g.text, g.styles, pageMarks, pageAnns, flash, onGuide, onAnn, name)}
+                      </div>
+                    ))}
+                  </div>
+                );
+              }
               // Code keeps its lines; a long line scrolls inside the block, never the page.
               if (b.type === 'code') return <pre key={bi} style={{ margin: '0.6em 0 1em', padding: '10px 12px', borderRadius: 8, background: theme.line, color: theme.ink, fontFamily: 'var(--mono)', fontSize: 13 * scale, lineHeight: 1.5, whiteSpace: 'pre', overflowX: 'auto', overflowWrap: 'normal', maxWidth: '100%', textAlign: 'left' }}>{content}</pre>;
-              if (b.type === 'note') return <p key={bi} style={{ margin: '1em 0', paddingTop: 8, borderTop: `1px solid ${theme.line}`, fontSize: 13 * scale, lineHeight: 1.5, color: theme.ink2, textAlign: 'left' }}>{content}</p>;
+              // Notes at the end of the page (footnotes, a permission or copyright box): set apart from the text once.
+              if (b.type === 'note') {
+                const more = bi > 0 && state.blocks[bi - 1].type === 'note';
+                return <p key={bi} style={{ margin: more ? '0 0 1em' : '1em 0', paddingTop: more ? 0 : 8, borderTop: more ? undefined : `1px solid ${theme.line}`, fontSize: 13 * scale, lineHeight: 1.5, color: theme.ink2, textAlign: 'left' }}>{content}</p>;
+              }
               return <p key={bi} style={{ ...para, ...(afterBreak && prefs.paragraphs === 'indented' ? { textIndent: 0 } : {}) }}>{content}</p>;
             })}
           </section>
@@ -258,12 +281,12 @@ function FigureCrop({ doc, page, region, dark, label, onOpen }: { doc: PDFDocume
 }
 
 /**
- * Renders a block's text with its bold and italic ranges, and with guide notes and highlights (found by their
- * quotes) as clickable marks. The text is cut at every style and mark boundary; each piece gets its style and, when
- * inside a mark, the mark's colour (a mark may span several pieces).
+ * Renders a block's text with its bold and italic ranges (`bold` styles the bold ones, as for author names), and
+ * with guide notes and highlights (found by their quotes) as clickable marks. The text is cut at every style and mark
+ * boundary; each piece gets its style and, when inside a mark, the mark's colour (a mark may span several pieces).
  */
 function highlight(text: string, styles: Style[] | undefined, marks: GuideMark[], anns: Annotation[], flash: string | null,
-  onGuide: (m: GuideMark, x: number, y: number) => void, onAnn: (a: Annotation, x: number, y: number) => void): ReactNode {
+  onGuide: (m: GuideMark, x: number, y: number) => void, onAnn: (a: Annotation, x: number, y: number) => void, bold?: CSSProperties): ReactNode {
   type Mark = { from: number; to: number; key: string; style: CSSProperties; onClick: (e: React.MouseEvent) => void; note?: ReactNode };
   const found: Mark[] = [];
   for (const a of anns) {
@@ -297,7 +320,7 @@ function highlight(text: string, styles: Style[] | undefined, marks: GuideMark[]
     if (b <= a) continue;
     const piece = text.slice(a, b);
     const flag = st.find(([x, y]) => a >= x && b <= y)?.[2];
-    let node: ReactNode = flag === 'b' ? <strong key={`s${a}`}>{piece}</strong> : flag === 'i' ? <em key={`s${a}`}>{piece}</em> : flag === 'bi' ? <strong key={`s${a}`}><em>{piece}</em></strong> : piece;
+    let node: ReactNode = flag === 'b' ? <strong key={`s${a}`} style={bold}>{piece}</strong> : flag === 'i' ? <em key={`s${a}`}>{piece}</em> : flag === 'bi' ? <strong key={`s${a}`} style={bold}><em>{piece}</em></strong> : piece;
     const m = marksKept.find((x) => a >= x.from && b <= x.to);
     if (m) {
       node = (
