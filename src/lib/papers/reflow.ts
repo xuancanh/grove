@@ -48,18 +48,26 @@ interface PageLike {
   getOperatorList?(): Promise<{ fnArray: number[]; argsArray: unknown[] }>;
   commonObjs?: { get(id: string): unknown };
 }
-/** pdf.js operator codes used here (pass pdfjs.OPS). */
-export interface OpsLike { endPath: number; save: number; restore: number; transform: number; constructPath: number; paintFormXObjectBegin: number; paintFormXObjectEnd: number; paintImageXObject: number; paintInlineImageXObject: number; paintImageMaskXObject: number; paintImageXObjectRepeat: number; paintSolidColorImageMask: number }
+/**
+ * pdf.js operator codes used here (pass pdfjs.OPS). The colour, clip and group codes are optional: without them
+ * every path counts as drawn and nothing is clipped.
+ */
+export interface OpsLike {
+  endPath: number; save: number; restore: number; transform: number; constructPath: number; paintFormXObjectBegin: number; paintFormXObjectEnd: number; paintImageXObject: number; paintInlineImageXObject: number; paintImageMaskXObject: number; paintImageXObjectRepeat: number; paintSolidColorImageMask: number
+  fill?: number; eoFill?: number; stroke?: number; closeStroke?: number; clip?: number; eoClip?: number; setGState?: number; setFillRGBColor?: number; setStrokeRGBColor?: number; setFillTransparent?: number; setStrokeTransparent?: number; setFillColorN?: number; setStrokeColorN?: number; beginGroup?: number; endGroup?: number
+  beginText?: number; setTextMatrix?: number; moveText?: number; setLeadingMoveText?: number; setLeading?: number; nextLine?: number; showText?: number; showSpacedText?: number; nextLineShowText?: number; nextLineSetSpacingShowText?: number
+}
 
 // Weight and slant from font names, including TeX's (CMBX, CMSSBX, CMTI) and Linux Libertine's (ACM: TB, TI, TBI).
 const BOLD = /bold|black|heavy|semibold|demibold|medi(um)?\b|-medi|cmbx|cmssbx|cmb\b|,b\b|-bd\b|Lin(Libertine|Biolinum)[A-Z]*B/i;
 const ITALIC = /italic|oblique|ital\b|cmti|cmsl|cmmi|-it\b|,i\b|Lin(Libertine|Biolinum)[A-Z]*I\b|MathMI/i;
-const CAPTION = /^(Figure|Fig\.?|Table|Listing|Algorithm|Exhibit)\s*\d+[A-Za-z]?\s*[.:—–-]/i;
+// (IEEE numbers tables in Roman numerals: "TABLE IV".)
+const CAPTION = /^((Figure|Fig\.?|Table|Listing|Algorithm|Exhibit)\s*\d+[A-Za-z]?|TABLE\s+[IVXL]{1,6})\s*[.:—–-]/i;
 /** A reference list entry: "[12]", "[Lam78]", "[DG04a]", "[ABC+19]". */
 const REF_START = /^\[(\d{1,3}|[A-Z][A-Za-z+-]{0,12}\s?\d{2,4}[a-z]?)\]\s?\S/;
 /** Typewriter faces: code listings, algorithms, commands. */
 const MONO = /mono|courier|consol|inconsolata|menlo|cmtt|sfmt|typewriter|nimbusmon|lucidacons|sourcecode|firacode|jetbrains|letter ?gothic|txtt|beramono|zi4/i;
-const CAPTION_LOOSE = /^(Figure|Fig\.?|Table|Listing|Algorithm)\s*\d+[A-Za-z]?\b/i;
+const CAPTION_LOOSE = /^((Figure|Fig\.?|Table|Listing|Algorithm)\s*\d+[A-Za-z]?|TABLE\s+[IVXL]{1,6})\b/i;
 
 // Symbol fonts without a Unicode map put their glyphs in the private use area: the common ones mapped back.
 const PUA: Record<string, string> = { '\uF0B7': '•', '\uF0A7': '▪', '\uF0D8': '➢', '\uF0FC': '✓', '\uF0AE': '→', '\uF0AC': '←', '\uF0DE': '⇒', '\uF0B4': '×', '\uF0B3': '≥', '\uF0A3': '≤', '\uF0B9': '≠', '\uF0BB': '≈', '\uF0A5': '∞', '\uF0B1': '±', '\uF0D7': '·', '\uF0E0': '◊', '\uF06C': 'λ', '\uF061': 'α', '\uF062': 'β', '\uF064': 'δ', '\uF065': 'ε', '\uF06D': 'μ', '\uF070': 'π', '\uF073': 'σ', '\uF02D': '−', '\uF02B': '+', '\uF03D': '=', '\uF028': '(', '\uF029': ')', '\uF8EE': '⌈', '\uF8F9': '⌉', '\uF8F0': '⌊', '\uF8FB': '⌋' };
@@ -125,35 +133,207 @@ function findGutters(items: { x: number; y: number; w: number; size: number; tex
   return out.length >= 2 || (out.length === 1 && odd(out[0])) ? out : [];
 }
 
-/** Bounding boxes of everything drawn (images and paths), in top-left page coordinates at scale 1. */
-async function drawnBoxes(page: PageLike, ops: OpsLike, H: number): Promise<Region[]> {
-  if (!page.getOperatorList) return [];
+/**
+ * What is drawn on a page: the boxes of its paths and images, which of them are images, and where text was set that
+ * a clipping path hides (`hidden`, the starting points of those runs of text).
+ */
+export interface Drawing { boxes: Region[]; images: Set<Region>; hidden: [number, number][] }
+const area = (r: Region) => Math.max(0, r[2] - r[0]) * Math.max(0, r[3] - r[1]);
+const meet = (a: Region, b: Region): Region | null => {
+  const r: Region = [Math.max(a[0], b[0]), Math.max(a[1], b[1]), Math.min(a[2], b[2]), Math.min(a[3], b[3])];
+  return r[2] > r[0] && r[3] > r[1] ? r : null;
+};
+const join = (a: Region, b: Region): Region => [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])];
+const within = (a: Region, b: Region, tol = 0.5) => a[0] >= b[0] - tol && a[1] >= b[1] - tol && a[2] <= b[2] + tol && a[3] <= b[3] + tol;
+/** White or nearly white ("#fefefe"): paint that does not show on the page. */
+const blank = (c: unknown) => typeof c === 'string' && /^#[0-9a-f]{6}$/i.test(c) && [1, 3, 5].every((k) => parseInt(c.slice(k, k + 2), 16) >= 0xf6);
+
+/**
+ * Bounding boxes of everything drawn (images and paths), in top-left page coordinates at scale 1.
+ * - Only what shows: a path filled in white or fully transparent paint (the background of a chart pasted from a
+ *   spreadsheet, the white cells of a table), and a stroke in white, are left out, because a figure's crop grows to
+ *   the boxes and would take in empty page or the text beside it.
+ * - Clipped: a box is cut to the clipping paths, form and group bounds in force when it is drawn (a chart drawn on a
+ *   larger canvas than it shows).
+ */
+export async function drawnBoxes(page: PageLike, ops: OpsLike, H: number): Promise<Drawing> {
+  const images = new Set<Region>();
+  const hidden: [number, number][] = [];
+  if (!page.getOperatorList) return { boxes: [], images, hidden };
   const list = await page.getOperatorList();
   const [vx0, vy0] = [page.view[0] ?? 0, page.view[1] ?? 0];
   const boxes: Region[] = [];
-  let ctm = [1, 0, 0, 1, 0, 0];
-  const stack: number[][] = [];
-  const add = (pts: [number, number][]) => {
+  interface State { ctm: number[]; fill: boolean; stroke: boolean; fa: number; sa: number; clip: Region | null; form: number }
+  let st: State = { ctm: [1, 0, 0, 1, 0, 0], fill: true, stroke: true, fa: 1, sa: 1, clip: null, form: 0 };
+  const stack: State[] = [];
+  const push = () => stack.push({ ...st });
+  const pop = () => { st = stack.pop() ?? { ctm: [1, 0, 0, 1, 0, 0], fill: true, stroke: true, fa: 1, sa: 1, clip: null, form: 0 }; };
+  const boxOf = (m: number[], x0: number, y0: number, x1: number, y1: number): Region => {
+    const pts = [apply(m, x0, y0), apply(m, x1, y0), apply(m, x0, y1), apply(m, x1, y1)];
     const xs = pts.map((p) => p[0] - vx0), ys = pts.map((p) => H - (p[1] - vy0));
-    boxes.push([Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]);
+    return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
   };
-  const unit = () => add([apply(ctm, 0, 0), apply(ctm, 1, 0), apply(ctm, 0, 1), apply(ctm, 1, 1)]);
+  const clipTo = (r: Region) => { st.clip = st.clip ? meet(st.clip, r) ?? [r[0], r[1], r[0], r[1]] : r; };
+  const add = (r: Region, image = false) => {
+    // (A box with no width, a horizontal rule, still counts: it is clipped by edges only.)
+    const c = st.clip ? [Math.max(r[0], st.clip[0]), Math.max(r[1], st.clip[1]), Math.min(r[2], st.clip[2]), Math.min(r[3], st.clip[3])] as Region : r;
+    if (c[2] < c[0] || c[3] < c[1]) return;
+    boxes.push(c);
+    if (image) images.add(c);
+  };
+  const fills = new Set([ops.fill, ops.eoFill].filter((x) => x !== undefined));
+  const strokes = new Set([ops.stroke, ops.closeStroke].filter((x) => x !== undefined));
+  let pendingClip = false;
+  // Text: where each run starts (the line matrix, moved by Td, TD, T* and Tm). A run that starts outside the clip in
+  // force is hidden (a chart's data sheet pasted under it, cut off by the chart's bounds).
+  let tlm = [1, 0, 0, 1, 0, 0], leading = 0;
+  const moveText = (tx: number, ty: number) => { tlm = mul(tlm, [1, 0, 0, 1, tx, ty]); };
+  const shows = new Set([ops.showText, ops.showSpacedText, ops.nextLineShowText, ops.nextLineSetSpacingShowText].filter((x) => x !== undefined));
   for (let i = 0; i < list.fnArray.length; i++) {
     const fn = list.fnArray[i], args = list.argsArray[i] as unknown[] | null;
-    if (fn === ops.save) stack.push(ctm);
-    else if (fn === ops.restore) ctm = stack.pop() ?? [1, 0, 0, 1, 0, 0];
-    else if (fn === ops.transform) ctm = mul(ctm, args as number[]);
-    else if (fn === ops.paintFormXObjectBegin) { stack.push(ctm); const m = args?.[0] as ArrayLike<number> | null; if (m && m.length === 6) ctm = mul(ctm, Array.from(m)); }
-    else if (fn === ops.paintFormXObjectEnd) ctm = stack.pop() ?? [1, 0, 0, 1, 0, 0];
-    else if (fn === ops.paintImageXObject || fn === ops.paintInlineImageXObject || fn === ops.paintImageMaskXObject || fn === ops.paintImageXObjectRepeat || fn === ops.paintSolidColorImageMask) unit();
+    if (fn === ops.beginText) tlm = [1, 0, 0, 1, 0, 0];
+    else if (fn === ops.setTextMatrix) { const m = (Array.isArray(args) && args.length === 6 ? args : args?.[0]) as ArrayLike<number> | undefined; if (m && m.length === 6) tlm = Array.from(m); }
+    else if (fn === ops.moveText) moveText(Number(args?.[0]) || 0, Number(args?.[1]) || 0);
+    else if (fn === ops.setLeadingMoveText) { leading = -(Number(args?.[1]) || 0); moveText(Number(args?.[0]) || 0, Number(args?.[1]) || 0); }
+    else if (fn === ops.setLeading) leading = Number(args?.[0]) || 0;
+    else if (fn === ops.nextLine) moveText(0, -leading);
+    else if (shows.has(fn)) {
+      if (fn === ops.nextLineShowText || fn === ops.nextLineSetSpacingShowText) moveText(0, -leading);
+      // (Only inside a form or group, a chart or a picture placed whole, and a clip about a figure's size: clips the
+      // page's own content sets are not always honoured by viewers, and the text under them shows.)
+      if (st.clip && st.form > 0 && area(st.clip) < (page.getViewport({ scale: 1 }).width * H) * 0.4) {
+        const [px, py] = apply(mul(st.ctm, tlm), 0, 0);
+        const x = px - vx0, y = H - (py - vy0), c = st.clip;
+        if (x < c[0] - 1 || x > c[2] + 1 || y < c[1] - 1 || y > c[3] + 1) hidden.push([x, y]);
+      }
+    }
+    if (fn === ops.save) push();
+    else if (fn === ops.restore) pop();
+    else if (fn === ops.transform) st.ctm = mul(st.ctm, args as number[]);
+    else if (fn === ops.paintFormXObjectBegin) {
+      push();
+      st.form++;
+      const m = args?.[0] as ArrayLike<number> | null, bb = args?.[1] as ArrayLike<number> | null;
+      if (m && m.length === 6) st.ctm = mul(st.ctm, Array.from(m));
+      if (bb && bb.length === 4) clipTo(boxOf(st.ctm, bb[0], bb[1], bb[2], bb[3]));
+    } else if (fn === ops.paintFormXObjectEnd) pop();
+    else if (fn === ops.beginGroup) {
+      push();
+      st.form++;
+      const g = args?.[0] as { bbox?: ArrayLike<number> | null; matrix?: ArrayLike<number> | null } | undefined;
+      if (g?.bbox && g.bbox.length === 4) clipTo(boxOf(g.matrix && g.matrix.length === 6 ? mul(st.ctm, Array.from(g.matrix)) : st.ctm, g.bbox[0], g.bbox[1], g.bbox[2], g.bbox[3]));
+    } else if (fn === ops.endGroup) pop();
+    else if (fn === ops.clip || fn === ops.eoClip) pendingClip = true;
+    else if (fn === ops.setFillRGBColor) st.fill = !blank(args?.[0]);
+    else if (fn === ops.setStrokeRGBColor) st.stroke = !blank(args?.[0]);
+    else if (fn === ops.setFillTransparent) st.fill = false;
+    else if (fn === ops.setStrokeTransparent) st.stroke = false;
+    else if (fn === ops.setFillColorN) st.fill = true;
+    else if (fn === ops.setStrokeColorN) st.stroke = true;
+    else if (fn === ops.setGState) {
+      for (const kv of (args?.[0] as [string, unknown][] | undefined) ?? []) {
+        if (kv[0] === 'ca' && typeof kv[1] === 'number') st.fa = kv[1];
+        if (kv[0] === 'CA' && typeof kv[1] === 'number') st.sa = kv[1];
+      }
+    } else if (fn === ops.paintImageXObject || fn === ops.paintInlineImageXObject || fn === ops.paintImageMaskXObject || fn === ops.paintImageXObjectRepeat || fn === ops.paintSolidColorImageMask) add(boxOf(st.ctm, 0, 0, 1, 1), true);
     else if (fn === ops.constructPath) {
-      // A path that ends without painting (`n`) is a clipping region, not something drawn.
-      if (args?.[0] === ops.endPath) continue;
       const mm = args?.[2] as ArrayLike<number> | undefined;
-      if (mm && mm.length >= 4 && Number.isFinite(mm[0])) add([apply(ctm, mm[0], mm[1]), apply(ctm, mm[2], mm[1]), apply(ctm, mm[0], mm[3]), apply(ctm, mm[2], mm[3])]);
+      const ok = !!mm && mm.length >= 4 && Number.isFinite(mm[0]);
+      const box = ok ? boxOf(st.ctm, mm[0], mm[1], mm[2], mm[3]) : null;
+      // A path that ends without painting (`n`) is a clipping region, not something drawn.
+      if (pendingClip) { pendingClip = false; if (box) clipTo(box); }
+      if (args?.[0] === ops.endPath || !box) continue;
+      const shows = fills.has(args?.[0] as number) ? st.fill && st.fa > 0.02 : strokes.has(args?.[0] as number) ? st.stroke && st.sa > 0.02 : (st.fill && st.fa > 0.02) || (st.stroke && st.sa > 0.02);
+      if (shows) add(box);
     }
   }
-  return boxes;
+  return { boxes, images, hidden };
+}
+
+/**
+ * The parts of a page that decide where a figure's crop may go: what is drawn, the text that may belong to a
+ * figure (labels, cells, legends: `soft`), and the text that never does (prose, captions, headings, running heads:
+ * `hard`). All boxes are in top-left page coordinates.
+ */
+export interface FitParts { drawn: Region[]; soft: Region[]; hard: Region[]; body: number; W: number; H: number }
+
+/**
+ * Fits a figure's crop to what it shows: tight, complete, and clear of the text around it.
+ * - Complete: a drawing or a label that the edge cuts through is taken in, unless that would take in a line of
+ *   prose, a caption or a heading, or grow the crop by more than a few lines.
+ * - Clear: a line of prose, caption or heading that the crop takes in or cuts is cut away, on the side that keeps
+ *   most of the figure; one that most of the figure surrounds is part of it (a sentence in a diagram) and stays.
+ * - Tight: the crop shrinks to what is drawn and written inside it, with a small margin.
+ * Returns null when nothing is left inside.
+ */
+export function fitRegion(r0: Region, parts: FitParts): Region | null {
+  const { body, W, H } = parts;
+  const reach: Region = [r0[0] - body * 10, r0[1] - body * 10, r0[2] + body * 10, r0[3] + body * 10];
+  const near = (bs: Region[]) => bs.filter((b) => meet(b, reach) || (b[2] - b[0] < 0.5 || b[3] - b[1] < 0.5 ? b[0] <= reach[2] && b[2] >= reach[0] && b[1] <= reach[3] && b[3] >= reach[1] : false));
+  // (Rules have no height: they are given a little, so they meet the boxes they cross and the edge just past them.)
+  const thick = (b: Region): Region => (b[2] - b[0] < 1.5 || b[3] - b[1] < 1.5 ? [b[0] - 1, b[1] - 1, Math.max(b[2], b[0] + 0.6) + 1, Math.max(b[3], b[1] + 0.6) + 1] : b);
+  const drawn = near(parts.drawn).map(thick), soft = near(parts.soft), hard = near(parts.hard);
+  let r: Region = [...r0];
+  const touches = (a: Region, b: Region) => a[0] < b[2] - 0.5 && a[2] > b[0] + 0.5 && a[1] < b[3] - 0.5 && a[3] > b[1] + 0.5;
+  // Complete.
+  for (let pass = 0; pass < 8; pass++) {
+    let changed = false;
+    for (const b of [...drawn, ...soft]) {
+      if (!touches(b, r) || within(b, r) || area(b) > area(r) * 2) continue;
+      const c = join(r, b);
+      const w0 = r[2] - r[0], h0 = r[3] - r[1];
+      // (A table set across both columns under a caption in one of them may double in width.)
+      if (c[2] - c[0] > Math.max(w0 + body * 6, w0 * 2.2) || c[3] - c[1] > Math.max(h0 + body * 6, h0 * 1.5)) continue;
+      if (hard.some((h) => touches(h, c) && !touches(h, r))) continue;
+      r = c;
+      changed = true;
+    }
+    if (!changed) break;
+  }
+  // Clear.
+  const mass = (q: Region) => drawn.reduce((n, b) => n + area(meet(b, q) ?? [0, 0, 0, 0]), 0) + soft.reduce((n, b) => n + area(meet(b, q) ?? [0, 0, 0, 0]), 0);
+  const internal = new Set<Region>();
+  for (let pass = 0; pass < 40; pass++) {
+    const h = hard.find((x) => !internal.has(x) && touches(x, r));
+    if (!h) break;
+    const cuts: Region[] = [[r[0], h[3] + 0.5, r[2], r[3]], [r[0], r[1], r[2], h[1] - 0.5], [h[2] + 0.5, r[1], r[2], r[3]], [r[0], r[1], h[0] - 0.5, r[3]]]
+      .filter((q) => q[2] - q[0] > body && q[3] - q[1] > body) as Region[];
+    const total = mass(r);
+    const best = cuts.map((q) => ({ q, m: mass(q) })).sort((p, q) => q.m - p.m)[0];
+    if (best && (total <= 0 || best.m >= total * 0.75)) r = best.q; else internal.add(h);
+  }
+  // Tight.
+  const inside = [...drawn, ...soft, ...internal].map((b) => meet(thick(b), r)).filter((b): b is Region => !!b);
+  if (!inside.length) return null;
+  const c = inside.reduce(join);
+  // (The margin stops short of the text around: a caption set close under a table is not shaved into the crop.)
+  const m = 2.5;
+  const out: Region = [Math.max(0, r[0] - m, c[0] - m), Math.max(0, r[1] - m, c[1] - m), Math.min(W, r[2] + m, c[2] + m), Math.min(H, r[3] + m, c[3] + m)];
+  for (const h of hard) {
+    if (internal.has(h) || !touches(h, out) || touches(h, c)) continue;
+    if (h[3] <= c[1] + 0.5) out[1] = Math.max(out[1], h[3]); else if (h[1] >= c[3] - 0.5) out[3] = Math.min(out[3], h[1]);
+    else if (h[2] <= c[0] + 0.5) out[0] = Math.max(out[0], h[2]); else if (h[0] >= c[2] - 0.5) out[2] = Math.min(out[2], h[0]);
+  }
+  return out[2] - out[0] > 2 && out[3] - out[1] > 2 ? out : null;
+}
+
+/**
+ * The block of content next to a caption, when nothing drawn marks the figure (a table set in text, a figure
+ * drawn as one image): within `space`, the pieces (drawn boxes, text) nearest the caption, stepping away from it
+ * while the gaps between them stay under a few lines. `from` is the caption's side of the space: 'bottom' when the
+ * caption is under it. Returns their box, or null.
+ */
+export function nearestBlock(space: Region, pieces: Region[], from: 'top' | 'bottom', body: number): Region | null {
+  const ps = pieces.map((p) => meet([p[0], p[1], Math.max(p[2], p[0] + 0.6), Math.max(p[3], p[1] + 0.6)], space)).filter((p): p is Region => !!p)
+    .sort((a, b) => (from === 'bottom' ? b[3] - a[3] : a[1] - b[1]));
+  let edge = from === 'bottom' ? space[3] : space[1], box: Region | null = null;
+  for (const p of ps) {
+    const gap = from === 'bottom' ? edge - p[3] : p[1] - edge;
+    if (gap > body * (box ? 3.2 : 4.5)) break;
+    box = box ? join(box, p) : p;
+    edge = from === 'bottom' ? Math.min(edge, p[1]) : Math.max(edge, p[3]);
+  }
+  return box;
 }
 
 // ── front matter: the title and author block of a paper's first page ──
@@ -749,7 +929,9 @@ export async function documentBodySize(doc: { numPages: number; getPage(n: numbe
 export async function reflowPage(page: PageLike, ops?: OpsLike, hint?: ReflowHint): Promise<Block[]> {
   const { width: W, height: H } = page.getViewport({ scale: 1 });
   // Reading the operator list first also loads the page's fonts, so their real names are available below.
-  const drawn = ops ? await drawnBoxes(page, ops, H).catch(() => [] as Region[]) : [];
+  const none: Drawing = { boxes: [], images: new Set<Region>(), hidden: [] };
+  const drawing: Drawing = ops ? await drawnBoxes(page, ops, H).catch(() => none) : none;
+  const drawn = drawing.boxes;
   const content = await page.getTextContent();
   const fontName = (id: string) => {
     try { const f = page.commonObjs?.get(id) as { name?: string } | undefined; if (f?.name) return f.name; } catch { /* not loaded */ }
@@ -757,11 +939,25 @@ export async function reflowPage(page: PageLike, ops?: OpsLike, hint?: ReflowHin
   };
   const [vx0, vy0] = [page.view[0] ?? 0, page.view[1] ?? 0];
   const items: Item[] = [];
+  // Rotated text is not read (margins, watermarks), but a chart's rotated axis title belongs in its crop.
+  const rotated: Region[] = [];
   for (const raw of content.items as TextItemLike[]) {
     if (typeof raw.str !== 'string' || !raw.str.trim()) continue;
-    const [a, b, , d, e, f] = raw.transform;
-    if (Math.abs(b) > Math.abs(a) * 0.5) continue; // rotated text (margins, watermarks)
+    const [a, b, c, d, e, f] = raw.transform;
+    if (Math.abs(b) > Math.abs(a) * 0.5) {
+      const n = Math.hypot(a, b) || 1, s = Math.hypot(c, d) || raw.height || 10;
+      const pts: [number, number][] = [[e, f], [e + (a / n) * raw.width, f + (b / n) * raw.width]];
+      pts.push(...pts.map(([x, y]): [number, number] => [x + (c / s) * s * 0.8, y + (d / s) * s * 0.8]));
+      const xs = pts.map((p) => p[0] - vx0), ys = pts.map((p) => H - (p[1] - vy0));
+      rotated.push([Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]);
+      continue;
+    }
     const size = Math.hypot(b, d) || raw.height || 10;
+    // (Numbers a clipping path hides, a chart's data sheet cut off by its bounds, are not on the page to read. Only
+    // numbers: placing a run of text from the operators is not exact enough to risk dropping words.)
+    const x = e - vx0, y = H - (f - vy0);
+    const numeric = raw.str.trim().length <= 16 && (raw.str.match(/\p{L}/gu) ?? []).length <= raw.str.trim().length * 0.3;
+    if (numeric && drawing.hidden.length && drawing.hidden.some(([hx, hy]) => Math.abs(hx - x) < 1.5 && Math.abs(hy - y) < 1.5)) continue;
     const name = fontName(raw.fontName);
     const family = name.replace(/^[A-Z]{6}\+/, '').replace(/^(LinLibertine|LinBiolinum)\w*$/, '$1').replace(/[-,]?(Bold|Italic|Oblique|Medi|Regu|Roman|Ital|Semibold|Light|Book).*$/i, '');
     items.push({ x: e - vx0, y: H - (f - vy0), w: raw.width, size, text: raw.str, b: BOLD.test(name), i: ITALIC.test(name), font: family });
@@ -821,7 +1017,10 @@ export async function reflowPage(page: PageLike, ops?: OpsLike, hint?: ReflowHin
         // A section number set apart from its title ("1." … "Introduction", both bold) belongs with it (a bare
         // number is more likely a page number beside a running head).
         const number = cur.length === 1 && cur[0].b && it.b && /^(\d{1,2}\.(\d+\.?)*|[IVX]+\.)$/.test(cur[0].text.trim()) && gap < it.size * 3.5;
-        if (!crossesGutter(x2, it) && !apart && (number || gap < Math.max(it.size, size) * 1.6) && gap > -it.size) { cur.push(it); x2 = Math.max(x2, it.x + it.w); size = Math.max(size, it.size); } else { out.push(cur); cur = [it]; x2 = it.x + it.w; size = it.size; }
+        // A caption that starts after a space (captions of figures set side by side), or in another size (hidden
+        // chart labels on its baseline), starts a line of its own.
+        const caption = CAPTION_LOOSE.test(it.text.trimStart()) && (gap > Math.min(it.size, size) * 0.6 || Math.max(it.size, size) > Math.min(it.size, size) * 1.2);
+        if (!crossesGutter(x2, it) && !apart && !caption && (number || gap < Math.max(it.size, size) * 1.6) && gap > -it.size) { cur.push(it); x2 = Math.max(x2, it.x + it.w); size = Math.max(size, it.size); } else { out.push(cur); cur = [it]; x2 = it.x + it.w; size = it.size; }
       }
       out.push(cur);
     }
@@ -965,21 +1164,116 @@ export async function reflowPage(page: PageLike, ops?: OpsLike, hint?: ReflowHin
   const chars = (ls: Line[]) => ls.reduce((n, l) => n + l.text.trim().length, 0);
 
   // ── figures from what is drawn ──
-  const figs: Region[] = [];
+  // Text that is never part of a figure: prose (a line of mostly lower-case words, not a cell in a row of cells),
+  // the last short line of a paragraph, numbered section headings, listings and code; and the running heads, title
+  // and authors read apart. A figure's crop does not grow over it, and is cut back from it.
+  const sameSpan = (a: Line, b: Line) => span(a.x, a.x2)[0] === span(b.x, b.x2)[0];
+  // Words of a sentence: five or more, half of them in lower case.
+  const wordy = (l: Line) => { const ws = l.text.trim().split(/\s+/).filter((w) => /\p{L}{2,}/u.test(w)); return ws.length >= 5 && ws.filter((w) => /^[([{"'“‘]?\p{Ll}/u.test(w)).length >= ws.length * 0.5; };
+  const tabularMemo = new Map<Line, boolean>();
+  const tabular = (l: Line) => {
+    let v = tabularMemo.get(l);
+    // (A cell beside it across a clear space: not a word the text layer split off, "to" at the end of a line.)
+    if (v === undefined) tabularMemo.set(l, v = kept.some((o) => o !== l && Math.abs(o.y - l.y) < Math.min(o.size, l.size) * 0.35 && o.text.trim().length >= 2
+      && (o.x >= l.x2 + l.size * 1.2 || o.x2 <= l.x - l.size * 1.2) && sameSpan(o, l)));
+    return v;
+  };
+  // (A row of a table read as one line has a wide space between its cells; one set between rules is a table's too.)
+  // (Wide against the line's own spacing: a scan's text layer, set word by word and justified, spaces words widely.)
+  const gappy = (l: Line) => {
+    const gaps = l.its.slice(1).map((it, k) => it.x - Math.max(...l.its.slice(0, k + 1).map((o) => o.x + o.w))).filter((g) => g > 0.5);
+    const word = gaps.length >= 3 ? median(gaps) : l.size * 0.3;
+    return gaps.some((g) => g > Math.max(l.size * 0.9, word * 2.5));
+  };
+  const ruleEdges = drawn.filter((d) => d[2] - d[0] > body * 2 && d[3] - d[1] < 3 && !drawing.images.has(d));
+  const ruled = (l: Line) => {
+    const over = (d: Region) => d[0] < l.x2 && d[2] > l.x;
+    return ruleEdges.some((d) => over(d) && [d[1], d[3]].some((e) => e > l.y - l.size * 1.7 && e < l.y - l.size * 0.6))
+      && ruleEdges.some((d) => over(d) && [d[1], d[3]].some((e) => e > l.y && e < l.y + l.size * 1.2));
+  };
+  const proseLine = (l: Line) => {
+    const t = l.text.trim();
+    if (t.length < 30 || l.size < body * 0.7 || l.size > body * 1.3 || CAPTION_LOOSE.test(t)) return false;
+    if (!(wordy(l) && !tabular(l) && !gappy(l) && !ruled(l))) return false;
+    // (Filling most of its column, in the text's own face and size, or near it: a sentence inside a diagram or a
+    // table's cell does neither. The short last line of a paragraph is found from the line above it: see tail.)
+    const [s0, s1] = span(l.x, l.x2);
+    return l.x2 - l.x >= (s1 - s0) * 0.72 && ((l.font === bodyFont && Math.abs(l.size - body) <= body * 0.2) || Math.abs(l.size - body) <= body * 0.3);
+  };
+  // (Prose comes in paragraphs: a line of it has another just over or under it, at its left edge. A lone line of
+  // words is more likely a cell of a table set without rules.)
+  // A scan's justified line may come in pieces split at its widest spaces: the pieces of a row of words in the
+  // text's size that runs across its column, with no wide gap, are a line of prose together.
+  const rowStart = new Map<Line, number>();
   {
-    const marks = drawn.filter(([x0, y0, x1, y1]) => {
-      const w = x1 - x0, h = y1 - y0;
-      if (w * h > W * H * 0.5) return false; // page backgrounds and frames
-      if (y1 < H * 0.05 || y0 > H * 0.95) return false; // header and footer rules
-      return w > 0.5 || h > 0.5;
-    });
+    const rows: Line[][] = [];
+    for (const l of [...kept].sort((a, b) => a.y - b.y)) {
+      const row = rows.find((r) => sameSpan(r[0], l) && Math.abs(r[0].y - l.y) < Math.min(r[0].size, l.size) * 0.35);
+      if (row) row.push(l); else rows.push([l]);
+    }
+    for (const row of rows) {
+      if (row.length < 2) continue;
+      row.sort((a, b) => a.x - b.x);
+      const [s0, s1] = span(row[0].x, row[0].x2);
+      const joined = { ...row[0], text: row.map((l) => l.text).join(' ') } as Line;
+      const size = median(row.map((l) => l.size));
+      // (Not a table's row: no rule between its pieces, none over and under it.)
+      const divided = row.slice(1).some((l, k) => drawn.some((d) => d[2] - d[0] < 3 && d[3] - d[1] > size && d[0] >= row[k].x2 - 1 && d[2] <= l.x + 1 && d[1] < l.y && d[3] > l.y - size * 0.6));
+      // (Most pieces are words of the sentence, two or more in lower case: a table's row has a cell of a name or a number.)
+      const lower = (l: Line) => (l.text.match(/(^|\s)[([{"'“‘]?\p{Ll}/gu) ?? []).length;
+      if (row.filter((l) => lower(l) >= 2).length < row.length * 0.6) continue;
+      if (wordy(joined) && Math.abs(size - body) <= body * 0.2 && row[row.length - 1].x2 - row[0].x >= (s1 - s0) * 0.72 && !divided && !row.some(ruled)
+        && row.slice(1).every((l, k) => l.x - row[k].x2 < size * 3.5)) for (const l of row) rowStart.set(l, row[0].x);
+    }
+  }
+  const proseLike = kept.filter((l) => rowStart.has(l) || proseLine(l));
+  const leftOf = (l: Line) => rowStart.get(l) ?? l.x;
+  const prose = new Set(proseLike.filter((l) => proseLike.some((o) => o !== l && sameSpan(o, l) && Math.abs(o.y - l.y) > l.size * 0.5 && Math.abs(o.y - l.y) < Math.max(o.size, l.size) * 1.75 && Math.abs(leftOf(o) - leftOf(l)) <= body * 3)));
+  // (A table's head row reads like words, but the line under it is a row of cells and the line over it is not prose.)
+  for (const l of [...prose]) {
+    const near = (dir: 1 | -1) => kept.filter((o) => o !== l && sameSpan(o, l) && (o.y - l.y) * dir > l.size * 0.5 && (o.y - l.y) * dir < l.size * 1.8 && o.x < l.x2 && o.x2 > l.x);
+    if (!rowStart.has(l) && near(1).some((o) => tabular(o) && !rowStart.has(o)) && !near(-1).some((o) => prose.has(o))) prose.delete(l);
+  }
+  // (A paragraph's last line, "ongoing work.", sits under a line of prose, at its left edge, in its type.)
+  const tail = (l: Line) => !prose.has(l) && l.text.trim().length >= 2 && (!tabular(l) || rowStart.has(l)) && [...prose].some((p) => sameSpan(p, l) && l.y > p.y && l.y - p.y <= Math.max(p.size, l.size) * 1.75
+    && Math.abs(l.x - p.x) <= body * 2.5 && l.font === p.font && Math.abs(l.size - p.size) < p.size * 0.15);
+  const sectionHead = (l: Line) => l.size >= body * 0.95 && l.text.trim().length < 90 && /^(\d+(\.\d+)*\.?|[IVX]+\.)\s+\p{Lu}\p{Ll}/u.test(l.text.trim());
+  const hardMemo = new Map<Line, boolean>();
+  const hardText = (l: Line) => {
+    let v = hardMemo.get(l);
+    // (Code in a table's cells is the table's.)
+    // (Code is not: a figure may be drawn around a listing, and keeps it. Under a caption with nothing drawn, code
+    // still ends the block, see the barriers below.)
+    if (v === undefined) hardMemo.set(l, v = prose.has(l) || sectionHead(l) || tail(l));
+    return v;
+  };
+  // (Its descenders are left out: a table's top rule is often set right under its caption's baseline.)
+  const lineBox = (l: Line): Region => [l.x, l.y - l.size * 0.75, l.x2, l.y + l.size * 0.12];
+  const keptSet = new Set(kept);
+  // Running heads, the title and authors (read apart from the body). A number alone off the page's edge that was
+  // taken for a page number may be a chart's tick label: it is left to the figure.
+  const tick = (l: Line) => /^[\d\s.,%+-]+$/.test(l.text.trim()) && l.y > H * 0.06 && l.y < H * 0.94;
+  const outside = lines.filter((l) => !keptSet.has(l) && !tick(l)).map(lineBox);
+  const ticks = lines.filter((l) => !keptSet.has(l) && tick(l)).map(lineBox);
+  // What is drawn, less the rules under and over running heads (they would join a figure near the page's edge).
+  const furnitureYs = lines.filter((l) => !keptSet.has(l) && (l.y < H * 0.15 || l.y > H * 0.85)).map((l) => l.y);
+  const marksAll = drawn.filter((d) => {
+    const w = d[2] - d[0], h = d[3] - d[1];
+    if (w * h > W * H * 0.5) return false; // page backgrounds and frames
+    if (d[3] < H * 0.05 || d[1] > H * 0.95) return false; // header and footer rules
+    if (h <= 2.5 && w > W * 0.25 && (d[1] < H * 0.15 || d[1] > H * 0.85) && furnitureYs.some((y) => Math.abs(y - d[1]) < body * 1.6)) return false;
+    return w > 0.5 || h > 0.5;
+  });
+  const figs: Region[] = [];
+  const isImage = (r: Region) => drawing.images.has(r);
+  {
     // Cluster boxes that touch or nearly touch, until nothing merges. On two-column pages a cluster never
     // crosses the gutter unless one of its drawings does (a full-width figure).
     const pad = body * 0.9;
     const twoColGuess = drawnTwoCol(items, W);
     const side = (r: Region) => (!twoColGuess ? 'F' : r[2] <= mid + 2 ? 'L' : r[0] >= mid - 2 ? 'R' : 'F');
     type Cluster = { box: Region; members: Region[]; side: string };
-    let clusters: Cluster[] = marks.map((b) => ({ box: [...b] as Region, members: [b], side: side(b) }));
+    let clusters: Cluster[] = marksAll.map((b) => ({ box: [...b] as Region, members: [b], side: side(b) }));
     for (let changed = true; changed;) {
       changed = false;
       const out: Cluster[] = [];
@@ -1008,10 +1302,14 @@ export async function reflowPage(page: PageLike, ops?: OpsLike, hint?: ReflowHin
       }
       return [c];
     };
-    const pieces = clusters.flatMap(split).map((c) => c.box);
-    for (const c of pieces) {
+    for (const cl of clusters.flatMap(split)) {
+      const c = cl.box;
       const w = c[2] - c[0], h = c[3] - c[1];
-      if (w < body * 4 || h < body * 3 || w * h < body * body * 30) continue; // a rule, an underline, a bullet
+      // (A picture is a figure even when it is a flat strip: a row of sample images.)
+      const picture = cl.members.some((m) => isImage(m) && area(m) >= w * h * 0.5) && h >= body * 1.2 && w >= body * 4;
+      if (!picture && (w < body * 4 || h < body * 3 || w * h < body * body * 30)) continue; // a rule, an underline, a bullet
+      // (A flat picture with text set over it is a band behind a caption or a heading, not a figure.)
+      if (h < body * 3 && kept.some((l) => l.y - l.size / 2 > c[1] && l.y - l.size / 2 < c[3] && l.x < c[2] && l.x2 > c[0])) continue;
       if (h > w * 4 && w < W * 0.2) continue; // a tall strip: a sidebar rule, the edge of a scanned page
       if (c[2] < W * 0.08 || c[0] > W * 0.92) continue; // in the side margin (binding marks, scan edges)
       const centre = (c[1] + c[3]) / 2;
@@ -1028,9 +1326,9 @@ export async function reflowPage(page: PageLike, ops?: OpsLike, hint?: ReflowHin
       }
       // Prose is judged loosely by size: the text layer of a scan gives each line a slightly different size.
       // Code counts too: a boxed listing reads better as text than as a picture of small type.
-      const prose = (l: Line) => (l.text.trim().length > 30 && l.size > body * 0.75 && l.size < body * 1.25 && !CAPTION_LOOSE.test(l.text.trim()))
+      const proseIn = (l: Line) => (l.text.trim().length > 30 && l.size > body * 0.75 && l.size < body * 1.25 && !CAPTION_LOOSE.test(l.text.trim()))
         || (mono(l) && l.text.trim().length >= 12);
-      const bodyChars = inside.filter(prose).reduce((n, l) => n + l.text.length, 0);
+      const bodyChars = inside.filter(proseIn).reduce((n, l) => n + l.text.length, 0);
       if (bodyChars > 700) continue; // a boxed block of prose (summary boxes, algorithms): keep it as text
       // Most of the page drawn in pieces with a lot of text over it: a scanned page under its own text layer.
       if (w * h > W * H * 0.5 && inside.reduce((n, l) => n + l.text.length, 0) > 1000) continue;
@@ -1038,9 +1336,11 @@ export async function reflowPage(page: PageLike, ops?: OpsLike, hint?: ReflowHin
     }
     // A chart's labels (tick values, axis titles, legends) sit just outside what is drawn: take them into the figure,
     // so the picture shows them and they do not turn up in the text as stray numbers.
-    const label = (l: Line) => !isBody(l) && !listingOf.has(l) && !CAPTION_LOOSE.test(l.text.trim()) && l.size <= body * 1.15
+    // (A panel's own caption, "(b) Small cache, 219 traces", is a label too.)
+    // (A line of tick values may be long and in the text's size; it is a label unless it reads as words.)
+    const label = (l: Line) => !(isBody(l) && wordy(l)) && !hardText(l) && !CAPTION_LOOSE.test(l.text.trim()) && l.size <= body * 1.25
       && !/^(\d+(\.\d+)*\.?|[IVX]+\.)\s+[A-Z][a-z]/.test(l.text.trim())
-      && (l.text.trim().length <= 40 || (l.text.match(/[A-Za-z]/g) ?? []).length < l.text.length * 0.4);
+      && (l.text.trim().length <= 40 || (l.text.match(/[A-Za-z]/g) ?? []).length < l.text.length * 0.4 || (/^\([a-z]\)\s/.test(l.text.trim()) && l.text.trim().length <= 100));
     const labels = kept.filter(label);
     // Each label goes to the nearest figure within reach (two passes: tick values first, then the axis title beyond
     // them), and a figure grows by a few lines at most, so neighbouring charts never swallow each other.
@@ -1048,6 +1348,9 @@ export async function reflowPage(page: PageLike, ops?: OpsLike, hint?: ReflowHin
     const reach = body * 2.2, most = body * 4.5;
     const gap = (r: Region, l: Line) => Math.max(0, r[0] - l.x2, l.x - r[2]) + Math.max(0, r[1] - (l.y + l.size * 0.25), l.y - l.size - r[3]);
     const taken = new Set<Line>();
+    // (A line the box would take part of counts: never grow so the edge cuts through prose or a caption.)
+    const meets = (b: Region, x: Line) => { const lb = lineBox(x); return lb[0] < b[2] - 1 && lb[2] > b[0] + 1 && lb[1] < b[3] - 1 && lb[3] > b[1] + 1; };
+    const blocker = (x: Line) => hardText(x) || CAPTION_LOOSE.test(x.text.trim()) || (isBody(x) && wordy(x));
     for (let pass = 0; pass < 2; pass++) {
       for (const l of labels) {
         if (taken.has(l)) continue;
@@ -1062,35 +1365,64 @@ export async function reflowPage(page: PageLike, ops?: OpsLike, hint?: ReflowHin
         const r = figs[best], o = orig[best];
         const grown: Region = [Math.min(r[0], l.x - 2), Math.min(r[1], l.y - l.size - 2), Math.max(r[2], l.x2 + 2), Math.max(r[3], l.y + l.size * 0.3 + 2)];
         if (grown[0] < o[0] - most || grown[1] < o[1] - most || grown[2] > o[2] + most || grown[3] > o[3] + most) continue;
-        // Never grow over prose: a line of body text that the larger box would take in stops it.
-        const covers = (b: Region, x: Line) => x.y - x.size / 2 > b[1] && x.y - x.size / 2 < b[3] && x.x >= b[0] - 2 && x.x2 <= b[2] + 2;
-        if (kept.some((x) => isBody(x) && covers(grown, x) && !covers(r, x))) continue;
+        // Never grow over prose: a line of body text that the larger box would take in, or cut, stops it.
+        if (kept.some((x) => blocker(x) && meets(grown, x) && !meets(r, x))) continue;
         figs[best] = [Math.max(0, grown[0]), Math.max(0, grown[1]), Math.min(W, grown[2]), Math.min(H, grown[3])];
         taken.add(l);
       }
+    }
+    // An axis title set sideways beside a chart joins it the same way.
+    for (const b of rotated) {
+      let best = -1, bestD = reach;
+      figs.forEach((r, k) => {
+        const d = Math.max(0, r[0] - b[2], b[0] - r[2]) + Math.max(0, r[1] - b[3], b[1] - r[3]);
+        if (d < bestD) { best = k; bestD = d; }
+      });
+      if (best < 0) continue;
+      const r = figs[best], o = orig[best], grown = join(r, b);
+      if (grown[0] < o[0] - most || grown[1] < o[1] - most || grown[2] > o[2] + most || grown[3] > o[3] + most) continue;
+      if (kept.some((x) => blocker(x) && meets(grown, x) && !meets(r, x))) continue;
+      figs[best] = [Math.max(0, grown[0] - 1), Math.max(0, grown[1]), Math.min(W, grown[2] + 1), Math.min(H, grown[3])];
     }
   }
 
   // Captions: "Figure 3:"-style lines, and their following lines in the same span (until size or spacing changes).
   // A sentence can start "Figure 3. shows…": a caption has a colon, or a label set apart (smaller, bold or italic).
+  // (The same caption drawn twice a point apart, a shadow or a fake bold, is one caption: the copy is not read.)
+  const copies = new Set(kept.filter((l, k) => CAPTION_LOOSE.test(l.text.trim()) && kept.slice(0, k).some((o) => o.text.trim() === l.text.trim() && Math.abs(o.y - l.y) < 2.5 && Math.abs(o.x - l.x) < 2.5)));
   const captions = kept.filter((l) => {
     const t = l.text.trim();
-    if (!CAPTION_LOOSE.test(t)) return false;
+    if (!CAPTION_LOOSE.test(t) || copies.has(l)) return false;
     const styled = l.runs[0].b || l.runs[0].i || l.size < body * 0.97;
-    return /^\S+\.?\s*\d+[A-Za-z]?\s*:/.test(t) || (CAPTION.test(t) && styled) || (styled && t.length < 200);
+    // (A plain label with a dash, "Table 1 – Amount of …", is a caption when the line is centred in its column.)
+    const [s0, s1] = span(l.x, l.x2);
+    const centred = Math.abs((l.x + l.x2) / 2 - (s0 + s1) / 2) < body * 2 && l.x - s0 > body * 2 && l.x2 - l.x < (s1 - s0) * 0.8 && t.length < 140;
+    return /^\S+\.?\s*(\d+[A-Za-z]?|[IVXL]{1,6})\s*:/.test(t) || (CAPTION.test(t) && (styled || centred)) || (styled && t.length < 200);
   });
+  // The figure a line sits in (its middle inside the drawn box), if any.
+  const figOf = (l: Line) => figs.findIndex((r) => l.y - l.size * 0.35 > r[1] + 3 && l.y - l.size * 0.35 < r[3] - 3 && l.x >= r[0] - 2 && l.x2 <= r[2] + 2);
   const captionLines = new Set<Line>();
   const captionEnd = new Map<Line, Line>();
   for (const c of captions) {
     const [x0, x1] = span(c.x, c.x2);
     let last = c, step = 0;
     captionLines.add(c);
+    const home = figOf(c);
+    // (IEEE's "TABLE IV" on a line of its own is followed by its title in small capitals, a little smaller.)
+    const bare = /^TABLE\s+[IVXL]+\.?$/.test(c.text.trim());
     for (const l of kept) {
       if (!(l.x < x1 - 2 && l.x2 > x0 + 2 && l.y > last.y)) continue;
       const gap = l.y - last.y;
-      // A row with several cells side by side is a table, not more caption.
-      const tabular = kept.some((o) => o !== l && Math.abs(o.y - l.y) < l.size * 0.3 && o.x < x1 - 2 && o.x2 > x0 + 2);
-      if (gap > c.size * 1.6 || Math.abs(l.size - c.size) > c.size * 0.06 || (step && gap > step * 1.3) || captions.includes(l) || tabular || listingOf.has(l)) break;
+      const sizeOk = Math.abs(l.size - c.size) <= c.size * (bare && last === c ? 0.25 : 0.06);
+      // A row with several cells side by side is a table, not more caption; so is a line inside a drawn figure
+      // the caption is not in (the head row of a table under its caption).
+      const tabular = kept.some((o) => o !== l && Math.abs(o.y - l.y) < l.size * 0.3 && o.x < x1 - 2 && o.x2 > x0 + 2 && (o.x >= l.x2 + l.size * 1.2 || o.x2 <= l.x - l.size * 1.2));
+      const inFig = figOf(l);
+      // (A caption's last line ends a sentence short of the column's edge: what follows is the text.)
+      // (Or, set flush left, it ends a sentence and the next line is indented: a paragraph starts.)
+      const stop = /[.!?]["”)]?$/.test(last.text.trim());
+      const ended = stop && ((last !== c && last.x2 - last.x < (x1 - x0) * 0.85) || (Math.abs(last.x - c.x) < 1.5 && l.x - c.x > body * 0.6 && l.x - c.x < body * 3));
+      if (ended || gap > c.size * (bare && last === c ? 2.2 : 1.6) || !sizeOk || (step && gap > step * 1.3) || captions.includes(l) || tabular || gappy(l) || listingOf.has(l) || (inFig >= 0 && inFig !== home)) break;
       step = step || gap;
       last = l;
       captionLines.add(l);
@@ -1116,42 +1448,114 @@ export async function reflowPage(page: PageLike, ops?: OpsLike, hint?: ReflowHin
   const captionRegion = new Map<Line, Region>();
   const usedFigs = new Set<number>();
   const captionFig = new Map<Line, number>();
+  // Pairs are made nearest first over the whole page (not caption by caption), so a caption does not take its
+  // neighbour's figure when its own is further: a caption over a table prefers the table under it, others the
+  // figure above them.
+  const hardLines = kept.filter((l) => hardText(l) || captionLines.has(l));
+  const pairs: [number, Line, number][] = [];
   for (const c of captions) {
     const [x0, x1] = span(c.x, c.x2);
-    const overlaps = (r: Region) => r[0] < x1 - 4 && r[2] > x0 + 4;
-    let best = -1, bestDist = Infinity;
     const end = captionEnd.get(c)!;
+    const table = /^tab/i.test(c.text.trim());
     figs.forEach((r, k) => {
-      if (usedFigs.has(k) || !overlaps(r)) return;
+      if (!(r[0] < x1 - 4 && r[2] > x0 + 4)) return;
       // A caption drawn inside the figure's frame belongs to it; otherwise the nearest figure above, then below.
       const inside = c.y >= r[1] && c.y - c.size <= r[3];
       const above = c.y - c.size - r[3], below = r[1] - end.y;
-      const d = inside ? 0 : above >= -c.size ? above : below >= -c.size ? below + body * 2 : Infinity;
-      if (d < bestDist && d < body * 8) { best = k; bestDist = d; }
+      // (A figure that does not stand over or under the caption's own words is further: captions set side by side.)
+      const off = r[0] < c.x2 && r[2] > c.x ? 0 : body * 4;
+      const d = (inside ? 0 : above >= -c.size ? above + (table ? body : 0) : below >= -c.size ? below + (table ? 0 : body * 3) : Infinity) + off;
+      if (d < body * 8) pairs.push([d, c, k]);
     });
-    if (best >= 0) {
-      usedFigs.add(best);
-      captionFig.set(c, best);
-      const r = figs[best];
-      // Trim a figure that runs into its caption so the caption is not drawn twice.
-      captionRegion.set(c, c.y > (r[1] + r[3]) / 2 && c.y - c.size < r[3] ? [r[0], r[1], r[2], Math.max(r[1] + body * 3, c.y - c.size * 1.05)] : r);
-      continue;
+  }
+  pairs.sort((p, q) => p[0] - q[0]);
+  for (const [, c, k] of pairs) if (!captionFig.has(c) && !usedFigs.has(k)) { captionFig.set(c, k); usedFigs.add(k); }
+  const cutsHard = (r: Region, except: Region[] = []) => hardLines.some((l) => { const b = lineBox(l); return !!meet(b, [r[0] + 1, r[1] + 1, r[2] - 1, r[3] - 1]) && !except.some((e) => meet(b, e)); });
+  for (const c of captions) {
+    const k = captionFig.get(c);
+    if (k === undefined) continue;
+    // The panels of one figure ((a), (b), … side by side or stacked) under one caption: the caption takes them all,
+    // when they sit on its side, next to one another, and nothing of the text lies between them.
+    const [x0, x1] = span(c.x, c.x2), end = captionEnd.get(c)!;
+    const sideOf = (r: Region) => (r[3] <= c.y - c.size + 3 ? 'above' : r[1] >= end.y - 3 ? 'below' : 'inside');
+    let u = figs[k];
+    const side = sideOf(u);
+    for (let grew = side !== 'inside'; grew;) {
+      grew = false;
+      figs.forEach((f, j) => {
+        if (usedFigs.has(j) || sideOf(f) !== side) return;
+        const vOver = Math.min(u[3], f[3]) - Math.max(u[1], f[1]), hOver = Math.min(u[2], f[2]) - Math.max(u[0], f[0]);
+        // (A panel beside may reach past the caption's column, when the two stand level: a caption under the left of
+        // two panels set across both columns.)
+        const level = Math.abs(f[1] - u[1]) < body * 2 && Math.abs(f[3] - u[3]) < body * 2;
+        const beside = vOver > Math.min(u[3] - u[1], f[3] - f[1]) * 0.5 && Math.max(f[0] - u[2], u[0] - f[2]) <= Math.max(body * 4, (x1 - x0) * 0.25)
+          && ((f[0] < x1 - 4 && f[2] > x0 + 4) || level);
+        const stacked = hOver > Math.min(u[2] - u[0], f[2] - f[0]) * 0.4 && Math.max(f[1] - u[3], u[1] - f[3]) <= body * 2.5 && f[0] < x1 - 4 && f[2] > x0 + 4;
+        const v = join(u, f);
+        if (!(beside || stacked) || cutsHard(v, [u, f])) return;
+        u = v;
+        usedFigs.add(j);
+        grew = true;
+      });
     }
-    // Nothing drawn nearby: the figure is the space between the caption and the body text. Tables are usually
-    // captioned on top, so look below them first.
+    captionRegion.set(c, u);
+  }
+  // Soft text: what may belong to a figure (labels, cells, legends), and rotated text (axis titles).
+  // (A chart's legend at the very top of a page may have been taken for a running head: inside a drawing, it is
+  // the drawing's.)
+  const inDrawing = (b: Region) => figs.some((r) => within(b, r, 1));
+  const softBoxes = [...kept.filter((l) => !hardText(l) && !captionLines.has(l)).map(lineBox), ...rotated, ...ticks, ...outside.filter(inDrawing)];
+  const hardBoxes = [...hardLines.map(lineBox), ...outside.filter((b) => !inDrawing(b))];
+  // (A drawing under prose is a background, not a figure: the strips of a scanned page, a shaded box behind text.)
+  // (Nor is a strip of a scanned page as wide as the page, with the text layer's lines over it.)
+  const scanStrip = (d: Region) => drawing.images.has(d) && d[2] - d[0] >= W * 0.75 && kept.some((l) => !!meet(lineBox(l), d));
+  const figureMarks = marksAll.filter((d) => (area(d) < body * body * 4 || !hardBoxes.some((h) => meet(h, d))) && !scanStrip(d));
+  const parts: FitParts = { drawn: figureMarks, soft: softBoxes, hard: hardBoxes, body, W, H };
+  const halves = !twoCol && !colEdges.length && drawnTwoCol(items, W);
+  for (const c of captions) {
+    // (An algorithm or listing with no box drawn around it is read as text.)
+    if (captionFig.has(c) || LISTING_CAPTION.test(c.text.trim())) continue;
+    // (On a page whose columns the reading order did not split, a caption within one half keeps to that half.)
+    let [x0, x1] = halves && c.x2 <= mid + W * 0.02 ? [minX, mid] : halves && c.x >= mid - W * 0.02 ? [mid, maxX] : span(c.x, c.x2);
+    // (Captions side by side on one row share the width between them: two tables set next to each other.)
+    for (const o of captions) {
+      if (o === c || Math.abs(o.y - c.y) > c.size) continue;
+      if (o.x >= c.x2) x1 = Math.min(x1, (c.x2 + o.x) / 2); else if (o.x2 <= c.x) x0 = Math.max(x0, (o.x2 + c.x) / 2);
+    }
+    const end = captionEnd.get(c)!;
+    // Nothing drawn nearby: the figure is the block of content between the caption and the text (prose, a heading,
+    // another caption) above or below it. Tables are usually captioned on top, so look below them first.
     // Code is text too: a listing under its caption stays as text rather than becoming a picture.
-    const barriers = [...kept.filter((l) => l.x < x1 - 2 && l.x2 > x0 + 2 && (isBody(l) || listingOf.has(l) || (mono(l) && l.text.trim().length >= 12))), ...captions.filter((o) => o !== c)];
+    // (A wide line of words in the text's size ends the block too, even spaced unevenly: a scan's justified prose.)
+    const barrier = (l: Line) => hardText(l) || listingOf.has(l) || (mono(l) && l.text.trim().length >= 12 && !tabular(l)) || (wordy(l) && Math.abs(l.size - body) <= body * 0.2 && !tabular(l) && l.x2 - l.x >= (span(l.x, l.x2)[1] - span(l.x, l.x2)[0]) * 0.6);
+    const barriers = [...kept.filter((l) => l.x < x1 - 2 && l.x2 > x0 + 2 && barrier(l)), ...captions.filter((o) => o !== c)];
     const aboveLine = barriers.filter((l) => l.y < c.y - c.size * 1.2).map((l) => (captions.includes(l) ? captionEnd.get(l)! : l)).sort((a, b) => b.y - a.y)[0];
     const belowLine = barriers.filter((l) => l.y > end.y + c.size * 0.8).sort((a, b) => a.y - b.y)[0];
-    const top = aboveLine ? aboveLine.y + body * 0.5 : H * 0.055;
-    const bottom = belowLine ? belowLine.y - belowLine.size * 1.15 : H * 0.95;
-    const up: Region | null = c.y - c.size - top > body * 4 ? [x0 - 4, top, x1 + 4, c.y - c.size * 1.05] : null;
-    const down: Region | null = bottom - end.y > body * 4 ? [x0 - 4, end.y + c.size * 0.4, x1 + 4, bottom] : null;
-    const pick = /^Table/i.test(c.text.trim()) ? down ?? up : up ?? down;
-    // An empty stretch (nothing drawn, no text) is not a figure: a blank picture helps no one.
-    const filled = (r: Region) => drawn.some((d) => d[0] < r[2] && d[2] > r[0] && d[1] < r[3] && d[3] > r[1])
-      || kept.filter((l) => l.y - l.size / 2 > r[1] && l.y - l.size / 2 < r[3] && l.x < r[2] && l.x2 > r[0]).length >= 3;
-    if (pick && filled(pick)) captionRegion.set(c, pick);
+    const top = aboveLine ? aboveLine.y + aboveLine.size * 0.3 : H * 0.055;
+    const bottom = belowLine ? belowLine.y - belowLine.size * 0.9 : H * 0.95;
+    // (What another caption's figure already holds is not this one's.)
+    const held = [...captionRegion.values()];
+    // (Rotated text, a margin's stamp as often as an axis title, does not start a block; it can complete one.)
+    const pieces = [...figureMarks, ...softBoxes.filter((b) => !rotated.includes(b))].filter((p) => !held.some((r) => within(p, r, 2)));
+    const block = (space: Region, from: 'top' | 'bottom') => {
+      if (space[3] - space[1] < body * 1.5) return null;
+      const b = nearestBlock(space, pieces, from, body);
+      // An empty stretch (nothing drawn, or under three lines of text) is not a figure: a blank picture helps no one.
+      if (!b || b[2] - b[0] < body * 3 || b[3] - b[1] < body * 1.2) return null;
+      // (Something drawn that is more than a rule; or a table's rules with rows between them; or three lines.)
+      const inB = figureMarks.filter((d) => meet([d[0], d[1], Math.max(d[2], d[0] + 0.6), Math.max(d[3], d[1] + 0.6)], b));
+      const shapes = inB.filter((d) => d[2] - d[0] > 3 && d[3] - d[1] > 3).length, rules = inB.length - shapes;
+      const linesIn = softBoxes.filter((s) => meet(s, b)).length;
+      // (Text alone is a figure when it is set as a table, in cells and numbers: a listing or a block of formulas
+      // set line by line reads better as text.)
+      const rows = kept.filter((l) => !captionLines.has(l) && meet(lineBox(l), b));
+      const cells = rows.filter((l) => tabular(l) || gappy(l) || (l.text.match(/\p{N}/gu) ?? []).length >= l.text.replace(/\s/g, '').length * 0.3).length;
+      return shapes > 0 || (rules >= 2 && linesIn >= 2) || (linesIn >= 3 && cells >= rows.length * 0.3) ? b : null;
+    };
+    const up = block([x0 - 4, top, x1 + 4, c.y - c.size * 0.95], 'bottom');
+    const down = block([x0 - 4, end.y + c.size * 0.12, x1 + 4, bottom], 'top');
+    const pick = /^tab/i.test(c.text.trim()) ? down ?? up : up ?? down;
+    if (pick) captionRegion.set(c, pick);
   }
   // A listing's own caption shows the listing as text, not a picture of it.
   // (A drawing it had taken that is not the listing's box goes back to being a figure of its own.)
@@ -1162,7 +1566,48 @@ export async function reflowPage(page: PageLike, ops?: OpsLike, hint?: ReflowHin
     const shared = r ? Math.max(0, Math.min(r[2], b[2]) - Math.max(r[0], b[0])) * Math.max(0, Math.min(r[3], b[3]) - Math.max(r[1], b[1])) : 0;
     if (k !== undefined && shared < (b[2] - b[0]) * (b[3] - b[1]) * 0.3) usedFigs.delete(k);
   }
-  const looseFigs = figs.filter((_, k) => !usedFigs.has(k));
+  // Every crop fitted to its figure (see fitRegion): complete, clear of the text, tight.
+  for (const [c, r] of captionRegion) { const f = fitRegion(r, parts); if (f) captionRegion.set(c, f); else captionRegion.delete(c); }
+  // Two crops that overlap (a figure drawn close under a table): the one whose caption is further from the overlap
+  // gives it up, and is fitted again with the other crop as a bound.
+  const capList = [...captionRegion.keys()];
+  for (const a of capList) for (const b of capList) {
+    const ra = captionRegion.get(a), rb = captionRegion.get(b);
+    if (a === b || !ra || !rb) continue;
+    const o = meet(ra, rb);
+    if (!o || area(o) < Math.min(area(ra), area(rb)) * 0.1) continue;
+    const cx = (o[0] + o[2]) / 2, cy = (o[1] + o[3]) / 2, dist = (c: Line) => Math.hypot((c.x + c.x2) / 2 - cx, c.y - c.size / 2 - cy);
+    if (dist(a) < dist(b)) continue;
+    // (a gives up the overlap: one of its edges moves past the other crop, the one that keeps most of it.)
+    const t = ([[rb[2] + 1, ra[1], ra[2], ra[3]], [ra[0], ra[1], rb[0] - 1, ra[3]], [ra[0], rb[3] + 1, ra[2], ra[3]], [ra[0], ra[1], ra[2], rb[1] - 1]] as Region[])
+      .filter((q) => q[2] - q[0] > body && q[3] - q[1] > body).sort((p, q) => area(q) - area(p))[0];
+    const f = t ? fitRegion(t, { ...parts, hard: [...parts.hard, rb] }) : null;
+    if (f) captionRegion.set(a, f);
+  }
+  // A crop that is mostly prose (a boxed summary, a diagram of paragraphs) is read as text, as before it is drawn.
+  const proseChars = (r: Region) => kept.filter((l) => l.text.trim().length > 30 && l.size > body * 0.75 && l.size < body * 1.25 && !CAPTION_LOOSE.test(l.text.trim())
+    && l.x >= r[0] - 2 && l.x2 <= r[2] + 2 && l.y - l.size / 2 > r[1] && l.y - l.size / 2 < r[3]).reduce((n, l) => n + l.text.length, 0);
+  for (const [c, r] of captionRegion) if (proseChars(r) > 700) captionRegion.delete(c);
+  const notes = (r: Region) => lines.some((l) => BOILER.test(l.text.trim()) || /creative ?commons|licensed under/i.test(l.text)
+    ? !!meet(lineBox(l), [r[0] - body * 2, r[1] - body * 2, r[2] + body * 2, r[3] + body * 2]) : false);
+  // A figure with no caption that is the shading behind a code listing (most of its lines in a typewriter face, and
+  // nothing drawn for itself: no picture, no shape without text over it) is the listing, read as text.
+  const holdsLine = (d: Region) => kept.some((l) => { const b = lineBox(l); return b[0] >= d[0] - 1 && b[2] <= d[2] + 1 && b[1] >= d[1] - 1 && b[3] <= d[3] + 1; });
+  const covered = (d: Region) => kept.reduce((n, l) => n + l.its.reduce((m, it) => m + area(meet([it.x, it.y - it.size * 0.75, it.x + it.w, it.y + it.size * 0.15], d) ?? [0, 0, 0, 0]), 0), 0) > area(d) * 0.2;
+  // (So is a table of contents: lines that end in page numbers, with only leaders or link boxes drawn among them.)
+  const drawnFor = (r: Region) => {
+    const linesIn = kept.filter((l) => within(lineBox(l), r, 2));
+    const contents = linesIn.length >= 6 && linesIn.filter((l) => /\p{L}.*\s\d{1,4}$/u.test(l.text.trim())).length >= linesIn.length * 0.6;
+    if (!linesIn.length || (linesIn.filter(mono).length < linesIn.length * 0.5 && !contents)) return true;
+    return figureMarks.some((d) => within(d, r, 1) && (drawing.images.has(d) || (Math.min(d[2] - d[0], d[3] - d[1]) > 3 && Math.max(d[2] - d[0], d[3] - d[1]) > body * 1.2 && !holdsLine(d) && !covered(d))));
+  };
+  const looseFigs = figs.filter((_, k) => !usedFigs.has(k)).map((r) => fitRegion(r, parts)).filter((r): r is Region => !!r)
+    // (Nor one that holds a caption: whatever it is, the caption is not its own, and would be lost inside it.)
+    .filter((r) => r[2] - r[0] >= body * 3 && r[3] - r[1] >= body * 1.5 && drawnFor(r) && !captions.some((c) => within(lineBox(c), r, 1)))
+    // (A badge or logo by a licence or copyright note is part of the note, not a figure.)
+    .filter((r) => !notes(r) && proseChars(r) <= 700)
+    // (One that a captioned figure mostly covers is shown there already.)
+    .filter((r) => ![...captionRegion.values()].some((o) => area(meet(r, o) ?? [0, 0, 0, 0]) > area(r) * 0.6));
   const regions = [...captionRegion.values(), ...looseFigs];
   // Large type over a picture is a title on a banner, not a figure label: keep it.
   const inFigure = (l: Line) => l.size < body * 1.4 && regions.some(([x0, y0, x1, y1]) => l.y - l.size / 2 > y0 && l.y - l.size / 2 < y1 && l.x >= x0 - 2 && l.x2 <= x1 + 2);
@@ -1243,6 +1688,7 @@ export async function reflowPage(page: PageLike, ops?: OpsLike, hint?: ReflowHin
   let prev: Line | null = null;
   const placed = new Set<Region>();
   for (const l of ordered) {
+    if (copies.has(l)) continue;
     // Uncaptioned figures go where their top edge falls in the reading order (in the same column).
     const [sx0, sx1] = span(l.x, l.x2);
     for (const r of looseFigs) if (!placed.has(r) && r[1] <= l.y && r[0] < sx1 && r[2] > sx0) { blocks.push({ type: 'figure', text: '', region: r }); placed.add(r); prev = null; }
