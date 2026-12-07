@@ -11,6 +11,8 @@ import { useNavigate, useParams } from 'react-router-dom';
 import * as pdfjs from 'pdfjs-dist';
 import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist';
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import jbig2Wasm from 'pdfjs-dist/wasm/jbig2.wasm?url';
+import openjpegWasm from 'pdfjs-dist/wasm/openjpeg.wasm?url';
 import 'pdfjs-dist/web/pdf_viewer.css';
 import { I } from '../components/icons';
 import { Skeleton, fieldStyle, linkBtn, primaryBtn, secondaryBtn, useIsPhone } from '../components/ui';
@@ -36,6 +38,22 @@ import {
 } from '../lib/papers/store';
 
 pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
+
+/**
+ * Scanned papers keep their page images as CCITT fax, JBIG2 or JPEG 2000, which pdf.js decodes with WebAssembly it
+ * asks for by file name. Without them those pages (and their figures in the text view) come out blank. The files are
+ * bundled with hashed names, so they are handed over by name here rather than from a folder.
+ */
+const WASM: Record<string, string> = { 'jbig2.wasm': jbig2Wasm, 'openjpeg.wasm': openjpegWasm };
+class BinaryData {
+  async fetch({ kind, filename }: { kind: string; filename: string }): Promise<Uint8Array> {
+    const url = kind === 'wasmUrl' ? WASM[filename] : undefined;
+    if (!url) throw new Error(`No ${kind} data for ${filename}`);
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`Unable to load ${url}`);
+    return new Uint8Array(await res.arrayBuffer());
+  }
+}
 
 const TAGS = Object.keys(PAPER_TAGS) as PaperTag[];
 const MAX_PAGE_WIDTH = 920;
@@ -268,8 +286,8 @@ export default function PaperReader() {
         if (!own && !paper.pdfSource) { setLoad({ kind: 'missing' }); return; }
         const task = own
           // fontExtraProperties keeps real font names (bold, italic) for the text view's reflow.
-          ? pdfjs.getDocument({ data: new Uint8Array(await own.blob.arrayBuffer()), fontExtraProperties: true })
-          : pdfjs.getDocument({ url: pdfAddress(paper), disableRange: true, disableStream: true, fontExtraProperties: true });
+          ? pdfjs.getDocument({ data: new Uint8Array(await own.blob.arrayBuffer()), fontExtraProperties: true, BinaryDataFactory: BinaryData })
+          : pdfjs.getDocument({ url: pdfAddress(paper), disableRange: true, disableStream: true, fontExtraProperties: true, BinaryDataFactory: BinaryData });
         // Show how much of the file has arrived (a few times a second at most).
         let shown = 0;
         task.onProgress = ({ loaded, total }: { loaded: number; total: number }) => {
@@ -608,7 +626,8 @@ export default function PaperReader() {
               flash={flash}
               onGuide={(m, x, y) => { setPending(null); setEditing(null); setGuideOpen({ key: m.key, x, y, top: y - 24 }); }}
               onAnn={(a, x, y) => { setPending(null); setGuideOpen(null); setEditing({ id: a.id, x, y, top: y - 24 }); }}
-              onViewPage={(n) => { setView('page'); requestAnimationFrame(() => requestAnimationFrame(() => scrollToPage(n))); }} />
+              onViewPage={(n) => { setView('page'); requestAnimationFrame(() => requestAnimationFrame(() => scrollToPage(n))); }}
+              onShift={() => { quietUntil.current = Date.now() + 120; }} />
           )}
           {ready && view === 'page' && (
             <div ref={pagesBox} style={{ padding: phone ? '14px 32px 96px' : '18px 44px 80px', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 16, minWidth: pageWidth + 88 }}>
