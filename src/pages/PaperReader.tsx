@@ -100,13 +100,13 @@ const READER_CSS = `
 .paper-reader .pr-row:hover, .paper-reader .pr-row:active { background: var(--surface-2); }
 .paper-reader .pr-scroll { overscroll-behavior: contain; }
 .paper-reader .pr-bar { transition: transform .22s cubic-bezier(.2,.8,.2,1); }
-.paper-reader .pr-side { width: 380px; flex: none; border-left: 1px solid var(--line); background: var(--surface); overflow-y: auto; display: flex; flex-direction: column; overscroll-behavior: contain; }
+.paper-reader .pr-side { padding-top: var(--pr-bar-offset); transition: padding-top .22s cubic-bezier(.2,.8,.2,1); width: 380px; flex: none; border-left: 1px solid var(--line); background: var(--surface); overflow-y: auto; display: flex; flex-direction: column; overscroll-behavior: contain; }
 .paper-reader .pr-grab { display: none; }
 .paper-reader .pr-sheet { animation: groveSheetUp .26s cubic-bezier(.2,.8,.2,1) both; }
 .paper-reader .pr-pop { animation: groveScaleIn .14s both; }
 @media (max-width: 1080px) { .paper-reader .pr-mid { display: none !important; } }
 @media ${NARROW_Q} {
-  .paper-reader .pr-side { position: fixed; top: var(--pr-bar-h); right: 0; bottom: 0; width: min(380px, 100vw); z-index: 60; box-shadow: -18px 0 40px -20px rgba(0,0,0,0.4); animation: groveDrawerIn .24s cubic-bezier(.2,.8,.2,1) both; }
+  .paper-reader .pr-side { position: fixed; top: var(--pr-bar-offset); padding-top: 0; transition: top .22s cubic-bezier(.2,.8,.2,1); right: 0; bottom: 0; width: min(380px, 100vw); z-index: 60; box-shadow: -18px 0 40px -20px rgba(0,0,0,0.4); animation: groveDrawerIn .24s cubic-bezier(.2,.8,.2,1) both; }
 }
 @media (max-width: 760px) {
   .paper-reader .pr-wide { display: none !important; }
@@ -169,9 +169,16 @@ export default function PaperReader() {
   const narrow = useMedia(NARROW_Q);
   const phoneRef = useRef(phone);
   useEffect(() => { phoneRef.current = phone; }, [phone]);
-  // Phones: the toolbar slides away while reading and comes back on a tap or when scrolling up.
+  // The toolbar slides away while reading on and comes back when the reader scrolls up, clicks or taps the page,
+  // moves the mouse to the top edge, or tabs into it. It stays while the reading options are open.
   const [chrome, setChrome] = useState(true);
-  const barShown = !phone || chrome || sheet;
+  const barShown = chrome || sheet;
+  // A mouse at the top edge of the window brings the toolbar back, the way full-screen apps do.
+  useEffect(() => {
+    const onMove = (e: PointerEvent) => { if (e.pointerType === 'mouse' && e.clientY < 48) setChrome(true); };
+    window.addEventListener('pointermove', onMove, { passive: true });
+    return () => window.removeEventListener('pointermove', onMove);
+  }, []);
   // Programmatic jumps scroll the reader too; popovers opened right after one must not close on that scroll.
   const quietUntil = useRef(0);
   const scroller = useRef<HTMLDivElement>(null);
@@ -189,6 +196,8 @@ export default function PaperReader() {
     max: view === 'text' ? 2 : 3,
     doubleTapZoom: view === 'page' ? 2 : undefined,
     onZoom: (next, at) => {
+      // The re-layout and scroll restore that follow a zoom are not the reader scrolling: leave the toolbar alone.
+      quietUntil.current = Date.now() + 900;
       const el = scroller.current;
       if (!el) return;
       if (view === 'page') {
@@ -213,7 +222,7 @@ export default function PaperReader() {
     const node = el?.querySelector<HTMLElement>(`[data-page="${n}"]`);
     if (!el || !node) return;
     quietUntil.current = Date.now() + 600;
-    const bar = phoneRef.current ? BAR_H : 0;
+    const bar = BAR_H; // the toolbar overlays the top of the reading area
     el.scrollTo({ top: node.offsetTop - 16 - bar + y * node.offsetHeight - (y ? el.clientHeight * 0.3 : 0), behavior: 'auto' });
   };
   const reopen = () => { setLoad({ kind: 'loading' }); setReloadKey((k) => k + 1); setAnchors(new Map()); };
@@ -344,11 +353,9 @@ export default function PaperReader() {
         setPending(null);
         setEditing(null);
         setGuideOpen(null);
-        // Phones: hide the toolbar when reading on, show it when the reader scrolls back or reaches the top.
-        if (phoneRef.current) {
-          if (el.scrollTop < 40 || dy < -8) setChrome(true);
-          else if (dy > 8) setChrome(false);
-        }
+        // Hide the toolbar when reading on, show it when the reader scrolls back or reaches the top.
+        if (el.scrollTop < 40 || dy < -8) setChrome(true);
+        else if (dy > 8) setChrome(false);
       }
       const mid = el.getBoundingClientRect().top + el.clientHeight * 0.35;
       let current = 1;
@@ -466,7 +473,8 @@ export default function PaperReader() {
     // apps do; when a popover is open, the tap only closes it.
     const touchTap = e.pointerType === 'touch' && phone;
     const hadPopover = !!(pending || editing || guideOpen);
-    const tapChrome = () => { if (touchTap && !hadPopover) setChrome((c) => !c); };
+    // A tap toggles the toolbar; a mouse click only brings it back (clicking to read should not hide it).
+    const tapChrome = () => { if (hadPopover) return; if (touchTap) setChrome((c) => !c); else setChrome(true); };
     window.setTimeout(() => {
       const sel = window.getSelection();
       if (view === 'text') {
@@ -521,7 +529,8 @@ export default function PaperReader() {
   if (!paper) {
     const looking = isOpenId(id) && remote === undefined;
     return (
-      <div className="paper-reader" style={rootStyle}>
+      <div className="paper-reader" style={{ ...rootStyle, ['--pr-bar-offset' as string]: barShown ? 'var(--pr-bar-h)' : '0px' }}
+>
         <style>{READER_CSS}</style>
         <header className="grove-chrome" style={barStyle}>
           <button className="pr-icon" aria-label="Back" onClick={() => goBack(navigate, '/discover')} style={iconBtn}><I.back size={19} /></button>
@@ -560,9 +569,9 @@ export default function PaperReader() {
   return (
     <div className="paper-reader" style={rootStyle}>
       <style>{READER_CSS}</style>
-      {/* toolbar: on phones it overlays the reading area and slides away while reading */}
-      <header className="pr-bar grove-chrome" style={{
-        ...barStyle, position: phone ? 'absolute' : 'relative', top: 0, left: 0, right: 0, zIndex: 50,
+      {/* toolbar: overlays the reading area and slides away while reading */}
+      <header className="pr-bar grove-chrome" onFocus={() => setChrome(true)} style={{
+        ...barStyle, position: 'absolute', top: 0, left: 0, right: 0, zIndex: 50,
         transform: barShown ? 'none' : 'translateY(-100%)',
       }}>
         <button className="pr-icon" aria-label="Back" title="Back" onClick={() => goBack(navigate, backTo)} style={iconBtn}><I.back size={19} /></button>
@@ -610,7 +619,7 @@ export default function PaperReader() {
       <div style={{ flex: 1, display: 'flex', minHeight: 0, position: 'relative' }}>
         <div ref={scroller} className="grove-scroll pr-scroll paper-scroller" onPointerUp={onPointerUp}
           style={{ flex: 1, overflow: 'auto', position: 'relative', touchAction: 'pan-x pan-y', background: view === 'text' && ready ? TEXT_THEMES[textPrefs.theme === 'app' && darkPages ? 'night' : textPrefs.theme].bg : 'var(--surface-2)' }}>
-          {phone && <div aria-hidden style={{ height: 'var(--pr-bar-h)' }} />}
+          <div aria-hidden style={{ height: 'var(--pr-bar-h)' }} />
           {load.kind === 'loading' && (
             <ReaderSkeleton view={view} width={pageWidth}
               label={load.stage === 'pages' ? 'Preparing the pages' : 'Opening the PDF'}
@@ -644,7 +653,7 @@ export default function PaperReader() {
 
         {panel && narrow && (
           <div aria-hidden onClick={() => setPanel(false)}
-            style={{ position: 'fixed', left: 0, right: 0, bottom: 0, top: phone ? 0 : 'var(--pr-bar-h)', zIndex: 59, background: phone ? 'rgba(0,0,0,0.32)' : 'rgba(0,0,0,0.14)', animation: 'groveFadeIn .2s both' }} />
+            style={{ position: 'fixed', left: 0, right: 0, bottom: 0, top: phone ? 0 : 'var(--pr-bar-offset)', zIndex: 59, background: phone ? 'rgba(0,0,0,0.32)' : 'rgba(0,0,0,0.14)', animation: 'groveFadeIn .2s both' }} />
         )}
         {panel && (
           <SidePanel paper={paper} anns={anns} state={state} own={ready ? load.own : null} phone={phone}
@@ -659,8 +668,8 @@ export default function PaperReader() {
         )}
       </div>
 
-      {/* Phones, toolbar hidden: a quiet page counter, like a reading app's footer. */}
-      {phone && ready && !barShown && !panel && (
+      {/* Toolbar hidden: a quiet page counter, like a reading app's footer. */}
+      {ready && !barShown && !panel && (
         <div aria-hidden className="grove-chrome" style={{ position: 'absolute', left: '50%', transform: 'translateX(-50%)', bottom: 'calc(10px + env(safe-area-inset-bottom, 0px))', zIndex: 40, pointerEvents: 'none',
           padding: '4px 10px', borderRadius: 20, background: 'color-mix(in srgb, var(--surface) 88%, transparent)', border: '1px solid var(--line)', fontFamily: 'var(--mono)', fontSize: 11, color: 'var(--ink-2)', animation: 'groveFadeIn .2s both' }}>
           {page} / {pages}

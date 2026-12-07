@@ -64,9 +64,13 @@ function ArticleReader({ path }: { path: string | null }) {
   const scroller = useRef<HTMLDivElement>(null);
   const body = useRef<HTMLDivElement>(null);
   const quietUntil = useRef(0);
-  const phoneRef = useRef(phone);
-  useEffect(() => { phoneRef.current = phone; }, [phone]);
-  const barShown = !phone || chrome || sheet;
+  const barShown = chrome || sheet;
+  // A mouse at the top edge of the window brings the toolbar back, the way full-screen apps do.
+  useEffect(() => {
+    const onMove = (e: PointerEvent) => { if (e.pointerType === 'mouse' && e.clientY < 48) setChrome(true); };
+    window.addEventListener('pointermove', onMove, { passive: true });
+    return () => window.removeEventListener('pointermove', onMove);
+  }, []);
 
   // ── the article ──
   useEffect(() => {
@@ -154,7 +158,7 @@ function ArticleReader({ path }: { path: string | null }) {
     if (target) { quietUntil.current = Date.now() + 600; requestAnimationFrame(() => target.scrollIntoView({ block: 'start' })); return; }
     getProgress(path).then((p) => {
       const block = p ? body.current?.children[p.block] as HTMLElement | undefined : undefined;
-      if (el && block && p!.block > 0) { quietUntil.current = Date.now() + 600; el.scrollTop = block.offsetTop - (phoneRef.current ? BAR_H + 8 : 12); }
+      if (el && block && p!.block > 0) { quietUntil.current = Date.now() + 600; el.scrollTop = block.offsetTop - BAR_H + 8; }
     });
   }, [ready, path, location.hash]);
 
@@ -170,10 +174,9 @@ function ArticleReader({ path }: { path: string | null }) {
       if (Date.now() > quietUntil.current) {
         setPending(null);
         setEditing(null);
-        if (phoneRef.current) {
-          if (el.scrollTop < 40 || dy < -8) setChrome(true);
-          else if (dy > 8) setChrome(false);
-        }
+        // Hide the toolbar when reading on; show it when the reader scrolls back or reaches the top.
+        if (el.scrollTop < 40 || dy < -8) setChrome(true);
+        else if (dy > 8) setChrome(false);
       }
       const root = body.current;
       if (!root) return;
@@ -183,7 +186,7 @@ function ArticleReader({ path }: { path: string | null }) {
       setSection(current);
       window.clearTimeout(t);
       t = window.setTimeout(() => {
-        const top = el.getBoundingClientRect().top + (phoneRef.current ? BAR_H : 0);
+        const top = el.getBoundingClientRect().top + BAR_H;
         const blocks = [...root.children] as HTMLElement[];
         const at = Math.max(0, blocks.findIndex((b) => b.getBoundingClientRect().bottom > top + 4));
         saveProgress({ path, title: title || path, block: at, blocks: blocks.length });
@@ -250,7 +253,8 @@ function ArticleReader({ path }: { path: string | null }) {
       if (p) { setEditing(null); setPending(p); return; }
       setPending(null);
       setEditing(null);
-      if (touchTap && !hadPopover) setChrome((c) => !c);
+      // A tap toggles the toolbar; a mouse click only brings it back.
+      if (!hadPopover) { if (touchTap) setChrome((c) => !c); else setChrome(true); }
     }, 0);
   };
 
@@ -330,9 +334,9 @@ function ArticleReader({ path }: { path: string | null }) {
   };
 
   return (
-    <div className="lib-reader" data-dark={isDark} style={rootStyle}>
+    <div className="lib-reader" data-dark={isDark} style={{ ...rootStyle, ['--lr-bar-offset' as string]: barShown ? 'var(--lr-bar-h)' : '0px' }}>
       <style>{READER_CSS}</style>
-      <header className="lr-bar grove-chrome" style={{ ...barStyle, position: phone ? 'absolute' : 'relative', top: 0, left: 0, right: 0, zIndex: 50, transform: barShown ? 'none' : 'translateY(-100%)' }}>
+      <header className="lr-bar grove-chrome" onFocus={() => setChrome(true)} style={{ ...barStyle, position: 'absolute', top: 0, left: 0, right: 0, zIndex: 50, transform: barShown ? 'none' : 'translateY(-100%)' }}>
         <button className="lr-icon" aria-label="Back" title="Back" onClick={() => goBack(navigate, backTo)} style={iconBtn}><I.back size={19} /></button>
         <div style={{ minWidth: 0, flex: 1, paddingRight: 4 }}>
           {title ? (
@@ -366,7 +370,7 @@ function ArticleReader({ path }: { path: string | null }) {
       <div style={{ flex: 1, display: 'flex', minHeight: 0, position: 'relative' }}>
         <div ref={scroller} className="grove-scroll lr-scroll" onPointerUp={ready ? onPointerUp : undefined}
           style={{ flex: 1, overflowY: 'auto', overflowX: 'hidden', position: 'relative', background: ready ? theme.bg : 'var(--surface-2)' }}>
-          {phone && <div aria-hidden style={{ height: 'var(--lr-bar-h)' }} />}
+          <div aria-hidden style={{ height: 'var(--lr-bar-h)' }} />
           {load.kind === 'loading' && <ArticleSkeleton />}
           {load.kind === 'error' && <ErrorState status={load.status} path={path} url={url} title={located?.article.title} summary={located?.article.summary} onRetry={retry} onLibrary={() => navigate(backTo)} />}
           {ready && doc && (
@@ -777,20 +781,21 @@ const badge: CSSProperties = {
  */
 const READER_CSS = `
 .lib-reader { --lr-bar-h: calc(${BAR_H}px + env(safe-area-inset-top, 0px)); }
+.lib-reader .lr-bar { transition: transform .22s cubic-bezier(.2,.8,.2,1); }
 .lib-reader .lr-icon { transition: background .12s, color .12s; }
 .lib-reader .lr-icon:hover { background: var(--surface-2); }
 .lib-reader .lr-icon[aria-pressed="true"], .lib-reader .lr-icon[aria-expanded="true"] { background: var(--surface-2); color: var(--accent) !important; }
 .lib-reader .lr-row { transition: background .12s; }
 .lib-reader .lr-row:hover, .lib-reader .lr-row:active { background: var(--surface-2) !important; }
 .lib-reader .lr-scroll { overscroll-behavior: contain; }
-.lib-reader .lr-side { width: 360px; flex: none; border-left: 1px solid var(--line); background: var(--surface); overflow-y: auto; display: flex; flex-direction: column; overscroll-behavior: contain; }
+.lib-reader .lr-side { padding-top: var(--lr-bar-offset); transition: padding-top .22s cubic-bezier(.2,.8,.2,1); width: 360px; flex: none; border-left: 1px solid var(--line); background: var(--surface); overflow-y: auto; display: flex; flex-direction: column; overscroll-behavior: contain; }
 .lib-reader .lr-grab { display: none; }
 .lib-reader .lr-scrim { display: none; }
 .lib-reader .lr-pill { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 0 11px; border-radius: 16px; border: 1px solid var(--lp-line, var(--line));
   color: var(--lp-ink2, var(--ink-2)); font-size: 12.5px; font-weight: 600; text-decoration: none; font-family: var(--ui); }
 @media (max-width: 900px) {
-  .lib-reader .lr-side { position: fixed; top: var(--lr-bar-h); right: 0; bottom: 0; width: min(380px, 100vw); z-index: 60; box-shadow: -18px 0 40px -20px rgba(0,0,0,0.4); animation: groveDrawerIn .24s cubic-bezier(.2,.8,.2,1) both; }
-  .lib-reader .lr-scrim { display: block; position: fixed; left: 0; right: 0; bottom: 0; top: var(--lr-bar-h); z-index: 59; background: rgba(0,0,0,0.14); animation: groveFadeIn .2s both; }
+  .lib-reader .lr-side { position: fixed; top: var(--lr-bar-offset); padding-top: 0; transition: top .22s cubic-bezier(.2,.8,.2,1); right: 0; bottom: 0; width: min(380px, 100vw); z-index: 60; box-shadow: -18px 0 40px -20px rgba(0,0,0,0.4); animation: groveDrawerIn .24s cubic-bezier(.2,.8,.2,1) both; }
+  .lib-reader .lr-scrim { display: block; position: fixed; left: 0; right: 0; bottom: 0; top: var(--lr-bar-offset); z-index: 59; background: rgba(0,0,0,0.14); animation: groveFadeIn .2s both; }
 }
 @media (max-width: 760px) {
   .lib-reader .lr-wide { display: none !important; }
@@ -814,7 +819,7 @@ const READER_CSS = `
 .lib-prose h2 { font-size: 1.3em; margin: 1.7em 0 0.55em; }
 .lib-prose h3 { font-size: 1.1em; margin: 1.4em 0 0.4em; }
 .lib-prose h4, .lib-prose h5, .lib-prose h6 { font-size: 1em; margin: 1.2em 0 0.3em; font-weight: 650; }
-@media (max-width: 640px) { .lib-prose h1, .lib-prose h2, .lib-prose h3, .lib-prose h4 { scroll-margin-top: calc(var(--lr-bar-h) + 12px); } }
+.lib-prose h1, .lib-prose h2, .lib-prose h3, .lib-prose h4 { scroll-margin-top: calc(var(--lr-bar-h) + 12px); }
 .lib-prose a { color: var(--accent); text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 2px; }
 .lib-prose ul, .lib-prose ol { padding-left: 1.4em; }
 .lib-prose li { margin: 0.3em 0; }
