@@ -16,6 +16,8 @@ export interface Book {
   summary: string;
   topics: string[];
   createdAt: string;
+  /** The book's language (an ISO code such as "fr") when its source said: EPUB dc:language, Gutenberg's catalogue. */
+  language?: string;
 }
 
 export interface LibraryBook extends Book {

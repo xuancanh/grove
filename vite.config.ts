@@ -115,9 +115,16 @@ export default defineConfig({
           options: { cacheName: 'grove-fonts', expiration: { maxEntries: 40, maxAgeSeconds: 60 * 60 * 24 * 365 }, cacheableResponse: { statuses: [0, 200] } },
         },
         {
-          urlPattern: ({ url }) => url.hostname === 'en.wikipedia.org',
+          // Look-ups in Wikipedia, any language: fresh when online, the last answer when not.
+          urlPattern: ({ url }) => url.hostname.endsWith('.wikipedia.org'),
           handler: 'NetworkFirst',
           options: { cacheName: 'grove-wikipedia', networkTimeoutSeconds: 4, expiration: { maxEntries: 200, maxAgeSeconds: 60 * 60 * 24 * 14 }, cacheableResponse: { statuses: [0, 200] } },
+        },
+        {
+          // Wiktionary entries (whole parsed pages, some large): fewer kept.
+          urlPattern: ({ url }) => url.hostname.endsWith('.wiktionary.org'),
+          handler: 'NetworkFirst',
+          options: { cacheName: 'grove-wiktionary', networkTimeoutSeconds: 4, expiration: { maxEntries: 120, maxAgeSeconds: 60 * 60 * 24 * 14 }, cacheableResponse: { statuses: [0, 200] } },
         },
         // api.anthropic.com is never cached: questions and answers go straight through.
       ],

@@ -50,7 +50,7 @@ export const fetchCatalog = () => request<Book[]>('/api/grove/catalog');
 export const fetchBook = (id: string) => request<BookDetail>(`/api/grove/books/${encodeURIComponent(id)}`);
 export const fetchChapter = (id: string, no: number) =>
   request<ChapterContent>(`/api/grove/books/${encodeURIComponent(id)}/chapters/${no}`);
-export const importBook = (payload: { title: string; author?: string; genre?: string; text: string; id?: string; year?: number | null; summary?: string; coverUrl?: string }) =>
+export const importBook = (payload: { title: string; author?: string; genre?: string; text: string; id?: string; year?: number | null; summary?: string; coverUrl?: string; language?: string }) =>
   request<BookDetail>('/api/grove/books', { method: 'POST', body: JSON.stringify(payload) });
 export const deleteBook = (id: string) =>
   request<{ deleted: string }>(`/api/grove/books/${encodeURIComponent(id)}`, { method: 'DELETE' });

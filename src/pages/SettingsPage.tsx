@@ -5,6 +5,7 @@ import { api, serverMode } from '../lib/data';
 import { loomAvailable, loomConnected, loomAccountEmail, connectLoom, disconnectLoom, syncCardsToLoom } from '../lib/loom';
 import { I } from '../components/icons';
 import { InstallButton, useInstall } from '../components/AppStatus';
+import { DictionaryPicker } from '../components/DictionaryPicker';
 import { ScreenHead, Toast, fieldStyle, primaryBtn, secondaryBtn, wrap } from '../components/ui';
 
 const THEME_META: [string, string, string, string][] = [
@@ -165,6 +166,13 @@ export default function SettingsPage() {
           />
           <span style={{ fontSize: 13, color: 'var(--ink-3)' }}>minutes</span>
         </div>
+      </div>
+      <div style={{ padding: '14px 0', borderBottom: '1px solid var(--line)' }}>
+        <div id="set-dicts" style={{ fontSize: 15 }}>Dictionaries</div>
+        <div style={{ fontSize: 13, color: 'var(--ink-3)', margin: '3px 0 12px', lineHeight: 1.45 }}>
+          Looking up a word shows these, in this order. Wiktionary and Wikipedia are fetched from Wikimedia when you look a word up.
+        </div>
+        <DictionaryPicker variant="settings" />
       </div>
 
       {/* Intelligence — AI runs on the backend; offline builds hide it. */}

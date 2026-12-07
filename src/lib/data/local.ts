@@ -168,7 +168,7 @@ export const localProvider: DataProvider = {
     return { chapter, paragraphs, highlights };
   },
 
-  async importBook({ title, author, genre, text, id: wanted, year, summary, coverUrl }) {
+  async importBook({ title, author, genre, text, id: wanted, year, summary, coverUrl, language }) {
     await ensureSeeded();
     if (wanted && (await db.books.get(wanted))) return this.fetchBook(wanted);
     const parsed = importText(text);
@@ -177,7 +177,7 @@ export const localProvider: DataProvider = {
     await db.books.add({
       id, ownerId: 'local', title, subtitle: '', author: author || 'Unknown', year: year ?? null,
       genre: genre || 'Upload', coverBg: '#2E3B30', coverFg: '#E9E0CC', coverAccent: '#C9764A',
-      summary: summary ?? '', topics: [], createdAt: nowIso(), ...(coverUrl ? { coverUrl } : {}),
+      summary: summary ?? '', topics: [], createdAt: nowIso(), ...(coverUrl ? { coverUrl } : {}), ...(language ? { language } : {}),
     });
     for (let i = 0; i < parsed.length; i++) {
       const chapterId = `${id}-ch${i + 1}`;

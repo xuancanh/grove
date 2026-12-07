@@ -4,6 +4,7 @@
  */
 import { api } from '../data';
 import { pgCover } from './covers';
+import { langCode } from '../dictionaries';
 
 export interface PgBook {
   id: number;
@@ -86,7 +87,7 @@ export async function openInGrove(b: PgBook): Promise<string> {
     const shelf = (b.shelves ?? '').split('; ').find((s) => !/^(Best Books|Harvard|Browsing:)/.test(s));
     await api.importBook({
       id, title: b.title.replace(/\s*;\s*or,?\s*/i, ': '), author: firstAuthor(b), genre: shelf || 'Classic', text,
-      summary: `Public domain text from gutenberg.org (ebook #${b.id}).`, coverUrl: pgCover(b.id),
+      summary: `Public domain text from gutenberg.org (ebook #${b.id}).`, coverUrl: pgCover(b.id), language: langCode(b.language),
     });
   }
   try { await api.addToLibrary(id); } catch { /* already in the library */ }

@@ -12,6 +12,7 @@ import type { BookDetail, ChapterContent, Highlight } from '../lib/types';
 import { Glyph, I } from '../components/icons';
 import { useStore } from '../lib/store';
 import { LookupCard, type LookupRequest } from '../components/LookupCard';
+import { guessLanguage } from '../lib/dictionaries';
 import type { AiInit } from '../components/AICompanion';
 import { LINE_BREAK } from '../lib/text-import';
 import { covering, hlRange, isPartial, overlapping, pieces, planApply, rangeText, snapToWords, type TextRange } from '../lib/highlight-ranges';
@@ -237,6 +238,9 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
   const textPx = fsize * 20;
   const measureEm = MEASURE_CHARS[prefs.width] * (charEm?.font === prefs.font ? charEm.em : readFont.charEm);
   const highlights = useMemo(() => content?.highlights ?? [], [content]);
+  // The book's language for look-ups: what its source said, or a guess from this chapter for older imports.
+  const bookLang = useMemo(() => book?.language
+    ?? guessLanguage((content?.paragraphs ?? []).slice(0, 60).map((p) => p.sentences.join(' ')).join(' ')), [book, content]);
 
   // Highlights by sentence. One sentence can hold several partial highlights (they never overlap) or one whole one.
   const bySentence = useMemo(() => {
@@ -473,11 +477,11 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
     // A few selected words are looked up as they are; otherwise the longest uncommon word.
     const picked = sel.exact ? sentence.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '') : '';
     const common = new Set('the a an and or but of to in on at for with as is are was were be been being i we you he she it they them this that these those not no so if then than when while which who whom whose our your their his her its my me us do did does have has had will would could should may might must can'.split(' '));
-    const words = (sentence.toLowerCase().match(/[a-z]+/g) || []).filter((w) => !common.has(w));
+    const words = (sentence.toLowerCase().match(/\p{L}+/gu) || []).filter((w) => !common.has(w));
     const term = picked && picked.split(/\s+/).length <= 5 ? picked : words.sort((a, b) => b.length - a.length)[0];
     const y = sel.bottom;
     closeSel();
-    if (term) setLookup({ term, x: window.innerWidth / 2, y: Math.min(y, window.innerHeight - 300) });
+    if (term) setLookup({ term, x: window.innerWidth / 2, y: Math.min(y, window.innerHeight - 300), lang: bookLang });
   };
 
   const openThread = async () => {

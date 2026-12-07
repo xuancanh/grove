@@ -48,7 +48,7 @@ export async function openSeInGrove(b: SeBook): Promise<string> {
     const text = chapters.map((c, i) => chapterText(c.xhtml, `Part ${i + 1}`)).join('\n\n');
     await api.importBook({
       id, title: b.title, author: (b.authors ?? '').split('; ')[0] || 'Unknown', genre: (b.subjects ?? '').split('; ')[0] || 'Classic', text,
-      summary: 'Standard Ebooks edition (public domain; the production is dedicated to the public domain under CC0).', coverUrl: seCover(b.slug),
+      summary: 'Standard Ebooks edition (public domain; the production is dedicated to the public domain under CC0).', coverUrl: seCover(b.slug), language: 'en',
     });
   }
   try { await api.addToLibrary(id); } catch { /* already in the library */ }

@@ -819,7 +819,7 @@ export default function PaperReader() {
             ownMeta={ownGuide?.meta ?? null} generator={generator} onDeleteOwn={() => deleteOwnGuide(paper.id)} mine={mine}
             guideFocus={guideFocus}
             contents={<ContentsList outline={ready ? outline : undefined} current={currentEntry} guide={guideData} phone={phone} onJump={jumpToEntry} onNotes={showGuideSection} />}
-            onAsk={askAI} onLookup={(term, x, y) => setLookup({ term, x, y, paperId: paper.id, hint: 'computing' })} askSeed={askSeed} page={page} paperText={paperText} paperPdf={paperPdf} guideSummary={guideSummary} onSaveNote={appendNote}
+            onAsk={askAI} onLookup={(term, x, y) => setLookup({ term, x, y, paperId: paper.id, hint: 'computing', lang: 'en' })} askSeed={askSeed} page={page} paperText={paperText} paperPdf={paperPdf} guideSummary={guideSummary} onSaveNote={appendNote}
             ready={ready}
             onJump={jumpTo} onClose={() => setPanel(false)}
             // The editor opens beside the panel, next to the passage the list just scrolled to.
@@ -856,7 +856,7 @@ export default function PaperReader() {
         onLookup={() => {
           const text = pending.parts.map((p) => p.text).join(' ');
           window.getSelection()?.removeAllRanges();
-          setLookup({ term: text, x: pending.x, y: pending.y, paperId: paper.guide || ownGuide ? paper.id : undefined, hint: paper.kind === 'book' && !paper.collections.length ? '' : 'computing' });
+          setLookup({ term: text, x: pending.x, y: pending.y, paperId: paper.guide || ownGuide ? paper.id : undefined, hint: paper.kind === 'book' && !paper.collections.length ? '' : 'computing', lang: 'en' });
           setPending(null);
         }}
         onAsk={() => {

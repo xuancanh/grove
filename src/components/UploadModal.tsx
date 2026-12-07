@@ -7,6 +7,7 @@ import { useState } from 'react';
 import { api } from '../lib/data';
 import type { EpubBook } from '../lib/books/epub';
 import { addMine } from '../lib/papers/store';
+import { langCode } from '../lib/dictionaries';
 import type { PdfGuess } from '../lib/papers/mine';
 import { I } from './icons';
 import { Overlay, fieldStyle, primaryBtn, secondaryBtn } from './ui';
@@ -106,7 +107,7 @@ export function UploadModal({ onClose, onDone, onPaper, start = 'any' }: {
     try {
       const book = await api.importBook({
         title: title.trim(), author: author.trim(), genre: genre.trim() || 'Uploaded', text,
-        ...(epub ? { year: epub.year ?? null, summary: epub.summary ?? `Imported from ${epub.file}.` } : {}),
+        ...(epub ? { year: epub.year ?? null, summary: epub.summary ?? `Imported from ${epub.file}.`, language: langCode(epub.language) } : {}),
       });
       onDone(book.id);
     } catch (err) {

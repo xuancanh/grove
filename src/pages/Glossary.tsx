@@ -43,7 +43,7 @@ export default function Glossary() {
     if (v) next.set('q', v); else next.delete('q');
     setParams(next, { replace: true });
   };
-  const lookUp = (term: string, x = window.innerWidth / 2, y = 160) => setLookup({ term, x, y, hint: 'computing' });
+  const lookUp = (term: string, x = window.innerWidth / 2, y = 160) => setLookup({ term, x, y, hint: 'computing', lang: 'en' });
   const countLine = !all ? (failed ? '' : 'Loading terms…') : query ? `${shown.length}${shown.length === 80 ? '+' : ''} ${shown.length === 1 ? 'match' : 'matches'}`
     : letter ? `${shown.length} ${shown.length === 1 ? 'term' : 'terms'} under ${letter}` : `The ${shown.length} most used terms`;
 

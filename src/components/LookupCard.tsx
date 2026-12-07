@@ -1,23 +1,34 @@
 /**
- * Look up a word or term: what this paper's guide says, how other papers' guides define it, the dictionary and
- * Wikipedia. A popover on wide screens, a bottom sheet on phones.
+ * Look up a word or term: what this paper's guide says, how other papers' guides define it, then each dictionary
+ * the reader has turned on (WordNet, Wiktionary editions, Wikipedias) in their order, each loading on its own.
+ * A popover on wide screens, a bottom sheet on phones.
  */
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import { I } from './icons';
 import { Skeleton } from './ui';
+import { DictionaryPicker } from './DictionaryPicker';
 import { paperById } from '../lib/papers/catalog';
 import { loadReaderGuide } from '../lib/papers/guide';
-import { define, findInGlossary, termKey, wikipedia, type DictEntry, type GlossaryTerm, type WikiSummary } from '../lib/lookup';
+import { dictSource, useDicts, type DictSource } from '../lib/dictionaries';
+import { findInGlossary, lookupIn, termKey, type GlossaryTerm, type SourceResult } from '../lib/lookup';
 
-export interface LookupRequest { term: string; x: number; y: number; paperId?: string; hint?: string }
+/** `lang`: the reading language (an ISO code such as "fr") when the book or paper says; its entries come first. */
+export interface LookupRequest { term: string; x: number; y: number; paperId?: string; hint?: string; lang?: string }
 
 export function LookupCard({ req, onClose, onAskAI, subject = 'paper' }: { req: LookupRequest; onClose: () => void; onAskAI?: (question: string) => void; subject?: 'paper' | 'article' }) {
   const term = req.term.replace(/\s+/g, ' ').replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '').slice(0, 80);
   const [own, setOwn] = useState<string | null | undefined>(req.paperId ? undefined : null);
   const [others, setOthers] = useState<GlossaryTerm[] | undefined>(undefined);
-  const [dict, setDict] = useState<DictEntry | undefined>(undefined);
-  const [wiki, setWiki] = useState<WikiSummary | null | undefined>(undefined);
+  const dicts = useDicts();
+  // Each source's answer for this term: a result, or 'error' when the source could not be reached.
+  const [found, setFound] = useState<{ term: string; by: Record<string, SourceResult | 'error'> }>({ term, by: {} });
+  const results = found.term === term ? found.by : {};
+  const [picking, setPicking] = useState(false);
+  const sections = useRef(new Map<string, HTMLElement>());
+  // The jump row scrolls sideways when the names do not fit; its end then fades so the cut reads as more to see.
+  const rowRef = useRef<HTMLElement>(null);
+  const [rowOverflows, setRowOverflows] = useState(false);
   const phone = typeof window !== 'undefined' && window.innerWidth < 640;
 
   useEffect(() => {
@@ -31,16 +42,39 @@ export function LookupCard({ req, onClose, onAskAI, subject = 'paper' }: { req: 
       });
     }
     findInGlossary(term).then((r) => live && setOthers(r));
-    define(term).then((r) => live && setDict(r));
-    wikipedia(term, req.hint).then((r) => live && setWiki(r));
     return () => { live = false; };
-  }, [term, req.paperId, req.hint]);
+  }, [term, req.paperId]);
+
+  // Every turned-on source at once, each filling its own section; sources already answered (kept in memory by
+  // lib/lookup) come straight back, so turning one on only fetches that one.
+  const dictKey = dicts.join(',');
+  useEffect(() => {
+    let live = true;
+    const put = (id: string, r: SourceResult | 'error') => {
+      if (live) setFound((f) => ({ term, by: { ...(f.term === term ? f.by : {}), [id]: r } }));
+    };
+    for (const id of dictKey.split(',').filter(Boolean)) {
+      const src = dictSource(id);
+      if (src) lookupIn(src, term, { hint: req.hint, lang: req.lang }).then((r) => put(id, r), () => put(id, 'error'));
+    }
+    return () => { live = false; };
+  }, [term, req.hint, req.lang, dictKey]);
 
   useEffect(() => {
     const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
     window.addEventListener('keydown', esc);
     return () => window.removeEventListener('keydown', esc);
   }, [onClose]);
+
+  useLayoutEffect(() => {
+    const el = rowRef.current;
+    if (!el) return;
+    const check = () => setRowOverflows(el.scrollWidth > el.clientWidth + 1);
+    check();
+    const ro = new ResizeObserver(check);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [dictKey]);
 
   const uses = (others ?? []).flatMap((t) => t.uses.map((u) => ({ ...u, term: t.term }))).filter((u) => u.id !== req.paperId).slice(0, 4);
   // Wide screens: a popover under the word, kept on screen (it moves above the word when there is no room below).
@@ -70,11 +104,31 @@ export function LookupCard({ req, onClose, onAskAI, subject = 'paper' }: { req: 
       <div ref={ref} data-popover role="dialog" aria-label={`Look up ${term}`} className="grove-scroll"
         style={{ ...box, zIndex: 80, overflowY: 'auto', overscrollBehavior: 'contain', background: 'var(--surface)', border: '1px solid var(--line-2)', boxShadow: '0 18px 44px -16px rgba(0,0,0,0.45)' }}>
         {phone && <div aria-hidden style={{ width: 36, height: 5, borderRadius: 3, background: 'var(--line-2)', margin: '2px auto 6px' }} />}
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, position: 'sticky', top: phone ? -6 : -12, background: 'var(--surface)', padding: '4px 0 8px', zIndex: 1, userSelect: 'none', WebkitUserSelect: 'none' }}>
-          <I.search size={15} style={{ color: 'var(--ink-3)', flex: 'none' }} />
-          <div style={{ fontFamily: 'var(--read)', fontSize: 20, flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{term}</div>
-          <button aria-label="Close" onClick={onClose} style={{ width: 40, height: 40, borderRadius: 9, border: 'none', background: 'transparent', color: 'var(--ink-2)', display: 'grid', placeItems: 'center', flex: 'none', marginRight: -8 }}><I.close size={16} /></button>
+        <div style={{ position: 'sticky', top: phone ? -6 : -12, background: 'var(--surface)', padding: '4px 0 6px', zIndex: 1, userSelect: 'none', WebkitUserSelect: 'none' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <I.search size={15} style={{ color: 'var(--ink-3)', flex: 'none' }} />
+            <div style={{ fontFamily: 'var(--read)', fontSize: 20, flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{term}</div>
+            <button aria-label="Close" onClick={onClose} style={{ width: 40, height: 40, borderRadius: 9, border: 'none', background: 'transparent', color: 'var(--ink-2)', display: 'grid', placeItems: 'center', flex: 'none', marginRight: -8 }}><I.close size={16} /></button>
+          </div>
+          {/* The sources in use: jump to one, or open the list to turn sources on and off. */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+            <nav ref={rowRef} aria-label="Dictionaries" style={{ display: 'flex', alignItems: 'center', gap: 14, flex: 1, minWidth: 0, overflowX: 'auto', whiteSpace: 'nowrap', scrollbarWidth: 'none', ...(rowOverflows ? { maskImage: 'linear-gradient(to right, #000 calc(100% - 28px), transparent)', WebkitMaskImage: 'linear-gradient(to right, #000 calc(100% - 28px), transparent)' } : {}) }}>
+              {dicts.map((id) => (
+                <button key={id} onClick={() => sections.current.get(id)?.scrollIntoView({ block: 'start', behavior: 'smooth' })} style={jump}>{shortLabel(id)}</button>
+              ))}
+            </nav>
+            <button aria-expanded={picking} onClick={() => setPicking((v) => !v)} style={{ ...jump, color: 'var(--accent)', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+              Sources <I.chevronDown size={12} style={{ transform: picking ? 'rotate(180deg)' : 'none' }} />
+            </button>
+          </div>
         </div>
+
+        {picking && (
+          <Section title="Dictionaries">
+            <DictionaryPicker variant="card" />
+            <Link to="/settings" onClick={onClose} style={{ ...link, color: 'var(--ink-2)', fontWeight: 500 }}>Change the order in Settings ›</Link>
+          </Section>
+        )}
 
         {own && <Section title="In this paper"><p style={body}>{own}</p></Section>}
 
@@ -93,39 +147,12 @@ export function LookupCard({ req, onClose, onAskAI, subject = 'paper' }: { req: 
           </Section>
         )}
 
-        <Section title="Dictionary">
-          {dict === undefined && <Lines />}
-          {dict && !dict.found && <p style={muted}>Not in the dictionary{term.includes(' ') ? ' as a phrase' : ''}.</p>}
-          {dict?.found && dict.groups!.slice(0, 3).map((g, gi) => (
-            <div key={gi} style={{ marginBottom: 8 }}>
-              <div style={{ fontSize: 12, color: 'var(--ink-3)', fontStyle: 'italic', marginBottom: 2 }}>{g.pos}{g.ipa ? ` · /${g.ipa}/` : ''}</div>
-              <ol style={{ margin: 0, paddingLeft: 18 }}>
-                {g.senses.slice(0, 3).map((s, si) => (
-                  <li key={si} style={{ ...body, marginBottom: 4 }}>
-                    {s.def}{s.ex[0] && <span style={{ color: 'var(--ink-3)' }}>: “{s.ex[0]}”</span>}
-                    {s.syn.length > 0 && <div style={{ fontSize: 12, color: 'var(--ink-3)' }}>Also: {s.syn.slice(0, 4).join(', ')}</div>}
-                  </li>
-                ))}
-              </ol>
-            </div>
-          ))}
-          {dict?.found && <div style={credit}>Open English WordNet (CC BY 4.0)</div>}
-        </Section>
-
-        <Section title="Wikipedia">
-          {wiki === undefined && <Lines />}
-          {wiki === null && <p style={muted}>No article found.</p>}
-          {wiki && (
-            <div style={{ display: 'flex', gap: 10 }}>
-              {wiki.thumb && <img src={wiki.thumb} alt="" style={{ width: 56, height: 56, objectFit: 'cover', borderRadius: 8, flex: 'none' }} />}
-              <div style={{ minWidth: 0 }}>
-                <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 2 }}>{wiki.title}</div>
-                <p style={{ ...body, display: '-webkit-box', WebkitLineClamp: 5, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{wiki.extract}</p>
-                <a href={wiki.url} target="_blank" rel="noreferrer" style={link}>Read on Wikipedia ↗</a>
-              </div>
-            </div>
-          )}
-        </Section>
+        {dicts.map((id) => {
+          const src = dictSource(id);
+          if (!src) return null;
+          return <SourceSection key={id} src={src} result={results[id]} term={term} sectionRef={(el) => { if (el) sections.current.set(id, el); else sections.current.delete(id); }} />;
+        })}
+        {dicts.length === 0 && !picking && <p style={{ ...muted, padding: '10px 0 4px', borderTop: '1px solid var(--line)' }}>No dictionaries are turned on. Choose some under Sources.</p>}
 
         {onAskAI && (
           <button onClick={() => { onAskAI(subject === 'article'
@@ -140,18 +167,97 @@ export function LookupCard({ req, onClose, onAskAI, subject = 'paper' }: { req: 
   );
 }
 
-function Section({ title, children }: { title: string; children: ReactNode }) {
+function Section({ title, children, aside, sectionRef }: { title: string; children?: ReactNode; aside?: string; sectionRef?: (el: HTMLElement | null) => void }) {
   return (
-    <section style={{ borderTop: '1px solid var(--line)', padding: '10px 0 4px' }}>
-      <div style={{ fontSize: 10.5, fontWeight: 700, letterSpacing: '0.08em', textTransform: 'uppercase', color: 'var(--ink-3)', marginBottom: 6 }}>{title}</div>
+    <section ref={sectionRef} style={{ borderTop: '1px solid var(--line)', padding: aside ? '8px 0' : '10px 0 4px', scrollMarginTop: 70 }}>
+      <div style={{ display: 'flex', alignItems: 'baseline', gap: 10, marginBottom: aside ? 0 : 6 }}>
+        <div style={{ fontSize: 10.5, fontWeight: 700, letterSpacing: '0.08em', textTransform: 'uppercase', color: 'var(--ink-3)', flex: 1, minWidth: 0 }}>{title}</div>
+        {aside && <span style={{ fontSize: 12, color: 'var(--ink-3)' }}>{aside}</span>}
+      </div>
       {children}
     </section>
+  );
+}
+
+/** The jump row's name for a source: "WordNet", "Wiktionary", "French Wikipedia". */
+function shortLabel(id: string) {
+  const s = dictSource(id);
+  if (!s) return id;
+  if (s.kind === 'wordnet') return 'WordNet';
+  return s.lang === 'en' ? (s.kind === 'wiktionary' ? 'Wiktionary' : 'Wikipedia') : s.label;
+}
+
+/** One dictionary's answer: placeholder lines while it loads, a single quiet line when it has nothing. */
+function SourceSection({ src, result, term, sectionRef }: { src: DictSource; result: SourceResult | 'error' | undefined; term: string; sectionRef: (el: HTMLElement | null) => void }) {
+  if (result === undefined) return <Section title={src.label} sectionRef={sectionRef}><Lines /></Section>;
+  if (result === 'error') return <Section title={src.label} aside="Could not load" sectionRef={sectionRef} />;
+
+  if (result.kind === 'wordnet') {
+    const dict = result.data;
+    if (!dict.found) return <Section title={src.label} aside={`Not found${term.includes(' ') ? ' as a phrase' : ''}`} sectionRef={sectionRef} />;
+    return (
+      <Section title={src.label} sectionRef={sectionRef}>
+        {dict.groups!.slice(0, 3).map((g, gi) => (
+          <div key={gi} style={{ marginBottom: 8 }}>
+            <div style={posLine}>{g.pos}{g.ipa ? ` · /${g.ipa}/` : ''}</div>
+            <ol style={{ margin: 0, paddingLeft: 18 }}>
+              {g.senses.slice(0, 3).map((s, si) => (
+                <li key={si} style={{ ...body, marginBottom: 4 }}>
+                  {s.def}{s.ex[0] && <span style={{ color: 'var(--ink-3)' }}>: “{s.ex[0]}”</span>}
+                  {s.syn.length > 0 && <div style={{ fontSize: 12, color: 'var(--ink-3)' }}>Also: {s.syn.slice(0, 4).join(', ')}</div>}
+                </li>
+              ))}
+            </ol>
+          </div>
+        ))}
+        <div style={credit}>Open English WordNet (CC BY 4.0)</div>
+      </Section>
+    );
+  }
+
+  if (result.kind === 'wiktionary') {
+    const e = result.data;
+    if (!e.found) return <Section title={src.label} aside="Not found" sectionRef={sectionRef} />;
+    return (
+      <Section title={src.label} sectionRef={sectionRef}>
+        {e.blocks.slice(0, 4).map((b, bi) => (
+          <div key={bi} style={{ marginBottom: 8 }}>
+            <div style={posLine}>{[b.lang, src.lang === 'en' ? b.pos.toLowerCase() : b.pos, b.word].filter(Boolean).join(' · ')}</div>
+            <ol style={{ margin: 0, paddingLeft: 18 }}>
+              {b.senses.slice(0, 3).map((s, si) => (
+                <li key={si} style={{ ...body, marginBottom: 4 }}>
+                  {s.def}{s.ex && <span style={{ color: 'var(--ink-3)' }}>: “{s.ex}”</span>}
+                </li>
+              ))}
+            </ol>
+          </div>
+        ))}
+        <a href={e.url} target="_blank" rel="noreferrer" style={link}>Read on Wiktionary ↗</a>
+      </Section>
+    );
+  }
+
+  const wiki = result.data;
+  if (!wiki) return <Section title={src.label} aside="No article found" sectionRef={sectionRef} />;
+  return (
+    <Section title={src.label} sectionRef={sectionRef}>
+      <div style={{ display: 'flex', gap: 10 }}>
+        {wiki.thumb && <img src={wiki.thumb} alt="" style={{ width: 56, height: 56, objectFit: 'cover', borderRadius: 8, flex: 'none' }} />}
+        <div style={{ minWidth: 0 }}>
+          <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 2 }}>{wiki.title}</div>
+          <p style={{ ...body, display: '-webkit-box', WebkitLineClamp: 5, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{wiki.extract}</p>
+          <a href={wiki.url} target="_blank" rel="noreferrer" style={link}>Read on Wikipedia ↗</a>
+        </div>
+      </div>
+    </Section>
   );
 }
 
 const body: CSSProperties = { fontSize: 13.5, lineHeight: 1.5, color: 'var(--ink)', margin: 0 };
 const muted: CSSProperties = { fontSize: 13, color: 'var(--ink-3)', margin: 0 };
 const credit: CSSProperties = { fontSize: 11, color: 'var(--ink-3)', marginTop: 2 };
+const posLine: CSSProperties = { fontSize: 12, color: 'var(--ink-3)', fontStyle: 'italic', marginBottom: 2 };
+const jump: CSSProperties = { border: 'none', background: 'transparent', padding: '4px 0', fontSize: 12, color: 'var(--ink-2)', fontWeight: 500, flex: 'none', touchAction: 'manipulation' };
 const link: CSSProperties = { display: 'inline-block', padding: '4px 0', fontSize: 12.5, color: 'var(--accent)', fontWeight: 600, textDecoration: 'none' };
 /** Placeholder lines while a source answers. */
 const Lines = () => (

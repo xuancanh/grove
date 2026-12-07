@@ -155,9 +155,14 @@ highlights are matched by quote, so a highlight made in either view shows in bot
 
 Select a word or short phrase in any reader and choose **Look up**: the reading guide's own definition for this paper,
 how other papers' guides define it (`public/glossary.json`, built from every guide's key terms by
-`npm run papers:catalog`), the dictionary (Open English WordNet, CC BY 4.0, served from D1 by `/api/define`; rebuild
-with `scripts/build-dictionary.mjs`) and Wikipedia's summary (fetched from the browser; only an article named after the
-term is shown). `/glossary` lists every term. In the text view, figures and tables are cut from the page and shown
+`npm run papers:catalog`), then the dictionaries the reader has turned on, in their order (Settings > Reading >
+Dictionaries, or **Sources** in the card; kept in this browser). The choices: Open English WordNet (CC BY 4.0, served
+from D1 by `/api/define`; rebuild with `scripts/build-dictionary.mjs`), Wiktionary in 21 editions and Wikipedia in the
+same languages (both fetched from the browser through the MediaWiki APIs, CC BY-SA, linked back). English Wiktionary
+explains words from any language in English; the other editions explain words in their own language. Defaults:
+WordNet, English Wiktionary, English Wikipedia. When a book's language is known (EPUB `dc:language`, Gutenberg's
+catalogue, or a guess from the text) its entries come first. `src/lib/wiktionary.ts` reads the entries as text.
+`/glossary` lists every term. In the text view, figures and tables are cut from the page and shown
 with their captions.
 
 ### Deploy (Cloudflare Workers)
