@@ -9,7 +9,11 @@
 import Dexie, { type Table } from 'dexie';
 import type { Annotation, PaperNote, PaperTag } from '../papers/store';
 
-export interface ArticleProgress { path: string; title: string; block: number; blocks: number; updatedAt: string }
+/**
+ * Where a reader is in an article: `block` is the first block on screen, `blocks` how many there are, and `done` is set
+ * once the end (the last block) has been on screen. It stays set when they scroll back up.
+ */
+export interface ArticleProgress { path: string; title: string; block: number; blocks: number; done?: boolean; updatedAt: string }
 
 class LibraryDb extends Dexie {
   marks!: Table<Annotation, string>;
@@ -56,4 +60,17 @@ export async function saveArticleNote(path: string, text: string) {
 }
 
 export const getProgress = (path: string) => db.progress.get(path);
-export const saveProgress = (p: Omit<ArticleProgress, 'updatedAt'>) => db.progress.put({ ...p, updatedAt: now() });
+/** Saves the place; says so to listeners only when an article is first opened or first finished (not on every scroll). */
+export async function saveProgress(p: Omit<ArticleProgress, 'updatedAt'>) {
+  const cur = await db.progress.get(p.path);
+  const done = !!(p.done || cur?.done);
+  await db.progress.put({ ...p, done, updatedAt: now() });
+  if (!cur || done !== !!cur.done) changed();
+}
+/** Progress rows for these paths (missing ones left out), by path. */
+export async function progressFor(paths: string[]): Promise<Map<string, ArticleProgress>> {
+  const rows = await db.progress.bulkGet(paths);
+  return new Map(rows.filter((r): r is ArticleProgress => !!r).map((r) => [r.path, r]));
+}
+/** The articles read most recently, newest first. */
+export const recentProgress = (limit = 500) => db.progress.orderBy('updatedAt').reverse().limit(limit).toArray();

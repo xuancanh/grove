@@ -6,7 +6,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
 import createDOMPurify from 'dompurify';
-import { isArticlePath, interviewUrl, type ArticleResult, type LibraryBridge } from '../src/lib/library/contract';
+import { isArticlePath, interviewUrl, type ArticleResult, type CatalogGroup, type LibraryBridge, type LibraryCatalog } from '../src/lib/library/contract';
+import { bookCover, bookProgress, bookRoute, buildBook, chapterLabel, chapterOf, chapterState, firstReadable, formatMinutes, isGroupId } from '../src/lib/library/books';
+import { startedBooks } from '../src/lib/library/useBooks';
+import type { ArticleProgress } from '../src/lib/library/store';
 import {
   CONNECT_COOKIE, GRANT_COOKIE, cleanCatalog, connectCookieValue, consentUrl, fromGrove, grantMaxAge, isCode, isState,
   isToken, library, parseConnectCookie, parseCookies, pkceChallenge, safeReturn, sameText, setCookie,
@@ -44,6 +47,10 @@ test('state, code and token grammar', () => {
 test('return paths: only Grove article pages or the library collection', () => {
   assert.equal(safeReturn('/lib/guides/system_design/caching'), '/lib/guides/system_design/caching');
   assert.equal(safeReturn('/c/interview'), '/c/interview');
+  assert.equal(safeReturn('/c/interview/algorithms-start-here'), '/c/interview/algorithms-start-here');
+  for (const bad of ['/c/interview/', '/c/interview/a/b', '/c/interview/A', '/c/interview/a?x=1', '/c/interview/..', `/c/interview/${'a'.repeat(121)}`]) {
+    assert.equal(safeReturn(bad), null, bad);
+  }
   for (const bad of ['https://evil.example/', '//evil.example', '/lib/../settings', '/lib/x.md', '/c/other', '/lib/', '/lib/x?y', null, undefined, '']) {
     assert.equal(safeReturn(bad as string), null, String(bad));
   }
@@ -396,4 +403,68 @@ test('links: only safe destinations', () => {
   assert.deepEqual(resolveLink('../../../../etc/passwd.md', 'guides/a.md'), { kind: 'lib', href: '/lib/etc/passwd' });
   assert.deepEqual(resolveLink('/practice/7', 'guides/a.md'), { kind: 'external', href: 'https://interview.xuancanh.dev/practice/7' });
   assert.equal(resolveLink('/practice/<x>', 'guides/a.md'), null);
+});
+
+// ── groups read as books ──
+
+const bookGroup = {
+  id: 'demo-book', title: 'Demo book', shelf: 'design', articles: [
+    { path: 'g/a.md', title: 'A', access: 'free', minutes: 10 },
+    { path: 'g/a/1.md', title: 'A one', access: 'free', minutes: 5, parent: 'g/a.md' },
+    { path: 'g/a/2.md', title: 'A two', access: 'paid', parent: 'g/a.md' },
+    { path: 'g/b.md', title: 'B', access: 'paid', minutes: 20 },
+    { path: 'g/c.md', title: 'C', access: 'free', minutes: 15, parent: 'elsewhere/x.md' },
+  ],
+} satisfies CatalogGroup;
+const row = (path: string, at: string, block: number, blocks: number, done?: boolean): ArticleProgress => ({ path, title: path, block, blocks, done, updatedAt: at });
+
+test('books: walkthroughs are chapters, their deep dives sub-chapters, in reading order', () => {
+  const b = buildBook(bookGroup, { id: 'design', title: 'Design' });
+  assert.deepEqual(b.parts.map((p) => [p.chapter.label, p.dives.map((d) => d.label)]), [['1', ['1.1', '1.2']], ['2', []], ['3', []]]);
+  assert.deepEqual(b.order.map((c) => c.article.path), ['g/a.md', 'g/a/1.md', 'g/a/2.md', 'g/b.md', 'g/c.md']);
+  assert.equal(b.minutes, 50);
+  assert.equal(chapterLabel(b, b.order[2]), 'Chapter 1.2 of 3');
+  assert.equal(chapterLabel(b, b.order[4]), 'Chapter 3 of 3');
+  assert.equal(chapterOf(b, 'g/b.md')?.order, 3);
+  assert.equal(buildBook(bookGroup), b, 'built once per group');
+  assert.equal(bookRoute('demo-book'), '/c/interview/demo-book');
+  assert.ok(isGroupId('algorithms-start-here') && !isGroupId('../x') && !isGroupId('A'));
+  assert.equal(formatMinutes(145), '2 h 25 min');
+  assert.equal(formatMinutes(120), '2 h');
+  assert.equal(formatMinutes(45), '45 min');
+  const cover = bookCover(b);
+  assert.equal(cover.title, 'Demo book');
+  assert.equal(cover.author, 'Design');
+  assert.match(cover.coverBg, /^#[0-9A-F]{6}$/);
+});
+
+test('books: a chapter is read once its end was seen; progress resumes where the reader left off', () => {
+  const b = buildBook(bookGroup);
+  assert.equal(chapterState(undefined), 'new');
+  assert.equal(chapterState(row('x', '1', 3, 10)), 'started');
+  assert.equal(chapterState(row('x', '1', 0, 10, true)), 'done');
+  assert.equal(chapterState(row('x', '1', 9, 10)), 'done', 'older rows: the last block at the top of the screen');
+  assert.deepEqual(bookProgress(b, new Map()), { read: 0, started: 0, total: 3, resume: undefined, updatedAt: undefined });
+  // Read 1, then 1.1 and finished it: carry on at 1.2. Only chapters count towards read, not deep dives.
+  let p = bookProgress(b, new Map([['g/a.md', row('g/a.md', '2026-01-01', 4, 10, true)], ['g/a/1.md', row('g/a/1.md', '2026-01-02', 2, 3, true)]]));
+  assert.equal(p.read, 1);
+  assert.equal(p.resume?.label, '1.2');
+  assert.equal(p.updatedAt, '2026-01-02');
+  // Half way through 2: resume there.
+  p = bookProgress(b, new Map([['g/a.md', row('g/a.md', '2026-01-01', 4, 10, true)], ['g/b.md', row('g/b.md', '2026-01-03', 2, 10)]]));
+  assert.deepEqual([p.read, p.started, p.resume?.label], [1, 1, '2']);
+  // Finished the last chapter with an earlier one unread: go back to that one.
+  p = bookProgress(b, new Map([['g/c.md', row('g/c.md', '2026-01-03', 0, 2, true)]]));
+  assert.equal(p.resume?.label, '1');
+  // Guests start at the first free chapter.
+  assert.equal(firstReadable(b, false, 2)?.label, '3');
+  assert.equal(firstReadable(b, true, 2)?.label, '1.2');
+});
+
+test('books: started books, newest first', () => {
+  const catalog: LibraryCatalog = { version: '1', shelves: [{ id: 'design', title: 'Design' }], groups: [bookGroup, { id: 'other', title: 'Other', shelf: 'design', articles: [{ path: 'o/x.md', title: 'X', access: 'free' }] }] };
+  assert.deepEqual(startedBooks(catalog, []), []);
+  const s = startedBooks(catalog, [row('g/b.md', '2026-01-01', 1, 9), row('o/x.md', '2026-02-01', 0, 9, true)]);
+  assert.deepEqual(s.map((b) => [b.book.group.id, b.progress.read, b.progress.total]), [['other', 1, 1], ['demo-book', 0, 3]]);
+  assert.equal(s[1].book.shelf?.title, 'Design');
 });

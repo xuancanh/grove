@@ -9,6 +9,9 @@ import { bookCoverUrl } from '../lib/books/covers';
 import { UploadModal } from '../components/UploadModal';
 import { MyPapers } from '../components/papers/MyPapers';
 import { ScreenHead, wrap, card, sectionH, shelfGrid, primaryBtn, secondaryBtn, linkBtn, Empty, Skeleton, useIsPhone } from '../components/ui';
+import { useStartedBooks } from '../lib/library/useBooks';
+import { bookCover, bookRoute } from '../lib/library/books';
+import { libRoute } from '../lib/library/routes';
 
 export default function Library() {
   const { library, settings, refreshLibrary } = useStore();
@@ -21,7 +24,9 @@ export default function Library() {
   const [starters, setStarters] = useState<Book[] | null>(null);
   const [adding, setAdding] = useState('');
   const [uploadOpen, setUploadOpen] = useState<false | 'any' | 'paper'>(false);
-  const empty = library.books.length === 0;
+  // Interview library books the reader has started (on this device): on the shelves, and in "Continue reading".
+  const started = useStartedBooks();
+  const empty = library.books.length === 0 && started.length === 0;
 
   useEffect(() => {
     api.fetchRhythm().then(setRhythm).catch(() => {});
@@ -40,6 +45,24 @@ export default function Library() {
     return reading[0] ?? null;
   }, [library.books]);
 
+  // "Continue reading" shows whichever was read last: a book in the library or an interview library book.
+  const hero = useMemo(() => {
+    const lib = started.find((b) => b.progress.resume && b.progress.read < b.progress.total);
+    if (lib && (!cont || (lib.progress.updatedAt ?? '') > (cont.lastReadAt ?? ''))) {
+      const { book, progress } = lib;
+      return {
+        cover: bookCover(book), title: book.group.title, pct: progress.read / progress.total,
+        line: `Interview library · Chapter ${progress.resume!.label} of ${book.parts.length}`,
+        resume: libRoute(progress.resume!.article.path), details: bookRoute(book.group.id), left: '',
+      };
+    }
+    if (!cont) return null;
+    return {
+      cover: cont, title: cont.title, pct: cont.progress, line: `${cont.author} · Chapter ${cont.currentChapter} of ${cont.chapterCount}`,
+      resume: `/read/${cont.id}/${cont.currentChapter}`, details: `/book/${cont.id}`, left: cont.minutesLeft ? ` · ${formatLeft(cont.minutesLeft)} left` : '',
+    };
+  }, [cont, started]);
+
   const resurfaced = useMemo(() => {
     if (notes.length === 0) return null;
     return notes[Math.floor(pick * notes.length)];
@@ -50,16 +73,16 @@ export default function Library() {
     try { await api.addToLibrary(id); await refreshLibrary(); } finally { setAdding(''); }
   };
 
-  const heroActions = cont && (
+  const heroActions = hero && (
               <div style={{ display: 'flex', gap: 10, ...(phone ? { flexBasis: '100%' } : {}) }}>
                 <button
-                  onClick={(e) => { e.stopPropagation(); navigate(`/read/${cont.id}/${cont.currentChapter}`); }}
+                  onClick={(e) => { e.stopPropagation(); navigate(hero.resume); }}
                   className="press"
                   style={{ ...primaryBtn, ...(phone ? { flex: 1, justifyContent: 'center' } : {}) }}
                 >
-                  <I.book size={16} /> Resume{cont.minutesLeft ? ` · ${formatLeft(cont.minutesLeft)} left` : ''}
+                  <I.book size={16} /> Resume{hero.left}
                 </button>
-                <button onClick={(e) => { e.stopPropagation(); navigate(`/book/${cont.id}`); }} style={secondaryBtn}>
+                <button onClick={(e) => { e.stopPropagation(); navigate(hero.details); }} style={secondaryBtn}>
                   Details
                 </button>
               </div>
@@ -130,9 +153,9 @@ export default function Library() {
         </>
       ) : (
         <>
-          {cont && (
+          {hero && (
             <div
-              onClick={() => navigate(`/book/${cont.id}`)}
+              onClick={() => navigate(hero.details)}
               className="hover-lift"
               style={{
                 display: 'flex', gap: phone ? 16 : 26, padding: phone ? 16 : 26, borderRadius: 20, cursor: 'pointer', marginBottom: 18,
@@ -140,18 +163,18 @@ export default function Library() {
                 position: 'relative', overflow: 'hidden', flexWrap: 'wrap',
               }}
             >
-              <Cover book={cont} w={phone ? 76 : 120} h={phone ? 114 : 180} radius={phone ? 4 : 6} />
+              <Cover book={hero.cover} w={phone ? 76 : 120} h={phone ? 114 : 180} radius={phone ? 4 : 6} />
               <div style={{ flex: '1 1 160px', minWidth: 0 }}>
                 <div className="eyebrow" style={{ color: 'var(--accent)', marginBottom: phone ? 6 : 10 }}>Continue reading</div>
-                <div style={{ fontFamily: 'var(--read)', fontSize: phone ? 21 : 27, lineHeight: 1.12, marginBottom: 4, ...clamp2 }}>{cont.title}</div>
+                <div style={{ fontFamily: 'var(--read)', fontSize: phone ? 21 : 27, lineHeight: 1.12, marginBottom: 4, ...clamp2 }}>{hero.title}</div>
                 <div style={{ fontSize: phone ? 13 : 14, color: 'var(--ink-2)', marginBottom: phone ? 12 : 18 }}>
-                  {cont.author} · Chapter {cont.currentChapter} of {cont.chapterCount}
+                  {hero.line}
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: phone ? 0 : 18 }}>
                   <div style={{ flex: 1, maxWidth: 320, height: 5, borderRadius: 4, background: 'var(--surface-2)', overflow: 'hidden' }}>
-                    <div style={{ height: '100%', width: `${cont.progress * 100}%`, background: 'var(--accent)' }} />
+                    <div style={{ height: '100%', width: `${hero.pct * 100}%`, background: 'var(--accent)' }} />
                   </div>
-                  <span style={{ fontFamily: 'var(--mono)', fontSize: 12, color: 'var(--ink-3)' }}>{Math.round(cont.progress * 100)}%</span>
+                  <span style={{ fontFamily: 'var(--mono)', fontSize: 12, color: 'var(--ink-3)' }}>{Math.round(hero.pct * 100)}%</span>
                 </div>
                 {!phone && heroActions}
               </div>
@@ -167,13 +190,17 @@ export default function Library() {
           <MyPapers onUpload={() => setUploadOpen('paper')} />
 
           <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', marginBottom: 16, gap: 16 }}>
-            <h2 style={{ ...sectionH, fontSize: 21, marginRight: 'auto' }}>On your shelves <span style={{ fontFamily: 'var(--ui)', fontSize: 13, color: 'var(--ink-3)' }}>{library.books.length}</span></h2>
+            <h2 style={{ ...sectionH, fontSize: 21, marginRight: 'auto' }}>On your shelves <span style={{ fontFamily: 'var(--ui)', fontSize: 13, color: 'var(--ink-3)' }}>{library.books.length + started.length}</span></h2>
             <button onClick={() => setUploadOpen('any')} style={{ ...linkBtn, minHeight: 40 }}><I.upload size={15} /> Upload</button>
             <button onClick={() => navigate('/browse')} style={{ ...linkBtn, minHeight: 40 }}>Organise <I.arrowRight size={15} /></button>
           </div>
           <div style={{ ...shelfGrid, gridTemplateColumns: `repeat(auto-fill, minmax(${phone ? 100 : 140}px, 1fr))`, gap: phone ? '20px 14px' : 28 }}>
             {library.books.map((b) => (
               <ShelfBook key={b.id} book={b} onOpen={() => navigate(`/book/${b.id}`)} />
+            ))}
+            {started.map(({ book, progress }) => (
+              <ShelfBook key={book.group.id} onOpen={() => navigate(bookRoute(book.group.id))}
+                book={{ ...bookCover(book), status: progress.read >= progress.total ? 'finished' : 'reading', progress: progress.read / progress.total }} />
             ))}
           </div>
         </>
@@ -276,7 +303,10 @@ function ResurfacedCard({ note, onGoto }: { note: Highlight | null; onGoto: () =
   );
 }
 
-function ShelfBook({ book, onOpen }: { book: LibraryBook; onOpen: () => void }) {
+/** What a shelf cover needs: a library book, or an interview library book the reader has started. */
+type ShelfItem = Pick<LibraryBook, 'id' | 'title' | 'author' | 'coverBg' | 'coverFg' | 'coverAccent' | 'coverUrl' | 'status' | 'progress'>;
+
+function ShelfBook({ book, onOpen }: { book: ShelfItem; onOpen: () => void }) {
   const done = book.status === 'finished' || book.progress >= 1;
   return (
     <button onClick={onOpen} className="hover-lift" aria-label={`${book.title}, ${book.author}`} style={{ background: 'none', border: 'none', padding: 0, textAlign: 'left', display: 'flex', flexDirection: 'column', gap: 10, color: 'inherit', minWidth: 0 }}>
@@ -304,7 +334,7 @@ function ShelfBook({ book, onOpen }: { book: LibraryBook; onOpen: () => void }) 
 }
 
 /** Full-width cover for the shelf grid. */
-function CoverFluid({ book }: { book: LibraryBook }) {
+function CoverFluid({ book }: { book: Omit<ShelfItem, 'status' | 'progress'> }) {
   return (
     <div
       style={{

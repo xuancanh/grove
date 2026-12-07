@@ -16,6 +16,7 @@ import Study from './pages/Study';
 import SearchPage from './pages/SearchPage';
 import SettingsPage from './pages/SettingsPage';
 import CollectionRoute from './pages/Collection';
+import LibraryBook from './pages/LibraryBook';
 import { AppStatus, InstallButton, InstallCard } from './components/AppStatus';
 import Glossary from './pages/Glossary';
 import { lazy, Suspense } from 'react';
@@ -131,6 +132,7 @@ export default function App() {
               <Route path="/library" element={<Library />} />
               <Route path="/papers" element={<OldPapersLink />} />
               <Route path="/c/:id" element={<CollectionRoute />} />
+              <Route path="/c/interview/:groupId" element={<LibraryBook />} />
               <Route path="/glossary" element={<Glossary />} />
               <Route path="/browse" element={<Browse />} />
               <Route path="/discover" element={<Discover />} />

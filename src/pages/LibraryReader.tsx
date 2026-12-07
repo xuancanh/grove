@@ -9,7 +9,7 @@
  */
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { I } from '../components/icons';
+import { Cover, I } from '../components/icons';
 import { Skeleton, Toast, fieldStyle, linkBtn, primaryBtn, secondaryBtn, useIsPhone } from '../components/ui';
 import { useStore } from '../lib/store';
 import { goBack } from '../lib/nav';
@@ -24,7 +24,11 @@ import type { Paper } from '../lib/papers/catalog';
 import { interviewUrl, type LibraryArticle } from '../lib/library/contract';
 import { LibraryError, connectHref, indexCatalog, lectureUrl, lessonUrl, loadArticle, loadCatalog, movedArticles, type Located } from '../lib/library/client';
 import { libRoute, renderArticle, routePath, type RenderedArticle } from '../lib/library/markdown';
-import { addMark, deleteMark, getArticleNote, getProgress, marksFor, onLibraryChange, saveArticleNote, saveProgress, updateMark } from '../lib/library/store';
+import { addMark, deleteMark, getArticleNote, getProgress, marksFor, onLibraryChange, saveArticleNote, saveProgress, updateMark, type ArticleProgress } from '../lib/library/store';
+import { bookCover, bookRoute, buildBook, chapterLabel, chapterOf, chapterState, type BookChapter, type LibBook } from '../lib/library/books';
+import { notConnected, useLibraryStatus } from '../lib/library/status';
+import { useProgress } from '../lib/library/useBooks';
+import { BookContents } from '../components/BookContents';
 
 const BAR_H = 52;
 const TAGS = Object.keys(PAPER_TAGS) as PaperTag[];
@@ -168,6 +172,19 @@ function ArticleReader({ path }: { path: string | null }) {
     if (!el || !ready || !path) return;
     let last = el.scrollTop;
     let t: number | undefined;
+    // Where the reader is: the first block on screen, and whether the last block has been on screen (read to the end).
+    const record = () => {
+      const root = body.current;
+      if (!root) return;
+      const box = el.getBoundingClientRect();
+      const top = box.top + BAR_H;
+      const blocks = [...root.children] as HTMLElement[];
+      const at = Math.max(0, blocks.findIndex((b) => b.getBoundingClientRect().bottom > top + 4));
+      const end = blocks.length > 0 && blocks[blocks.length - 1].getBoundingClientRect().bottom <= box.bottom;
+      saveProgress({ path, title: title || path, block: at, blocks: blocks.length, done: end });
+    };
+    // Opening an article counts as starting it (after the place is restored); a short one may be read already.
+    const opened = window.setTimeout(record, 1500);
     const onScroll = () => {
       const dy = el.scrollTop - last;
       last = el.scrollTop;
@@ -185,15 +202,10 @@ function ArticleReader({ path }: { path: string | null }) {
       for (const h of root.querySelectorAll<HTMLElement>('h2, h3')) { if (h.getBoundingClientRect().top <= line) current = h.id; else break; }
       setSection(current);
       window.clearTimeout(t);
-      t = window.setTimeout(() => {
-        const top = el.getBoundingClientRect().top + BAR_H;
-        const blocks = [...root.children] as HTMLElement[];
-        const at = Math.max(0, blocks.findIndex((b) => b.getBoundingClientRect().bottom > top + 4));
-        saveProgress({ path, title: title || path, block: at, blocks: blocks.length });
-      }, 1200);
+      t = window.setTimeout(record, 1200);
     };
     el.addEventListener('scroll', onScroll, { passive: true });
-    return () => { el.removeEventListener('scroll', onScroll); window.clearTimeout(t); };
+    return () => { el.removeEventListener('scroll', onScroll); window.clearTimeout(t); window.clearTimeout(opened); };
   }, [ready, path, title]);
 
   // ── keyboard: Escape closes, + and - change the text size ──
@@ -325,7 +337,19 @@ function ArticleReader({ path }: { path: string | null }) {
 
   const collect = path ? <AddToList compact item={{ ref: `lib:${path}`, title: title || path, by: group || undefined }} /> : null;
   const editingAnn = editing ? marks.find((m) => m.id === editing.id) : undefined;
-  const backTo = located ? `/c/interview?group=${encodeURIComponent(located.group.id)}` : '/c/interview';
+  // ── the book this article is a chapter of (its catalogue group); an article outside any group reads on its own ──
+  const book = useMemo<LibBook | null>(() => (located ? buildBook(located.group, located.shelf) : null), [located]);
+  const chapter = book && path ? chapterOf(book, path) : undefined;
+  const prevChapter = book && chapter ? book.order[chapter.order - 1] : undefined;
+  const nextChapter = book && chapter ? book.order[chapter.order + 1] : undefined;
+  const bookPaths = useMemo(() => book?.order.map((c) => c.article.path) ?? null, [book]);
+  const bookProgressRows = useProgress(bookPaths);
+  const [status] = useLibraryStatus();
+  const goChapter = (c: BookChapter) => {
+    if (c.article.path === path) { scroller.current?.scrollTo({ top: 0 }); if (window.matchMedia('(max-width: 900px)').matches) setPanel(false); return; }
+    navigate(libRoute(c.article.path));
+  };
+  const backTo = book ? bookRoute(book.group.id) : '/c/interview';
   const access = article?.access ?? located?.article.access;
 
   const textStyle: CSSProperties = {
@@ -337,13 +361,13 @@ function ArticleReader({ path }: { path: string | null }) {
     <div className="lib-reader" data-dark={isDark} style={{ ...rootStyle, ['--lr-bar-offset' as string]: barShown ? 'var(--lr-bar-h)' : '0px' }}>
       <style>{READER_CSS}</style>
       <header className="lr-bar grove-chrome" onFocus={() => setChrome(true)} style={{ ...barStyle, position: 'absolute', top: 0, left: 0, right: 0, zIndex: 50, transform: barShown ? 'none' : 'translateY(-100%)' }}>
-        <button className="lr-icon" aria-label="Back" title="Back" onClick={() => goBack(navigate, backTo)} style={iconBtn}><I.back size={19} /></button>
+        <button className="lr-icon" aria-label={book ? `Back to ${book.group.title}` : 'Back'} title={book ? book.group.title : 'Back'} onClick={() => (book ? navigate(backTo) : goBack(navigate, backTo))} style={iconBtn}><I.back size={19} /></button>
         <div style={{ minWidth: 0, flex: 1, paddingRight: 4 }}>
           {title ? (
             <>
               <div style={{ fontFamily: 'var(--read)', fontSize: phone ? 15.5 : 16, lineHeight: 1.25, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{title}</div>
               <div style={{ fontSize: 11.5, color: 'var(--ink-3)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                {['Interview library', group, access === 'free' ? 'Free' : access === 'paid' ? 'Subscriber' : ''].filter(Boolean).join(' · ')}
+                {(book && chapter ? [chapterLabel(book, chapter), book.group.title] : ['Interview library', group, access === 'free' ? 'Free' : access === 'paid' ? 'Subscriber' : '']).filter(Boolean).join(' · ')}
               </div>
             </>
           ) : load.kind === 'loading'
@@ -352,7 +376,7 @@ function ArticleReader({ path }: { path: string | null }) {
         </div>
         {ready && doc && (
           <>
-            {doc.toc.length > 0 && (
+            {(doc.toc.length > 0 || !!book) && (
               <button className="lr-icon lr-wide" aria-label="Contents" title="Contents" aria-pressed={panel && tab === 'toc'} onClick={() => { setTab('toc'); setPanel((p) => !(p && tab === 'toc')); }} style={iconBtn}><I.contents size={18} /></button>
             )}
             <button className="lr-icon" aria-label="Reading options" title="Reading options: font, size, theme and more" aria-expanded={sheet} onClick={() => setSheet((v) => !v)}
@@ -372,7 +396,7 @@ function ArticleReader({ path }: { path: string | null }) {
           style={{ flex: 1, overflowY: 'auto', overflowX: 'hidden', position: 'relative', background: ready ? theme.bg : 'var(--surface-2)' }}>
           <div aria-hidden style={{ height: 'var(--lr-bar-h)' }} />
           {load.kind === 'loading' && <ArticleSkeleton />}
-          {load.kind === 'error' && <ErrorState status={load.status} path={path} url={url} title={located?.article.title} summary={located?.article.summary} onRetry={retry} onLibrary={() => navigate(backTo)} />}
+          {load.kind === 'error' && <ErrorState status={load.status} path={path} url={url} title={located?.article.title} summary={located?.article.summary} onRetry={retry} onLibrary={() => navigate(backTo)} inBook={!!book} />}
           {ready && doc && (
             <article style={{ maxWidth: TEXT_WIDTHS[prefs.width], margin: '0 auto', padding: phone ? '16px 16px calc(96px + env(safe-area-inset-bottom, 0px))' : '28px 24px 120px' }}>
               {(located?.article.hasLecture || located?.article.hasLesson || doc.interactive > 0) && (
@@ -384,9 +408,15 @@ function ArticleReader({ path }: { path: string | null }) {
               )}
               <div ref={body} className="lib-prose" data-justify={prefs.justify} data-indent={prefs.paragraphs === 'indented'} style={textStyle}
                 onClick={onClick} dangerouslySetInnerHTML={html} />
-              <div className="grove-chrome" style={{ marginTop: 40, paddingTop: 16, borderTop: `1px solid ${theme.line}`, display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', fontSize: 13, color: theme.ink2 }}>
-                <a href={url} target="_blank" rel="noopener noreferrer" style={{ ...secondaryBtn, padding: '0 14px', height: 38, fontSize: 13, textDecoration: 'none', color: theme.ink, borderColor: theme.line }}>Open on the interview site ↗</a>
-              </div>
+              {book && chapter ? (
+                <ChapterEnd chapter={chapter} prev={prevChapter} next={nextChapter} url={url} line={theme.line} ink={theme.ink} ink2={theme.ink2}
+                  marks={marks.length} lockedNext={!!nextChapter && nextChapter.article.access === 'paid' && notConnected(status)}
+                  onGo={goChapter} onBook={() => navigate(backTo)} />
+              ) : (
+                <div className="grove-chrome" style={{ marginTop: 40, paddingTop: 16, borderTop: `1px solid ${theme.line}`, display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', fontSize: 13, color: theme.ink2 }}>
+                  <a href={url} target="_blank" rel="noopener noreferrer" style={{ ...secondaryBtn, padding: '0 14px', height: 38, fontSize: 13, textDecoration: 'none', color: theme.ink, borderColor: theme.line }}>Open on the interview site ↗</a>
+                </div>
+              )}
             </article>
           )}
         </div>
@@ -395,6 +425,7 @@ function ArticleReader({ path }: { path: string | null }) {
         {panel && ready && !phone && <div aria-hidden className="lr-scrim" onClick={() => setPanel(false)} />}
         {panel && ready && doc && path && (
           <SidePanel tab={tab} onTab={setTab} phone={phone} toc={doc.toc} section={section} onJump={jumpTo} marks={marks} onJumpMark={jumpToMark} root={body}
+            book={book && chapter ? { book, chapter, progress: bookProgressRows, locked: notConnected(status), onGo: goChapter, onBook: () => navigate(backTo) } : undefined}
             onEdit={(a, r) => { jumpToMark(a); setEditing({ id: a.id, x: r.left - 196, y: r.top - 8, top: r.top }); }}
             onClose={() => setPanel(false)}
             ask={<AskPanel paper={askPaper} subject="article" section={sectionTitle} page={1} seed={askSeed} paperText={articleText} paperPdf={() => Promise.resolve(null)} guideSummary="" onSaveNote={appendNote} />}
@@ -416,7 +447,7 @@ function ArticleReader({ path }: { path: string | null }) {
       {pending && (
         <NewHighlight at={pending} short={pending.text.split(/\s+/).length <= 6} phone={phone} onPick={create}
           onCancel={() => { window.getSelection()?.removeAllRanges(); setPending(null); }}
-          onLookup={() => { window.getSelection()?.removeAllRanges(); setLookup({ term: pending.text, x: pending.x, y: pending.y, hint: 'computing' }); setPending(null); }}
+          onLookup={() => { window.getSelection()?.removeAllRanges(); setLookup({ term: pending.text, x: pending.x, y: pending.y, hint: 'computing', lang: 'en' }); setPending(null); }}
           onAsk={() => {
             const text = pending.text;
             const where = sectionTitle ? ` in the section "${sectionTitle}"` : '';
@@ -504,14 +535,31 @@ function paintMarks(root: HTMLElement, marks: Annotation[], flash: string | null
 
 // ── side panel ──
 
-function SidePanel({ tab, onTab, phone, toc, section, onJump, marks, onJumpMark, onEdit, onClose, ask, notes, root }: {
+/** The book an article is a chapter of, for the contents tab. */
+interface PanelBook { book: LibBook; chapter: BookChapter; progress: Map<string, ArticleProgress> | null; locked: boolean; onGo: (c: BookChapter) => void; onBook: () => void }
+
+function SidePanel({ tab, onTab, phone, toc, section, onJump, marks, onJumpMark, onEdit, onClose, ask, notes, root, book }: {
   tab: PanelTab; onTab: (t: PanelTab) => void; phone: boolean;
   toc: RenderedArticle['toc']; section: string; onJump: (id: string) => void;
   marks: Annotation[]; onJumpMark: (a: Annotation) => void; onEdit: (a: Annotation, r: DOMRect) => void;
   onClose: () => void; ask: ReactNode; notes: ReactNode; root: React.RefObject<HTMLDivElement | null>;
+  book?: PanelBook;
 }) {
-  const tabs: [PanelTab, string, number?][] = [...(toc.length ? [['toc', 'Contents'] as [PanelTab, string]] : []), ['marks', 'Highlights', marks.length], ['ask', 'Ask AI'], ['notes', 'Notes']];
-  const shown = tab === 'toc' && !toc.length ? 'marks' : tab;
+  const hasContents = toc.length > 0 || !!book;
+  const tabs: [PanelTab, string, number?][] = [...(hasContents ? [['toc', 'Contents'] as [PanelTab, string]] : []), ['marks', 'Highlights', marks.length], ['ask', 'Ask AI'], ['notes', 'Notes']];
+  const shown = tab === 'toc' && !hasContents ? 'marks' : tab;
+  const headings = toc.length > 0 && (
+    <nav aria-label="In this chapter" style={book ? { padding: '0 0 6px 38px' } : { padding: '8px 8px 24px' }}>
+      {toc.map((t) => (
+        <button key={t.id} className="lr-row" aria-current={section === t.id ? 'location' : undefined} onClick={() => onJump(t.id)}
+          style={{ display: 'block', width: '100%', textAlign: 'left', border: 'none', background: section === t.id ? 'var(--surface-2)' : 'transparent', borderRadius: 9,
+            padding: t.depth === 2 ? '9px 10px' : '7px 10px 7px 24px', minHeight: 38, color: section === t.id ? 'var(--ink)' : t.depth === 2 ? 'var(--ink)' : 'var(--ink-2)',
+            fontSize: t.depth === 2 ? 14 : 13, fontWeight: section === t.id ? 600 : t.depth === 2 ? 500 : 400, lineHeight: 1.35 }}>
+          {t.text}
+        </button>
+      ))}
+    </nav>
+  );
   return (
     <aside className="grove-scroll lr-side" role={phone ? 'dialog' : 'complementary'} aria-label="Side panel">
       <div className="grove-chrome" style={{ position: 'sticky', top: 0, background: 'var(--surface)', zIndex: 2, borderBottom: '1px solid var(--line)', padding: phone ? '6px 12px 10px' : '10px 10px 10px 12px' }}>
@@ -530,22 +578,73 @@ function SidePanel({ tab, onTab, phone, toc, section, onJump, marks, onJumpMark,
           <button className="lr-icon" aria-label="Close panel" title="Close" style={iconBtn} onClick={onClose}><I.close size={16} /></button>
         </div>
       </div>
-      {shown === 'toc' && (
-        <nav aria-label="Contents" style={{ padding: '8px 8px 24px' }}>
-          {toc.map((t) => (
-            <button key={t.id} className="lr-row" aria-current={section === t.id ? 'location' : undefined} onClick={() => onJump(t.id)}
-              style={{ display: 'block', width: '100%', textAlign: 'left', border: 'none', background: section === t.id ? 'var(--surface-2)' : 'transparent', borderRadius: 9,
-                padding: t.depth === 2 ? '9px 10px' : '7px 10px 7px 24px', minHeight: 38, color: section === t.id ? 'var(--ink)' : t.depth === 2 ? 'var(--ink)' : 'var(--ink-2)',
-                fontSize: t.depth === 2 ? 14 : 13, fontWeight: section === t.id ? 600 : t.depth === 2 ? 500 : 400, lineHeight: 1.35 }}>
-              {t.text}
-            </button>
-          ))}
-        </nav>
-      )}
+      {shown === 'toc' && (book ? <BookTab {...book} headings={headings} /> : headings)}
       {shown === 'marks' && <MarksTab marks={marks} root={root} onJump={onJumpMark} onEdit={onEdit} />}
       {shown === 'ask' && ask}
       {shown === 'notes' && notes}
     </aside>
+  );
+}
+
+/** Contents of a chapter in a book: the book's chapters, this one marked and opened up into its headings. */
+function BookTab({ book, chapter, progress, locked, onGo, onBook, headings }: PanelBook & { headings: ReactNode }) {
+  const here = useRef<HTMLButtonElement>(null);
+  useEffect(() => { here.current?.scrollIntoView({ block: 'center' }); }, []);
+  const read = progress ? book.parts.filter((p) => chapterState(progress.get(p.chapter.article.path)) === 'done').length : 0;
+  return (
+    <div style={{ padding: '10px 8px 24px' }}>
+      <button type="button" className="lr-row" onClick={onBook}
+        style={{ display: 'flex', alignItems: 'center', gap: 12, width: '100%', textAlign: 'left', border: 'none', background: 'transparent', borderRadius: 10, padding: '8px 10px', marginBottom: 6, color: 'inherit' }}>
+        <Cover book={{ ...bookCover(book), title: '', author: '' }} w={34} h={50} radius={3} style={{ boxShadow: '0 1px 0 rgba(0,0,0,0.04), 0 4px 10px -6px rgba(0,0,0,0.45)' }} />
+        <span style={{ flex: 1, minWidth: 0 }}>
+          <span style={{ display: 'block', fontFamily: 'var(--read)', fontSize: 16, lineHeight: 1.25 }}>{book.group.title}</span>
+          <span className="grove-chrome" style={{ display: 'block', fontSize: 11.5, color: 'var(--ink-3)', marginTop: 2 }}>
+            {chapterLabel(book, chapter)} · {read} of {book.parts.length} read
+          </span>
+        </span>
+        <I.chevron size={15} style={{ color: 'var(--ink-3)', flex: 'none' }} />
+      </button>
+      <BookContents book={book} progress={progress} current={chapter.article.path} hereLabel="Here" locked={locked} onOpen={onGo} below={headings} activeRef={here} />
+    </div>
+  );
+}
+
+/** The end of a chapter, as the book reader ends one: how many passages were marked, then on to the next chapter. */
+function ChapterEnd({ chapter, prev, next, lockedNext, marks, url, line, ink, ink2, onGo, onBook }: {
+  chapter: BookChapter; prev?: BookChapter; next?: BookChapter; lockedNext: boolean; marks: number;
+  url: string; line: string; ink: string; ink2: string; onGo: (c: BookChapter) => void; onBook: () => void;
+}) {
+  const quiet: CSSProperties = { ...secondaryBtn, padding: '0 14px', height: 38, fontSize: 13, textDecoration: 'none', color: ink, borderColor: line, maxWidth: '100%' };
+  const big: CSSProperties = { display: 'inline-flex', alignItems: 'center', gap: 8, padding: '12px 20px', borderRadius: 12, border: 'none', background: 'var(--accent)', color: 'var(--accent-ink)', fontSize: 14, fontWeight: 600, maxWidth: '100%', textDecoration: 'none' };
+  const ellipsis: CSSProperties = { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' };
+  return (
+    <div className="grove-chrome lr-end" style={{ marginTop: 64, paddingTop: 32, borderTop: `1px solid ${line}`, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 16, textAlign: 'center', fontSize: 14, color: ink2 }}>
+      <div className="eyebrow">End of chapter {chapter.label}</div>
+      <div style={{ fontFamily: 'var(--read)', fontSize: 19, maxWidth: 360, lineHeight: 1.4, color: ink }}>
+        You marked {marks} passage{marks === 1 ? '' : 's'} here.
+      </div>
+      {next && lockedNext ? (
+        <div style={{ display: 'grid', gap: 10, justifyItems: 'center', maxWidth: 420 }}>
+          <div style={{ fontSize: 13.5, lineHeight: 1.5 }}>
+            Next is chapter {next.label}, <span style={{ color: ink }}>{next.article.title}</span>. It is for subscribers: connect your interview account to read it.
+          </div>
+          <a href={connectHref(libRoute(next.article.path))} style={big}><I.link size={16} /> Connect to read</a>
+        </div>
+      ) : next ? (
+        <button type="button" onClick={() => onGo(next)} style={big}>
+          <span style={ellipsis}>Next: {next.article.title}</span> <I.arrowRight size={16} />
+        </button>
+      ) : (
+        <button type="button" onClick={onBook} style={big}>
+          Finish book <I.check size={16} />
+        </button>
+      )}
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, justifyContent: 'center', marginTop: 8 }}>
+        {prev && <button type="button" onClick={() => onGo(prev)} style={quiet}><I.back size={14} /><span style={ellipsis}>Previous: {prev.article.title}</span></button>}
+        <button type="button" onClick={onBook} style={quiet}>Contents</button>
+        <a href={url} target="_blank" rel="noopener noreferrer" style={quiet}>Open on the interview site ↗</a>
+      </div>
+    </div>
   );
 }
 
@@ -676,11 +775,11 @@ function ArticleSkeleton() {
   );
 }
 
-function ErrorState({ status, path, url, title, summary, onRetry, onLibrary }: {
-  status: number; path: string | null; url: string; title?: string; summary?: string; onRetry: () => void; onLibrary: () => void;
+function ErrorState({ status, path, url, title, summary, onRetry, onLibrary, inBook }: {
+  status: number; path: string | null; url: string; title?: string; summary?: string; onRetry: () => void; onLibrary: () => void; inBook?: boolean;
 }) {
   const offline = status === 0 && typeof navigator !== 'undefined' && navigator.onLine === false;
-  const back = <button style={{ ...secondaryBtn, fontSize: 13.5, padding: '11px 16px' }} onClick={onLibrary}>Back to the library</button>;
+  const back = <button style={{ ...secondaryBtn, fontSize: 13.5, padding: '11px 16px' }} onClick={onLibrary}>{inBook ? 'Back to the book' : 'Back to the library'}</button>;
   const external = (label: string, primary = false) => (
     <a href={url} target="_blank" rel="noopener noreferrer" style={{ ...(primary ? primaryBtn : secondaryBtn), textDecoration: 'none', fontSize: 13.5, padding: '11px 16px' }}>{label} ↗</a>
   );

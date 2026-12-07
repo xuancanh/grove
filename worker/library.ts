@@ -45,10 +45,11 @@ export const isVerifier = (s: unknown): s is string => typeof s === 'string' && 
 /** A grant token (random bytes, base64url). */
 export const isToken = (s: unknown): s is string => typeof s === 'string' && /^[A-Za-z0-9_-]{20,256}$/.test(s);
 
-/** Where Grove may send the reader after connecting: an article page in Grove, or the library collection. */
+/** Where Grove may send the reader after connecting: an article page in Grove, the library collection or one of its books. */
 export function safeReturn(value: string | null | undefined): string | null {
   if (!value || value.length > 300) return null;
   if (value === HOME) return HOME;
+  if (/^\/c\/interview\/[a-z0-9_-]{1,120}$/.test(value)) return value;
   return /^\/lib\/[a-z0-9_-]+(?:\/[a-z0-9_-]+)*$/.test(value) ? value : null;
 }
 
