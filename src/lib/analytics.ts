@@ -1,6 +1,6 @@
 /**
- * Google Analytics 4, on only when the build sets VITE_GA_ID (a measurement ID such as G-XXXXXXXXXX). Local and
- * test builds leave it unset and load nothing.
+ * Google Analytics 4. papers.xuancanh.dev reports to its own web stream; any other host (localhost, previews, forks)
+ * loads nothing unless the build sets VITE_GA_ID to its own measurement ID.
  *
  * The CSP allows no inline scripts, so the gtag queue is set up here rather than in a <script> block in index.html.
  * Page views: GA's enhanced measurement (on by default for a web stream) records a view on every client-side route
@@ -14,7 +14,11 @@ declare global {
   }
 }
 
-const GA_ID = (import.meta.env.VITE_GA_ID as string | undefined)?.trim();
+const PRODUCTION: Record<string, string> = { 'papers.xuancanh.dev': 'G-0XSSC81LWL' };
+
+const GA_ID =
+  (import.meta.env.VITE_GA_ID as string | undefined)?.trim() ||
+  (typeof location !== 'undefined' ? PRODUCTION[location.hostname] : undefined);
 
 export function startAnalytics(): void {
   if (!GA_ID || !/^G-[A-Z0-9]+$/.test(GA_ID) || typeof window === 'undefined' || window.gtag) return;
