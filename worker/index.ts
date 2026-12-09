@@ -70,9 +70,25 @@ export default {
     m = /^\/api\/cover\/(pg|se|open|doc)\/([a-z0-9_-]{1,200})$/.exec(path);
     if (m) return cover(m[1] as CoverKind, m[2], env, ctx);
     if (path.startsWith('/api/')) return text(404, 'Not found');
-    return env.ASSETS.fetch(request);
+    return withScriptNonce(await env.ASSETS.fetch(request));
   },
 };
+
+/**
+ * Cloudflare's bot checks (JavaScript Detections) inject an inline script into every HTML page. Its text carries the
+ * request's ray id, so no hash can allow it, and Grove's CSP forbids inline script. Cloudflare reads a nonce from the
+ * page's CSP header and stamps it on the script it injects, so each HTML response gets a fresh one. Grove's own code
+ * never uses the nonce: its scripts stay allowed only by 'self' and the listed hosts.
+ */
+function withScriptNonce(res: Response): Response {
+  const csp = res.headers.get('content-security-policy');
+  if (!csp || !(res.headers.get('content-type') ?? '').includes('text/html')) return res;
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  const nonce = btoa(String.fromCharCode(...bytes));
+  const out = new Response(res.body, res);
+  out.headers.set('content-security-policy', csp.replace(/(^|;\s*)script-src /, `$1script-src 'nonce-${nonce}' `));
+  return out;
+}
 
 // ── catalog PDFs (papers and open books) ──
 
