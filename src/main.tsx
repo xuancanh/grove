@@ -6,6 +6,9 @@ import './index.css';
 import './styles/review.css';
 import { StoreProvider } from './lib/store';
 import App from './App';
+import { startAnalytics } from './lib/analytics';
+
+startAnalytics();
 
 // A screen's code is loaded on demand. If the app was opened from an older cached copy and that version's files are
 // gone after a deploy, loading fails: reload once to pick up the current version instead of leaving a dead control.
