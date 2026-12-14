@@ -8,13 +8,14 @@ import { I } from './icons';
 import { KitStyle, Sheet, useIsPhone } from './CollectionKit';
 import { allLists, createList, onPapersChange, setInList, type ListItem, type ReadingList } from '../lib/papers/store';
 
-export function useLists() {
+export function useLists(enabled = true) {
   const [lists, setLists] = useState<ReadingList[] | null>(null);
   useEffect(() => {
+    if (!enabled) return;
     const load = () => allLists().then(setLists);
     load();
     return onPapersChange(load);
-  }, []);
+  }, [enabled]);
   return lists;
 }
 
@@ -71,8 +72,12 @@ export function CollectPanel({ item }: { item: Omit<ListItem, 'addedAt'> }) {
   );
 }
 
-export function AddToList({ item, compact }: { item: Omit<ListItem, 'addedAt'>; compact?: boolean }) {
-  const lists = useLists() ?? [];
+export function AddToList({ item, compact, lists: shared }: {
+  item: Omit<ListItem, 'addedAt'>; compact?: boolean; lists?: ReadingList[] | null;
+}) {
+  // A long reading list can share the page's subscription across every row.
+  const local = useLists(shared === undefined);
+  const lists = shared ?? local ?? [];
   const phone = useIsPhone();
   const [open, setOpen] = useState(false);
   const button = useRef<HTMLButtonElement>(null);

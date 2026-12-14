@@ -75,6 +75,12 @@ export default defineConfig({
       cleanupOutdatedCaches: true,
       runtimeCaching: [
         {
+          // Cache small collection covers as they appear, without fetching the entire shelf on install.
+          urlPattern: ({ url, sameOrigin }) => sameOrigin && url.pathname.startsWith('/covers/'),
+          handler: 'StaleWhileRevalidate',
+          options: { cacheName: 'grove-covers', expiration: { maxEntries: 200 }, cacheableResponse: { statuses: [200] } },
+        },
+        {
           // The interview library: articles (paid text included), the connection status and the connect and disconnect
           // steps always go to the network and are never cached on the device.
           urlPattern: ({ url, sameOrigin }) => sameOrigin && /^\/api\/library\/(article|status|connect|disconnect)(\/|$)/.test(url.pathname),

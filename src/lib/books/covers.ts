@@ -1,13 +1,19 @@
 /**
- * Book covers, always through Grove's own server (/api/cover/:kind/:id): it fetches each cover once from the book's
+ * Grove serves local thumbnails when available. Its /api/cover/:kind/:id fallback fetches each cover once from the book's
  * source (Gutenberg, Standard Ebooks, Open Library by ISBN, or the catalog's own cover link) and keeps it in R2, so
  * the page never loads images from third-party hosts. A missing cover is a 404 and the UI falls back.
  */
-// No catalog import here: the Cover component uses this module, and the catalog JSON should stay out of its chunk.
+import { editions } from '../curated/editions';
+
+// Small, locally served Standard Ebooks thumbnails for the public shelves. Other titles use the cover service.
+const localCovers = new Set(Object.values(editions).map((edition) => edition.ref));
 
 export const pgCover = (pg: number) => `/api/cover/pg/${pg}`;
 /** Standard Ebooks slugs contain slashes; Grove writes them as underscores, as in its book ids. */
-export const seCover = (slug: string) => `/api/cover/se/${slug.replace(/\//g, '_')}`;
+export const seCover = (slug: string) => {
+  const key = slug.replace(/\//g, '_');
+  return localCovers.has(`se:${slug}`) ? `/covers/${key}.jpg` : `/api/cover/se/${key}`;
+};
 export const openCover = (id: string) => `/api/cover/open/${id}`;
 /** Curated catalog books, only when the catalog names a cover (papers have none). */
 export const docCover = (p: { id: string; cover?: string }) => (p.cover ? `/api/cover/doc/${p.id}` : undefined);

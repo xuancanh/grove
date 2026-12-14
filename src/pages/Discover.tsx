@@ -1,9 +1,6 @@
-/**
- * Discover: every collection in one place. The curated ones (systems papers, papers every developer should read,
- * free and open books, Project Gutenberg's classics), the collections you make, and Grove's starter shelf.
- */
+/** Discover opens on published reading lists. Libraries and device-local lists have their own views. */
 import { useEffect, useMemo, useState, type CSSProperties, type ReactNode } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { api } from '../lib/data';
 import { useStore } from '../lib/store';
 import type { Book } from '../lib/types';
@@ -11,7 +8,9 @@ import { Cover, I } from '../components/icons';
 import { Toast, card, fieldStyle, primaryBtn, secondaryBtn } from '../components/ui';
 import { UploadModal } from '../components/UploadModal';
 import { MyPapers } from '../components/papers/MyPapers';
-import { IconButton, ListHeader, ListPage, Sheet, SkeletonRows } from '../components/CollectionKit';
+import { ListPage, Sheet, SkeletonRows } from '../components/CollectionKit';
+import { CuratedReading } from '../components/curated/CuratedReading';
+import { curated } from '../lib/curated';
 import { BUILT_IN, type BuiltIn } from '../lib/collections';
 import { papers } from '../lib/papers/catalog';
 import { createList } from '../lib/papers/store';
@@ -34,6 +33,9 @@ const OTHER_SAMPLES: Record<string, string[]> = {
 export default function Discover() {
   const { library, refreshLibrary } = useStore();
   const navigate = useNavigate();
+  const [params] = useSearchParams();
+  const requested = params.get('tab');
+  const tab = requested === 'libraries' || requested === 'yours' ? requested : 'curated';
   const lists = useLists();
   const [catalog, setCatalog] = useState<Book[]>([]);
   const [uploadOpen, setUploadOpen] = useState<false | 'any' | 'paper'>(false);
@@ -42,10 +44,10 @@ export default function Discover() {
   const [adding, setAdding] = useState<string | null>(null);
 
   useEffect(() => {
-    api.fetchCatalog().then(setCatalog).catch(() => {});
-  }, []);
+    if (tab === 'libraries') api.fetchCatalog().then(setCatalog).catch(() => {});
+  }, [tab]);
   const inLibrary = useMemo(() => new Set(library.books.map((b) => b.id)), [library.books]);
-  const starter = catalog.filter((b) => !b.id.startsWith('pg-') && !b.id.startsWith('upload-'));
+  const starter = catalog.filter((b) => !b.ownerId);
 
   const add = async (id: string) => {
     setAdding(id);
@@ -67,23 +69,32 @@ export default function Discover() {
     return pool.map((p) => p!.short);
   };
   const create = async (name: string) => { const l = await createList(name); setNewOpen(false); navigate(`/c/${l.id}`); };
-  const curated = (c: BuiltIn) => c.kind === 'catalog';
+  const isCatalog = (c: BuiltIn) => c.kind === 'catalog';
   const groups: [string, string, BuiltIn[], ReactNode?][] = [
-    ['Curated reading', 'Papers and books chosen for engineers', BUILT_IN.filter(curated),
+    ['Papers and open books', 'Engineering and computer science', BUILT_IN.filter(isCatalog),
       <button key="g" type="button" className="press" onClick={() => navigate('/papers/graph')} style={sectionLink}><I.layers size={15} /> See how they connect</button>],
-    ['Free libraries', 'Search tens of thousands of free books', BUILT_IN.filter((c) => !curated(c))],
+    ['Free libraries', 'Search tens of thousands of free books', BUILT_IN.filter((c) => !isCatalog(c))],
   ];
 
   return (
     <ListPage>
-      <ListHeader
-        title="Discover"
-        sub="Papers with reading guides, free books and public-domain classics."
-        right={<button type="button" className="press" style={secondaryBtn} onClick={() => setUploadOpen('any')}><I.upload size={16} /> Upload a paper or book</button>}
-        phoneAction={<IconButton label="Upload a paper or book" onClick={() => setUploadOpen('any')} style={{ color: 'var(--accent)' }}><I.upload size={20} /></IconButton>}
-      />
+      <header className="cr-heading">
+        <h1>Discover</h1>
+        <button type="button" className="press" style={secondaryBtn} aria-label="Upload a paper or book" title="Upload a paper or book" onClick={() => setUploadOpen('any')}>
+          <I.upload size={16} /><span>Upload</span>
+        </button>
+        <button type="button" className="press" style={primaryBtn} aria-label="New collection" onClick={() => setNewOpen(true)}>
+          <I.plus size={16} /><span>New collection</span>
+        </button>
+      </header>
+      <nav className="cr-nav" aria-label="Discover">
+        <Link to="/discover" aria-current={tab === 'curated' ? 'page' : undefined}>Curated reading <span>{curated.length}</span></Link>
+        <Link to="/discover?tab=libraries" aria-current={tab === 'libraries' ? 'page' : undefined}>Libraries</Link>
+        <Link to="/discover?tab=yours" aria-current={tab === 'yours' ? 'page' : undefined}>Your collections{!!lists?.length && <span>{lists.length}</span>}</Link>
+      </nav>
 
-      {groups.map(([name, note, items, extra]) => (
+      {tab === 'curated' && <CuratedReading lists={lists} />}
+      {tab === 'libraries' && groups.map(([name, note, items, extra]) => (
         <section key={name} style={{ marginBottom: 28 }} aria-labelledby={`dg-${name.replace(/\s/g, '-')}`}>
           <SectionHead id={`dg-${name.replace(/\s/g, '-')}`} title={name} note={note} right={extra} />
           <div className="gk-desk" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))', gap: 12 }}>
@@ -116,11 +127,8 @@ export default function Discover() {
         </section>
       ))}
 
-      <MyPapers onUpload={() => setUploadOpen('paper')} />
-
-      <section style={{ marginBottom: 28 }} aria-labelledby="dg-yours">
-        <SectionHead id="dg-yours" title="Your collections" note="Group papers and books your way."
-          right={<button type="button" className="press gk-phone" onClick={() => setNewOpen(true)} style={sectionLink}><I.plus size={15} /> New</button>} />
+      {tab === 'yours' && <section style={{ marginBottom: 28 }} aria-labelledby="dg-yours">
+        <SectionHead id="dg-yours" title="Your collections" note="Private to this device" />
         {lists === null ? (
           <div style={{ ...card, padding: 0, overflow: 'hidden' }}><SkeletonRows count={2} thumb={false} /></div>
         ) : (
@@ -162,11 +170,12 @@ export default function Discover() {
             </div>
           </>
         )}
-      </section>
+      </section>}
+      {tab === 'yours' && <MyPapers onUpload={() => setUploadOpen('paper')} />}
 
-      {starter.length > 0 && (
+      {tab === 'libraries' && starter.length > 0 && (
         <section aria-labelledby="dg-ready">
-          <SectionHead id="dg-ready" title="Classics with chapter summaries" />
+          <SectionHead id="dg-ready" title="Classic excerpts" note="With chapter summaries" />
           <div className="grove-chiprow dc-shelf" style={{ gap: 12 }}>
             {starter.map((b) => (
               <div key={b.id} className="dc-book" style={{ ...card, display: 'flex', gap: 14, padding: 12 }}>

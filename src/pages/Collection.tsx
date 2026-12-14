@@ -14,17 +14,23 @@ import {
 import { builtInById } from '../lib/collections';
 import { citeLine, downloadAddress, paperById } from '../lib/papers/catalog';
 import { deleteList, getList, moveInList, onPapersChange, setInList, updateList, type ListItem, type ReadingList } from '../lib/papers/store';
-import { epubUrl, gutenbergPage, openInGrove, type PgBook } from '../lib/books/gutenberg';
-import { useStore } from '../lib/store';
+import { epubUrl, gutenbergPage } from '../lib/books/gutenberg';
+import { freeBookPage } from '../lib/books/links';
+import { useCollectionReader } from '../hooks/useCollectionReader';
 import Papers from './Papers';
 import Classics from './Classics';
 import StandardEbooks from './StandardEbooks';
 import OpenLibrary from './OpenLibrary';
-import { openSeInGrove, sePage } from '../lib/books/standard';
+import { sePage } from '../lib/books/standard';
 import { isOpenId, openPdfUrl } from '../lib/books/open';
 import LibraryCollection from './LibraryCollection';
 import { interviewUrl, isArticlePath } from '../lib/library/contract';
-import { libRoute } from '../lib/library/routes';
+import { curatedById } from '../lib/curated';
+import { VolumePicker } from '../components/curated/VolumePicker';
+import { volumesFor } from '../lib/curated/types';
+import { ebookDetails, fadedPage } from '../lib/curated/ebooks';
+import { externalAction, externalReading } from '../lib/curated/links';
+import PublicCollectionPage from './PublicCollection';
 
 export default function CollectionRoute() {
   const { id = '' } = useParams();
@@ -34,11 +40,27 @@ export default function CollectionRoute() {
   if (built?.kind === 'standard') return <StandardEbooks />;
   if (built?.kind === 'open') return <OpenLibrary />;
   if (built?.kind === 'library') return <LibraryCollection />;
+  const curated = curatedById(id);
+  if (curated) return <PublicCollectionPage key={id} collection={curated} />;
   return <MyCollection key={id} id={id} />;
 }
 
 /** What kind of thing a collection item is, and where its download lives. */
 function describe(item: ListItem) {
+  const parts = volumesFor(item.ref);
+  if (parts) {
+    return { paper: undefined, meta: parts.length + ' volumes · ' + item.by, download: null, short: '', external: undefined, lib: null };
+  }
+  const external = externalReading(item.ref);
+  if (external) {
+    const source = ebookDetails(item.ref) ?? 'External reading';
+    const canadian = fadedPage(item.ref);
+    const download: SheetAction | null = canadian
+      ? { label: 'Free EPUB/PDF in Canada · Faded Page', icon: <DownloadGlyph />, href: canadian, external: true }
+      : null;
+    return { paper: undefined, meta: [source, item.by].filter(Boolean).join(' · '), download,
+      short: canadian ? 'Free in Canada ↗' : '', external, lib: null };
+  }
   // Interview library articles (`lib:<path>`): read in Grove's article reader, nothing to download.
   const lib = item.ref.startsWith('lib:') && isArticlePath(item.ref.slice(4)) ? item.ref.slice(4) : null;
   if (lib) {
@@ -56,18 +78,16 @@ function describe(item: ListItem) {
     : se ? { label: 'Download from standardebooks.org', icon: <DownloadGlyph />, href: sePage(se), external: true }
     : pg !== null ? { label: 'Download EPUB', icon: <DownloadGlyph />, href: epubUrl(pg), download: true } : null;
   const short = paper?.pdfSource || open ? 'PDF' : se ? 'Download ↗' : pg !== null ? 'EPUB' : '';
-  const external = paper && !paper.pdfSource && paper.readUrl ? paper.readUrl : undefined;
   return { paper, meta, download, short, external, lib: null };
 }
 
 function MyCollection({ id }: { id: string }) {
   const navigate = useNavigate();
-  const { refreshLibrary } = useStore();
+  const reader = useCollectionReader();
+  const { busy, error, open, membership } = reader;
   const [list, setList] = useState<ReadingList | null | undefined>(undefined);
   const [sheet, setSheet] = useState<null | 'menu' | 'edit' | 'delete'>(null);
   const [copied, setCopied] = useState(false);
-  const [busy, setBusy] = useState<string | null>(null);
-  const [error, setError] = useState('');
   const [removed, setRemoved] = useState<{ item: ListItem; at: number } | null>(null);
 
   useEffect(() => {
@@ -80,20 +100,36 @@ function MyCollection({ id }: { id: string }) {
   if (list === undefined) {
     return (
       <ListPage>
-        <ListHeader back={{ label: 'Discover', to: '/discover' }} eyebrow="Your collection" title="…" />
+        <ListHeader back={{ label: 'Your collections', to: '/discover?tab=yours' }} eyebrow="Your collection" title="…" />
         <ResultList label="Loading"><SkeletonRows count={3} /></ResultList>
       </ListPage>
     );
   }
 
+  const original = list.sourceId && curatedById(list.sourceId);
   const markdown = () => [
     `# ${list.name}`, list.note ? `\n${list.note}\n` : '',
+    ...(original ? [`Source: [${original.source} · ${original.title}](${original.url})\n`] : []),
     ...list.items.map((i) => {
+      const volumes = volumesFor(i.ref);
+      if (volumes) {
+        return ['- **' + i.title + '**, ' + i.by, ...volumes.map((v) => {
+          const url = externalReading(v.ref) ?? freeBookPage(v.ref);
+          return '  - ' + v.title + ' ' + url;
+        })].join('\n');
+      }
+      const external = externalReading(i.ref);
+      if (external) {
+        const canadian = fadedPage(i.ref);
+        const extra = canadian ? `\n  - [Free EPUB/PDF in Canada · Faded Page](${canadian})` : '';
+        return `- **${i.title}**${i.by ? `, ${i.by}` : ''} ${external}${extra}`;
+      }
       if (i.ref.startsWith('paper:')) {
         const p = paperById(i.ref.slice(6));
-        return `- **${i.title}**${p ? ` (${citeLine(p)})` : ''}${p?.landing ? ` ${p.landing}` : ''}`;
+        const url = p?.landing || p?.pdfSource;
+        return `- **${i.title}**${p ? ` (${citeLine(p)})` : ''}${url ? ` ${url}` : ''}`;
       }
-      if (i.ref.startsWith('se:')) return `- **${i.title}**${i.by ? `, ${i.by}` : ''} ${sePage(i.ref.slice(3))}`;
+      if (i.ref.startsWith('se:')) return `- **${i.startAt || i.title}**${i.startAt ? ` in ${i.title}` : ''}${i.by ? `, ${i.by}` : ''} ${sePage(i.ref.slice(3))}`;
       if (i.ref.startsWith('lib:')) return `- **${i.title}**${i.by ? `, ${i.by}` : ''} ${interviewUrl(i.ref.slice(4))}`;
       return `- **${i.title}**${i.by ? `, ${i.by}` : ''} ${gutenbergPage(+i.ref.slice(3))}`;
     }),
@@ -101,39 +137,6 @@ function MyCollection({ id }: { id: string }) {
 
   const copy = async () => {
     try { await navigator.clipboard.writeText(markdown()); setCopied(true); setTimeout(() => setCopied(false), 1600); } catch { /* blocked */ }
-  };
-
-  const open = async (item: ListItem) => {
-    const { ref, title, by } = item;
-    if (busy) return;
-    if (ref.startsWith('lib:')) {
-      if (isArticlePath(ref.slice(4))) navigate(libRoute(ref.slice(4)));
-      return;
-    }
-    if (ref.startsWith('paper:')) {
-      const p = paperById(ref.slice(6));
-      if (p && !p.pdfSource && p.readUrl) window.open(p.readUrl, '_blank', 'noopener');
-      else navigate(`/paper/${ref.slice(6)}`);
-      return;
-    }
-    setBusy(ref);
-    setError('');
-    try {
-      if (ref.startsWith('se:')) {
-        const groveBook = await openSeInGrove({ slug: ref.slice(3), title, authors: by ?? null, words: null, subjects: null });
-        await refreshLibrary();
-        navigate(`/read/${groveBook}/1`);
-        return;
-      }
-      const pg = +ref.slice(3);
-      const row: PgBook = await fetch(`/api/books/${pg}`).then((r) => (r.ok ? r.json() : { id: pg, title, authors: by ?? null, language: null, subjects: null, shelves: null, issued: null, rank: null }));
-      const groveBook = await openInGrove(row);
-      await refreshLibrary();
-      navigate(`/read/${groveBook}/1`);
-    } catch (e) {
-      setError((e as Error).message);
-      setBusy(null);
-    }
   };
 
   const remove = async (item: ListItem, at: number) => {
@@ -158,7 +161,7 @@ function MyCollection({ id }: { id: string }) {
 
   return (
     <ListPage>
-      <ListHeader back={{ label: 'Discover', to: '/discover' }} eyebrow={`Your collection · ${count}`} title={list.name}
+      <ListHeader back={{ label: 'Your collections', to: '/discover?tab=yours' }} eyebrow={`Your collection · ${count}`} title={list.name}
         sub={list.note || undefined}
         phoneAction={<IconButton label="Collection actions" onClick={() => setSheet('menu')} style={{ color: 'var(--accent)' }}><I.more size={20} /></IconButton>}
         right={
@@ -167,8 +170,10 @@ function MyCollection({ id }: { id: string }) {
             <button type="button" className="press" style={secondaryBtn} onClick={copy}><I.doc size={15} />{copied ? 'Copied' : 'Copy as Markdown'}</button>
           </div>
         } />
+      {original && <button type="button" className="press cr-original" onClick={() => navigate(`/c/${original.id}`)}><I.book size={16} /> View public list <I.arrowRight size={14} /></button>}
       {error && <div role="alert" style={{ fontSize: 13.5, color: 'var(--tag-beautiful)', margin: '0 0 12px', padding: '10px 14px', borderRadius: 12, background: 'color-mix(in srgb, var(--tag-beautiful) 10%, transparent)' }}>{error}</div>}
 
+      <VolumePicker reader={reader} />
       <ResultList label={list.name}>
         {list.items.length === 0 && (
           <ListMessage title="Nothing here yet"
@@ -178,15 +183,18 @@ function MyCollection({ id }: { id: string }) {
         {list.items.map((item, i) => {
           const d = describe(item);
           const last = i === list.items.length - 1;
-          const label = busy === item.ref ? 'Opening…' : d.external ? 'Read online' : 'Read';
+          const uploaded = reader.owned(item.ref);
+          const href = uploaded ? undefined : d.external;
+          const label = busy === item.ref ? 'Opening…' : item.ref.startsWith('set:') ? 'Volumes'
+            : uploaded?.label ?? externalAction(item.ref) ?? (!item.startAt && membership(item.ref)?.status === 'reading' ? 'Continue' : 'Read');
           return (
             <Row key={item.ref}
-              title={item.title}
+              title={item.startAt ? `${item.startAt} · ${item.title}` : item.title}
               thumb={d.lib || item.ref.startsWith('paper:mine-') ? undefined : (!d.paper || d.paper.kind === 'book') ? <BookThumb src={refCover(item.ref, d.paper)} /> : undefined}
               meta={busy === item.ref ? 'Opening…' : d.meta}
               onOpen={() => open(item)}
               sheet={[
-                { actions: [{ label, icon: <I.book size={18} />, onSelect: () => open(item), external: !!d.external }] },
+                { actions: [{ label, icon: <I.book size={18} />, onSelect: () => open(item), href, external: !!href }] },
                 { actions: [
                   ...(d.download ? [d.download] : []),
                   ...(i > 0 ? [{ label: 'Move up', icon: <I.chevron size={18} style={{ transform: 'rotate(-90deg)' }} />, onSelect: () => moveInList(id, item.ref, -1) }] : []),
@@ -211,9 +219,12 @@ function MyCollection({ id }: { id: string }) {
                   <I.trash size={16} />
                 </IconButton>
               </>}
-              primary={
-                <button type="button" onClick={() => open(item)} disabled={busy !== null} className="press gk-keep gk-primary" style={{ ...rowPrimary, minWidth: 84 }}>
-                  <I.book size={14} /> {label}{d.external ? ' ↗' : ''}
+              primary={href
+                ? <a href={href} target="_blank" rel="noreferrer" className="press gk-keep gk-primary" style={rowPrimary}>
+                  {label} ↗
+                </a>
+                : <button type="button" onClick={() => open(item)} disabled={busy !== null} className="press gk-keep gk-primary" style={{ ...rowPrimary, minWidth: 84 }}>
+                  <I.book size={14} /> {label}
                 </button>
               }
             />
@@ -241,7 +252,7 @@ function MyCollection({ id }: { id: string }) {
           <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
             <button type="button" className="press" style={secondaryBtn} onClick={() => setSheet(null)}>Cancel</button>
             <button type="button" className="press" style={{ ...primaryBtn, background: 'var(--tag-beautiful)' }}
-              onClick={async () => { await deleteList(id); navigate('/discover'); }}>
+              onClick={async () => { await deleteList(id); navigate('/discover?tab=yours', { replace: true }); }}>
               <I.trash size={15} />Delete
             </button>
           </div>

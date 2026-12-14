@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { strToU8, zipSync } from 'fflate';
-import { epubToBook, textFromEpubForImport } from '../src/lib/books/epub';
+import { epubToBook, textFromEpubForImport, textFromStandardChapters } from '../src/lib/books/epub';
 import { LINE_BREAK, importText, plainSentence, splitSentences } from '../src/lib/text-import';
 
 const xhtml = (body: string, title = 'x') =>
@@ -259,4 +259,14 @@ test('real Gutenberg EPUB: Pride and Prejudice', async (t) => {
   assert.equal(chapterOne.paragraphs[0][0], 'IT is a truth universally acknowledged, that a single man in possession of a good fortune must be in want of a wife.');
   assert.ok(chapters.every((c) => c.paragraphs.length > 3), 'no stray near-empty chapters');
   assert.equal(await textFromEpubForImport(bytes), book.text);
+});
+
+test('Standard Ebooks keeps individual poems addressable, preserves line breaks and skips footnote markers', () => {
+  const output = textFromStandardChapters([
+    { xhtml: xhtml(`<article epub:type="z3998:poem" id="one">
+      <header><h2>First Song</h2></header><p><span>One line</span><br/><span>Another</span><a epub:type="noteref" href="notes.xhtml#n1">1</a></p>
+      </article><article epub:type="z3998:poem" id="two"><h2>Second Song</h2><p>A new stanza.</p></article>`, 'Songs') },
+    { xhtml: xhtml('<table><tr><td><b>Jon</b></td><td><p>Where?</p></td></tr></table><p><i>Exit.</i></p>', 'Scene I') },
+  ]);
+  assert.equal(output, ['# First Song', 'One line' + LINE_BREAK + 'Another', '# Second Song', 'A new stanza.', '# Scene I', 'Jon', 'Where?', 'Exit.'].join('\n\n'));
 });

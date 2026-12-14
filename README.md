@@ -117,11 +117,14 @@ Rebuild everything with `npm run papers:catalog` (needs the interview library ch
 
 ### Discover and collections
 
-Discover (`/discover`, the home page of the papers build) gathers every collection: the systems papers, the
-software-papers list, free and open books (`papers-sources/open-books.json`, read in the PDF reader or linked when
-web-only), and Project Gutenberg's classics (searched on the server's index, read in Grove's book reader or
-downloaded as EPUB). Readers can make their own collections of papers and books (`Collect` on any row or in the
-reader); those stay in the browser (IndexedDB). `/papers` links still work and land on the matching collection.
+Discover (`/discover`, the home page of the papers build) opens on published reading lists. See the
+[source index](docs/reading-lists.md) for the original selections and their coverage. Readers can search by title,
+author or source, filter by topic and availability, and open a public list at `/c/:id`. Sharing copies a link to the
+full public list. The web app also exports its entries and reading links as CSV.
+
+**Libraries** keeps the complete catalogs, including systems papers, open books and Gutenberg classics.
+**Your collections** holds editable copies and lists built one entry at a time. Those stay on this device in
+IndexedDB. Existing `/papers` links still land on the matching catalog.
 
 ### Books: the Project Gutenberg index
 
@@ -168,7 +171,7 @@ with their captions.
 ### Deploy (Cloudflare Workers)
 
 ```bash
-VITE_GROVE_HOME=papers npm run build   # opens on /papers; books stay in the nav
+VITE_GROVE_HOME=papers npm run build   # opens on /discover with curated reading first
 npx wrangler deploy                    # wrangler.jsonc: static assets + the PDF route
 ```
 
@@ -196,9 +199,8 @@ VITE_GROVE_SERVER=1 GROVE_API=http://localhost:8787 npm run dev
   ring, resurfaced highlights, shelf grid.
 - **Browse** — organizer with status / collection / topic filters and
   user-defined collections.
-- **Discover** — shared public-domain catalog anyone can add from, plus
-  plain-text/markdown upload with automatic chapter, paragraph, and sentence
-  splitting (uploads are private to the uploader).
+- **Discover** — published reading lists, book and paper catalogs, private collections,
+  and personal PDF, EPUB, plain text and Markdown uploads.
 - **Reader** — tap a sentence to highlight (4 semantic tags), margin notes,
   recall-card creation, dictionary lookup, AI "ask about this passage",
   chapter map, five reading modes, typography controls, AI thread digest of

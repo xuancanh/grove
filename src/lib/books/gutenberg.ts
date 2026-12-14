@@ -37,7 +37,7 @@ export async function searchBooks({ q = '', lang = 'en', shelf = '', page = 0 }:
 export const groveId = (pg: number) => `pg-${pg}`;
 export const epubUrl = (pg: number) => `/api/books/${pg}/epub`;
 export const textUrl = (pg: number) => `/api/books/${pg}/text`;
-export const gutenbergPage = (pg: number) => `https://www.gutenberg.org/ebooks/${pg}`;
+export { gutenbergPage } from './links';
 export const firstAuthor = (b: PgBook) => (b.authors ?? '').split('; ')[0] || 'Unknown';
 export const byline = (b: PgBook) => {
   const all = (b.authors ?? '').split('; ').filter(Boolean);

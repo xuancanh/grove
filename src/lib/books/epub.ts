@@ -359,6 +359,28 @@ function escapeBody(p: string): string {
   return looksLikeHeading(p) ? `\\${p}` : p;
 }
 
+/**
+ * Standard Ebooks supplies the spine as separate XHTML files. One file can be a whole
+ * poetry anthology. Keep each titled poem addressable, and use the same block reader
+ * as EPUBs so stanzas, stage directions and speakers survive the import.
+ */
+export function textFromStandardChapters(chapters: { xhtml: string }[]): string {
+  return chapters.map(({ xhtml }, i) => {
+    const doc = parseXml(xhtml);
+    const blocks = extractBlocks(doc);
+    const poems = new Set(findAll(doc, (e) => local(e.name) === 'article' && tokens(e.attrs['epub:type']).includes('z3998:poem'))
+      .map((e) => e.attrs.id).filter(Boolean));
+    const title = find(doc, byName('title'));
+    const parts: string[] = [];
+    if (blocks[0]?.kind !== 'h') parts.push(`# ${title ? squash(textOf(title)).slice(0, 90) : `Part ${i + 1}`}`);
+    for (const [k, block] of blocks.entries()) {
+      const heading = block.kind === 'h' && (k === 0 || block.ids.some((id) => poems.has(id)));
+      parts.push(heading ? `# ${block.text.slice(0, 90)}` : escapeBody(block.text));
+    }
+    return parts.join('\n\n');
+  }).join('\n\n');
+}
+
 function cleanBookTitle(t: string): string {
   return t.replace(/\s*;\s*or,?\s*/i, ': ');
 }

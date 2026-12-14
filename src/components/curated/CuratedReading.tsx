@@ -1,0 +1,134 @@
+import { startTransition, useLayoutEffect, useOptimistic, useState } from 'react';
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
+import { availabilityFilters, curated, featured, filters, findCollections, formats, sources, topics, type PublicCollection } from '../../lib/curated';
+import { saveCollectionCopy, type ReadingList } from '../../lib/papers/store';
+import { entryFilter, openFiles } from '../../lib/curated/links';
+import { ListMessage, SearchBar, SelectField, UndoBar, useIsPhone } from '../CollectionKit';
+import { I } from '../icons';
+import { FeaturePanel } from './CollectionArt';
+import { CollectionCard } from './CollectionCard';
+
+function Spotlight() {
+  const [params, setParams] = useSearchParams();
+  const slide = Math.max(0, featured.findIndex((c) => c.id === params.get('feature')));
+  const item = featured[slide];
+  const switchTo = (offset: number) => {
+    const next = (slide + offset + featured.length) % featured.length;
+    const search = new URLSearchParams(params);
+    if (next) search.set('feature', featured[next].id);
+    else search.delete('feature');
+    setParams(search, { replace: true });
+  };
+  return (
+    <FeaturePanel collection={item} featured>
+      <div aria-live="polite" aria-atomic="true">
+        <div className="cr-kicker"><I.star size={14} /> {item.source} <span>·</span> {item.series.split(' · ')[0]}</div>
+        <h2>{item.title}</h2>
+        <p>{item.scope}</p>
+      </div>
+      <div className="cr-actions">
+        <Link className="cr-feature-action press" state={{ discover: params.toString() }} to={`/c/${item.id}`}>Explore list <I.arrowRight size={16} /></Link>
+        <div className="cr-slide-controls">
+          <button type="button" className="press" aria-label="Previous featured collection" onClick={() => switchTo(-1)}><I.back size={16} /></button>
+          <span className="cr-dots" aria-hidden>{featured.map((f, i) => <span key={f.id} data-active={i === slide} />)}</span>
+          <button type="button" className="press" aria-label="Next featured collection" onClick={() => switchTo(1)}><I.chevron size={16} /></button>
+        </div>
+      </div>
+    </FeaturePanel>
+  );
+}
+
+const PAGE = 12;
+export function CuratedReading({ lists }: { lists: ReadingList[] | null }) {
+  const navigate = useNavigate();
+  const phone = useIsPhone();
+  const { state } = useLocation();
+  const returnTo: string | undefined = state?.returnTo;
+  useLayoutEffect(() => {
+    const card = returnTo && document.getElementById(`collection-${returnTo}`);
+    if (card) {
+      card.scrollIntoView({ block: 'center' });
+      card.querySelector('a')?.focus({ preventScroll: true });
+    }
+  }, [returnTo]);
+  const [routeParams, setParams] = useSearchParams();
+  // Keep controlled inputs current while the router is still rendering the previous URL change.
+  const [params, showParams] = useOptimistic(routeParams);
+  const update = (next: URLSearchParams) => startTransition(() => {
+    showParams(next);
+    setParams(next, { replace: true });
+  });
+  const query = params.get('q') ?? '';
+  const topic = topics.find((t) => t === params.get('topic')) ?? '';
+  const source = sources.find((s) => s === params.get('source')) ?? '';
+  const filter = filters.find((f) => f === params.get('filter')) ?? '';
+  const limit = Math.min(curated.length, Math.max(PAGE, Math.floor(Number(params.get('limit'))) || PAGE));
+  const [saved, setSaved] = useState<ReadingList | null>(null);
+  const [error, setError] = useState('');
+  const filtered = !!(query.trim() || topic || source || filter);
+  const matches = filtered ? findCollections(query, topic, source, filter) : curated;
+  const set = (key: string, value: string) => {
+    const next = new URLSearchParams(params);
+    if (value) next.set(key, value);
+    else next.delete(key);
+    if (key !== 'limit') next.delete('limit');
+    update(next);
+  };
+  const save = async (c: PublicCollection, copy?: ReadingList) => {
+    if (copy) { navigate(`/c/${copy.id}`); return; }
+    try {
+      setError('');
+      setSaved(await saveCollectionCopy(c));
+    } catch { setError('Could not save a copy. Check the space available on this device.'); }
+  };
+  return (
+    <div className="cr-wrap">
+      <section aria-labelledby="cr-browse">
+        <div className="cr-search">
+            <SearchBar label="Search curated reading" placeholder="Search lists, books, authors…" value={query} onChange={(v) => set('q', v)} />
+            <SelectField label="Source" value={source} onChange={(v) => set('source', v)}>
+              <option value="">{phone ? 'Source' : 'All sources'}</option>
+              {sources.map((s) => <option key={s}>{s}</option>)}
+            </SelectField>
+            <SelectField label="Topic" value={topic} onChange={(v) => set('topic', v)}>
+              <option value="">{phone ? 'Topic' : 'All topics'}</option>
+              {topics.map((t) => <option key={t}>{t}</option>)}
+            </SelectField>
+            <SelectField label="Format or availability" value={filter} onChange={(v) => set('filter', v)}>
+              <option value="">{phone ? 'Filter' : 'All formats'}</option>
+              <optgroup label="Format">{formats.map((f) => <option key={f}>{f}</option>)}</optgroup>
+              <optgroup label="Availability">{availabilityFilters.map((f) => <option key={f}>{f}</option>)}</optgroup>
+            </SelectField>
+        </div>
+        {filter === openFiles && <p className="cr-filter-note">
+          Includes free files and ebooks sold without DRM. Canadian editions are marked separately.
+        </p>}
+        {!filtered && <Spotlight />}
+        <div className="cr-browse">
+          <h2 id="cr-browse" aria-live="polite">{filtered ? `${matches.length} ${matches.length === 1 ? 'list' : 'lists'}` : 'Reading lists'}</h2>
+          {filtered
+            ? <div className="cr-clear"><button type="button" onClick={() => update(new URLSearchParams())}><I.close size={14} /> Clear filters</button></div>
+            : <span className="cr-total">{curated.length} lists · {topics.length} topics{!phone && <> · {sources.length} sources</>}</span>}
+        </div>
+        {error && <div role="alert" className="cr-error">{error}</div>}
+        {matches.length === 0 ? (
+          <ListMessage title="No collections found" sub="Try another title or author, or look in the full libraries."
+            action={<Link className="cr-text-link" to="/discover?tab=libraries">Browse all libraries <I.arrowRight size={15} /></Link>} />
+        ) : (
+          <div className="cr-grid">
+            {matches.slice(0, limit).map((c) => {
+              const copy = lists?.find((l) => l.sourceId === c.id);
+              return <CollectionCard key={c.id} query={query} availability={entryFilter(filter)} collection={c}
+                saved={!!copy} onSave={() => save(c, copy)} />;
+            })}
+          </div>
+        )}
+        {matches.length > 0 && <div className="cr-load">
+          <span aria-live="polite">Showing {Math.min(matches.length, limit)} of {matches.length}</span>
+          {limit < matches.length && <button type="button" className="press" onClick={() => set('limit', String(limit + PAGE))}>Show more collections <I.chevronDown size={15} /></button>}
+        </div>}
+      </section>
+      {saved && <UndoBar key={saved.id} message="Saved to your collections" action="View copy" onAction={() => navigate(`/c/${saved.id}`)} onDismiss={() => setSaved(null)} />}
+    </div>
+  );
+}

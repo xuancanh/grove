@@ -57,10 +57,19 @@ export interface PaperNote { paperId: string; text: string; updatedAt: string }
 /**
  * A collection you make: any mix of catalog documents (papers, open books) and Gutenberg books. Items keep a small
  * snapshot (title, byline) so the collection shows without fetching anything.
- * Refs: `paper:<catalog id>` or `pg:<Gutenberg number>`.
+ * Refs hold IDs, never user-provided destinations. Papers, Gutenberg, Standard Ebooks and articles use
+ * paper:, pg:, se: and lib:. Curated ebook:, set: and source: IDs resolve through the bundled public catalog.
  */
-export interface ListItem { ref: string; title: string; by?: string; addedAt: string }
-export interface ReadingList { id: string; name: string; note: string; items: ListItem[]; createdAt: string; updatedAt: string }
+export interface ListItem {
+  ref: string; title: string; by?: string; addedAt: string;
+  /** An individual poem, story or essay in a larger volume. */
+  startAt?: string;
+}
+export interface ReadingList {
+  id: string; name: string; note: string; items: ListItem[]; createdAt: string; updatedAt: string;
+  /** The original public collection, if the reader started with a copy. Edits never flow back. */
+  sourceId?: string;
+}
 /**
  * A PDF the reader supplied. Kept as bytes (`data`): WebKit cannot store a Blob in IndexedDB in some sessions
  * (private browsing, some embedded views), while an ArrayBuffer always works. Older rows hold a `blob`.
@@ -261,6 +270,26 @@ export async function createList(name: string, note = '') {
   await db.lists.put(row);
   changed();
   return row;
+}
+
+/** One editable copy per public list on this device. Saving again must never overwrite the reader's edits. */
+export async function saveCollectionCopy(source: {
+  id: string; title: string; source: string; series: string; picks: Omit<ListItem, 'addedAt'>[];
+}): Promise<ReadingList> {
+  const list = await db.transaction('rw', db.lists, async () => {
+    const saved = await db.lists.filter((row) => row.sourceId === source.id).first();
+    if (saved) return saved;
+    const stamp = now();
+    const row: ReadingList = {
+      id: `list-${crypto.randomUUID()}`, sourceId: source.id, name: source.title, note: `${source.source} · ${source.series}`,
+      items: source.picks.map(({ ref, title, by, startAt }) => ({ ref, title, by, startAt, addedAt: stamp })),
+      createdAt: stamp, updatedAt: stamp,
+    };
+    await db.lists.add(row);
+    return row;
+  });
+  changed();
+  return list;
 }
 
 export async function updateList(id: string, patch: Partial<Pick<ReadingList, 'name' | 'note'>>) {
