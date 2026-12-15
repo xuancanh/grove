@@ -3,6 +3,7 @@
  * collections each reader makes (stored on the device, see src/lib/papers/store.ts).
  */
 import { papers, type Collection } from './papers/catalog';
+import { archives, type Archive } from './books/archives';
 
 export interface BuiltIn {
   id: string;
@@ -12,10 +13,11 @@ export interface BuiltIn {
    * `catalog`: documents from the bundled catalog (read in the PDF reader); `gutenberg`: the server's book index;
    * `library`: the interview library's articles (read in the article reader, src/pages/LibraryReader.tsx).
    */
-  kind: 'catalog' | 'gutenberg' | 'standard' | 'open' | 'library';
+  kind: 'catalog' | 'gutenberg' | 'standard' | 'open' | 'library' | Archive;
   collection?: Collection;
   count: string;
   source?: { label: string; url: string };
+  samples?: string[];
   accent: string;
 }
 
@@ -57,11 +59,15 @@ export const BUILT_IN: BuiltIn[] = [
   },
   {
     id: 'classics', kind: 'gutenberg', accent: '#C9764A',
-    title: 'Public-domain classics',
-    blurb: 'Every book in Project Gutenberg.',
+    title: 'Project Gutenberg (US)',
+    blurb: 'Public-domain classics in the original Project Gutenberg library.',
     count: '78,000+ books',
     source: { label: 'Project Gutenberg', url: 'https://www.gutenberg.org' },
   },
+  ...(Object.keys(archives) as Archive[]).map((id) => {
+    const { title, blurb, count, accent, samples, source } = archives[id];
+    return { id, kind: id, title, blurb, accent, samples, source, count: count.toLocaleString('en-US') + ' books' };
+  }),
 ];
 
 /** The interview library: its shelves, groups and articles come from the interview site at run time. */

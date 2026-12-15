@@ -23,14 +23,20 @@ export function useLists(enabled = true) {
 export function CollectPanel({ item }: { item: Omit<ListItem, 'addedAt'> }) {
   const lists = useLists() ?? [];
   const [name, setName] = useState('');
-  // Ticks change at once; the store write follows (and the list reloads from it).
+  // A tick confirms a committed save. An optimistic tick can disappear if the page reloads during the write.
   const [pending, setPending] = useState<Record<string, boolean>>({});
-  const holds = (l: ReadingList) => pending[l.id] ?? l.items.some((i) => i.ref === item.ref);
+  const [error, setError] = useState('');
 
   const toggle = async (l: ReadingList, on: boolean) => {
-    setPending((p) => ({ ...p, [l.id]: on }));
-    await setInList(l.id, item, on);
-    setPending((p) => { const n = { ...p }; delete n[l.id]; return n; });
+    setError('');
+    setPending((p) => ({ ...p, [l.id]: true }));
+    try {
+      await setInList(l.id, item, on);
+    } catch {
+      setError('Could not save the change on this device. Try again.');
+    } finally {
+      setPending((p) => { const n = { ...p }; delete n[l.id]; return n; });
+    }
   };
   const create = async () => {
     if (!name.trim()) return;
@@ -48,17 +54,18 @@ export function CollectPanel({ item }: { item: Omit<ListItem, 'addedAt'> }) {
       )}
       <div style={{ display: 'grid', gap: 2 }}>
         {lists.map((l) => {
-          const on = holds(l);
+          const on = l.items.some((i) => i.ref === item.ref);
           return (
             <label key={l.id} className="gk-sheet-item" style={{ cursor: 'pointer' }}>
-              <input type="checkbox" checked={on} onChange={(e) => toggle(l, e.target.checked)}
+              <input type="checkbox" checked={on} disabled={pending[l.id]} onChange={(e) => toggle(l, e.target.checked)}
                 style={{ width: 18, height: 18, accentColor: 'var(--accent)', margin: 0, flex: 'none' }} />
               <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{l.name}</span>
-              <span style={{ fontSize: 12, color: 'var(--ink-3)' }}>{l.items.length + (on && !l.items.some((i) => i.ref === item.ref) ? 1 : 0)}</span>
+              <span style={{ fontSize: 12, color: 'var(--ink-3)' }}>{pending[l.id] ? 'Saving…' : l.items.length}</span>
             </label>
           );
         })}
       </div>
+      {error && <div role="alert" style={{ padding: '6px 10px', fontSize: 13 }}>{error}</div>}
       <form onSubmit={(e) => { e.preventDefault(); create(); }}
         style={{ display: 'flex', gap: 6, marginTop: 6, borderTop: lists.length ? '1px solid var(--line)' : 'none', padding: '10px 4px 2px' }}>
         <input aria-label="New collection name" value={name} onChange={(e) => setName(e.target.value)} placeholder="New collection…"

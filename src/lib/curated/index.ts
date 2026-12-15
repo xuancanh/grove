@@ -1,6 +1,6 @@
 import { paperById } from '../papers/catalog';
 import { bookshelves } from './bookshelves';
-import { ebookDetails, fadedPage } from './ebooks';
+import { australianEdition, ebookDetails, fadedPage } from './ebooks';
 import { recommendations } from './recommendations';
 import { goodreads } from './goodreads';
 import { gutenberg } from './gutenberg';
@@ -92,10 +92,12 @@ const normalize = (text: string) => text.normalize('NFKD').replace(/\p{M}/gu, ''
 
 function pickText(p: ReadingPick) {
   const paper = p.ref.startsWith('paper:') ? paperById(p.ref.slice(6)) : undefined;
+  const australian = australianEdition(p.ref);
   const meta = paper ? [paper.short, paper.venue, paper.year] : [
     p.ref.startsWith('se:') ? 'Standard Ebooks' : p.ref.startsWith('pg:') ? 'Project Gutenberg' : '',
     p.ref.startsWith('source:') ? p.ref.slice(7).replace(/([a-z])([A-Z])/g, '$1 $2') : '',
     ebookDetails(p.ref), fadedPage(p.ref) && 'Faded Page Canada EPUB PDF',
+    australian && 'Project Gutenberg Australia ' + australian.label,
     volumesFor(p.ref)?.map((v) => v.title).join(' '),
   ];
   return normalize([p.title, p.by, p.startAt, p.label, p.section, ...meta].join(' '));

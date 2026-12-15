@@ -22,13 +22,15 @@ import Classics from './Classics';
 import StandardEbooks from './StandardEbooks';
 import OpenLibrary from './OpenLibrary';
 import { sePage } from '../lib/books/standard';
+import { archiveAction, archiveLinks, archiveMarkdown, archiveOf, archives, savedArchives, type ArchiveBook, type ArchiveIndex } from '../lib/books/archives';
+import ArchiveLibrary from './ArchiveLibrary';
 import { isOpenId, openPdfUrl } from '../lib/books/open';
 import LibraryCollection from './LibraryCollection';
 import { interviewUrl, isArticlePath } from '../lib/library/contract';
 import { curatedById } from '../lib/curated';
 import { VolumePicker } from '../components/curated/VolumePicker';
 import { volumesFor } from '../lib/curated/types';
-import { ebookDetails, fadedPage } from '../lib/curated/ebooks';
+import { australianEdition, ebookDetails, fadedPage } from '../lib/curated/ebooks';
 import { externalAction, externalReading } from '../lib/curated/links';
 import PublicCollectionPage from './PublicCollection';
 
@@ -38,6 +40,7 @@ export default function CollectionRoute() {
   if (built?.kind === 'catalog') return <Papers key={id} fixed={built.collection} />;
   if (built?.kind === 'gutenberg') return <Classics />;
   if (built?.kind === 'standard') return <StandardEbooks />;
+  if (built?.kind === 'faded-page' || built?.kind === 'gutenberg-australia') return <ArchiveLibrary key={id} source={built.kind} />;
   if (built?.kind === 'open') return <OpenLibrary />;
   if (built?.kind === 'library') return <LibraryCollection />;
   const curated = curatedById(id);
@@ -46,7 +49,16 @@ export default function CollectionRoute() {
 }
 
 /** What kind of thing a collection item is, and where its download lives. */
-function describe(item: ListItem) {
+function describe(item: ListItem, archive?: ArchiveBook) {
+  const source = archiveOf(item.ref);
+  if (source) {
+    const [main, ...rest] = archive ? archiveLinks(archive) : [];
+    const alternate = rest.find((file) => file.format === 'epub' || file.format === 'pdf');
+    const download: SheetAction | null = alternate
+      ? { label: 'Download ' + alternate.label, icon: <DownloadGlyph />, href: alternate.url, external: true } : null;
+    return { paper: undefined, meta: [archives[source].title, archives[source].country, item.by].filter(Boolean).join(' · '),
+      download, short: alternate?.label, external: main?.url, lib: null, archiveAction: main ? archiveAction(main) : 'Find book' };
+  }
   const parts = volumesFor(item.ref);
   if (parts) {
     return { paper: undefined, meta: parts.length + ' volumes · ' + item.by, download: null, short: '', external: undefined, lib: null };
@@ -86,14 +98,24 @@ function MyCollection({ id }: { id: string }) {
   const reader = useCollectionReader();
   const { busy, error, open, membership } = reader;
   const [list, setList] = useState<ReadingList | null | undefined>(undefined);
+  const [archiveBooks, setArchiveBooks] = useState<ArchiveIndex>(new Map());
   const [sheet, setSheet] = useState<null | 'menu' | 'edit' | 'delete'>(null);
   const [copied, setCopied] = useState(false);
   const [removed, setRemoved] = useState<{ item: ListItem; at: number } | null>(null);
 
   useEffect(() => {
-    const load = () => getList(id).then((l) => setList(l ?? null));
+    let generation = 0;
+    const load = async () => {
+      const current = ++generation;
+      const next = await getList(id);
+      const books = await savedArchives(next?.items ?? []);
+      if (current !== generation) return;
+      setArchiveBooks(books);
+      setList(next ?? null);
+    };
     load();
-    return onPapersChange(load);
+    const stop = onPapersChange(load);
+    return () => { generation++; stop(); };
   }, [id]);
 
   if (list === null) return <Navigate to="/discover" replace />;
@@ -111,6 +133,10 @@ function MyCollection({ id }: { id: string }) {
     `# ${list.name}`, list.note ? `\n${list.note}\n` : '',
     ...(original ? [`Source: [${original.source} · ${original.title}](${original.url})\n`] : []),
     ...list.items.map((i) => {
+      const archive = archiveBooks.get(i.ref);
+      if (archive) return archiveMarkdown(archive);
+      const source = archiveOf(i.ref);
+      if (source) return `- **${i.title}** · [${archives[source].title}](${archives[source].source.url})`;
       const volumes = volumesFor(i.ref);
       if (volumes) {
         return ['- **' + i.title + '**, ' + i.by, ...volumes.map((v) => {
@@ -122,7 +148,9 @@ function MyCollection({ id }: { id: string }) {
       if (external) {
         const canadian = fadedPage(i.ref);
         const extra = canadian ? `\n  - [Free EPUB/PDF in Canada · Faded Page](${canadian})` : '';
-        return `- **${i.title}**${i.by ? `, ${i.by}` : ''} ${external}${extra}`;
+        const au = australianEdition(i.ref);
+        const australia = au ? `\n  - [Free ${au.label} · Project Gutenberg Australia](${au.url})` : '';
+        return `- **${i.title}**${i.by ? `, ${i.by}` : ''} ${external}${extra}${australia}`;
       }
       if (i.ref.startsWith('paper:')) {
         const p = paperById(i.ref.slice(6));
@@ -131,7 +159,8 @@ function MyCollection({ id }: { id: string }) {
       }
       if (i.ref.startsWith('se:')) return `- **${i.startAt || i.title}**${i.startAt ? ` in ${i.title}` : ''}${i.by ? `, ${i.by}` : ''} ${sePage(i.ref.slice(3))}`;
       if (i.ref.startsWith('lib:')) return `- **${i.title}**${i.by ? `, ${i.by}` : ''} ${interviewUrl(i.ref.slice(4))}`;
-      return `- **${i.title}**${i.by ? `, ${i.by}` : ''} ${gutenbergPage(+i.ref.slice(3))}`;
+      const url = /^pg:\d+$/.test(i.ref) ? ' ' + gutenbergPage(+i.ref.slice(3)) : '';
+      return `- **${i.title}**${i.by ? `, ${i.by}` : ''}${url}`;
     }),
   ].join('\n');
 
@@ -174,29 +203,32 @@ function MyCollection({ id }: { id: string }) {
       {error && <div role="alert" style={{ fontSize: 13.5, color: 'var(--tag-beautiful)', margin: '0 0 12px', padding: '10px 14px', borderRadius: 12, background: 'color-mix(in srgb, var(--tag-beautiful) 10%, transparent)' }}>{error}</div>}
 
       <VolumePicker reader={reader} />
-      <ResultList label={list.name}>
+      <ResultList label={list.name} collapseActions>
         {list.items.length === 0 && (
           <ListMessage title="Nothing here yet"
             sub="Add any paper or book from its row in Discover."
             action={<button type="button" className="press" style={{ ...rowPrimary, height: 40, padding: '0 18px' }} onClick={() => navigate('/discover')}><I.compass size={16} /> Browse Discover</button>} />
         )}
         {list.items.map((item, i) => {
-          const d = describe(item);
+          const archive = archiveBooks.get(item.ref);
+          const au = australianEdition(item.ref);
+          const d = describe(item, archive);
           const last = i === list.items.length - 1;
-          const uploaded = reader.owned(item.ref);
+          const uploaded = reader.owned(item.ref, archive);
           const href = uploaded ? undefined : d.external;
           const label = busy === item.ref ? 'Opening…' : item.ref.startsWith('set:') ? 'Volumes'
-            : uploaded?.label ?? externalAction(item.ref) ?? (!item.startAt && membership(item.ref)?.status === 'reading' ? 'Continue' : 'Read');
+            : uploaded?.label ?? d.archiveAction ?? externalAction(item.ref) ?? (!item.startAt && membership(item.ref)?.status === 'reading' ? 'Continue' : 'Read');
           return (
             <Row key={item.ref}
               title={item.startAt ? `${item.startAt} · ${item.title}` : item.title}
               thumb={d.lib || item.ref.startsWith('paper:mine-') ? undefined : (!d.paper || d.paper.kind === 'book') ? <BookThumb src={refCover(item.ref, d.paper)} /> : undefined}
               meta={busy === item.ref ? 'Opening…' : d.meta}
-              onOpen={() => open(item)}
+              onOpen={() => open(item, archive)}
               sheet={[
-                { actions: [{ label, icon: <I.book size={18} />, onSelect: () => open(item), href, external: !!href }] },
+                { actions: [{ label, icon: <I.book size={18} />, onSelect: () => open(item, archive), href, external: !!href }] },
                 { actions: [
                   ...(d.download ? [d.download] : []),
+                  ...(au ? [{ label: 'Free ' + au.label + ' · Project Gutenberg Australia', icon: <DownloadGlyph />, href: au.url, external: true }] : []),
                   ...(i > 0 ? [{ label: 'Move up', icon: <I.chevron size={18} style={{ transform: 'rotate(-90deg)' }} />, onSelect: () => moveInList(id, item.ref, -1) }] : []),
                   ...(!last ? [{ label: 'Move down', icon: <I.chevronDown size={18} />, onSelect: () => moveInList(id, item.ref, 1) }] : []),
                   { label: 'Remove from this collection', icon: <I.close size={18} />, tone: 'danger' as const, onSelect: () => remove(item, i) },
@@ -215,6 +247,8 @@ function MyCollection({ id }: { id: string }) {
                   <a href={d.download.href} download={d.download.download || undefined} target={d.download.external ? '_blank' : undefined}
                     rel={d.download.external ? 'noreferrer' : undefined} className="press" style={rowSecondary}>{d.short}</a>
                 )}
+                {au && <a href={au.url} target="_blank" rel="noreferrer" title={'Free ' + au.label + ' · Project Gutenberg Australia'}
+                  className="press" style={rowSecondary}>{au.label} in Australia ↗</a>}
                 <IconButton label={`Remove ${item.title} from this collection`} onClick={() => remove(item, i)} style={{ width: 34, height: 34, color: 'var(--ink-3)' }}>
                   <I.trash size={16} />
                 </IconButton>
@@ -223,7 +257,7 @@ function MyCollection({ id }: { id: string }) {
                 ? <a href={href} target="_blank" rel="noreferrer" className="press gk-keep gk-primary" style={rowPrimary}>
                   {label} ↗
                 </a>
-                : <button type="button" onClick={() => open(item)} disabled={busy !== null} className="press gk-keep gk-primary" style={{ ...rowPrimary, minWidth: 84 }}>
+                : <button type="button" onClick={() => open(item, archive)} disabled={busy !== null} className="press gk-keep gk-primary" style={{ ...rowPrimary, minWidth: 84 }}>
                   <I.book size={14} /> {label}
                 </button>
               }

@@ -62,6 +62,7 @@ export default function Discover() {
     setTimeout(() => setToast(''), 2000);
   };
   const sample = (c: BuiltIn) => {
+    if (c.samples) return c.samples;
     if (c.kind === 'gutenberg') return CLASSIC_SAMPLES;
     if (c.kind !== 'catalog') return OTHER_SAMPLES[c.kind] ?? [];
     const picked = SAMPLES[c.id]?.length ? SAMPLES[c.id].map((id) => papers.find((p) => p.id === id)).filter(Boolean) : [];

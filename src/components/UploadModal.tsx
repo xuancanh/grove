@@ -14,17 +14,19 @@ import { Overlay, fieldStyle, primaryBtn, secondaryBtn } from './ui';
 
 const isPdf = (f: File) => /\.pdf$/i.test(f.name) || f.type === 'application/pdf';
 
-export function UploadModal({ onClose, onDone, onPaper, start = 'any' }: {
+export function UploadModal({ onClose, onDone, onPaper, start = 'any', edition }: {
   onClose: () => void;
   /** A book was imported. */
-  onDone: (bookId: string) => void;
+  onDone: (bookId: string) => void | Promise<void>;
   /** A paper (PDF) was added. */
   onPaper: (paperId: string) => void;
   /** Opened from a papers list: the copy leads with papers. */
   start?: 'any' | 'paper';
+  /** A file downloaded from a specific archive listing. */
+  edition?: { title: string; author: string; year?: number };
 }) {
-  const [title, setTitle] = useState('');
-  const [author, setAuthor] = useState('');
+  const [title, setTitle] = useState(edition?.title ?? '');
+  const [author, setAuthor] = useState(edition?.author ?? '');
   const [genre, setGenre] = useState('');
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
@@ -34,11 +36,12 @@ export function UploadModal({ onClose, onDone, onPaper, start = 'any' }: {
   // A PDF waiting for "Add paper": the file and what was guessed about it.
   const [pdf, setPdf] = useState<{ file: File; guess: PdfGuess } | null>(null);
   const [year, setYear] = useState('');
-  const [reading, setReading] = useState<'' | 'epub' | 'pdf'>('');
+  const [reading, setReading] = useState<'' | 'epub' | 'pdf' | 'text'>('');
 
   const onFile = async (file: File | undefined) => {
     if (!file) return;
     setError('');
+    if (edition) setText('');
     if (isPdf(file)) {
       setReading('pdf');
       setEpub(null);
@@ -46,9 +49,9 @@ export function UploadModal({ onClose, onDone, onPaper, start = 'any' }: {
         const { readPdfMeta } = await import('../lib/papers/mine');
         const guess = await readPdfMeta(file);
         setPdf({ file, guess });
-        setTitle(guess.title);
-        setAuthor(guess.authors);
-        setYear(guess.year ? String(guess.year) : '');
+        setTitle(edition?.title ?? guess.title);
+        setAuthor(edition?.author ?? guess.authors);
+        setYear(String(edition?.year ?? guess.year ?? ''));
       } catch (err) {
         setPdf(null);
         setError(/password/i.test((err as Error).message) ? 'This PDF is protected by a password, so Grove cannot open it.' : 'This file could not be read as a PDF.');
@@ -65,8 +68,8 @@ export function UploadModal({ onClose, onDone, onPaper, start = 'any' }: {
         const { epubToBook } = await import('../lib/books/epub');
         const book = await epubToBook(await file.arrayBuffer());
         setEpub({ ...book, file: file.name });
-        setTitle(book.title);
-        setAuthor(book.author);
+        setTitle(edition?.title ?? book.title);
+        setAuthor(edition?.author ?? book.author);
         setText(book.text);
       } catch (err) {
         setEpub(null);
@@ -77,11 +80,24 @@ export function UploadModal({ onClose, onDone, onPaper, start = 'any' }: {
       return;
     }
     setEpub(null);
+    if (edition) {
+      setReading('text');
+      try {
+        if (!/\.(txt|md|html?)$/i.test(file.name)) throw Error('Choose an EPUB, PDF, HTML or text file.');
+        const { archiveText } = await import('../lib/books/epub');
+        setText(archiveText(new Uint8Array(await file.arrayBuffer()), /\.html?$/i.test(file.name)));
+      } catch (err) {
+        setError((err as Error).message);
+      } finally {
+        setReading('');
+      }
+      return;
+    }
     setText(await file.text());
     if (!title) setTitle(file.name.replace(/\.(txt|md)$/i, ''));
   };
 
-  const clearFile = () => { setEpub(null); setPdf(null); setText(''); setTitle(''); setAuthor(''); setYear(''); };
+  const clearFile = () => { setEpub(null); setPdf(null); setText(''); setTitle(edition?.title ?? ''); setAuthor(edition?.author ?? ''); setYear(''); };
 
   const submit = async () => {
     if (pdf) {
@@ -107,9 +123,10 @@ export function UploadModal({ onClose, onDone, onPaper, start = 'any' }: {
     try {
       const book = await api.importBook({
         title: title.trim(), author: author.trim(), genre: genre.trim() || 'Uploaded', text,
-        ...(epub ? { year: epub.year ?? null, summary: epub.summary ?? `Imported from ${epub.file}.`, language: langCode(epub.language) } : {}),
+        year: epub?.year ?? edition?.year ?? null,
+        ...(epub ? { summary: epub.summary ?? `Imported from ${epub.file}.`, language: langCode(epub.language) } : {}),
       });
-      onDone(book.id);
+      await onDone(book.id);
     } catch (err) {
       setError((err as Error).message);
       setBusy(false);
@@ -119,14 +136,18 @@ export function UploadModal({ onClose, onDone, onPaper, start = 'any' }: {
   const totalWords = epub ? epub.chapters.reduce((n, c) => n + c.words, 0) : 0;
   const hours = totalWords / 230 / 60;
   const mb = pdf ? pdf.file.size / 1024 / 1024 : 0;
+  const accept = start === 'paper' ? '.pdf,application/pdf'
+    : '.pdf,.epub,.txt,.md,application/pdf,application/epub+zip,text/plain,text/markdown' + (edition ? ',.html,.htm,text/html' : '');
+  const submitLabel = pdf ? (edition ? 'Import PDF' : 'Add paper')
+    : epub ? `Import ${epub.chapters.length} ${epub.chapters.length === 1 ? 'chapter' : 'chapters'}` : 'Import book';
 
   return (
-    <Overlay onClose={onClose} width={620} label={start === 'paper' ? 'Upload a paper' : 'Upload a book or paper'}>
+    <Overlay onClose={onClose} width={620} label={edition ? 'Import your copy' : start === 'paper' ? 'Upload a paper' : 'Upload a book or paper'}>
       <div style={{ padding: 24 }}>
         <div style={{ display: 'flex', alignItems: 'center', marginBottom: 18 }}>
           <div>
             <div className="eyebrow" style={{ marginBottom: 6 }}>Upload</div>
-            <div style={{ fontFamily: 'var(--read)', fontSize: 24 }}>{pdf ? 'Add your paper' : start === 'paper' ? 'Upload a paper' : 'Upload a paper or book'}</div>
+            <div style={{ fontFamily: 'var(--read)', fontSize: 24 }}>{edition ? 'Import your copy' : pdf ? 'Add your paper' : start === 'paper' ? 'Upload a paper' : 'Upload a paper or book'}</div>
           </div>
           <button onClick={onClose} aria-label="Close" style={{ marginLeft: 'auto', width: 34, height: 34, borderRadius: 9, border: 'none', background: 'var(--surface-2)', color: 'var(--ink-2)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
             <I.close size={19} />
@@ -152,9 +173,9 @@ export function UploadModal({ onClose, onDone, onPaper, start = 'any' }: {
             style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, padding: 14, borderRadius: 12, border: '1px dashed var(--line-2)', color: 'var(--ink-2)', fontSize: 13.5, cursor: 'pointer', textAlign: 'center' }}
           >
             <I.upload size={16} style={{ flex: 'none' }} />
-            {reading === 'epub' ? 'Reading the EPUB…' : reading === 'pdf' ? 'Reading the PDF…' : epub || pdf ? 'Choose a different file'
-              : start === 'paper' ? 'Choose a paper (PDF)' : 'Choose a paper (PDF), an EPUB, .txt or .md file, or paste below'}
-            <input type="file" aria-label="Choose a file" accept={start === 'paper' ? '.pdf,application/pdf' : '.pdf,.epub,.txt,.md,application/pdf,application/epub+zip,text/plain,text/markdown'} style={{ display: 'none' }}
+            {reading === 'epub' ? 'Reading the EPUB…' : reading === 'pdf' ? 'Reading the PDF…' : reading ? 'Reading the file…' : epub || pdf ? 'Choose a different file'
+              : edition ? 'Choose a downloaded EPUB, PDF, HTML or text file' : start === 'paper' ? 'Choose a paper (PDF)' : 'Choose a paper (PDF), an EPUB, .txt or .md file, or paste below'}
+            <input type="file" aria-label="Choose a file" disabled={busy || !!reading} accept={accept} style={{ display: 'none' }}
               onChange={(e) => { onFile(e.target.files?.[0]); e.target.value = ''; }} />
           </label>
           {pdf ? (
@@ -165,7 +186,7 @@ export function UploadModal({ onClose, onDone, onPaper, start = 'any' }: {
                 <button onClick={clearFile} style={{ marginLeft: 'auto', border: 'none', background: 'none', color: 'var(--accent)', fontSize: 12.5, fontWeight: 600, padding: 0 }}>Remove</button>
               </div>
               <p style={{ fontSize: 13, color: 'var(--ink-2)', lineHeight: 1.5, margin: '8px 0 0' }}>
-                Check the title, authors and year. The paper is saved on this device only.
+                Check the title, authors and year. The PDF is saved on this device only.
               </p>
             </div>
           ) : epub ? (
@@ -201,7 +222,7 @@ export function UploadModal({ onClose, onDone, onPaper, start = 'any' }: {
             <button onClick={onClose} style={secondaryBtn}>Cancel</button>
             {(pdf || start !== 'paper') && (
               <button onClick={submit} disabled={busy || !!reading} style={{ ...primaryBtn, opacity: busy || reading ? 0.6 : 1 }}>
-                {busy ? (pdf ? 'Adding…' : 'Importing…') : pdf ? 'Add paper' : epub ? `Import ${epub.chapters.length} chapters` : 'Import book'}
+                {busy ? (pdf ? 'Adding…' : 'Importing…') : submitLabel}
               </button>
             )}
           </div>

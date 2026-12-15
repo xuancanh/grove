@@ -1,5 +1,5 @@
 import { paperById } from '../papers/catalog';
-import { ebookFor, fadedPage } from './ebooks';
+import { australianEdition, ebookFor, fadedPage } from './ebooks';
 import { volumesFor } from './types';
 
 // Exact assigned works for which the bundled catalog has a different paper, edition, or no record.
@@ -83,6 +83,8 @@ export function hasOpenFile(ref: string): boolean {
   const ebook = ebookFor(ref);
   if (ebook) {
     if (ebook.action === 'Free EPUB' || ebook.action === 'Free PDF' || fadedPage(ref)) return true;
+    const australian = australianEdition(ref);
+    if (australian?.format === 'epub' || australian?.format === 'pdf') return true;
     return !ebook.preorder && (ebook.protection === 'DRM-free' || ebook.protection === 'Watermarked');
   }
   return accessFor(ref) === 'In Grove' || externalAction(ref) === 'Free PDF';

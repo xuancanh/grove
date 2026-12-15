@@ -359,6 +359,16 @@ function escapeBody(p: string): string {
   return looksLikeHeading(p) ? `\\${p}` : p;
 }
 
+/** Older archives still publish Windows-1252 files. Parse saved HTML as text only, without loading resources. */
+export function archiveText(bytes: Uint8Array, html: boolean) {
+  let text = decodeText(bytes);
+  if (text.includes('\uFFFD')) text = new TextDecoder('windows-1252').decode(bytes);
+  if (!html) return text;
+  const blocks = extractBlocks(parseXml(text));
+  if (!blocks.some((b) => b.kind === 'p')) throw Error('No readable paragraphs found. Try another format.');
+  return blocks.map((block) => block.kind === 'h' ? '# ' + block.text : escapeBody(block.text)).join('\n\n');
+}
+
 /**
  * Standard Ebooks supplies the spine as separate XHTML files. One file can be a whole
  * poetry anthology. Keep each titled poem addressable, and use the same block reader

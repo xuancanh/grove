@@ -1,4 +1,5 @@
 import type { MinePaper } from '../papers/store';
+import type { ArchiveBook } from '../books/archives';
 import type { Book, LibraryBook } from '../types';
 import { ebookFor } from './ebooks';
 
@@ -30,7 +31,16 @@ export function ownedEditions(
       label: book.status === 'reading' ? 'Continue' : 'Read my copy',
     });
   }
-  return (ref: string) => {
+  return (ref: string, archive?: ArchiveBook) => {
+    if (archive) {
+      const own = files.get(key(archive.title, archive.author));
+      if (own) return own;
+      for (const alias of archive.aliases) {
+        const alternate = files.get(key(archive.title, alias));
+        if (alternate) return alternate;
+      }
+      return;
+    }
     const edition = ebookFor(ref);
     return edition && files.get(key(edition.title, edition.by));
   };

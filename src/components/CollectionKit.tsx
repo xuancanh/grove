@@ -45,6 +45,12 @@ const KIT_CSS = `
 .gk-more { display: none !important; }
 .gk-chev { color: var(--ink-3); flex: none; transition: transform .15s; }
 
+/* The sidebar can leave a tablet with less room for book titles than a phone in landscape. */
+.gk-list-responsive { container: gk-results / inline-size; }
+@container gk-results (max-width: 740px) {
+  .gk-actions > :not(.gk-keep) { display: none !important; }
+  .gk-actions > .gk-more { display: inline-flex !important; }
+}
 
 .gk-sheet-backdrop { position: fixed; inset: 0; z-index: 120; background: rgba(0,0,0,0.36); animation: groveFadeIn .2s both; }
 .gk-sheet { position: fixed; z-index: 121; background: var(--surface); color: var(--ink); border: 1px solid var(--line);
@@ -208,8 +214,8 @@ export function ListCount({ children, right }: { children: ReactNode; right?: Re
 }
 
 /** The card that holds rows; full bleed on phones like a native list. */
-export function ResultList({ children, label }: { children: ReactNode; label: string }) {
-  return <div className="gk-list" role="list" aria-label={label} style={{ ...card, padding: 0, overflow: 'hidden' }}>{children}</div>;
+export function ResultList({ children, label, collapseActions }: { children: ReactNode; label: string; collapseActions?: boolean }) {
+  return <div className={collapseActions ? 'gk-list gk-list-responsive' : 'gk-list'} role="list" aria-label={label} style={{ ...card, padding: 0, overflow: 'hidden' }}>{children}</div>;
 }
 
 export function GroupHeader({ children, first }: { children: ReactNode; first?: boolean }) {

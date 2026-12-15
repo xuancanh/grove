@@ -122,9 +122,28 @@ Discover (`/discover`, the home page of the papers build) opens on published rea
 author or source, filter by topic and availability, and open a public list at `/c/:id`. Sharing copies a link to the
 full public list. The web app also exports its entries and reading links as CSV.
 
-**Libraries** keeps the complete catalogs, including systems papers, open books and Gutenberg classics.
+**Libraries** includes systems papers, open books, Project Gutenberg, Faded Page and Project Gutenberg Australia.
 **Your collections** holds editable copies and lists built one entry at a time. Those stay on this device in
 IndexedDB. Existing `/papers` links still land on the matching catalog.
+
+### Faded Page and Project Gutenberg Australia
+
+Open `/c/faded-page` or `/c/gutenberg-australia` to search by title, author or archive ID. The Canadian
+catalog includes [Faded Page’s pen names](https://www.fadedpage.com/author-map.php). The Australian catalog
+groups available formats by edition. The two searchable indexes ship separately and work offline after the
+web app installs. New downloads require a connection to the source.
+
+Faded Page offers a choice of files on each book page. Project Gutenberg Australia links directly to its
+files. Use **Import** on a book, or **More actions** on a phone, to open a downloaded EPUB, PDF, HTML or
+text file in Grove. PDFs open in the document reader. Other files become books on the device. Check the
+[Canadian archive’s notice](https://www.fadedpage.com/) and [Australian licence](https://gutenberg.net.au/licence.html)
+and the rules in your country before downloading.
+
+Run `node scripts/build-archive-catalogs.mjs` to refresh `src/assets/archives` from the [Canadian book
+catalog](https://www.fadedpage.com/allbooks.php), the [Australian posting log](https://gutenberg.net.au/gutindex_aus.txt)
+and the [Australian author index](https://gutenberg.net.au/plusfifty.html). The generator fetches metadata only.
+Pass `--cache DIR` to save and reuse source pages. Use a fresh directory for an updated snapshot. Review the
+edition corrections and retired files in the generator, then run `npm test` to check counts and reading links.
 
 ### Books: the Project Gutenberg index
 

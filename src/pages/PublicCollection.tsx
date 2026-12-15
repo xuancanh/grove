@@ -13,7 +13,7 @@ import { freeBookPage } from '../lib/books/links';
 import { readingTime } from '../lib/books/standard';
 import { publicListsCsv } from '../lib/curated/export';
 import { accessOptions, externalAction, externalReading, goodreadsUrl, matchesAccess, openFiles } from '../lib/curated/links';
-import { ebookDetails, fadedPage } from '../lib/curated/ebooks';
+import { australianEdition, ebookDetails, fadedPage } from '../lib/curated/ebooks';
 import { availabilityLabel, matchesPick, relatedCollections, type PublicCollection, type ReadingPick } from '../lib/curated';
 import { GROVE_ORIGIN } from '../lib/library/contract';
 import { paperById } from '../lib/papers/catalog';
@@ -75,12 +75,14 @@ function Pick({ item, number, ranked, reader, lists, preferFile }: {
   const uploaded = reader.owned(ref);
   const ebook = ebookDetails(ref);
   const canadian = fadedPage(ref);
-  const download = preferFile && !uploaded ? canadian : undefined;
+  const australian = australianEdition(ref);
+  const storeAction = externalAction(ref);
+  const download = preferFile && !uploaded && storeAction === 'Buy ebook' ? canadian : undefined;
   const pending = reader.busy === ref;
   const resume = !startAt && reader.membership(ref)?.status === 'reading';
   const action = pending ? 'Opening…' : ref.startsWith('set:') ? 'Volumes'
     : download ? 'Free in Canada'
-    : uploaded?.label ?? externalAction(ref) ?? (resume ? 'Continue' : 'Read');
+    : uploaded?.label ?? storeAction ?? (resume ? 'Continue' : 'Read');
   const label = action + ' ' + (startAt || title);
   const page = freeBookPage(ref);
   const edition = ref.startsWith('se:') ? 'Standard Ebooks' : 'Project Gutenberg';
@@ -96,6 +98,7 @@ function Pick({ item, number, ranked, reader, lists, preferFile }: {
           {page && <a href={page} rel="noreferrer" target="_blank">Free EPUB · {edition} <span aria-hidden>↗</span></a>}
           {canadian && (download ? <span>Faded Page · EPUB &amp; PDF</span>
             : <a href={canadian} rel="noreferrer" target="_blank">Free EPUB/PDF in Canada · Faded Page ↗</a>)}
+          {australian && <a href={australian.url} rel="noreferrer" target="_blank">Free {australian.label} · Project Gutenberg Australia ↗</a>}
           {ebook && (uploaded || download ? <a href={external} rel="noreferrer" target="_blank">{ebook} ↗</a> : <span>{ebook}</span>)}
           {paper && <span>{[paper.venue, paper.year].filter(Boolean).join(' · ')}</span>}
           {paper?.landing && paper.landing !== external && <a href={paper.landing} rel="noreferrer" target="_blank">Source ↗</a>}
@@ -230,8 +233,8 @@ export default function PublicCollectionPage({ collection }: { collection: Publi
               {collection.access['Buy ebook'] && <details>
                 <summary>About ebook formats</summary>
                 <p>Grove opens DRM-free and watermarked EPUB or PDF files. Protected ebooks require a compatible app. Check your local store before buying, as formats and restrictions vary by edition and region.</p>
-                {collection.picks.some((p) => fadedPage(p.ref)) && <p>
-                  <a href="https://www.fadedpage.com/" target="_blank" rel="noreferrer">Faded Page ↗</a> offers free editions in Canada. If you live elsewhere, check local copyright rules before downloading.
+                {collection.picks.some((p) => fadedPage(p.ref) || australianEdition(p.ref)) && <p>
+                  <Link to="/c/faded-page">Faded Page</Link> follows Canadian copyright law and <Link to="/c/gutenberg-australia">Project Gutenberg Australia</Link> follows Australian law. Check your local rules before downloading.
                 </p>}
               </details>}
             </div>

@@ -58,7 +58,8 @@ export interface PaperNote { paperId: string; text: string; updatedAt: string }
  * A collection you make: any mix of catalog documents (papers, open books) and Gutenberg books. Items keep a small
  * snapshot (title, byline) so the collection shows without fetching anything.
  * Refs hold IDs, never user-provided destinations. Papers, Gutenberg, Standard Ebooks and articles use
- * paper:, pg:, se: and lib:. Curated ebook:, set: and source: IDs resolve through the bundled public catalog.
+ * paper:, pg:, se: and lib:. Regional archive IDs use fp: and pga:. Curated ebook:, set: and source: IDs
+ * resolve through the bundled public catalog.
  */
 export interface ListItem {
   ref: string; title: string; by?: string; addedAt: string;
@@ -302,27 +303,28 @@ export async function deleteList(id: string) {
   changed();
 }
 
-/** Adds or removes one item; adding again keeps the original position. */
+/** Read and change the list in one IndexedDB transaction so rapid saves do not overwrite each other. */
 export async function setInList(id: string, item: Omit<ListItem, 'addedAt'>, on: boolean) {
-  const list = await db.lists.get(id);
-  if (!list) return;
-  const has = list.items.some((i) => i.ref === item.ref);
-  if (on === has) return;
-  const items = on ? [...list.items, { ...item, addedAt: now() }] : list.items.filter((i) => i.ref !== item.ref);
-  await db.lists.update(id, { items, updatedAt: now() });
-  changed();
+  const updated = await db.lists.update(id, (list) => {
+    const index = list.items.findIndex((i) => i.ref === item.ref);
+    if (on === (index !== -1)) return false;
+    list.updatedAt = now();
+    if (on) list.items.push({ ...item, addedAt: list.updatedAt });
+    else list.items.splice(index, 1);
+  });
+  if (updated) changed();
 }
 
 export async function moveInList(id: string, ref: string, by: -1 | 1) {
-  const list = await db.lists.get(id);
-  if (!list) return;
-  const i = list.items.findIndex((x) => x.ref === ref);
-  const j = i + by;
-  if (i < 0 || j < 0 || j >= list.items.length) return;
-  const items = [...list.items];
-  [items[i], items[j]] = [items[j], items[i]];
-  await db.lists.update(id, { items, updatedAt: now() });
-  changed();
+  const updated = await db.lists.update(id, (list) => {
+    const { items } = list;
+    const i = items.findIndex((x) => x.ref === ref);
+    const j = i + by;
+    if (i < 0 || j < 0 || j >= items.length) return false;
+    [items[i], items[j]] = [items[j], items[i]];
+    list.updatedAt = now();
+  });
+  if (updated) changed();
 }
 
 // ── merged catalog entries ──

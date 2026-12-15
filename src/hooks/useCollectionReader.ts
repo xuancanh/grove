@@ -7,6 +7,7 @@ import { ownedEditions } from '../lib/curated/owned';
 import { volumesFor, type ReadingPick } from '../lib/curated/types';
 import { groveId, openInGrove, type PgBook } from '../lib/books/gutenberg';
 import { openSeInGrove, seGroveId } from '../lib/books/standard';
+import { archiveLinks, archiveOf, type ArchiveBook } from '../lib/books/archives';
 import { isArticlePath } from '../lib/library/contract';
 import { libRoute } from '../lib/library/routes';
 import { allMine, type ListItem, type MinePaper } from '../lib/papers/store';
@@ -39,7 +40,7 @@ export function useCollectionReader() {
     return id ? library.books.find((b) => b.id === id) : undefined;
   }
 
-  async function open({ ref, title, by, startAt }: Item) {
+  async function open({ ref, title, by, startAt }: Item, archive?: ArchiveBook) {
     if (busy) return;
     setError('');
     setFailedRef('');
@@ -48,7 +49,7 @@ export function useCollectionReader() {
       setVolumePicker({ title, items: volumes });
       return;
     }
-    const uploaded = owned(ref);
+    const uploaded = owned(ref, archive);
     if (uploaded) {
       if (uploaded.add) {
         setBusy(ref);
@@ -65,9 +66,14 @@ export function useCollectionReader() {
       if (active.current) navigate(uploaded.path);
       return;
     }
-    const external = externalReading(ref);
+    const external = archive ? archiveLinks(archive)[0]?.url : externalReading(ref);
     if (external) {
       window.open(external, '_blank', 'noopener,noreferrer');
+      return;
+    }
+    const source = archiveOf(ref);
+    if (source) {
+      navigate('/c/' + source + '?q=' + encodeURIComponent(title));
       return;
     }
     if (ref.startsWith('lib:')) {

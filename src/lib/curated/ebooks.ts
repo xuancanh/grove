@@ -1,3 +1,5 @@
+import { australianFile, fadedPageUrl } from '../books/archives';
+
 /** Official editions outside Grove. A storefront listing does not imply a DRM-free download. */
 export interface Ebook {
   title: string;
@@ -585,6 +587,7 @@ const canadianEditions = {
   razorsEdge: '20171032',
   roadToOxiana: '20161131',
   roadToWiganPier: '20180878',
+  roomOfOnesOwn: '201410N3',
   scoop: '20190340',
   silentSpring: '20151002',
   tenderIsTheNight: '20190739',
@@ -596,7 +599,27 @@ export function fadedPage(ref: string): string | undefined {
   if (!ref.startsWith('ebook:')) return;
   const key = ref.slice(6);
   if (Object.hasOwn(canadianEditions, key)) {
-    return 'https://www.fadedpage.com/showbook.php?pid=' + canadianEditions[key as keyof typeof canadianEditions];
+    return fadedPageUrl(canadianEditions[key as keyof typeof canadianEditions]);
+  }
+}
+
+// Only verified matches for the assigned work. Keep the full Australian archive lazy on public list pages.
+const australianEditions = {
+  animalFarm: '/epub-ebooks/Animal%20Farm%20-%20George%20Orwell.epub',
+  book1984: '/epub-ebooks/Nineteen%20eighty-four%20-%20George%20Orwell.epub',
+  dayOfTheLocust: '/ebooks06/0609041.txt',
+  larkRiseToCandleford: '/ebooks09/0900911.txt',
+  roadToOxiana: '/epub-ebooks/The-Road-to-Oxiana--Robert-Byron.epub',
+  roadToWiganPier: '/ebooks02/0200391h.html',
+  roomOfOnesOwn: '/epub-ebooks/A-Room-of-Ones-Own--Virginia-Woolf.epub',
+  tenderIsTheNight: '/epub-ebooks/Tender-is-the-Night--F-Scott-Fitzgerald.epub',
+} satisfies Partial<Record<keyof typeof ebooks, string>>;
+
+export function australianEdition(ref: string) {
+  if (!ref.startsWith('ebook:')) return;
+  const key = ref.slice(6);
+  if (Object.hasOwn(australianEditions, key)) {
+    return australianFile(australianEditions[key as keyof typeof australianEditions]);
   }
 }
 

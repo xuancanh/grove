@@ -54,6 +54,7 @@ Goodreads votes and Project Gutenberg downloads are snapshots. The list page giv
 - **In Grove** counts complete entries available through the built-in readers. Personal uploads stay private.
 - **Open EPUB/PDF** includes free files, DRM-free exports and watermarked downloads. For a set, every volume has to qualify.
 - **Free in Canada** links to [Faded Page](https://www.fadedpage.com/) alongside a store edition. Readers elsewhere should check local copyright rules before downloading. The CSV marks these entries as Canada.
+- **Project Gutenberg Australia** links to the available Australian edition. The CSV lists its format separately. A web page or plain text file does not count as an open EPUB or PDF.
 - **All free** finds lists with no purchase or loan required. Some publishers offer free reading on the web.
 - **Ebook stores** includes protected editions and preorders. Check the regional store listing for current terms.
 
