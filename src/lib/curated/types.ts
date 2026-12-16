@@ -5,10 +5,9 @@ import { ebooks } from './ebooks';
 import { sets } from './sets';
 
 export const topics = [
-  'African writing', 'Art & design', 'Astronomy', 'Business', 'Classics', 'Economics', 'Fiction', 'Food',
-  'Gothic', 'Graphic novels', 'Health', 'History & society', 'Mathematics', 'Music', 'Mystery', 'Nature',
-  'Philosophy', 'Poetry', 'Psychology', 'Science', 'Science fiction & fantasy', 'Software', 'Systems',
-  'Travel', 'World literature', 'Young readers',
+  'Biography & memoir', 'Business & economics', 'Computers & technology', 'History',
+  'Literature & fiction', 'Mystery, thriller & horror', 'Philosophy', 'Poetry & drama',
+  'Politics & society', 'Psychology', 'Science & math', 'Science fiction & fantasy',
 ] as const;
 export type Topic = typeof topics[number];
 export type Edition = keyof typeof editions | keyof typeof ebooks | keyof typeof sets;

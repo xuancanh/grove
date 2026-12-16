@@ -202,7 +202,7 @@ const sections = [
 ];
 
 export const software: Selection = {
-  id: 'papers-for-software-engineers', title: 'Papers for Software Engineers', topic: 'Software',
+  id: 'papers-for-software-engineers', title: 'Papers for Software Engineers', topic: 'Computers & technology',
   source: 'Facundo Olano', series: 'GitHub · 20 sections',
   url: 'https://github.com/facundoolano/software-papers',
   scope: 'All 20 sections in the original order. Each begins with the main paper and continues with the related papers listed by Olano.',

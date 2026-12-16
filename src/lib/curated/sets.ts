@@ -12,12 +12,6 @@ export const sets = {
     title: 'The Art of Computer Programming, Volumes 1–4A', by: 'Donald E. Knuth',
     volumes: ['knuth1', 'knuth2', 'knuth3', 'knuth4'],
   },
-  aliceBooks: {
-    title: 'Alice’s Adventures in Wonderland / Through the Looking-Glass', by: 'Lewis Carroll',
-    volumes: [
-      'alice', 'throughTheLookingGlass',
-    ],
-  },
   americanDictionaryOfTheEnglishLanguage: {
     title: 'An American Dictionary of the English Language', by: 'Noah Webster',
     volumes: ['webster1', 'webster2'],
@@ -32,12 +26,6 @@ export const sets = {
     title: 'A Dance to the Music of Time', by: 'Anthony Powell',
     volumes: [
       'danceToTheMusicOfTime1', 'danceToTheMusicOfTime2', 'danceToTheMusicOfTime3', 'danceToTheMusicOfTime4',
-    ],
-  },
-  designAndUml: {
-    title: 'Design Patterns / Applying UML and Patterns', by: 'Erich Gamma et al. and Craig Larman',
-    volumes: [
-      'designPatterns', 'applyingUmlAndPatterns',
     ],
   },
   diaryOfFannyBurney: {
@@ -74,12 +62,6 @@ export const sets = {
     volumes: [
       'londonLabourAndTheLondonPoor1', 'londonLabourAndTheLondonPoor2', 'londonLabourAndTheLondonPoor3',
       'londonLabourAndTheLondonPoor4',
-    ],
-  },
-  notesAndStories: {
-    title: 'Notes from Underground, White Nights, The Dream of a Ridiculous Man, and Selections from The House of the Dead', by: 'Fyodor Dostoevsky',
-    volumes: [
-      'notesFromUnderground', 'whiteNights', 'dreamOfARidiculousMan', 'houseOfTheDead',
     ],
   },
   paradesEnd: {

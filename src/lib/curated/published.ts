@@ -9,7 +9,7 @@ const lecture = (number: string, item: ReadingPick): ReadingPick => ({ ...item, 
 
 export const published: Selection[] = [
   {
-    id: 'guardian-novels', title: 'The 100 best novels written in English', topic: 'Classics',
+    id: 'guardian-novels', title: 'The 100 best novels written in English', topic: 'Literature & fiction',
     source: 'The Guardian', series: 'Robert McCrum · 2015',
     url: 'https://www.theguardian.com/books/2015/aug/17/the-100-best-novels-written-in-english-the-full-list',
     scope: 'Robert McCrum’s full list in publication order, from The Pilgrim’s Progress (1678) to True History of the Kelly Gang (2000).',
@@ -34,7 +34,7 @@ export const published: Selection[] = [
     ),
   },
   {
-    id: 'guardian-nonfiction', title: 'The 100 best nonfiction books of all time', topic: 'History & society',
+    id: 'guardian-nonfiction', title: 'The 100 best nonfiction books of all time', topic: 'Politics & society',
     source: 'The Guardian', series: 'Robert McCrum · 2017',
     url: 'https://www.theguardian.com/books/2017/dec/31/the-100-best-nonfiction-books-of-all-time-the-full-list',
     scope: 'All 100 entries in McCrum’s order, from the most recent book back to the King James Bible. Multi-volume works have a volume picker.',
@@ -65,7 +65,7 @@ export const published: Selection[] = [
     ),
   },
   {
-    id: 'modern-library-novels', title: '100 Best Novels', topic: 'Fiction',
+    id: 'modern-library-novels', title: '100 Best Novels', topic: 'Literature & fiction',
     source: 'Modern Library', series: 'Modern Library Board', ranked: true,
     url: 'https://sites.prh.com/modern-library-top-100',
     scope: 'The complete ranking by the Modern Library Board of English-language novels of the 20th century.',
@@ -93,7 +93,7 @@ export const published: Selection[] = [
     ),
   },
   {
-    id: 'penguin-classics', title: '100 must-read classics, as chosen by our readers', topic: 'Classics',
+    id: 'penguin-classics', title: '100 must-read classics, as chosen by our readers', topic: 'Literature & fiction',
     source: 'Penguin Books', series: 'Reader recommendations · 2026',
     url: 'https://www.penguin.co.uk/discover/articles/100-must-read-classic-books',
     scope: 'The complete list of 100 books recommended by Penguin readers, in the order published on 13 April 2026.',
@@ -121,7 +121,7 @@ export const published: Selection[] = [
     ),
   },
   {
-    id: 'loc-america', title: 'Books That Shaped America', topic: 'History & society',
+    id: 'loc-america', title: 'Books That Shaped America', topic: 'History',
     source: 'Library of Congress', series: 'Exhibition · 1850–1950', excerpt: '30 selected',
     url: 'https://www.loc.gov/exhibits/books-that-shaped-america/',
     scope: '30 works with Grove editions from the 1850–1900 and 1900–1950 galleries. Dates and order follow the exhibition labels.',
@@ -147,7 +147,7 @@ export const published: Selection[] = [
     ],
   },
   {
-    id: 'mit-65840-spring-2026', title: 'Distributed Systems', topic: 'Systems',
+    id: 'mit-65840-spring-2026', title: 'Distributed Systems', topic: 'Computers & technology',
     source: 'MIT', series: '6.5840 · Spring 2026',
     url: 'https://pdos.csail.mit.edu/6.824/schedule.html',
     scope: 'Assigned papers in lecture order. The two Raft sessions share the extended paper. The course site also lists labs, tutorials and textbook sections.',
@@ -162,12 +162,5 @@ export const published: Selection[] = [
       lecture('19', linkedPaper('sundr')), lecture('20', work('paper:bitcoin-2008')),
       lecture('21', work('paper:practical-byzantine-fault-tolerance-1999')),
     ],
-  },
-  {
-    id: 'google-sre-books', title: 'Site Reliability Engineering', topic: 'Systems',
-    source: 'Google SRE', series: 'Books',
-    url: 'https://sre.google/books/',
-    scope: 'All four books on Google’s SRE bookshelf, including both editions of Site Reliability Engineering. Three are free to read online.',
-    picks: [work('siteReliabilityEngineering'), work('paper:book-bsrs'), work('paper:book-sre-workbook'), work('paper:book-sre-book')],
   },
 ];

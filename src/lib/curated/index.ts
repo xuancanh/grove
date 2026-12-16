@@ -1,12 +1,11 @@
 import { paperById } from '../papers/catalog';
-import { bookshelves } from './bookshelves';
+import { canons } from './canons';
 import { australianEdition, ebookDetails, fadedPage } from './ebooks';
-import { recommendations } from './recommendations';
-import { goodreads } from './goodreads';
-import { gutenberg } from './gutenberg';
 import { accessFor, entryFilter, hasOpenFile, matchesAccess, openFiles, type Access } from './links';
 import { published } from './published';
+import { recommendations } from './recommendations';
 import { software } from './software';
+import { systems } from './systems';
 import { volumesFor, type ReadingPick, type Selection } from './types';
 
 export { topics, type Topic, type ReadingPick } from './types';
@@ -39,25 +38,29 @@ function collection(list: Selection): PublicCollection {
   };
 }
 
-// Interleave topics across the Discover grid. Never change the sequence within a source.
-const all = [...goodreads, ...published, ...recommendations, ...bookshelves, gutenberg, software].map(collection);
+// Interleave all 12 standard topics across the Discover grid. Never change the sequence within a source.
+const all = [...published, ...canons, ...systems, ...recommendations, software].map(collection);
 const byId = new Map(all.map((list) => [list.id, list]));
 if (byId.size !== all.length) throw new Error('Duplicate reading list ID');
 export const curatedById = (id: string) => byId.get(id);
 const front = [
-  'goodreads-264', 'mit-65840-spring-2026', 'international-booker-2025',
-  'gutenberg-shelf-101', 'goodreads-1411', 'james-beard-2024',
-  'ft-business-2025', 'caine-2026', 'ala-graphic-2025',
-  'wainwright-2025', 'gutenberg-shelf-75', 'five-books-stoicism',
-  'penderyn-2025', 'national-book-awards-young-2025', 'core-econ',
-  'goodreads-36', 'hugo-2025', 'royal-society-2025',
-  'guardian-nonfiction', 'gutenberg-shelf-11', 'wellcome-2019',
-  'five-books-behavioral-science', 'goodreads-7359', 'gutenberg-shelf-102',
-  'modern-library-novels', 'goodreads-1230', 'yale-plsc-114',
-  'goodreads-113', 'google-sre-books', 'penguin-classics',
-  'womens-prize-2025', 'goodreads-98128', software.id,
-  'goodreads-443', 'loc-america', 'goodreads-3',
-  'guardian-novels', 'five-books-chinese-philosophy', 'goodreads-692', gutenberg.id,
+  // Page 1: all 12 standard book topics represented once
+  'columbia-lit-hum', 'mit-65840-spring-2026', 'st-johns-philosophy',
+  'loc-america', 'open-math-cs', 'modern-drm-free-scifi',
+  'gothic-weird-fiction', 'classic-autobiographies', 'western-epic-poetry',
+  'political-economy-classics', 'guardian-nonfiction', 'classics-of-psychology',
+  // Page 2: second wave across all 12 topics
+  'llm-ml-systems', 'guardian-novels', 'early-science-fiction',
+  'classic-detective-mystery', 'red-book-databases', 'ancient-historians',
+  'landmarks-of-science', 'yale-plsc-114', 'core-econ',
+  'essential-poetry', 'classic-essays-criticism', 'five-books-behavioral-science',
+  // Remaining collections
+  'papers-for-software-engineers', 'penguin-classics', 'drm-free-software-classics',
+  'sigops-hall-of-fame', 'classic-biographies', 'natural-history-exploration',
+  'classic-drama', 'teach-yourself-cs', 'classic-short-fiction',
+  'five-books-stoicism', 'cmu-15721-advanced-db', 'classic-fantasy-folklore',
+  'hardboiled-noir-espionage', 'modern-library-novels', 'revolutions-modern-history',
+  'open-ml-systems-books', 'american-civic-thought', 'five-books-chinese-philosophy',
 ];
 function requireList(id: string) {
   const entry = byId.get(id);
@@ -65,7 +68,9 @@ function requireList(id: string) {
   return entry;
 }
 export const curated = [...new Set([...front, ...byId.keys()])].map(requireList);
-export const featured = ['guardian-novels', 'caine-2026', 'goodreads-1230', software.id, 'royal-society-2025'].map(requireList);
+export const featured = [
+  'columbia-lit-hum', 'llm-ml-systems', 'modern-drm-free-scifi', 'st-johns-philosophy', 'red-book-databases',
+].map(requireList);
 export const sources = [...new Set(curated.map((c) => c.source))].sort();
 export const formats = ['Books', 'Papers', 'Short stories'] as const;
 export const availabilityFilters = ['In Grove', openFiles, 'All free', 'Ebook stores'] as const;
@@ -75,6 +80,7 @@ export function availabilityLabel(c: PublicCollection) {
   if (c.inGrove === c.picks.length) return 'All in Grove';
   if (c.inGrove) return `${c.inGrove} in Grove`;
   if (c.access['Free online'] === c.picks.length) return 'All free online';
+  if (c.access['Buy ebook'] === c.picks.length && c.downloadable === c.picks.length) return 'All DRM-free';
   if (c.access['Buy ebook'] === c.picks.length) return 'Ebook stores';
   return 'External editions';
 }
