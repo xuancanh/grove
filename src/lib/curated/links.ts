@@ -29,6 +29,143 @@ const linked = {
   comer: {
     title: 'The Ubiquitous B-Tree', by: 'Douglas Comer', url: 'https://jameshunt.us/papers/comer79.pdf',
   },
+  // Verified arXiv PDFs for foundational AI & ML papers outside the bundled systems catalog
+  word2vec: {
+    title: 'Efficient Estimation of Word Representations in Vector Space',
+    by: 'Tomas Mikolov, Kai Chen, Greg Corrado, and Jeffrey Dean', url: 'https://arxiv.org/pdf/1301.3781.pdf',
+  },
+  vae: {
+    title: 'Auto-Encoding Variational Bayes',
+    by: 'Diederik P. Kingma and Max Welling', url: 'https://arxiv.org/pdf/1312.6114.pdf',
+  },
+  seq2seq: {
+    title: 'Sequence to Sequence Learning with Neural Networks',
+    by: 'Ilya Sutskever, Oriol Vinyals, and Quoc V. Le', url: 'https://arxiv.org/pdf/1409.3215.pdf',
+  },
+  bahdanauAttention: {
+    title: 'Neural Machine Translation by Jointly Learning to Align and Translate',
+    by: 'Dzmitry Bahdanau, Kyunghyun Cho, and Yoshua Bengio', url: 'https://arxiv.org/pdf/1409.0473.pdf',
+  },
+  adam: {
+    title: 'Adam: A Method for Stochastic Optimization',
+    by: 'Diederik P. Kingma and Jimmy Ba', url: 'https://arxiv.org/pdf/1412.6980.pdf',
+  },
+  batchnorm: {
+    title: 'Batch Normalization: Accelerating Deep Network Training by Reducing Internal Covariate Shift',
+    by: 'Sergey Ioffe and Christian Szegedy', url: 'https://arxiv.org/pdf/1502.03167.pdf',
+  },
+  resnet: {
+    title: 'Deep Residual Learning for Image Recognition',
+    by: 'Kaiming He, Xiangyu Zhang, Shaoqing Ren, and Jian Sun', url: 'https://arxiv.org/pdf/1512.03385.pdf',
+  },
+  mamba: {
+    title: 'Mamba: Linear-Time Sequence Modeling with Selective State Spaces',
+    by: 'Albert Gu and Tri Dao', url: 'https://arxiv.org/pdf/2312.00752.pdf',
+  },
+  bert: {
+    title: 'BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding',
+    by: 'Jacob Devlin, Ming-Wei Chang, Kenton Lee, and Kristina Toutanova', url: 'https://arxiv.org/pdf/1810.04805.pdf',
+  },
+  scalingLaws: {
+    title: 'Scaling Laws for Neural Language Models',
+    by: 'Jared Kaplan et al.', url: 'https://arxiv.org/pdf/2001.08361.pdf',
+  },
+  gpt3: {
+    title: 'Language Models are Few-Shot Learners',
+    by: 'Tom B. Brown et al.', url: 'https://arxiv.org/pdf/2005.14165.pdf',
+  },
+  rag: {
+    title: 'Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks',
+    by: 'Patrick Lewis et al.', url: 'https://arxiv.org/pdf/2005.11401.pdf',
+  },
+  lora: {
+    title: 'LoRA: Low-Rank Adaptation of Large Language Models',
+    by: 'Edward J. Hu et al.', url: 'https://arxiv.org/pdf/2106.09685.pdf',
+  },
+  cot: {
+    title: 'Chain-of-Thought Prompting Elicits Reasoning in Large Language Models',
+    by: 'Jason Wei et al.', url: 'https://arxiv.org/pdf/2201.11903.pdf',
+  },
+  instructgpt: {
+    title: 'Training Language Models to Follow Instructions with Human Feedback',
+    by: 'Long Ouyang et al.', url: 'https://arxiv.org/pdf/2203.02155.pdf',
+  },
+  chinchilla: {
+    title: 'Training Compute-Optimal Large Language Models',
+    by: 'Jordan Hoffmann et al.', url: 'https://arxiv.org/pdf/2203.15556.pdf',
+  },
+  react: {
+    title: 'ReAct: Synergizing Reasoning and Acting in Language Models',
+    by: 'Shunyu Yao et al.', url: 'https://arxiv.org/pdf/2210.03629.pdf',
+  },
+  constitutionalAi: {
+    title: 'Constitutional AI: Harmlessness from AI Feedback',
+    by: 'Yuntao Bai et al.', url: 'https://arxiv.org/pdf/2212.08073.pdf',
+  },
+  toolformer: {
+    title: 'Toolformer: Language Models Can Teach Themselves to Use Tools',
+    by: 'Timo Schick et al.', url: 'https://arxiv.org/pdf/2302.04761.pdf',
+  },
+  dpo: {
+    title: 'Direct Preference Optimization: Your Language Model is Secretly a Reward Model',
+    by: 'Rafael Rafailov et al.', url: 'https://arxiv.org/pdf/2305.18290.pdf',
+  },
+  llama2: {
+    title: 'Llama 2: Open Foundation and Fine-Tuned Chat Models',
+    by: 'Hugo Touvron et al.', url: 'https://arxiv.org/pdf/2307.09288.pdf',
+  },
+  mixtral: {
+    title: 'Mixtral of Experts',
+    by: 'Albert Q. Jiang et al.', url: 'https://arxiv.org/pdf/2401.04088.pdf',
+  },
+  deepseekR1: {
+    title: 'DeepSeek-R1: Incentivizing Reasoning Capability in LLMs via Reinforcement Learning',
+    by: 'DeepSeek-AI', url: 'https://arxiv.org/pdf/2501.12948.pdf',
+  },
+  ppo: {
+    title: 'Proximal Policy Optimization Algorithms',
+    by: 'John Schulman, Filip Wolski, Prafulla Dhariwal, Alec Radford, and Oleg Klimov', url: 'https://arxiv.org/pdf/1707.06347.pdf',
+  },
+  alphazero: {
+    title: 'Mastering Chess and Shogi by Self-Play with a General Reinforcement Learning Algorithm',
+    by: 'David Silver et al.', url: 'https://arxiv.org/pdf/1712.01815.pdf',
+  },
+  dreamer: {
+    title: 'Dream to Control: Learning Behaviors by Latent Imagination',
+    by: 'Danijar Hafner, Timothy Lillicrap, Jimmy Ba, and Mohammad Norouzi', url: 'https://arxiv.org/pdf/1912.01603.pdf',
+  },
+  ddpm: {
+    title: 'Denoising Diffusion Probabilistic Models',
+    by: 'Jonathan Ho, Ajay Jain, and Pieter Abbeel', url: 'https://arxiv.org/pdf/2006.11239.pdf',
+  },
+  vit: {
+    title: 'An Image is Worth 16x16 Words: Transformers for Image Recognition at Scale',
+    by: 'Alexey Dosovitskiy et al.', url: 'https://arxiv.org/pdf/2010.11929.pdf',
+  },
+  clip: {
+    title: 'Learning Transferable Visual Models From Natural Language Supervision',
+    by: 'Alec Radford et al.', url: 'https://arxiv.org/pdf/2103.00020.pdf',
+  },
+  mae: {
+    title: 'Masked Autoencoders Are Scalable Vision Learners',
+    by: 'Kaiming He et al.', url: 'https://arxiv.org/pdf/2111.06377.pdf',
+  },
+  ldm: {
+    title: 'High-Resolution Image Synthesis with Latent Diffusion Models',
+    by: 'Robin Rombach, Andreas Blattmann, Dominik Lorenz, Patrick Esser, and Björn Ommer', url: 'https://arxiv.org/pdf/2112.10752.pdf',
+  },
+  dit: {
+    title: 'Scalable Diffusion Models with Transformers',
+    by: 'William Peebles and Saining Xie', url: 'https://arxiv.org/pdf/2212.09748.pdf',
+  },
+  sam: {
+    title: 'Segment Anything',
+    by: 'Alexander Kirillov et al.', url: 'https://arxiv.org/pdf/2304.02643.pdf',
+  },
+  llava: {
+    title: 'Visual Instruction Tuning',
+    by: 'Haotian Liu, Chunyuan Li, Qingyang Wu, and Yong Jae Lee', url: 'https://arxiv.org/pdf/2304.08485.pdf',
+  },
 };
 
 export function linkedPaper(id: keyof typeof linked) {

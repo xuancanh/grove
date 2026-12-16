@@ -1,6 +1,6 @@
 # Grove reading lists
 
-49 public lists across 12 topics from 33 sources, with 1085 entries in published order.
+55 public lists across 13 topics from 39 sources, with 1176 entries in published order.
 A work can appear on more than one published list. A multi-volume work uses one position when the source lists it as a set.
 
 Follow a title to the original publication. Use the path in the last column to open the list in Grove.
@@ -8,6 +8,13 @@ Editions outside Grove link directly to DRM-free or watermarked stores where ava
 
 | Topic | Original publication | Source | Series | Coverage | In Grove | Grove path |
 | --- | --- | --- | --- | --- | ---: | --- |
+| AI & machine learning | [Foundations of AI, Statistical Learning & Deep Learning](https://neurips.cc/) | NeurIPS & ICML | Origins, learning theory & neural architectures | 18 papers | 10 | `/c/ai-ml-foundations` |
+| AI & machine learning | [Large Language Models: Scaling, Alignment & Reasoning](https://web.stanford.edu/class/cs224n/) | Stanford CS224N | Pretraining, scaling laws, RLHF, RAG & reasoning | 15 papers | 0 | `/c/llms-scaling-alignment` |
+| AI & machine learning | [Large-Scale AI Training Infrastructure & Parallelism](https://cs336.stanford.edu/) | Stanford CS336 | Distributed training, accelerators & cluster resiliency | 19 papers | 19 | `/c/llm-training-infrastructure` |
+| AI & machine learning | [LLM Inference, Attention Kernels & Serving Systems](https://mlsys.org/) | MLSys | Attention kernels, KV-cache & disaggregated serving | 16 papers | 16 | `/c/llm-serving-inference` |
+| AI & machine learning | [Open Machine Learning, Deep Learning & NLP Textbooks](https://d2l.ai/) | Open Access | Author-published free AI & ML books | 16 books | 5 | `/c/open-ai-ml-textbooks` |
+| AI & machine learning | [Reinforcement Learning, Vision, Diffusion & Multimodal AI](https://iclr.cc/) | ICLR & CVPR | Deep RL, vision transformers, diffusion & multimodal models | 12 papers | 1 | `/c/rl-vision-multimodal-generative` |
+| AI & machine learning | [Vector Search, Embeddings & Information Retrieval](https://sigir.org/) | ACM SIGIR | Web search, ANN graphs, quantization & neural retrieval | 15 papers | 15 | `/c/vector-search-retrieval` |
 | Biography & memoir | [Classic Autobiographies & Memoirs](https://standardebooks.org/subjects/autobiography) | Standard Ebooks | Autobiography · Public domain | 13 books | 13 | `/c/classic-autobiographies` |
 | Biography & memoir | [Classic Biographies](https://standardebooks.org/subjects/biography) | Standard Ebooks | Biography · Public domain | 7 books | 7 | `/c/classic-biographies` |
 | Business & economics | [Classics of Political Economy](https://oll.libertyfund.org/) | Online Library of Liberty | Foundational economic texts | 8 books | 8 | `/c/political-economy-classics` |
@@ -17,10 +24,9 @@ Editions outside Grove link directly to DRM-free or watermarked stores where ava
 | Computers & technology | [Cloud Storage, Key-Value Stores & Distributed SQL](https://sigmod.org/sigmod-awards/sigmod-test-of-time-award/) | ACM SIGMOD | File systems, object stores, KV stores & distributed SQL | 17 papers | 17 | `/c/cloud-storage-distributed-sql` |
 | Computers & technology | [Distributed Systems](https://pdos.csail.mit.edu/6.824/schedule.html) | MIT | 6.5840 · Spring 2026 | 17 papers | 12 | `/c/mit-65840-spring-2026` |
 | Computers & technology | [Distributed Systems Foundations, CAP & Impossibility](https://www.podc.org/dijkstra/) | ACM PODC | Impossibility results, consistency & consensus | 18 papers | 18 | `/c/distributed-theory-consensus` |
-| Computers & technology | [LLM Training, Serving & Vector Search](https://cs336.stanford.edu/) | Stanford CS336 | ML systems & retrieval papers | 19 papers | 19 | `/c/llm-ml-systems` |
 | Computers & technology | [Modern Analytical & Cloud Databases](https://15721.courses.cs.cmu.edu/) | Carnegie Mellon University | 15-721 · Selected papers | 14 papers | 14 | `/c/cmu-15721-advanced-db` |
 | Computers & technology | [Networking, Cloud Infrastructure & Cluster Management](https://www.sigcomm.org/awards/test-of-time-paper-award) | ACM SIGCOMM | Transport, datacenter networks, virtualization & scheduling | 17 papers | 17 | `/c/networking-cloud-clusters` |
-| Computers & technology | [Open Machine Learning & Systems Bookshelf](https://d2l.ai/) | Open Access | Author-published free books | 15 books | 6 | `/c/open-ml-systems-books` |
+| Computers & technology | [Open Systems, Databases & Security Bookshelf](https://pages.cs.wisc.edu/~remzi/OSTEP/) | Systems Approach & OSTEP | Author-published free systems books | 14 books | 6 | `/c/open-systems-engineering-books` |
 | Computers & technology | [Papers for Software Engineers](https://github.com/facundoolano/software-papers) | Facundo Olano | GitHub · 20 sections | 148 papers | 131 | `/c/papers-for-software-engineers` |
 | Computers & technology | [Readings in Database Systems (“The Red Book”)](https://www.redbook.io/) | The Red Book | 5th Edition · Bailis, Hellerstein & Stonebraker | 16 papers | 15 | `/c/red-book-databases` |
 | Computers & technology | [Reliability, Failure Modes, Observability & Formal Methods](https://www.usenix.org/conferences/test-of-time) | USENIX | Fault tolerance, tracing, profiling & verification | 18 papers | 18 | `/c/reliability-observability-verification` |

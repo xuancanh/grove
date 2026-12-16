@@ -5,8 +5,8 @@ import { ebooks } from './ebooks';
 import { sets } from './sets';
 
 export const topics = [
-  'Biography & memoir', 'Business & economics', 'Computers & technology', 'History',
-  'Literature & fiction', 'Mystery, thriller & horror', 'Philosophy', 'Poetry & drama',
+  'AI & machine learning', 'Biography & memoir', 'Business & economics', 'Computers & technology',
+  'History', 'Literature & fiction', 'Mystery, thriller & horror', 'Philosophy', 'Poetry & drama',
   'Politics & society', 'Psychology', 'Science & math', 'Science fiction & fantasy',
 ] as const;
 export type Topic = typeof topics[number];

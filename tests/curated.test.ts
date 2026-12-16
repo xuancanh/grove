@@ -26,11 +26,11 @@ function collection(id: string) {
   return result;
 }
 
-test('published lists have one public route per source, with all 12 standard topics on page one', () => {
-  assert.equal(topics.length, 12);
+test('published lists have one public route per source, with all 13 topics represented up front', () => {
+  assert.equal(topics.length, 13);
   assert.equal(new Set(curated.map((c) => c.url)).size, curated.length);
   assert.equal(new Set(curated.map((c) => c.id)).size, curated.length);
-  assert.equal(new Set(curated.slice(0, 12).map((c) => c.topic)).size, 12);
+  assert.equal(new Set(curated.slice(0, 13).map((c) => c.topic)).size, 13);
   assert.deepEqual(new Set(curated.map((c) => c.topic)), new Set(topics));
   for (const topic of topics) assert.ok(curated.filter((c) => c.topic === topic).length >= 2, topic);
   for (const book of starters) assert.ok(findCollections(book.title).length, book.title);
@@ -119,19 +119,27 @@ test('every advertised 100 has all 100 entries, including books beyond the first
   assert.equal(collection('guardian-nonfiction').picks[45].startAt, 'The Waste Land');
 });
 
-test('systems, database, theory, and ML paper shelves resolve cleanly to Grove guided papers', () => {
-  const shelves = [
+test('systems, database, theory, and AI/ML paper shelves resolve cleanly to Grove or open arXiv PDFs', () => {
+  const inGroveShelves = [
     'distributed-theory-consensus', 'red-book-databases', 'cmu-15721-advanced-db',
-    'sigops-hall-of-fame', 'llm-ml-systems', 'networking-cloud-clusters',
+    'sigops-hall-of-fame', 'llm-training-infrastructure', 'llm-serving-inference',
+    'vector-search-retrieval', 'networking-cloud-clusters',
     'reliability-observability-verification', 'stream-batch-dataflow',
     'cloud-storage-distributed-sql', 'caching-indexing-structures', 'security-runtimes-p2p',
   ];
-  for (const id of shelves) {
+  for (const id of inGroveShelves) {
     const list = collection(id);
     assert.equal(list.format, 'Papers', id);
     assert.equal(list.downloadable, list.picks.length, id);
     assert.ok(list.inGrove >= list.picks.length - 1, id);
   }
+  for (const id of ['ai-ml-foundations', 'llms-scaling-alignment', 'rl-vision-multimodal-generative']) {
+    const list = collection(id);
+    assert.equal(list.format, 'Papers', id);
+    assert.equal(list.downloadable, list.picks.length, id);
+    assert.equal(list.inGrove + (list.access['Free online'] ?? 0), list.picks.length, id);
+  }
+  assert.equal(findCollections('', 'AI & machine learning').length, 7);
   const foundations = collection('distributed-theory-consensus');
   assert.ok(foundations.picks.some((p) => p.ref === 'paper:brewer-s-conjecture-and-the-feasibility-of-cap-2002'));
   assert.ok(foundations.picks.some((p) => p.ref === 'paper:impossibility-of-distributed-consensus-with-one-1985'));

@@ -7,6 +7,7 @@ import '../../styles/curated.css';
 
 // Dark cloth, light endpaper and a foil detail for each section of the library.
 const palette: Record<Topic, [string, string, string]> = {
+  'AI & machine learning': ['#29304b', '#a2b8ce', '#dfd7a2'],
   'Biography & memoir': ['#683c35', '#dbb09c', '#ffce9d'],
   'Business & economics': ['#293e34', '#a2c5ac', '#e4c697'],
   'Computers & technology': ['#203e4b', '#96b7c1', '#a8d9d4'],

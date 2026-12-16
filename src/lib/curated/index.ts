@@ -1,4 +1,5 @@
 import { paperById } from '../papers/catalog';
+import { ai } from './ai';
 import { canons } from './canons';
 import { australianEdition, ebookDetails, fadedPage } from './ebooks';
 import { accessFor, entryFilter, hasOpenFile, matchesAccess, openFiles, type Access } from './links';
@@ -38,32 +39,35 @@ function collection(list: Selection): PublicCollection {
   };
 }
 
-// Interleave all 12 standard topics across the Discover grid. Never change the sequence within a source.
-const all = [...published, ...canons, ...systems, ...recommendations, software].map(collection);
+// Interleave all 13 standard topics across the Discover grid. Never change the sequence within a source.
+const all = [...published, ...canons, ...systems, ...ai, ...recommendations, software].map(collection);
 const byId = new Map(all.map((list) => [list.id, list]));
 if (byId.size !== all.length) throw new Error('Duplicate reading list ID');
 export const curatedById = (id: string) => byId.get(id);
 const front = [
-  // Page 1: all 12 standard book topics represented once
-  'columbia-lit-hum', 'distributed-theory-consensus', 'st-johns-philosophy',
-  'loc-america', 'open-math-cs', 'modern-drm-free-scifi',
-  'gothic-weird-fiction', 'classic-autobiographies', 'western-epic-poetry',
-  'political-economy-classics', 'guardian-nonfiction', 'classics-of-psychology',
-  // Page 2: second wave across all 12 topics
-  'llm-ml-systems', 'guardian-novels', 'early-science-fiction',
-  'classic-detective-mystery', 'red-book-databases', 'ancient-historians',
+  // First 13 cards: all 13 standard topics represented once
+  'ai-ml-foundations', 'distributed-theory-consensus', 'columbia-lit-hum',
+  'st-johns-philosophy', 'loc-america', 'open-math-cs',
+  'modern-drm-free-scifi', 'gothic-weird-fiction', 'classic-autobiographies',
+  'western-epic-poetry', 'political-economy-classics', 'guardian-nonfiction',
+  'classics-of-psychology',
+  // Second wave across all 13 topics
+  'llms-scaling-alignment', 'red-book-databases', 'guardian-novels',
+  'early-science-fiction', 'classic-detective-mystery', 'ancient-historians',
   'landmarks-of-science', 'yale-plsc-114', 'core-econ',
   'essential-poetry', 'classic-essays-criticism', 'five-books-behavioral-science',
+  'classic-biographies',
   // Remaining collections
-  'mit-65840-spring-2026', 'reliability-observability-verification', 'penguin-classics',
-  'networking-cloud-clusters', 'classic-biographies', 'natural-history-exploration',
-  'cloud-storage-distributed-sql', 'classic-drama', 'drm-free-software-classics',
-  'stream-batch-dataflow', 'classic-short-fiction', 'five-books-stoicism',
-  'caching-indexing-structures', 'classic-fantasy-folklore', 'sigops-hall-of-fame',
-  'hardboiled-noir-espionage', 'security-runtimes-p2p', 'modern-library-novels',
-  'cmu-15721-advanced-db', 'revolutions-modern-history', 'teach-yourself-cs',
-  'american-civic-thought', 'papers-for-software-engineers', 'five-books-chinese-philosophy',
-  'open-ml-systems-books',
+  'llm-training-infrastructure', 'mit-65840-spring-2026', 'penguin-classics',
+  'llm-serving-inference', 'reliability-observability-verification', 'natural-history-exploration',
+  'vector-search-retrieval', 'networking-cloud-clusters', 'classic-drama',
+  'rl-vision-multimodal-generative', 'cloud-storage-distributed-sql', 'drm-free-software-classics',
+  'open-ai-ml-textbooks', 'stream-batch-dataflow', 'classic-short-fiction',
+  'five-books-stoicism', 'caching-indexing-structures', 'classic-fantasy-folklore',
+  'sigops-hall-of-fame', 'hardboiled-noir-espionage', 'security-runtimes-p2p',
+  'modern-library-novels', 'cmu-15721-advanced-db', 'revolutions-modern-history',
+  'teach-yourself-cs', 'american-civic-thought', 'papers-for-software-engineers',
+  'five-books-chinese-philosophy', 'open-systems-engineering-books',
 ];
 function requireList(id: string) {
   const entry = byId.get(id);
@@ -72,7 +76,7 @@ function requireList(id: string) {
 }
 export const curated = [...new Set([...front, ...byId.keys()])].map(requireList);
 export const featured = [
-  'distributed-theory-consensus', 'columbia-lit-hum', 'llm-ml-systems', 'modern-drm-free-scifi', 'red-book-databases',
+  'ai-ml-foundations', 'distributed-theory-consensus', 'llms-scaling-alignment', 'columbia-lit-hum', 'modern-drm-free-scifi',
 ].map(requireList);
 export const sources = [...new Set(curated.map((c) => c.source))].sort();
 export const formats = ['Books', 'Papers', 'Short stories'] as const;
