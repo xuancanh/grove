@@ -26,12 +26,13 @@ function collection(id: string) {
   return result;
 }
 
-test('published lists have one public route per source, with a varied first page', () => {
-  assert.ok(sources.includes('Goodreads'));
+test('published lists have one public route per source, with all 12 standard topics on page one', () => {
+  assert.equal(topics.length, 12);
   assert.equal(new Set(curated.map((c) => c.url)).size, curated.length);
   assert.equal(new Set(curated.map((c) => c.id)).size, curated.length);
-  assert.equal(new Set(curated.slice(0, 24).map((c) => c.topic)).size, 24);
+  assert.equal(new Set(curated.slice(0, 12).map((c) => c.topic)).size, 12);
   assert.deepEqual(new Set(curated.map((c) => c.topic)), new Set(topics));
+  for (const topic of topics) assert.ok(curated.filter((c) => c.topic === topic).length >= 2, topic);
   for (const book of starters) assert.ok(findCollections(book.title).length, book.title);
   for (const c of featured) assert.equal(collection(c.id), c);
   for (const c of curated) {
@@ -67,25 +68,27 @@ test('public lists do not repeat the same selection under multiple names', () =>
   }
 });
 
-test('published short stories and open economics texts link directly to the prize and publisher', () => {
-  const stories = collection('caine-2026');
-  assert.equal(stories.count, '5 short stories');
+test('short stories, open economics, and DRM-free lists expose direct links and open file filters', () => {
+  const stories = collection('classic-short-fiction');
+  assert.equal(stories.count, '9 short stories');
+  assert.equal(stories.inGrove, 9);
   assert.ok(findCollections('', '', '', 'Short stories').includes(stories));
   assert.ok(!findCollections('', '', '', 'Books').includes(stories));
-  for (const item of stories.picks) {
-    assert.equal(externalAction(item.ref), 'Free PDF');
-    assert.match(externalReading(item.ref)!, /^https:\/\/www\.caineprize\.com\/s\/.+\.pdf$/);
-  }
   const texts = collection('core-econ');
   assert.equal(texts.access['Free online'], 9);
   assert.equal(texts.picks.filter((p) => externalAction(p.ref) === 'Free EPUB').length, 6);
-  assert.ok(findCollections('', 'Economics', '', 'All free').includes(texts));
-  assert.equal(collection('gutenberg-shelf-102').excerpt, 'Top 6');
+  assert.ok(findCollections('', 'Business & economics', '', 'All free').includes(texts));
+  const drmFreeSciFi = collection('modern-drm-free-scifi');
+  assert.equal(drmFreeSciFi.downloadable, drmFreeSciFi.picks.length);
+  assert.ok(drmFreeSciFi.picks.every((p) => hasOpenFile(p.ref)));
+  const drmFreeSoftware = collection('drm-free-software-classics');
+  assert.equal(drmFreeSoftware.downloadable, drmFreeSoftware.picks.length);
+  assert.ok(drmFreeSoftware.picks.every((p) => hasOpenFile(p.ref)));
 });
 
 test('uploaded files are offered for a matching title and author without changing the public link', () => {
   const book = { id: 'upload-1', title: 'TO KILL A MOCKINGBIRD', author: 'Harper Lee', status: 'reading' as const, ownerId: 'local', currentChapter: 4 };
-  const ref = collection('goodreads-264').picks[0].ref;
+  const ref = collection('penguin-classics').picks[1].ref;
   const pdf = { id: 'mine-1', title: book.title, authors: book.author };
   assert.equal(ownedEditions([book], [pdf])(ref)?.path, '/read/upload-1/4');
   assert.equal(ownedEditions([book], [], [book])(ref)?.add, undefined);
@@ -104,7 +107,6 @@ test('every advertised 100 has all 100 entries, including books beyond the first
     'guardian-nonfiction': 'King James Bible: The Authorised Version',
     'penguin-classics': 'Hard Times',
     'modern-library-novels': 'The Magnificent Ambersons',
-    'gutenberg-2026-12-13': 'Short Stories by Chekhov',
   };
   for (const c of curated.filter((c) => /\b100\b/.test(c.title))) {
     assert.equal(c.picks.length, 100, c.id);
@@ -115,28 +117,20 @@ test('every advertised 100 has all 100 entries, including books beyond the first
   assert.equal(collection('penguin-classics').picks[49].title, 'East of Eden');
   assert.equal(collection('guardian-novels').picks[55].title, 'Brave New World');
   assert.equal(collection('guardian-nonfiction').picks[45].startAt, 'The Waste Land');
-  assert.equal(collection('gutenberg-2026-12-13').inGrove, 100);
 });
 
-test('Goodreads excerpts retain source record IDs and vote order, separately from the reading link', () => {
-  const lists = findCollections('', '', 'Goodreads');
-  assert.ok(lists.length >= 10);
-  for (const list of lists) {
-    assert.equal(list.excerpt, 'Top ' + list.picks.length);
-    assert.ok(list.ranked);
-    assert.ok(list.url.startsWith('https://www.goodreads.com/list/show/' + list.id.slice(10) + '.'));
-    for (const pick of list.picks) {
-      assert.ok(pick.goodreadsId && pick.goodreadsId > 0);
-      assert.notEqual(externalReading(pick.ref), goodreadsUrl(pick.goodreadsId));
-    }
+test('systems, database, and ML paper shelves resolve cleanly to Grove guided papers', () => {
+  for (const id of ['red-book-databases', 'cmu-15721-advanced-db', 'sigops-hall-of-fame', 'llm-ml-systems']) {
+    const list = collection(id);
+    assert.equal(list.format, 'Papers', id);
+    assert.equal(list.downloadable, list.picks.length, id);
+    assert.ok(list.inGrove >= list.picks.length - 1, id);
   }
-  const top = collection('goodreads-264').picks;
-  assert.deepEqual(top.map((p) => p.goodreadsId), [2657, 1885, 48855, 3, 61439040, 170448, 157993, 4671, 5107, 33]);
-  assert.equal(top[1].title, 'Pride and Prejudice');
-  assert.equal(top[7].title, 'The Great Gatsby');
-  assert.equal(collection('goodreads-36').picks[11].goodreadsId, 2547);
-  assert.equal(externalAction(top[0].ref), 'Buy ebook');
-  assert.equal(externalReading(top[1].ref), undefined);
+  const tycs = collection('teach-yourself-cs');
+  assert.equal(tycs.picks.length, 9);
+  assert.equal(tycs.inGrove + (tycs.access['Free online'] ?? 0) + (tycs.access['Buy ebook'] ?? 0), 9);
+  assert.equal(tycs.downloadable, 5);
+  assert.ok(tycs.picks.filter((p) => accessFor(p.ref) === 'Buy ebook').every((p) => hasOpenFile(p.ref)));
 });
 
 function checkEdition(p: ReadingPick) {
@@ -176,26 +170,26 @@ test('every published entry resolves to Grove, a real set of volumes, or a speci
     assert.equal(externalReading(ref), undefined);
     assert.equal(volumesFor(ref), undefined);
   }
-  assert.equal(externalAction('ebook:onLisp'), 'Free PDF');
   assert.match(ebookDetails('ebook:codeComplete')!, /EPUB & PDF/);
   assert.match(ebookDetails('ebook:alienClay')!, /DRM-free/);
+  assert.match(ebookDetails('ebook:ddia')!, /DRM-free/);
+  assert.match(ebookDetails('ebook:pragmaticProgrammer')!, /DRM-free/);
   assert.equal(volumesFor(collection('guardian-nonfiction').picks[65].ref)?.length, 4);
   assert.equal(volumesFor('set:sherlockHolmes')?.length, 9);
-  assert.equal(accessFor('set:designAndUml'), 'Buy ebook');
-  assert.equal(accessFor('set:aliceBooks'), 'In Grove');
+  assert.equal(accessFor('set:artOfComputerProgramming'), 'Buy ebook');
+  assert.equal(accessFor('set:sherlockHolmes'), 'In Grove');
 });
 
 test('Open EPUB/PDF includes complete downloadable sets and excludes protected, app-only and unverified editions', () => {
   for (const ref of [
-    'ebook:endersGame', 'ebook:codeComplete', 'ebook:onLisp', 'set:artOfComputerProgramming',
-    'set:sherlockHolmes', 'source:raftExtended', 'pg:1342', 'ebook:algorithmDesignManual',
+    'ebook:endersGame', 'ebook:ddia', 'ebook:threeBodyProblem', 'ebook:pragmaticProgrammer', 'ebook:howLinuxWorks',
+    'ebook:codeComplete', 'set:artOfComputerProgramming', 'set:sherlockHolmes', 'source:raftExtended',
+    'pg:1342', 'ebook:algorithmDesignManual',
   ]) assert.ok(hasOpenFile(ref), ref);
   for (const ref of [
-    'ebook:toKillAMockingbird', 'ebook:wideSargassoSea', 'ebook:newStoicism', 'ebook:howlAndOtherPoems',
-    'ebook:twoHeadedDoctor', 'set:designAndUml', 'source:go', 'ebook:unknown',
+    'ebook:toKillAMockingbird', 'ebook:wideSargassoSea', 'ebook:newStoicism',
+    'source:go', 'ebook:unknown',
   ]) assert.ok(!hasOpenFile(ref), ref);
-  assert.equal(externalAction('ebook:twoHeadedDoctor'), 'Preorder');
-  assert.equal(externalAction('ebook:applyingUmlAndPatterns'), 'Read online');
   assert.equal(externalAction('ebook:wideSargassoSea'), 'Borrow ebook');
   assert.equal(externalAction('ebook:bookOfCommonPrayer'), 'Free PDF');
   for (const [id, count] of [['americanDictionaryOfTheEnglishLanguage', 2], ['dictionaryOfTheEnglishLanguage', 2], ['tourThroughTheWholeIslandOf', 4]] as const) {
@@ -208,7 +202,7 @@ test('Open EPUB/PDF includes complete downloadable sets and excludes protected, 
   assert.equal(externalAction('paper:recovery-oriented-computing-roc-motivation-defin-2002'), 'Free PDF');
   assert.equal(volumesFor('set:artOfComputerProgramming')?.length, 4);
   assert.equal(findCollections('To Kill a Mockingbird', '', '', openFiles).length, 0);
-  assert.ok(findCollections('Ender’s Game', '', 'Goodreads', openFiles).includes(collection('goodreads-3')));
+  assert.ok(findCollections('Ender’s Game', '', 'Tor Books', openFiles).includes(collection('modern-drm-free-scifi')));
   assert.deepEqual(findCollections('', '', '', openFiles), curated.filter((l) => l.picks.some((p) => hasOpenFile(p.ref))));
   for (const list of curated) {
     assert.equal(list.downloadable, list.picks.filter((p) => hasOpenFile(p.ref)).length);
@@ -229,13 +223,13 @@ test('regional downloads keep the store link and identify the Canadian edition s
   assert.equal(fadedPage('ebook:toKillAMockingbird'), undefined);
   assert.equal(fadedPage('ebook:__proto__'), undefined);
   assert.equal(fadedPage('paper:book1984'), undefined);
-  const sciFi = collection('goodreads-3');
+  const sciFi = collection('early-science-fiction');
   assert.ok(findCollections('Faded Page 1984', '', '', openFiles).includes(sciFi));
   assert.ok(!findCollections('1984', '', '', 'All free').includes(sciFi));
   const row = publicListsCsv([sciFi]).split('\r\n').find((s) => s.includes(canada))!;
   assert.ok(row.includes('"Canada"') && row.includes(externalReading(ref)!));
   const regional = Object.keys(ebooks).map((key) => fadedPage('ebook:' + key)).filter(Boolean);
-  assert.ok(regional.length >= 27);
+  assert.ok(regional.length >= 28);
   assert.equal(new Set(regional).size, regional.length);
 });
 
@@ -278,9 +272,9 @@ test('one Olano list preserves all original sections and MIT retains the assigne
 test('search supports sources, topics, accents, paper names and availability without mixing unrelated works', () => {
   assert.deepEqual(findCollections('MIT raft').map((c) => c.id), ['mit-65840-spring-2026']);
   assert.ok(findCollections('garcia marquez').includes(collection('penguin-classics')));
-  assert.ok(findCollections('nineteen eighty-four').includes(collection('goodreads-264')));
+  assert.ok(findCollections('nineteen eighty-four').includes(collection('early-science-fiction')));
   assert.ok(findCollections('GFS', '', '', 'Papers').includes(collection('mit-65840-spring-2026')));
-  assert.ok(findCollections('jane eyre', 'Gothic', 'Goodreads').includes(collection('goodreads-1230')));
+  assert.ok(findCollections('jane eyre', 'Mystery, thriller & horror', 'Standard Ebooks').includes(collection('gothic-weird-fiction')));
   assert.deepEqual(findCollections('Orwell Gatsby'), []);
   assert.ok(matchesPick(collection('guardian-nonfiction').picks[45], 'TS Eliot'));
   assert.deepEqual(findCollections('To Kill a Mockingbird', '', '', 'In Grove'), []);

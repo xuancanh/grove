@@ -1,53 +1,55 @@
 # Grove reading lists
 
-40 public lists across 26 topics from 23 sources, with 947 entries in published order.
+42 public lists across 12 topics from 26 sources, with 967 entries in published order.
 A work can appear on more than one published list. A multi-volume work uses one position when the source lists it as a set.
 
 Follow a title to the original publication. Use the path in the last column to open the list in Grove.
-Goodreads votes and Project Gutenberg downloads are snapshots. The list page gives the date and explains any selection.
+Editions outside Grove link directly to DRM-free or watermarked stores where available, alongside regional public-domain archives.
 
 | Topic | Original publication | Source | Series | Coverage | In Grove | Grove path |
 | --- | --- | --- | --- | --- | ---: | --- |
-| African writing | [The Caine Prize for African Writing](https://www.caineprize.com/shortlist) | The Caine Prize | 2026 shortlist | 5 short stories | 0 | `/c/caine-2026` |
-| Art & design | [Books in Art](https://www.gutenberg.org/ebooks/bookshelf/11?sort_order=downloads) | Project Gutenberg | Bookshelf · Downloads | Top 10 | 10 | `/c/gutenberg-shelf-11` |
-| Astronomy | [Books in Astronomy](https://www.gutenberg.org/ebooks/bookshelf/101?sort_order=downloads) | Project Gutenberg | Bookshelf · Downloads | Top 10 | 10 | `/c/gutenberg-shelf-101` |
-| Business | [The Best Business Books of 2025](https://fivebooks.com/best-books/best-business-books-2025-andrew-hill/) | Five Books | Financial Times · Andrew Hill | 6 books | 0 | `/c/ft-business-2025` |
-| Classics | [100 must-read classics, as chosen by our readers](https://www.penguin.co.uk/discover/articles/100-must-read-classic-books) | Penguin Books | Reader recommendations · 2026 | 100 books | 55 | `/c/penguin-classics` |
-| Classics | [The 100 best novels written in English](https://www.theguardian.com/books/2015/aug/17/the-100-best-novels-written-in-english-the-full-list) | The Guardian | Robert McCrum · 2015 | 100 books | 55 | `/c/guardian-novels` |
-| Classics | [Top 100 EBooks](https://www.gutenberg.org/browse/scores/top#books-last7) | Project Gutenberg | Seven-day downloads · 13 December 2026 | 100 books | 100 | `/c/gutenberg-2026-12-13` |
-| Economics | [CORE Econ ebooks](https://www.core-econ.org/ebooks/) | CORE Econ | English editions | 9 books | 0 | `/c/core-econ` |
-| Fiction | [100 Best Novels](https://sites.prh.com/modern-library-top-100) | Modern Library | Modern Library Board | 100 books | 41 | `/c/modern-library-novels` |
-| Fiction | [Books That Everyone Should Read At Least Once](https://www.goodreads.com/list/show/264.Books_That_Everyone_Should_Read_At_Least_Once) | Goodreads | Listopia · Community vote | Top 10 | 2 | `/c/goodreads-264` |
-| Food | [Baking and Desserts](https://www.jamesbeard.org/stories/announcing-the-2024-media-award-nominees) | James Beard Foundation | 2024 Book Awards · Nominees | 3 books | 0 | `/c/james-beard-2024` |
-| Gothic | [Best Gothic Books of All Time](https://www.goodreads.com/list/show/1230.Best_Gothic_Books_of_All_Time) | Goodreads | Listopia · Community vote | Top 10 | 7 | `/c/goodreads-1230` |
-| Graphic novels | [Best Graphic Novels for Adults](https://www.ala.org/gncrt/lists/bgna-2025) | American Library Association | 2025 Top Ten | 10 books | 0 | `/c/ala-graphic-2025` |
-| Health | [Wellcome Book Prize](https://wokinghamboroughlibraries.wordpress.com/2019/03/21/wellcome-book-prize-announces-2019-shortlist/) | Wokingham Borough Libraries | 2019 shortlist | 6 books | 0 | `/c/wellcome-2019` |
-| History & society | [Books That Shaped America](https://www.loc.gov/exhibits/books-that-shaped-america/) | Library of Congress | Exhibition · 1850–1950 | 30 selected | 30 | `/c/loc-america` |
-| History & society | [The 100 best nonfiction books of all time](https://www.theguardian.com/books/2017/dec/31/the-100-best-nonfiction-books-of-all-time-the-full-list) | The Guardian | Robert McCrum · 2017 | 100 books | 50 | `/c/guardian-nonfiction` |
-| History & society | [Women’s Prize for Non-Fiction](https://womensprize.com/announcing-the-2025-womens-prize-for-non-fiction-shortlist/) | Women’s Prize | 2025 shortlist | 6 books | 0 | `/c/womens-prize-2025` |
-| Mathematics | [Books in Mathematics](https://www.gutenberg.org/ebooks/bookshelf/102?sort_order=downloads) | Project Gutenberg | Bookshelf · Downloads | Top 6 | 6 | `/c/gutenberg-shelf-102` |
-| Music | [Penderyn Music Book Prize](https://www.penderynprize.com/2025.html) | Penderyn Music Book Prize | 2025 shortlist | 6 books | 0 | `/c/penderyn-2025` |
-| Mystery | [The Best British Crime/Mystery Fiction](https://www.goodreads.com/list/show/1411.The_Best_British_Crime_Mystery_Fiction) | Goodreads | Listopia · Community vote | Top 10 | 4 | `/c/goodreads-1411` |
-| Nature | [The Wainwright Prize for Nature Writing](https://wainwrightprize.com/news/2025-shortlists-announced/) | Wainwright Prize | 2025 shortlist | 7 books | 0 | `/c/wainwright-2025` |
+| Biography & memoir | [Classic Autobiographies & Memoirs](https://standardebooks.org/subjects/autobiography) | Standard Ebooks | Autobiography · Public domain | 13 books | 13 | `/c/classic-autobiographies` |
+| Biography & memoir | [Classic Biographies](https://standardebooks.org/subjects/biography) | Standard Ebooks | Biography · Public domain | 7 books | 7 | `/c/classic-biographies` |
+| Business & economics | [Classics of Political Economy](https://oll.libertyfund.org/) | Online Library of Liberty | Foundational economic texts | 8 books | 8 | `/c/political-economy-classics` |
+| Business & economics | [CORE Econ ebooks](https://www.core-econ.org/ebooks/) | CORE Econ | English editions | 9 books | 0 | `/c/core-econ` |
+| Computers & technology | [ACM SIGOPS Hall of Fame](https://www.sigops.org/awards/hof/) | ACM SIGOPS | Selected operating & distributed systems classics | 14 papers | 14 | `/c/sigops-hall-of-fame` |
+| Computers & technology | [Distributed Systems](https://pdos.csail.mit.edu/6.824/schedule.html) | MIT | 6.5840 · Spring 2026 | 17 papers | 12 | `/c/mit-65840-spring-2026` |
+| Computers & technology | [LLM Training, Serving & Vector Search](https://cs336.stanford.edu/) | Stanford CS336 | ML systems & retrieval papers | 19 papers | 19 | `/c/llm-ml-systems` |
+| Computers & technology | [Modern Analytical & Cloud Databases](https://15721.courses.cs.cmu.edu/) | Carnegie Mellon University | 15-721 · Selected papers | 14 papers | 14 | `/c/cmu-15721-advanced-db` |
+| Computers & technology | [Open Machine Learning & Systems Bookshelf](https://d2l.ai/) | Open Access | Author-published free books | 15 books | 6 | `/c/open-ml-systems-books` |
+| Computers & technology | [Papers for Software Engineers](https://github.com/facundoolano/software-papers) | Facundo Olano | GitHub · 20 sections | 148 papers | 131 | `/c/papers-for-software-engineers` |
+| Computers & technology | [Readings in Database Systems (“The Red Book”)](https://www.redbook.io/) | The Red Book | 5th Edition · Bailis, Hellerstein & Stonebraker | 16 papers | 15 | `/c/red-book-databases` |
+| Computers & technology | [Software Engineering Classics (DRM-Free)](https://pragprog.com/titles/tpp20/) | Pragmatic & InformIT | DRM-free & watermarked editions | 11 books | 0 | `/c/drm-free-software-classics` |
+| Computers & technology | [Teach Yourself Computer Science](https://teachyourselfcs.com/) | Teach Yourself CS | 9 core subjects | 9 books | 3 | `/c/teach-yourself-cs` |
+| History | [Ancient & Classical History](https://en.wikisource.org/wiki/The_Harvard_Classics) | Harvard Classics | Greece & Rome | 8 books | 8 | `/c/ancient-historians` |
+| History | [Books That Shaped America](https://www.loc.gov/exhibits/books-that-shaped-america/) | Library of Congress | Exhibition · 1850–1950 | 30 selected | 30 | `/c/loc-america` |
+| History | [Revolutions & Modern History](https://www.opensyllabus.org/) | Open Syllabus | Primary historical texts | 9 books | 7 | `/c/revolutions-modern-history` |
+| Literature & fiction | [100 Best Novels](https://sites.prh.com/modern-library-top-100) | Modern Library | Modern Library Board | 100 books | 41 | `/c/modern-library-novels` |
+| Literature & fiction | [100 must-read classics, as chosen by our readers](https://www.penguin.co.uk/discover/articles/100-must-read-classic-books) | Penguin Books | Reader recommendations · 2026 | 100 books | 55 | `/c/penguin-classics` |
+| Literature & fiction | [Literature Humanities](https://www.college.columbia.edu/core/classes/lit-hum) | Columbia University | Core Curriculum · Classics selection | 15 books | 15 | `/c/columbia-lit-hum` |
+| Literature & fiction | [Masters of Short Fiction](https://standardebooks.org/subjects/shorts) | Standard Ebooks | Short fiction · Public domain | 9 short stories | 9 | `/c/classic-short-fiction` |
+| Literature & fiction | [The 100 best novels written in English](https://www.theguardian.com/books/2015/aug/17/the-100-best-novels-written-in-english-the-full-list) | The Guardian | Robert McCrum · 2015 | 100 books | 55 | `/c/guardian-novels` |
+| Mystery, thriller & horror | [Classic Detective & Mystery Fiction](https://standardebooks.org/subjects/mystery) | Standard Ebooks | Mystery & detective | 11 books | 9 | `/c/classic-detective-mystery` |
+| Mystery, thriller & horror | [Gothic & Weird Fiction](https://standardebooks.org/subjects/horror) | Standard Ebooks | Horror & Gothic | 12 books | 11 | `/c/gothic-weird-fiction` |
+| Mystery, thriller & horror | [Noir, Crime & Espionage Classics](https://www.loa.org/) | Library of America | Crime & espionage landmarks | 7 books | 3 | `/c/hardboiled-noir-espionage` |
+| Philosophy | [Great Books of Philosophy](https://www.sjc.edu/academic-programs/undergraduate/great-books-reading-list) | St. John’s College | Great Books Reading List · Philosophy | 13 books | 13 | `/c/st-johns-philosophy` |
 | Philosophy | [Introduction to Political Philosophy](https://oyc.yale.edu/political-science/plsc-114) | Open Yale Courses | PLSC 114 · Steven B. Smith · Fall 2006 | 11 books | 11 | `/c/yale-plsc-114` |
 | Philosophy | [The Best Books on Stoicism](https://fivebooks.com/best-books/massimo-pigliucci-stoicism/) | Five Books | Recommended by Massimo Pigliucci | 5 books | 3 | `/c/five-books-stoicism` |
 | Philosophy | [The Best Chinese Philosophy Books](https://fivebooks.com/best-books/chinese-philosophy-michael-puett/) | Five Books | Recommended by Michael Puett | 5 books | 3 | `/c/five-books-chinese-philosophy` |
-| Poetry | [Best of Epic Poetry](https://www.goodreads.com/list/show/443.Best_of_Epic_Poetry) | Goodreads | Listopia · Community vote | Top 10 | 9 | `/c/goodreads-443` |
-| Poetry | [Best Poetry Books](https://www.goodreads.com/list/show/36.Best_Poetry_Books) | Goodreads | Listopia · Community vote | Top 15 | 9 | `/c/goodreads-36` |
+| Poetry & drama | [Classic Drama & Tragedy](https://standardebooks.org/subjects/drama) | Standard Ebooks | Drama · Public domain | 13 books | 13 | `/c/classic-drama` |
+| Poetry & drama | [Essential Poetry Collections](https://standardebooks.org/subjects/poetry) | Standard Ebooks | Poetry · Public domain | 13 books | 13 | `/c/essential-poetry` |
+| Poetry & drama | [Great Epic Poetry](https://standardebooks.org/collections/the-harvard-classics) | Harvard Classics | Epic & narrative verse | 10 books | 10 | `/c/western-epic-poetry` |
+| Politics & society | [Essays, Rhetoric & Social Criticism](https://standardebooks.org/subjects/nonfiction) | Standard Ebooks | Nonfiction & essays | 11 books | 10 | `/c/classic-essays-criticism` |
+| Politics & society | [Foundations of American Civic Thought](https://www.college.columbia.edu/core/classes/cc) | Columbia University | Contemporary Civilization · American texts | 9 books | 7 | `/c/american-civic-thought` |
+| Politics & society | [The 100 best nonfiction books of all time](https://www.theguardian.com/books/2017/dec/31/the-100-best-nonfiction-books-of-all-time-the-full-list) | The Guardian | Robert McCrum · 2017 | 100 books | 50 | `/c/guardian-nonfiction` |
+| Psychology | [Classics in the History of Psychology](https://psychclassics.yorku.ca/) | York University | Historical primary texts | 8 books | 8 | `/c/classics-of-psychology` |
 | Psychology | [The Best Books on Behavioral Science](https://fivebooks.com/best-books/behavioral-science-nicholas-epley/) | Five Books | Nicholas Epley | 5 books | 0 | `/c/five-books-behavioral-science` |
-| Science | [Best Science Books - Non-Fiction Only](https://www.goodreads.com/list/show/692.Best_Science_Books_Non_Fiction_Only) | Goodreads | Listopia · Community vote | Top 10 | 1 | `/c/goodreads-692` |
-| Science | [Royal Society Trivedi Science Book Prize](https://royalsociety.org/news/2025/08/shortlist-2025-royal-society-trivedi-science-book-prize/) | Royal Society | 2025 shortlist | 6 books | 0 | `/c/royal-society-2025` |
-| Science fiction & fantasy | [Best Science Fiction & Fantasy Books](https://www.goodreads.com/list/show/3.Best_Science_Fiction_Fantasy_Books) | Goodreads | Listopia · Community vote | Top 10 | 0 | `/c/goodreads-3` |
-| Science fiction & fantasy | [Hugo Awards · Best Novel](https://www.thehugoawards.org/hugo-history/2025-hugo-awards/) | Hugo Awards | 2025 finalists | 6 books | 0 | `/c/hugo-2025` |
-| Software | [Best programming books](https://www.goodreads.com/list/show/7359.Best_programming_books) | Goodreads | Listopia · Community vote | Top 10 | 1 | `/c/goodreads-7359` |
-| Software | [Papers for Software Engineers](https://github.com/facundoolano/software-papers) | Facundo Olano | GitHub · 20 sections | 148 papers | 131 | `/c/papers-for-software-engineers` |
-| Systems | [Distributed Systems](https://pdos.csail.mit.edu/6.824/schedule.html) | MIT | 6.5840 · Spring 2026 | 17 papers | 12 | `/c/mit-65840-spring-2026` |
-| Systems | [Site Reliability Engineering](https://sre.google/books/) | Google SRE | Books | 4 books | 0 | `/c/google-sre-books` |
-| Travel | [Books in Travel](https://www.gutenberg.org/ebooks/bookshelf/75) | Project Gutenberg | Bookshelf · Downloads | Top 10 | 10 | `/c/gutenberg-shelf-75` |
-| World literature | [Best Russian Literature](https://www.goodreads.com/list/show/113.Best_Russian_Literature) | Goodreads | Listopia · Community vote | Top 10 | 7 | `/c/goodreads-113` |
-| World literature | [The International Booker Prize 2025](https://thebookerprizes.com/the-booker-library/prize-years/international/2025) | The Booker Prizes | 2025 shortlist | 6 books | 0 | `/c/international-booker-2025` |
-| Young readers | [Best Children's Classics](https://www.goodreads.com/list/show/98128.Best_Children_s_Classics) | Goodreads | Listopia · Community vote | Top 10 | 6 | `/c/goodreads-98128` |
-| Young readers | [National Book Award for Young People’s Literature](https://www.nationalbook.org/2025-national-book-awards-finalists-announced/) | National Book Foundation | 2025 finalists | 5 books | 0 | `/c/national-book-awards-young-2025` |
+| Science & math | [Landmarks of Science & Mathematics](https://www.sjc.edu/academic-programs/undergraduate/subjects/mathematics) | St. John’s College | Great Books · Mathematics & natural science | 9 books | 8 | `/c/landmarks-of-science` |
+| Science & math | [Natural History & Exploration](https://standardebooks.org/subjects/travel) | Standard Ebooks | Nature & voyages · Public domain | 10 books | 10 | `/c/natural-history-exploration` |
+| Science & math | [Open Mathematics for CS & Data Science](https://open.umn.edu/opentextbooks/subjects/mathematics) | Open Textbook Library | Free university textbooks | 12 books | 7 | `/c/open-math-cs` |
+| Science fiction & fantasy | [Classic Fantasy & Fairy Tales](https://standardebooks.org/subjects/fantasy) | Standard Ebooks | Fantasy & folklore | 10 books | 9 | `/c/classic-fantasy-folklore` |
+| Science fiction & fantasy | [Foundations of Science Fiction](https://standardebooks.org/subjects/science-fiction) | Standard Ebooks | Science fiction · Public domain & early dystopias | 12 books | 10 | `/c/early-science-fiction` |
+| Science fiction & fantasy | [Modern Science Fiction & Fantasy (DRM-Free)](https://torpublishinggroup.com/) | Tor Books | Hugo & Nebula landmarks · DRM-free | 10 books | 0 | `/c/modern-drm-free-scifi` |
 
 ## How to read the catalog
 

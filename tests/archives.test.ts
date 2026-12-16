@@ -130,7 +130,7 @@ test('published reading links and exports point to real catalog entries with cor
   assert.equal(australianEdition('ebook:constructor'), undefined);
   assert.equal(australianEdition('paper:animalFarm'), undefined);
   assert.equal(hasOpenFile('ebook:larkRiseToCandleford'), false);
-  const shelf = findCollections('Project Gutenberg Australia 1984').find((c) => c.id === 'goodreads-3');
+  const shelf = findCollections('Project Gutenberg Australia 1984').find((c) => c.id === 'early-science-fiction');
   assert.ok(shelf);
   const csv = publicListsCsv([shelf]);
   assert.ok(csv.includes(australianEdition('ebook:book1984')!.url));

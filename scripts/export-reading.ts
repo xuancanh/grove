@@ -13,7 +13,7 @@ function sourceIndex() {
     'A work can appear on more than one published list. A multi-volume work uses one position when the source lists it as a set.',
     '',
     'Follow a title to the original publication. Use the path in the last column to open the list in Grove.',
-    'Goodreads votes and Project Gutenberg downloads are snapshots. The list page gives the date and explains any selection.',
+    'Editions outside Grove link directly to DRM-free or watermarked stores where available, alongside regional public-domain archives.',
     '',
     '| Topic | Original publication | Source | Series | Coverage | In Grove | Grove path |',
     '| --- | --- | --- | --- | --- | ---: | --- |',
