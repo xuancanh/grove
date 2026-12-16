@@ -119,13 +119,22 @@ test('every advertised 100 has all 100 entries, including books beyond the first
   assert.equal(collection('guardian-nonfiction').picks[45].startAt, 'The Waste Land');
 });
 
-test('systems, database, and ML paper shelves resolve cleanly to Grove guided papers', () => {
-  for (const id of ['red-book-databases', 'cmu-15721-advanced-db', 'sigops-hall-of-fame', 'llm-ml-systems']) {
+test('systems, database, theory, and ML paper shelves resolve cleanly to Grove guided papers', () => {
+  const shelves = [
+    'distributed-theory-consensus', 'red-book-databases', 'cmu-15721-advanced-db',
+    'sigops-hall-of-fame', 'llm-ml-systems', 'networking-cloud-clusters',
+    'reliability-observability-verification', 'stream-batch-dataflow',
+    'cloud-storage-distributed-sql', 'caching-indexing-structures', 'security-runtimes-p2p',
+  ];
+  for (const id of shelves) {
     const list = collection(id);
     assert.equal(list.format, 'Papers', id);
     assert.equal(list.downloadable, list.picks.length, id);
     assert.ok(list.inGrove >= list.picks.length - 1, id);
   }
+  const foundations = collection('distributed-theory-consensus');
+  assert.ok(foundations.picks.some((p) => p.ref === 'paper:brewer-s-conjecture-and-the-feasibility-of-cap-2002'));
+  assert.ok(foundations.picks.some((p) => p.ref === 'paper:impossibility-of-distributed-consensus-with-one-1985'));
   const tycs = collection('teach-yourself-cs');
   assert.equal(tycs.picks.length, 9);
   assert.equal(tycs.inGrove + (tycs.access['Free online'] ?? 0) + (tycs.access['Buy ebook'] ?? 0), 9);

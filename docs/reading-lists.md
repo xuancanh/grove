@@ -1,6 +1,6 @@
 # Grove reading lists
 
-42 public lists across 12 topics from 26 sources, with 967 entries in published order.
+49 public lists across 12 topics from 33 sources, with 1085 entries in published order.
 A work can appear on more than one published list. A multi-volume work uses one position when the source lists it as a set.
 
 Follow a title to the original publication. Use the path in the last column to open the list in Grove.
@@ -13,13 +13,20 @@ Editions outside Grove link directly to DRM-free or watermarked stores where ava
 | Business & economics | [Classics of Political Economy](https://oll.libertyfund.org/) | Online Library of Liberty | Foundational economic texts | 8 books | 8 | `/c/political-economy-classics` |
 | Business & economics | [CORE Econ ebooks](https://www.core-econ.org/ebooks/) | CORE Econ | English editions | 9 books | 0 | `/c/core-econ` |
 | Computers & technology | [ACM SIGOPS Hall of Fame](https://www.sigops.org/awards/hof/) | ACM SIGOPS | Selected operating & distributed systems classics | 14 papers | 14 | `/c/sigops-hall-of-fame` |
+| Computers & technology | [Caching, Indexing & Probabilistic Data Structures](https://dl.acm.org/sig/sigmod) | ACM Digital Library | B-trees, sketches, cache eviction & storage indexes | 14 papers | 14 | `/c/caching-indexing-structures` |
+| Computers & technology | [Cloud Storage, Key-Value Stores & Distributed SQL](https://sigmod.org/sigmod-awards/sigmod-test-of-time-award/) | ACM SIGMOD | File systems, object stores, KV stores & distributed SQL | 17 papers | 17 | `/c/cloud-storage-distributed-sql` |
 | Computers & technology | [Distributed Systems](https://pdos.csail.mit.edu/6.824/schedule.html) | MIT | 6.5840 · Spring 2026 | 17 papers | 12 | `/c/mit-65840-spring-2026` |
+| Computers & technology | [Distributed Systems Foundations, CAP & Impossibility](https://www.podc.org/dijkstra/) | ACM PODC | Impossibility results, consistency & consensus | 18 papers | 18 | `/c/distributed-theory-consensus` |
 | Computers & technology | [LLM Training, Serving & Vector Search](https://cs336.stanford.edu/) | Stanford CS336 | ML systems & retrieval papers | 19 papers | 19 | `/c/llm-ml-systems` |
 | Computers & technology | [Modern Analytical & Cloud Databases](https://15721.courses.cs.cmu.edu/) | Carnegie Mellon University | 15-721 · Selected papers | 14 papers | 14 | `/c/cmu-15721-advanced-db` |
+| Computers & technology | [Networking, Cloud Infrastructure & Cluster Management](https://www.sigcomm.org/awards/test-of-time-paper-award) | ACM SIGCOMM | Transport, datacenter networks, virtualization & scheduling | 17 papers | 17 | `/c/networking-cloud-clusters` |
 | Computers & technology | [Open Machine Learning & Systems Bookshelf](https://d2l.ai/) | Open Access | Author-published free books | 15 books | 6 | `/c/open-ml-systems-books` |
 | Computers & technology | [Papers for Software Engineers](https://github.com/facundoolano/software-papers) | Facundo Olano | GitHub · 20 sections | 148 papers | 131 | `/c/papers-for-software-engineers` |
 | Computers & technology | [Readings in Database Systems (“The Red Book”)](https://www.redbook.io/) | The Red Book | 5th Edition · Bailis, Hellerstein & Stonebraker | 16 papers | 15 | `/c/red-book-databases` |
+| Computers & technology | [Reliability, Failure Modes, Observability & Formal Methods](https://www.usenix.org/conferences/test-of-time) | USENIX | Fault tolerance, tracing, profiling & verification | 18 papers | 18 | `/c/reliability-observability-verification` |
+| Computers & technology | [Security Systems, Compilers, Runtimes & Peer-to-Peer](https://www.sigplan.org/Awards/PLDI/) | ACM SIGPLAN | Isolation, LLVM, garbage collection, Rust & decentralized networks | 19 papers | 19 | `/c/security-runtimes-p2p` |
 | Computers & technology | [Software Engineering Classics (DRM-Free)](https://pragprog.com/titles/tpp20/) | Pragmatic & InformIT | DRM-free & watermarked editions | 11 books | 0 | `/c/drm-free-software-classics` |
+| Computers & technology | [Stream Processing, Event Logs & Batch Dataflow](https://vldb.org/awards_testoftime.html) | VLDB Endowment | Batch engines, Kafka, Flink, watermarks & incremental view maintenance | 15 papers | 15 | `/c/stream-batch-dataflow` |
 | Computers & technology | [Teach Yourself Computer Science](https://teachyourselfcs.com/) | Teach Yourself CS | 9 core subjects | 9 books | 3 | `/c/teach-yourself-cs` |
 | History | [Ancient & Classical History](https://en.wikisource.org/wiki/The_Harvard_Classics) | Harvard Classics | Greece & Rome | 8 books | 8 | `/c/ancient-historians` |
 | History | [Books That Shaped America](https://www.loc.gov/exhibits/books-that-shaped-america/) | Library of Congress | Exhibition · 1850–1950 | 30 selected | 30 | `/c/loc-america` |

@@ -45,7 +45,7 @@ if (byId.size !== all.length) throw new Error('Duplicate reading list ID');
 export const curatedById = (id: string) => byId.get(id);
 const front = [
   // Page 1: all 12 standard book topics represented once
-  'columbia-lit-hum', 'mit-65840-spring-2026', 'st-johns-philosophy',
+  'columbia-lit-hum', 'distributed-theory-consensus', 'st-johns-philosophy',
   'loc-america', 'open-math-cs', 'modern-drm-free-scifi',
   'gothic-weird-fiction', 'classic-autobiographies', 'western-epic-poetry',
   'political-economy-classics', 'guardian-nonfiction', 'classics-of-psychology',
@@ -55,12 +55,15 @@ const front = [
   'landmarks-of-science', 'yale-plsc-114', 'core-econ',
   'essential-poetry', 'classic-essays-criticism', 'five-books-behavioral-science',
   // Remaining collections
-  'papers-for-software-engineers', 'penguin-classics', 'drm-free-software-classics',
-  'sigops-hall-of-fame', 'classic-biographies', 'natural-history-exploration',
-  'classic-drama', 'teach-yourself-cs', 'classic-short-fiction',
-  'five-books-stoicism', 'cmu-15721-advanced-db', 'classic-fantasy-folklore',
-  'hardboiled-noir-espionage', 'modern-library-novels', 'revolutions-modern-history',
-  'open-ml-systems-books', 'american-civic-thought', 'five-books-chinese-philosophy',
+  'mit-65840-spring-2026', 'reliability-observability-verification', 'penguin-classics',
+  'networking-cloud-clusters', 'classic-biographies', 'natural-history-exploration',
+  'cloud-storage-distributed-sql', 'classic-drama', 'drm-free-software-classics',
+  'stream-batch-dataflow', 'classic-short-fiction', 'five-books-stoicism',
+  'caching-indexing-structures', 'classic-fantasy-folklore', 'sigops-hall-of-fame',
+  'hardboiled-noir-espionage', 'security-runtimes-p2p', 'modern-library-novels',
+  'cmu-15721-advanced-db', 'revolutions-modern-history', 'teach-yourself-cs',
+  'american-civic-thought', 'papers-for-software-engineers', 'five-books-chinese-philosophy',
+  'open-ml-systems-books',
 ];
 function requireList(id: string) {
   const entry = byId.get(id);
@@ -69,7 +72,7 @@ function requireList(id: string) {
 }
 export const curated = [...new Set([...front, ...byId.keys()])].map(requireList);
 export const featured = [
-  'columbia-lit-hum', 'llm-ml-systems', 'modern-drm-free-scifi', 'st-johns-philosophy', 'red-book-databases',
+  'distributed-theory-consensus', 'columbia-lit-hum', 'llm-ml-systems', 'modern-drm-free-scifi', 'red-book-databases',
 ].map(requireList);
 export const sources = [...new Set(curated.map((c) => c.source))].sort();
 export const formats = ['Books', 'Papers', 'Short stories'] as const;
