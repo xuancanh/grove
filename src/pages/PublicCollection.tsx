@@ -13,7 +13,7 @@ import { freeBookPage } from '../lib/books/links';
 import { readingTime } from '../lib/books/standard';
 import { publicListsCsv } from '../lib/curated/export';
 import { accessOptions, externalAction, externalReading, goodreadsUrl, matchesAccess, openFiles } from '../lib/curated/links';
-import { australianEdition, ebookDetails, fadedPage } from '../lib/curated/ebooks';
+import { australianEdition, ebookDetails, ebookFor, fadedPage } from '../lib/curated/ebooks';
 import { availabilityLabel, matchesPick, relatedCollections, type PublicCollection, type ReadingPick } from '../lib/curated';
 import { GROVE_ORIGIN } from '../lib/library/contract';
 import { paperById } from '../lib/papers/catalog';
@@ -73,16 +73,19 @@ function Pick({ item, number, ranked, reader, lists, preferFile }: {
   const paper = ref.startsWith('paper:') ? paperById(ref.slice(6)) : undefined;
   const external = externalReading(ref);
   const uploaded = reader.owned(ref);
+  const editionMeta = ebookFor(ref);
   const ebook = ebookDetails(ref);
   const canadian = fadedPage(ref);
   const australian = australianEdition(ref);
   const storeAction = externalAction(ref);
-  const download = preferFile && !uploaded && storeAction === 'Buy ebook' ? canadian : undefined;
+  const drmFreeBuy = storeAction === 'Buy ebook' && !editionMeta?.preorder
+    && (editionMeta?.protection === 'DRM-free' || editionMeta?.protection === 'Watermarked');
+  const download = preferFile && !uploaded && storeAction === 'Buy ebook' && !drmFreeBuy ? canadian : undefined;
   const pending = reader.busy === ref;
   const resume = !startAt && reader.membership(ref)?.status === 'reading';
   const action = pending ? 'Opening…' : ref.startsWith('set:') ? 'Volumes'
     : download ? 'Free in Canada'
-    : uploaded?.label ?? storeAction ?? (resume ? 'Continue' : 'Read');
+    : uploaded?.label ?? (drmFreeBuy ? 'Buy DRM-free' : storeAction) ?? (resume ? 'Continue' : 'Read');
   const label = action + ' ' + (startAt || title);
   const page = freeBookPage(ref);
   const edition = ref.startsWith('se:') ? 'Standard Ebooks' : 'Project Gutenberg';
