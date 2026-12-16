@@ -166,6 +166,99 @@ const linked = {
     title: 'Visual Instruction Tuning',
     by: 'Haotian Liu, Chunyuan Li, Qingyang Wu, and Yong Jae Lee', url: 'https://arxiv.org/pdf/2304.08485.pdf',
   },
+  // Classical ML, statistical learning, RL, computer vision & 3D/science open PDFs
+  svm: {
+    title: 'Support-Vector Networks',
+    by: 'Corinna Cortes and Vladimir Vapnik', url: 'https://www.cs.columbia.edu/~coms6998-10/papers/cortes-vapnik95.pdf',
+  },
+  randomForests: {
+    title: 'Random Forests',
+    by: 'Leo Breiman', url: 'https://www.stat.berkeley.edu/~breiman/randomforest2001.pdf',
+  },
+  lda: {
+    title: 'Latent Dirichlet Allocation',
+    by: 'David M. Blei, Andrew Y. Ng, and Michael I. Jordan', url: 'https://www.jmlr.org/papers/volume3/blei03a/blei03a.pdf',
+  },
+  tsne: {
+    title: 'Visualizing Data using t-SNE',
+    by: 'Laurens van der Maaten and Geoffrey Hinton', url: 'https://www.jmlr.org/papers/volume9/vandermaaten08a/vandermaaten08a.pdf',
+  },
+  xgboost: {
+    title: 'XGBoost: A Scalable Tree Boosting System',
+    by: 'Tianqi Chen and Carlos Guestrin', url: 'https://arxiv.org/pdf/1603.02754.pdf',
+  },
+  variationalInference: {
+    title: 'Variational Inference: A Review for Statisticians',
+    by: 'David M. Blei, Alp Kucukelbir, and Jon D. McAuliffe', url: 'https://arxiv.org/pdf/1601.00670.pdf',
+  },
+  largeScaleOpt: {
+    title: 'Optimization Methods for Large-Scale Machine Learning',
+    by: 'Léon Bottou, Frank E. Curtis, and Jorge Nocedal', url: 'https://arxiv.org/pdf/1606.04838.pdf',
+  },
+  umap: {
+    title: 'UMAP: Uniform Manifold Approximation and Projection for Dimension Reduction',
+    by: 'Leland McInnes, John Healy, and James Melville', url: 'https://arxiv.org/pdf/1802.03426.pdf',
+  },
+  vgg: {
+    title: 'Very Deep Convolutional Networks for Large-Scale Image Recognition',
+    by: 'Karen Simonyan and Andrew Zisserman', url: 'https://arxiv.org/pdf/1409.1556.pdf',
+  },
+  gcn: {
+    title: 'Semi-Supervised Classification with Graph Convolutional Networks',
+    by: 'Thomas N. Kipf and Max Welling', url: 'https://arxiv.org/pdf/1609.02907.pdf',
+  },
+  trpo: {
+    title: 'Trust Region Policy Optimization',
+    by: 'John Schulman, Sergey Levine, Philipp Moritz, Michael I. Jordan, and Pieter Abbeel', url: 'https://arxiv.org/pdf/1502.05477.pdf',
+  },
+  ddpg: {
+    title: 'Continuous Control with Deep Reinforcement Learning',
+    by: 'Timothy P. Lillicrap et al.', url: 'https://arxiv.org/pdf/1509.02971.pdf',
+  },
+  a3c: {
+    title: 'Asynchronous Methods for Deep Reinforcement Learning',
+    by: 'Volodymyr Mnih et al.', url: 'https://arxiv.org/pdf/1602.01783.pdf',
+  },
+  sac: {
+    title: 'Soft Actor-Critic: Off-Policy Maximum Entropy Deep Reinforcement Learning with a Stochastic Actor',
+    by: 'Tuomas Haarnoja, Aurick Zhou, Pieter Abbeel, and Sergey Levine', url: 'https://arxiv.org/pdf/1801.01290.pdf',
+  },
+  muzero: {
+    title: 'Mastering Atari, Go, Chess and Shogi by Planning with a Learned Model',
+    by: 'Julian Schrittwieser et al.', url: 'https://arxiv.org/pdf/1911.08265.pdf',
+  },
+  decisionTransformer: {
+    title: 'Decision Transformer: Reinforcement Learning via Sequence Modeling',
+    by: 'Lili Chen et al.', url: 'https://arxiv.org/pdf/2106.01345.pdf',
+  },
+  alphafold2: {
+    title: 'Highly Accurate Protein Structure Prediction with AlphaFold',
+    by: 'John Jumper et al.', url: 'https://www.nature.com/articles/s41586-021-03819-2.pdf',
+  },
+  unet: {
+    title: 'U-Net: Convolutional Networks for Biomedical Image Segmentation',
+    by: 'Olaf Ronneberger, Philipp Fischer, and Thomas Brox', url: 'https://arxiv.org/pdf/1505.04597.pdf',
+  },
+  fasterRcnn: {
+    title: 'Faster R-CNN: Towards Real-Time Object Detection with Region Proposal Networks',
+    by: 'Shaoqing Ren, Kaiming He, Ross Girshick, and Jian Sun', url: 'https://arxiv.org/pdf/1506.01497.pdf',
+  },
+  yolo: {
+    title: 'You Only Look Once: Unified, Real-Time Object Detection',
+    by: 'Joseph Redmon, Santosh Divvala, Ross Girshick, and Ali Farhadi', url: 'https://arxiv.org/pdf/1506.02640.pdf',
+  },
+  nerf: {
+    title: 'NeRF: Representing Scenes as Neural Radiance Fields for View Synthesis',
+    by: 'Ben Mildenhall et al.', url: 'https://arxiv.org/pdf/2003.08934.pdf',
+  },
+  flowMatching: {
+    title: 'Flow Matching for Generative Modeling',
+    by: 'Yaron Lipman, Ricky T. Q. Chen, Heli Ben-Hamu, Maximilian Nickel, and Matt Le', url: 'https://arxiv.org/pdf/2210.02747.pdf',
+  },
+  gaussianSplatting: {
+    title: '3D Gaussian Splatting for Real-Time Radiance Field Rendering',
+    by: 'Bernhard Kerbl, Georgios Kopanas, Thomas Leimkühler, and George Drettakis', url: 'https://arxiv.org/pdf/2308.04079.pdf',
+  },
 };
 
 export function linkedPaper(id: keyof typeof linked) {

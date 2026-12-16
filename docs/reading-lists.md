@@ -1,6 +1,6 @@
 # Grove reading lists
 
-55 public lists across 13 topics from 39 sources, with 1176 entries in published order.
+56 public lists across 13 topics from 40 sources, with 1186 entries in published order.
 A work can appear on more than one published list. A multi-volume work uses one position when the source lists it as a set.
 
 Follow a title to the original publication. Use the path in the last column to open the list in Grove.
@@ -8,13 +8,14 @@ Editions outside Grove link directly to DRM-free or watermarked stores where ava
 
 | Topic | Original publication | Source | Series | Coverage | In Grove | Grove path |
 | --- | --- | --- | --- | --- | ---: | --- |
-| AI & machine learning | [Foundations of AI, Statistical Learning & Deep Learning](https://neurips.cc/) | NeurIPS & ICML | Origins, learning theory & neural architectures | 18 papers | 10 | `/c/ai-ml-foundations` |
-| AI & machine learning | [Large Language Models: Scaling, Alignment & Reasoning](https://web.stanford.edu/class/cs224n/) | Stanford CS224N | Pretraining, scaling laws, RLHF, RAG & reasoning | 15 papers | 0 | `/c/llms-scaling-alignment` |
-| AI & machine learning | [Large-Scale AI Training Infrastructure & Parallelism](https://cs336.stanford.edu/) | Stanford CS336 | Distributed training, accelerators & cluster resiliency | 19 papers | 19 | `/c/llm-training-infrastructure` |
-| AI & machine learning | [LLM Inference, Attention Kernels & Serving Systems](https://mlsys.org/) | MLSys | Attention kernels, KV-cache & disaggregated serving | 16 papers | 16 | `/c/llm-serving-inference` |
-| AI & machine learning | [Open Machine Learning, Deep Learning & NLP Textbooks](https://d2l.ai/) | Open Access | Author-published free AI & ML books | 16 books | 5 | `/c/open-ai-ml-textbooks` |
-| AI & machine learning | [Reinforcement Learning, Vision, Diffusion & Multimodal AI](https://iclr.cc/) | ICLR & CVPR | Deep RL, vision transformers, diffusion & multimodal models | 12 papers | 1 | `/c/rl-vision-multimodal-generative` |
-| AI & machine learning | [Vector Search, Embeddings & Information Retrieval](https://sigir.org/) | ACM SIGIR | Web search, ANN graphs, quantization & neural retrieval | 15 papers | 15 | `/c/vector-search-retrieval` |
+| AI & machine learning | [Classical AI, Statistical Learning & Probabilistic ML](https://www.jmlr.org/) | JMLR & ICML | Foundations, ensembles, probabilistic models & optimization | 14 papers | 6 | `/c/ai-ml-foundations` |
+| AI & machine learning | [Computer Vision, Diffusion & 3D Generative AI](https://cvpr.thecvf.com/) | CVPR | Detection, segmentation, diffusion, flow matching & neural rendering | 14 papers | 0 | `/c/computer-vision-generative-ai` |
+| AI & machine learning | [Deep Learning: Architectures, Representation & Optimization](https://neurips.cc/) | NeurIPS | Neural building blocks from AlexNet & GANs to ResNet, GNNs & Mamba | 14 papers | 4 | `/c/deep-learning-architectures` |
+| AI & machine learning | [Information Retrieval, Embeddings & Vector Search](https://sigir.org/) | ACM SIGIR | Web search, ANN graphs, quantization & neural retrieval | 15 papers | 15 | `/c/vector-search-retrieval` |
+| AI & machine learning | [Large Language Models: Scaling, Alignment, Reasoning & Serving](https://web.stanford.edu/class/cs224n/) | Stanford CS224N | Dedicated LLM canon — pretraining, RLHF, reasoning & inference | 20 papers | 6 | `/c/large-language-models` |
+| AI & machine learning | [Machine Learning Systems & Large-Scale Infrastructure](https://mlsys.org/) | MLSys | Frameworks, compilers, accelerators, parallelism & resilient clusters | 17 papers | 17 | `/c/ml-systems-infrastructure` |
+| AI & machine learning | [Open AI & Machine Learning Textbooks](https://d2l.ai/) | Open Access | Statistical ML, Bayesian ML, RL, deep learning & NLP | 16 books | 5 | `/c/open-ai-ml-textbooks` |
+| AI & machine learning | [Reinforcement Learning, Control & Game-Playing AI](https://iclr.cc/) | ICLR & DeepMind | Policy optimization, planning, world models & scientific discovery | 11 papers | 1 | `/c/reinforcement-learning-planning` |
 | Biography & memoir | [Classic Autobiographies & Memoirs](https://standardebooks.org/subjects/autobiography) | Standard Ebooks | Autobiography · Public domain | 13 books | 13 | `/c/classic-autobiographies` |
 | Biography & memoir | [Classic Biographies](https://standardebooks.org/subjects/biography) | Standard Ebooks | Biography · Public domain | 7 books | 7 | `/c/classic-biographies` |
 | Business & economics | [Classics of Political Economy](https://oll.libertyfund.org/) | Online Library of Liberty | Foundational economic texts | 8 books | 8 | `/c/political-economy-classics` |

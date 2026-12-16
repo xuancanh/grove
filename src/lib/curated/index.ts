@@ -52,22 +52,22 @@ const front = [
   'western-epic-poetry', 'political-economy-classics', 'guardian-nonfiction',
   'classics-of-psychology',
   // Second wave across all 13 topics
-  'llms-scaling-alignment', 'red-book-databases', 'guardian-novels',
+  'deep-learning-architectures', 'red-book-databases', 'guardian-novels',
   'early-science-fiction', 'classic-detective-mystery', 'ancient-historians',
   'landmarks-of-science', 'yale-plsc-114', 'core-econ',
   'essential-poetry', 'classic-essays-criticism', 'five-books-behavioral-science',
   'classic-biographies',
   // Remaining collections
-  'llm-training-infrastructure', 'mit-65840-spring-2026', 'penguin-classics',
-  'llm-serving-inference', 'reliability-observability-verification', 'natural-history-exploration',
-  'vector-search-retrieval', 'networking-cloud-clusters', 'classic-drama',
-  'rl-vision-multimodal-generative', 'cloud-storage-distributed-sql', 'drm-free-software-classics',
-  'open-ai-ml-textbooks', 'stream-batch-dataflow', 'classic-short-fiction',
-  'five-books-stoicism', 'caching-indexing-structures', 'classic-fantasy-folklore',
-  'sigops-hall-of-fame', 'hardboiled-noir-espionage', 'security-runtimes-p2p',
-  'modern-library-novels', 'cmu-15721-advanced-db', 'revolutions-modern-history',
-  'teach-yourself-cs', 'american-civic-thought', 'papers-for-software-engineers',
-  'five-books-chinese-philosophy', 'open-systems-engineering-books',
+  'reinforcement-learning-planning', 'mit-65840-spring-2026', 'penguin-classics',
+  'computer-vision-generative-ai', 'reliability-observability-verification', 'natural-history-exploration',
+  'large-language-models', 'networking-cloud-clusters', 'classic-drama',
+  'ml-systems-infrastructure', 'cloud-storage-distributed-sql', 'drm-free-software-classics',
+  'vector-search-retrieval', 'stream-batch-dataflow', 'classic-short-fiction',
+  'open-ai-ml-textbooks', 'five-books-stoicism', 'caching-indexing-structures',
+  'classic-fantasy-folklore', 'sigops-hall-of-fame', 'hardboiled-noir-espionage',
+  'security-runtimes-p2p', 'modern-library-novels', 'cmu-15721-advanced-db',
+  'revolutions-modern-history', 'teach-yourself-cs', 'american-civic-thought',
+  'papers-for-software-engineers', 'five-books-chinese-philosophy', 'open-systems-engineering-books',
 ];
 function requireList(id: string) {
   const entry = byId.get(id);
@@ -76,7 +76,7 @@ function requireList(id: string) {
 }
 export const curated = [...new Set([...front, ...byId.keys()])].map(requireList);
 export const featured = [
-  'ai-ml-foundations', 'distributed-theory-consensus', 'llms-scaling-alignment', 'columbia-lit-hum', 'modern-drm-free-scifi',
+  'ai-ml-foundations', 'distributed-theory-consensus', 'deep-learning-architectures', 'columbia-lit-hum', 'modern-drm-free-scifi',
 ].map(requireList);
 export const sources = [...new Set(curated.map((c) => c.source))].sort();
 export const formats = ['Books', 'Papers', 'Short stories'] as const;

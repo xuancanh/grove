@@ -119,12 +119,11 @@ test('every advertised 100 has all 100 entries, including books beyond the first
   assert.equal(collection('guardian-nonfiction').picks[45].startAt, 'The Waste Land');
 });
 
-test('systems, database, theory, and AI/ML paper shelves resolve cleanly to Grove or open arXiv PDFs', () => {
+test('systems, database, theory, and AI/ML paper shelves resolve cleanly to Grove or open PDFs', () => {
   const inGroveShelves = [
     'distributed-theory-consensus', 'red-book-databases', 'cmu-15721-advanced-db',
-    'sigops-hall-of-fame', 'llm-training-infrastructure', 'llm-serving-inference',
-    'vector-search-retrieval', 'networking-cloud-clusters',
-    'reliability-observability-verification', 'stream-batch-dataflow',
+    'sigops-hall-of-fame', 'ml-systems-infrastructure', 'vector-search-retrieval',
+    'networking-cloud-clusters', 'reliability-observability-verification', 'stream-batch-dataflow',
     'cloud-storage-distributed-sql', 'caching-indexing-structures', 'security-runtimes-p2p',
   ];
   for (const id of inGroveShelves) {
@@ -133,13 +132,16 @@ test('systems, database, theory, and AI/ML paper shelves resolve cleanly to Grov
     assert.equal(list.downloadable, list.picks.length, id);
     assert.ok(list.inGrove >= list.picks.length - 1, id);
   }
-  for (const id of ['ai-ml-foundations', 'llms-scaling-alignment', 'rl-vision-multimodal-generative']) {
+  for (const id of [
+    'ai-ml-foundations', 'deep-learning-architectures', 'reinforcement-learning-planning',
+    'computer-vision-generative-ai', 'large-language-models',
+  ]) {
     const list = collection(id);
     assert.equal(list.format, 'Papers', id);
     assert.equal(list.downloadable, list.picks.length, id);
     assert.equal(list.inGrove + (list.access['Free online'] ?? 0), list.picks.length, id);
   }
-  assert.equal(findCollections('', 'AI & machine learning').length, 7);
+  assert.equal(findCollections('', 'AI & machine learning').length, 8);
   const foundations = collection('distributed-theory-consensus');
   assert.ok(foundations.picks.some((p) => p.ref === 'paper:brewer-s-conjecture-and-the-feasibility-of-cap-2002'));
   assert.ok(foundations.picks.some((p) => p.ref === 'paper:impossibility-of-distributed-consensus-with-one-1985'));
