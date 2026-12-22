@@ -58,6 +58,36 @@ export const GUIDE_KINDS: Record<GuideKind, { label: string; color: string; wash
   hindsight: { label: 'Hindsight', color: '#1E8A8A', wash: 'rgba(30, 150, 150, 0.15)' },
 };
 
+export type GuidePartKey = 'short' | 'context' | 'why' | 'contributions' | 'terms' | 'chapters' | 'evaluation' | 'strengths' | 'weaknesses' | 'hindsight' | 'today' | 'questions' | 'next';
+
+/** The parts a guide has, in reading order: what the paper is, a walk through it, then the verdict and what to do next. */
+export function guideParts(g: Guide, hasLinks = false): { key: GuidePartKey; title: string }[] {
+  const all: [GuidePartKey, string, unknown][] = [
+    ['short', 'In short', g.tldr],
+    ['context', 'Context', g.context],
+    ['why', 'Why it matters', g.why],
+    ['contributions', 'Contributions', g.contributions.length],
+    ['terms', 'Key terms', g.terms.length],
+    ['chapters', 'Chapter by chapter', g.sections.length],
+    ['evaluation', 'Evaluation', g.evaluation],
+    ['strengths', 'Strengths', g.strengths?.length],
+    ['weaknesses', 'Weaknesses', g.weaknesses?.length],
+    ['hindsight', 'In hindsight', g.hindsight],
+    ['today', 'If it were designed today', g.future],
+    ['questions', 'Test yourself', g.questions.length],
+    ['next', 'Read next', g.related.length || hasLinks],
+  ];
+  return all.filter(([, , on]) => on).map(([key, title]) => ({ key, title }));
+}
+
+/** Minutes to read the guide at 230 words a minute, with or without the notes on each chapter. */
+export function guideMinutes(g: Guide, notes: boolean): number {
+  const text = [g.tldr, g.context, g.why, ...g.contributions, g.evaluation, g.hindsight, g.future,
+    ...[...(g.strengths ?? []), ...(g.weaknesses ?? [])].flatMap((x) => [x.point, x.detail]),
+    ...g.sections.flatMap((s) => [s.summary, ...(notes ? s.notes.flatMap((n) => [n.quote, n.note]) : [])])];
+  return Math.max(1, Math.round(text.join(' ').split(/\s+/).length / 230));
+}
+
 const cache = new Map<string, Promise<Guide | null>>();
 export function loadGuide(id: string): Promise<Guide | null> {
   if (!cache.has(id)) {

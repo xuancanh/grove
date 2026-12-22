@@ -9,9 +9,10 @@ import { ReadingOptions, Row, Seg, Toggle } from '../ReadingOptions';
 import type { ReadingPrefs } from '../../lib/reading-prefs';
 
 export interface SheetActions {
-  /** Papers switch between the printed page and the text view; library articles are text only (left out). */
-  view?: 'page' | 'text';
-  onView?: (v: 'page' | 'text') => void;
+  /** Papers switch between the reading guide, the text view and the printed page; library articles are text only (left out). */
+  view?: 'guide' | 'page' | 'text';
+  views?: ('guide' | 'page' | 'text')[];
+  onView?: (v: 'guide' | 'page' | 'text') => void;
   zoom?: number;
   onZoom?: (z: number) => void;
   darkPages?: boolean;
@@ -19,7 +20,7 @@ export interface SheetActions {
   hasGuide: boolean;
   showGuide: boolean;
   onShowGuide: () => void;
-  onPanel: (tab: 'guide' | 'marks' | 'ask' | 'paper') => void;
+  onPanel: (tab: 'marks' | 'ask' | 'paper') => void;
   highlights: number;
   downloadHref?: string;
   collect: ReactNode;
@@ -28,6 +29,8 @@ export interface SheetActions {
   /** The same text elsewhere (library articles: the interview site). */
   original?: { label: string; href: string };
 }
+
+const VIEWS = { guide: 'Guide', text: 'Text', page: 'Printed page' };
 
 /** Page-by-page reading of papers and articles is for phones and tablets; wide screens scroll. */
 export const PAGED_MAX = 1100;
@@ -57,7 +60,7 @@ export function ReadingSheet({ prefs, onPrefs, actions, onClose }: { prefs: Read
 
         {actions.view && actions.onView && (
           <Row label="View">
-            <Seg options={[['text', 'Text'], ['page', 'Printed page']]} value={actions.view} onChange={(v) => actions.onView?.(v as 'page' | 'text')} />
+            <Seg options={(actions.views ?? ['text', 'page']).map((v) => [v, VIEWS[v]])} value={actions.view} onChange={(v) => actions.onView?.(v as keyof typeof VIEWS)} />
           </Row>
         )}
 
@@ -87,7 +90,6 @@ export function ReadingSheet({ prefs, onPrefs, actions, onClose }: { prefs: Read
           <div style={label}>Open</div>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 6 }}>
             {actions.onContents && <button style={tile} onClick={actions.onContents}><I.contents size={16} />Contents</button>}
-            {actions.hasGuide && <button style={tile} onClick={() => actions.onPanel('guide')}><I.layers size={16} />Reading guide</button>}
             <button style={tile} onClick={() => actions.onPanel('marks')}><I.highlight size={16} />Highlights{actions.highlights ? <span style={{ marginLeft: 'auto', color: 'var(--ink-3)', fontVariantNumeric: 'tabular-nums' }}>{actions.highlights}</span> : null}</button>
             <button style={tile} onClick={() => actions.onPanel('ask')}><I.ask size={16} />Ask AI</button>
             <button style={tile} onClick={() => actions.onPanel('paper')}><I.note size={16} />Notes</button>

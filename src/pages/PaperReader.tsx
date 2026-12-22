@@ -1,6 +1,7 @@
 /**
  * Paper reader: the PDF itself (pdf.js canvas + text layer), with highlights and margin notes on the page and a side
- * panel for the paper's details, your notes and every highlight.
+ * panel for the paper's details, your notes and every highlight. The reading guide is a page of its own laid over the
+ * paper, so each keeps its place while the other is read.
  *
  * Select text to highlight it with a tag; click a highlight (or its margin marker) to change the tag, write a note
  * or delete it. Highlights are stored as page fractions, so they stay put at any zoom. Pages render only near the
@@ -17,11 +18,11 @@ import 'pdfjs-dist/web/pdf_viewer.css';
 import { I } from '../components/icons';
 import { Skeleton, fieldStyle, linkBtn, primaryBtn, secondaryBtn, useIsPhone } from '../components/ui';
 import { useStore } from '../lib/store';
-import { citeLine, citedByOf, downloadAddress, paperById, pdfAddress, topicLabel, type Paper } from '../lib/papers/catalog';
+import { citeLine, downloadAddress, paperById, pdfAddress, topicLabel, type Paper } from '../lib/papers/catalog';
 import { isOpenId, openRowToPaper, type OpenRow } from '../lib/books/open';
-import { GUIDE_KINDS, anchorMarks, guideMarks, loadGuide, loadReaderGuide, type Guide, type GuideMark } from '../lib/papers/guide';
+import { GUIDE_KINDS, anchorMarks, guideMarks, guideParts, loadGuide, loadReaderGuide, type Guide, type GuideMark } from '../lib/papers/guide';
 import { documentText } from '../lib/papers/ai';
-import { GuidePanel, Refs } from '../components/papers/GuidePanel';
+import { Connections, GuideContents, GuideView, Refs, hasConnections } from '../components/papers/GuideView';
 import { GenerateGuide } from '../components/papers/GenerateGuide';
 import { mineToPaper } from '../lib/papers/mine';
 import { AskPanel, type AskSeed } from '../components/papers/AskPanel';
@@ -44,7 +45,7 @@ import { goBack } from '../lib/nav';
 import {
   PAPER_TAGS, STATUS_LABEL, TAG_WASH, addAnnotation, addMinutes, annotationsFor, deleteAnnotation, deleteOwnGuide, fileBytes, getFile, getMine, getNote,
   getOwnGuide, getState, isMineId, notesMarkdown, onPapersChange, recordProgress, removeFile, saveFile, saveNote, setStatus, toPageRects,
-  updateAnnotation, type Annotation, type GuideMeta, type OwnGuide, type PaperState, type PaperStatus, type PaperTag, type Rect,
+  updateAnnotation, type Annotation, type OwnGuide, type PaperState, type PaperStatus, type PaperTag, type Rect,
 } from '../lib/papers/store';
 
 pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
@@ -73,10 +74,19 @@ const MAX_PAGE_WIDTH = 920;
 type Load = { kind: 'loading'; loaded?: number; total?: number; stage?: 'pages' } | { kind: 'ready'; doc: PDFDocumentProxy; sizes: { w: number; h: number }[]; own: string | null } | { kind: 'missing' } | { kind: 'error'; message: string };
 type Pending = { parts: { page: number; rects: Rect[]; text: string }[] } & At;
 type Editing = { id: string; focus?: boolean } & At;
-type PanelTab = 'contents' | 'guide' | 'marks' | 'ask' | 'paper';
+type PanelTab = 'contents' | 'marks' | 'ask' | 'paper';
+/** What fills the screen: the reading guide, the text view or the printed pages. */
+type Mode = 'guide' | 'text' | 'page';
 type Anchors = Map<string, { page: number; rects: Rect[] }>;
 const GUIDE_PREF = 'grove.papers.showGuide';
 const VIEW_PREF = 'grove.papers.view';
+/** 'guide' when the reader last read a guide: the next paper opens on its guide too. */
+const MODE_PREF = 'grove.papers.mode';
+const readModePref = () => { try { return localStorage.getItem(MODE_PREF) === 'guide'; } catch { return false; } };
+/** Where the reader was in each guide: the part or chapter, and how far into it. */
+const PLACE_KEY = 'grove.papers.guidePlace';
+type GuidePlace = { at: string; by: number };
+const readPlaces = (): Record<string, GuidePlace> => { try { return JSON.parse(localStorage.getItem(PLACE_KEY) ?? '{}') ?? {}; } catch { return {}; } };
 /** Phones open in the text view (reflowed, readable at any width); wider screens keep the printed page. */
 const readViewPref = (): 'page' | 'text' => {
   try { const v = localStorage.getItem(VIEW_PREF); if (v === 'page' || v === 'text') return v; } catch { /* storage blocked */ }
@@ -191,7 +201,7 @@ export default function PaperReader() {
   const [showGuide, setShowGuide] = useState(readGuidePref);
   const [anchors, setAnchors] = useState<Anchors>(() => new Map());
   const [guideOpen, setGuideOpen] = useState<({ key: string } & At) | null>(null);
-  const [tab, setTab] = useState<PanelTab>(paper?.guide ? 'guide' : 'contents');
+  const [tab, setTab] = useState<PanelTab>('contents');
   const [askSeed, setAskSeed] = useState<AskSeed | null>(null);
   const [lookup, setLookup] = useState<LookupRequest | null>(null);
   const [textPrefs, setTextPrefsState] = useState<ReadingPrefs>(loadPrefs);
@@ -201,7 +211,6 @@ export default function PaperReader() {
   const setView = (v: 'page' | 'text') => { setViewState(v); try { localStorage.setItem(VIEW_PREF, v); } catch { /* storage blocked */ } };
   // Listeners that live for the whole visit read the current view through this ref.
   const viewRef = useRef(view);
-  useEffect(() => { viewRef.current = view; }, [view]);
   const phone = useIsPhone();
   const narrow = useMedia(NARROW_Q);
   const phoneRef = useRef(phone);
@@ -227,11 +236,23 @@ export default function PaperReader() {
   const outline = load.kind === 'ready' && outlineOf?.doc === load.doc ? outlineOf.outline : undefined;
   const [headingOpen, setHeadingOpen] = useState<HeadingOpen | null>(null);
   const [guideFocus, setGuideFocus] = useState<{ section: number; at: number } | null>(null);
+  // Any paper can have a guide written for it (books and the open-book index cannot).
+  const canGenerate = !!paper && paper.kind !== 'book' && !isOpenId(paper.id);
+  const hasGuide = !!paper?.guide || canGenerate;
+  const [guideMode, setGuideMode] = useState(readModePref);
+  const guideOn = guideMode && hasGuide;
+  useEffect(() => { viewRef.current = guideOn ? 'text' : view; }, [view, guideOn]);
+  // Once opened, the guide stays behind the paper with its place and its open notes.
+  const [guideSeen, setGuideSeen] = useState(guideOn);
+  if (guideOn && !guideSeen) setGuideSeen(true);
+  const guideBox = useRef<HTMLDivElement>(null);
+  const [guideAt, setGuideAt] = useState('');
+  const [guidePct, setGuidePct] = useState(0);
 
   // Pinch to zoom: printed pages scale around the fingers; in the text view, pinch sets the text size.
   usePinchZoom({
     scroller,
-    enabled: load.kind === 'ready',
+    enabled: load.kind === 'ready' && !guideOn,
     target: () => (view === 'text' ? scroller.current?.querySelector<HTMLElement>('.paper-textview') ?? null : pagesBox.current),
     zoom: view === 'text' ? textPrefs.size : zoom,
     min: view === 'text' ? 0.75 : 0.5,
@@ -271,13 +292,20 @@ export default function PaperReader() {
   const textView = view === 'text' && load.kind === 'ready';
   const textTheme = textPrefs.theme === 'app' && darkPages && settings.theme !== 'night' ? 'night' : textPrefs.theme;
   const small = useMedia(`(max-width: ${PAGED_MAX - 1}px)`);
-  const paged = textView && small && textPrefs.layout !== 'scroll';
-  usePageColour(textView ? textTheme : 'app', settings.theme);
+  const turns = small && textPrefs.layout !== 'scroll';
+  const paged = textView && !guideOn && turns;
+  usePageColour(textView || guideOn ? textTheme : 'app', settings.theme);
   useKeepAwake();
   const turning = usePagedScroll({
     scroller, enabled: paged,
     content: () => scroller.current?.querySelector<HTMLElement>('.paper-textview') ?? null,
     onTurn: () => { quietUntil.current = Date.now() + 500; setChrome(false); setPending(null); setEditing(null); setGuideOpen(null); setHeadingOpen(null); },
+  });
+  const guidePaged = guideOn && turns;
+  const guideTurning = usePagedScroll({
+    scroller: guideBox, enabled: guidePaged,
+    content: () => guideBox.current?.querySelector<HTMLElement>('.paper-guide') ?? null,
+    onTurn: () => { quietUntil.current = Date.now() + 500; setChrome(false); },
   });
   const reopen = () => { setLoad({ kind: 'loading' }); setReloadKey((k) => k + 1); setAnchors(new Map()); };
   // Citations: the bibliography (read in idle time), the card on hover or tap, and "Go to reference".
@@ -319,6 +347,53 @@ export default function PaperReader() {
     return next;
   });
   const toggleGuide = () => setShowGuide((v) => { try { localStorage.setItem(GUIDE_PREF, v ? 'off' : 'on'); } catch { /* storage blocked */ } return !v; });
+
+  /** Scrolls the guide to a part or chapter, `by` pixels into it. */
+  const goInGuide = (at: string, by = 0) => {
+    const el = guideBox.current, node = el?.querySelector<HTMLElement>(`[data-guide-at="${at}"]`);
+    if (!el || !node) return;
+    quietUntil.current = Date.now() + 600;
+    el.scrollTop += node.getBoundingClientRect().top - el.getBoundingClientRect().top - BAR_H - 14 + by;
+  };
+  const guideMounted = guideSeen && !!guideData;
+  const guideReady = guideOn && !!guideData;
+  // Open a guide where it was left, then keep the place as it is read.
+  useEffect(() => {
+    const el = guideBox.current;
+    if (!el || !guideMounted || !paper) return;
+    const place = readPlaces()[paper.id];
+    if (place) goInGuide(place.at, place.by);
+    let save: number | undefined;
+    let lastTop = el.scrollTop;
+    const read = () => {
+      const top = el.getBoundingClientRect().top + BAR_H + 14;
+      let at: HTMLElement | null = null;
+      for (const n of el.querySelectorAll<HTMLElement>('[data-guide-at]')) { if (n.getBoundingClientRect().top <= top + 60) at = n; else break; }
+      const end = guideBox.current?.querySelector<HTMLElement>('.paper-guide')?.lastElementChild?.getBoundingClientRect().bottom ?? 0;
+      const left = Math.max(0, end - el.getBoundingClientRect().bottom);
+      setGuideAt(at?.dataset.guideAt ?? '');
+      setGuidePct(Math.round((el.scrollTop / Math.max(1, el.scrollTop + left)) * 100));
+      return at ? { at: at.dataset.guideAt!, by: Math.round(top - at.getBoundingClientRect().top) } : null;
+    };
+    const onScroll = () => {
+      const dy = el.scrollTop - lastTop;
+      lastTop = el.scrollTop;
+      if (Date.now() > quietUntil.current) {
+        if (el.scrollTop < 40 || dy < -8) setChrome(true);
+        else if (dy > 8) setChrome(false);
+      }
+      const now = read();
+      window.clearTimeout(save);
+      save = window.setTimeout(() => {
+        const all = readPlaces();
+        if (now) all[paper.id] = now; else delete all[paper.id];
+        try { localStorage.setItem(PLACE_KEY, JSON.stringify(all)); } catch { /* storage blocked */ }
+      }, 400);
+    };
+    const first = requestAnimationFrame(read);
+    el.addEventListener('scroll', onScroll, { passive: true });
+    return () => { el.removeEventListener('scroll', onScroll); window.clearTimeout(save); cancelAnimationFrame(first); };
+  }, [guideMounted, paper]);
 
   // ── AI: the PDF's text, extracted once per open document ──
   const paperText = () => {
@@ -460,7 +535,7 @@ export default function PaperReader() {
 
   // ── reading time: one minute at a time while the tab is visible and the reader is active ──
   useReadingMinutes(() => {
-    if (!paper || load.kind !== 'ready') return;
+    if (!paper || (load.kind !== 'ready' && !guideReady)) return;
     addMinutes(paper.id, 1);
     // Offline builds count papers in the week's reading; the backend only takes sessions for its own books.
     if (!serverMode) api.logSession(`paper:${paper.id}`, 1).catch(() => {});
@@ -477,6 +552,7 @@ export default function PaperReader() {
   };
 
   const jumpToMark = (m: GuideMark) => {
+    showGuidePage(false);
     const go = () => {
       if (view === 'text') { if (scrollToMark(`g:${m.key}`)) return true; scrollToPage(m.page); return false; }
       const at = anchors.get(m.key);
@@ -490,7 +566,16 @@ export default function PaperReader() {
     if (window.innerWidth < 900) setPanel(false);
   };
 
+  /** Shows the guide, or the paper under it. */
+  const showGuidePage = (on: boolean) => {
+    if (on === guideOn) return;
+    setGuideMode(on);
+    try { localStorage.setItem(MODE_PREF, on ? 'guide' : 'paper'); } catch { /* storage blocked */ }
+    setPending(null); setEditing(null); setGuideOpen(null); setHeadingOpen(null); setChrome(true);
+  };
+
   const jumpTo = (a: Annotation) => {
+    showGuidePage(false);
     if (view === 'text') { if (!scrollToMark(`a:${a.id}`)) { scrollToPage(a.page); window.setTimeout(() => scrollToMark(`a:${a.id}`), 500); } }
     else scrollToPage(a.page, (a.rects[0] ?? anchors.get(`a:${a.id}`)?.rects[0])?.[1] ?? 0);
     setFlash(a.id);
@@ -532,7 +617,13 @@ export default function PaperReader() {
     setHeadingOpen({ title: text, page: pageNo, entry: entryForHeading(outline?.entries ?? [], text, pageNo), at: { x: r.left + Math.min(w, 360) / 2, y: r.bottom + 2, top: r.top } });
   };
   const toggleContents = () => { if (panel && tab === 'contents') setPanel(false); else { setTab('contents'); setPanel(true); } };
-  const showGuideSection = (section: number) => { setHeadingOpen(null); setGuideFocus({ section, at: Date.now() }); setTab('guide'); setPanel(true); };
+  const showGuideSection = (section: number) => { setHeadingOpen(null); setGuideFocus({ section, at: Date.now() }); showGuidePage(true); if (window.innerWidth < 900) setPanel(false); };
+  // Asked for a chapter's notes: go there once the guide is on screen (after it returns to its last place).
+  useEffect(() => {
+    if (!guideFocus || !guideReady) return;
+    const t = window.setTimeout(() => goInGuide(`chapter-${guideFocus.section}`), 60);
+    return () => window.clearTimeout(t);
+  }, [guideFocus, guideReady]);
   const askSection = async (h: HeadingOpen) => {
     setHeadingOpen(null);
     const s = load.kind === 'ready' && outline && h.entry >= 0 ? await sectionText(load.doc as never, outline.entries, h.entry).catch(() => null) : null;
@@ -540,11 +631,12 @@ export default function PaperReader() {
       ? `Summarise the section "${h.title}" (pages ${s.from}${s.to > s.from ? `–${s.to}` : ''}): its main points, how it fits the paper's argument, and anything a reader might miss.\n\nThe section's text:\n\n${s.text}`
       : `Summarise the section "${h.title}" on page ${h.page}: its main points, how it fits the paper's argument, and anything a reader might miss.`, 'low');
   };
-  // T opens and closes the contents (the other keys here are + - 0 and Escape).
+  // T opens and closes the contents, G switches between the guide and the paper (also + - 0 and Escape, below).
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 't' || e.metaKey || e.ctrlKey || e.altKey || (e.target as HTMLElement)?.closest('input, textarea, select, [contenteditable="true"]')) return;
-      toggleContents();
+      if ((e.key !== 't' && e.key !== 'g') || e.metaKey || e.ctrlKey || e.altKey || (e.target as HTMLElement)?.closest('input, textarea, select, [contenteditable="true"]')) return;
+      if (e.key === 't') toggleContents();
+      else if (hasGuide) showGuidePage(!guideOn);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -716,8 +808,6 @@ export default function PaperReader() {
   const ready = load.kind === 'ready';
   const mine = isMineId(paper.id);
   const backTo = mine ? '/library' : `/c/${builtInFor(paper.collections[0])?.id ?? (isOpenId(paper.id) ? 'open-library' : 'systems-papers')}`;
-  // Any paper can have a guide written for it (books and the open-book index cannot).
-  const canGenerate = paper.kind !== 'book' && !isOpenId(paper.id);
   const generator = canGenerate
     ? (o: { onClose?: () => void; onStarted: () => void; replacing?: 'own' | 'shipped' }) => (
       <GenerateGuide paper={paper} ready={ready} paperText={paperText} paperPdf={paperPdf} onKeySetup={() => { setTab('ask'); setPanel(true); }} {...o} />
@@ -726,13 +816,17 @@ export default function PaperReader() {
   const downloadHref = paper.pdfSource && ready && !load.own ? downloadAddress(paper) : undefined;
   // The minus/plus pair zooms the printed page, and sets the text size in the text view.
   const sizeTo = (n: number) => setTextPrefs({ ...textPrefs, size: clampSize(n) });
-  const scaleBy = (d: number) => (view === 'text' ? sizeTo(textPrefs.size + d / 2) : setZoom((z) => Math.min(3, Math.max(0.5, +(z + d).toFixed(2)))));
-  const scalePct = Math.round((view === 'text' ? textPrefs.size : zoom) * 100);
+  const mode: Mode = guideOn ? 'guide' : view;
+  const scaleBy = (d: number) => (mode !== 'page' ? sizeTo(textPrefs.size + d / 2) : setZoom((z) => Math.min(3, Math.max(0.5, +(z + d).toFixed(2)))));
+  const scalePct = Math.round((mode !== 'page' ? textPrefs.size : zoom) * 100);
   const switchView = (v: 'page' | 'text') => { if (v === view) return; const at = page; setView(v); requestAnimationFrame(() => requestAnimationFrame(() => scrollToPage(at))); };
+  const switchMode = (m: Mode) => { showGuidePage(m === 'guide'); if (m !== 'guide') switchView(m); };
+  const modes: Mode[] = hasGuide ? ['guide', 'text', 'page'] : ['text', 'page'];
+  const partTitle = guideData && (/^chapter-/.test(guideAt) ? guideData.sections[+guideAt.slice(8)]?.title : guideParts(guideData).find((p) => p.key === guideAt)?.title);
   const collect = <AddToList compact item={{ ref: `paper:${paper.id}`, title: paper.title, by: paper.authors }} />;
 
   return (
-    <div className="paper-reader" data-paged={paged || undefined} style={{ ...rootStyle, ...(textView ? themeVars(textTheme) : {}), ['--pr-bar-offset' as string]: barShown ? 'var(--pr-bar-h)' : '0px' }}>
+    <div className="paper-reader" data-paged={paged || guidePaged || undefined} style={{ ...rootStyle, ...(textView || guideOn ? themeVars(textTheme) : {}), ['--pr-bar-offset' as string]: barShown ? 'var(--pr-bar-h)' : '0px' }}>
       <style>{READER_CSS}</style>
       {/* toolbar: overlays the reading area and slides away while reading */}
       <header className="pr-bar grove-chrome" onFocus={() => setChrome(true)} style={{
@@ -744,26 +838,26 @@ export default function PaperReader() {
           <div style={{ fontFamily: 'var(--read)', fontSize: phone ? 15.5 : 16, lineHeight: 1.25, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{paper.short && phone ? paper.short : paper.title}</div>
           <div style={{ fontSize: 11.5, color: 'var(--ink-3)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{citeLine(paper)}</div>
         </div>
-        {ready && (
+        {(ready || guideOn) && (
           <>
-            <PageJump page={page} pages={pages} onJump={(n) => scrollToPage(n)} />
-            <Sep mid />
-            <div className="pr-wide pr-mid" role="group" aria-label={view === 'text' ? 'Text size' : 'Zoom'} style={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-              <button className="pr-icon" aria-label={view === 'text' ? 'Smaller text' : 'Zoom out'} title={view === 'text' ? 'Smaller text (-)' : 'Zoom out (-)'} style={iconBtn} onClick={() => scaleBy(-0.1)}><I.minus size={16} /></button>
-              <button className="pr-icon" title={view === 'text' ? 'Default text size (0)' : 'Fit width (0)'} aria-label={view === 'text' ? `Text size ${scalePct}%, reset` : `Zoom ${scalePct}%, fit width`}
-                style={{ ...iconBtn, width: 46, fontSize: 11.5, fontFamily: 'var(--mono)', color: 'var(--ink-2)' }} onClick={() => (view === 'text' ? sizeTo(1) : setZoom(1))}>{scalePct}%</button>
-              <button className="pr-icon" aria-label={view === 'text' ? 'Larger text' : 'Zoom in'} title={view === 'text' ? 'Larger text (+)' : 'Zoom in (+)'} style={iconBtn} onClick={() => scaleBy(0.1)}><I.plus size={16} /></button>
+            {!guideOn && <><PageJump page={page} pages={pages} onJump={(n) => scrollToPage(n)} /><Sep mid /></>}
+            <div className="pr-wide pr-mid" role="group" aria-label={mode !== 'page' ? 'Text size' : 'Zoom'} style={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+              <button className="pr-icon" aria-label={mode !== 'page' ? 'Smaller text' : 'Zoom out'} title={mode !== 'page' ? 'Smaller text (-)' : 'Zoom out (-)'} style={iconBtn} onClick={() => scaleBy(-0.1)}><I.minus size={16} /></button>
+              <button className="pr-icon" title={mode !== 'page' ? 'Default text size (0)' : 'Fit width (0)'} aria-label={mode !== 'page' ? `Text size ${scalePct}%, reset` : `Zoom ${scalePct}%, fit width`}
+                style={{ ...iconBtn, width: 46, fontSize: 11.5, fontFamily: 'var(--mono)', color: 'var(--ink-2)' }} onClick={() => (mode !== 'page' ? sizeTo(1) : setZoom(1))}>{scalePct}%</button>
+              <button className="pr-icon" aria-label={mode !== 'page' ? 'Larger text' : 'Zoom in'} title={mode !== 'page' ? 'Larger text (+)' : 'Zoom in (+)'} style={iconBtn} onClick={() => scaleBy(0.1)}><I.plus size={16} /></button>
             </div>
             <Sep />
-            <ViewSwitch view={view} onChange={switchView} />
+            <ViewSwitch view={mode} modes={modes} onChange={switchMode} />
+            {phone && hasGuide && <ViewSwitch phone view={guideOn ? 'guide' : view} modes={['guide', view]} onChange={switchMode} />}
             <Sep />
-            {marks.length > 0 && (
+            {marks.length > 0 && !guideOn && (
               <button className="pr-icon pr-wide" aria-label="Reading guide notes in the text" title="Show the reading guide's notes in the text" aria-pressed={showGuide} onClick={toggleGuide}
                 style={{ ...iconBtn, width: 'auto', gap: 6, padding: '0 10px', display: 'inline-flex', alignItems: 'center' }}>
-                <I.layers size={16} /><span style={{ fontSize: 12.5, fontWeight: 600 }}>Guide</span>
+                <I.layers size={16} /><span style={{ fontSize: 12.5, fontWeight: 600 }}>Notes</span>
               </button>
             )}
-            <button className="pr-icon pr-wide" aria-label="Dark pages" title="Dark pages" aria-pressed={darkPages} style={iconBtn} onClick={() => setDarkPages((d) => !d)}><I.moon size={17} /></button>
+            {!guideOn && <button className="pr-icon pr-wide" aria-label="Dark pages" title="Dark pages" aria-pressed={darkPages} style={iconBtn} onClick={() => setDarkPages((d) => !d)}><I.moon size={17} /></button>}
             <button className="pr-icon" aria-label="Reading options" title="Reading options: text, theme, view and more" aria-expanded={sheet} onClick={() => setSheet((v) => !v)}
               style={{ ...iconBtn, fontFamily: 'var(--read)', fontSize: 17, fontWeight: 600 }}>Aa</button>
           </>
@@ -774,10 +868,10 @@ export default function PaperReader() {
           <a className="pr-icon pr-wide pr-btn" href={downloadHref} download aria-label="Download PDF" title="Download the PDF"
             style={iconBtn}><I.upload size={16} style={{ transform: 'rotate(180deg)' }} /></a>
         )}
-        {ready && (
+        {(ready || guideOn) && (
           <button className="pr-icon pr-wide" aria-label="Contents" title="Contents (T)" aria-pressed={panel && tab === 'contents'} onClick={toggleContents} style={iconBtn}><I.contents size={18} /></button>
         )}
-        <button className="pr-icon" aria-label="Side panel" title="Contents, reading guide, highlights, Ask AI and notes" aria-pressed={panel} onClick={() => setPanel((p) => !p)}
+        <button className="pr-icon" aria-label="Side panel" title="Contents, highlights, Ask AI and notes" aria-pressed={panel} onClick={() => setPanel((p) => !p)}
           style={{ ...iconBtn, position: 'relative' }}>
           <PanelIcon />
           {anns.length > 0 && <span aria-label={`${anns.length} highlights`} style={badge}>{anns.length}</span>}
@@ -785,8 +879,10 @@ export default function PaperReader() {
       </header>
 
       <div style={{ flex: 1, display: 'flex', minHeight: 0, position: 'relative' }}>
-        <div ref={scroller} className="grove-scroll pr-scroll paper-scroller" onPointerUp={onPointerUp}
-          style={{ flex: 1, overflow: 'auto', position: 'relative', touchAction: paged ? 'none' : 'pan-x pan-y', overflowX: paged ? 'hidden' : 'auto', background: textView ? 'var(--page)' : 'var(--surface-2)' }}>
+        <div style={{ flex: 1, minWidth: 0, display: 'flex', position: 'relative' }}>
+        {/* While the guide is read the paper stays laid out underneath, so it opens and scrolls in the background. */}
+        <div ref={scroller} className="grove-scroll pr-scroll paper-scroller" onPointerUp={onPointerUp} inert={guideOn}
+          style={{ flex: 1, visibility: guideOn ? 'hidden' : 'visible', overflow: 'auto', position: 'relative', touchAction: paged ? 'none' : 'pan-x pan-y', overflowX: paged ? 'hidden' : 'auto', background: textView ? 'var(--page)' : 'var(--surface-2)' }}>
           <div aria-hidden style={{ height: 'var(--pr-bar-h)' }} />
           {load.kind === 'loading' && (
             <ReaderSkeleton view={view} width={pageWidth}
@@ -821,6 +917,27 @@ export default function PaperReader() {
         </div>
 
         {turning.covers('var(--page)')}
+        {guideSeen && hasGuide && (
+          <div ref={guideBox} className="grove-scroll pr-scroll" data-guide-page inert={!guideOn}
+            onPointerUp={(e) => {
+              const x = e.clientX, touch = e.pointerType === 'touch' && phone;
+              if ((e.target as HTMLElement).closest('button, a, input, label, select') || guideTurning.swiped()) return;
+              window.setTimeout(() => {
+                if (window.getSelection()?.isCollapsed === false) return;
+                if (guidePaged && !chrome && guideTurning.tap(x)) return;
+                if (touch) setChrome((c) => !c); else setChrome(true);
+              }, 0);
+            }}
+            style={{ position: 'absolute', inset: 0, zIndex: 4, visibility: guideOn ? 'visible' : 'hidden', overflowX: 'hidden', overflowY: 'auto', touchAction: guidePaged ? 'none' : 'pan-y pinch-zoom', background: 'var(--page)' }}>
+            <div aria-hidden style={{ height: 'var(--pr-bar-h)' }} />
+            <GuideView key={paper.id} paper={paper} guide={guideData} marks={marks} prefs={textPrefs} margin={phone ? PHONE_MARGIN[textPrefs.width] : 24} paged={guidePaged}
+              onJump={jumpToMark} onPage={(n) => { showGuidePage(false); scrollToPage(n); }} onAsk={askAI}
+              onLookup={(term, x, y) => setLookup({ term, x, y, paperId: paper.id, hint: 'computing', lang: 'en' })}
+              focus={guideFocus} own={ownGuide?.meta ?? null} generator={generator} onDeleteOwn={() => deleteOwnGuide(paper.id)} />
+          </div>
+        )}
+        {guideOn && guideTurning.covers('var(--page)')}
+        </div>
 
         {panel && narrow && (
           <div aria-hidden onClick={() => setPanel(false)}
@@ -828,11 +945,11 @@ export default function PaperReader() {
         )}
         {panel && (
           <SidePanel paper={paper} anns={anns} state={state} own={ready ? load.own : null} phone={phone}
-            tab={tab} onTab={setTab} guide={guideData} marks={marks} anchored={new Set(anchors.keys())} onJumpMark={jumpToMark}
-            ownMeta={ownGuide?.meta ?? null} generator={generator} onDeleteOwn={() => deleteOwnGuide(paper.id)} mine={mine}
-            guideFocus={guideFocus}
-            contents={<ContentsList outline={ready ? outline : undefined} current={currentEntry} guide={guideData} phone={phone} onJump={jumpToEntry} onNotes={showGuideSection} />}
-            onAsk={askAI} onLookup={(term, x, y) => setLookup({ term, x, y, paperId: paper.id, hint: 'computing', lang: 'en' })} askSeed={askSeed} page={page} paperText={paperText} paperPdf={paperPdf} guideSummary={guideSummary} onSaveNote={appendNote}
+            tab={tab} onTab={setTab} mine={mine} connections={!hasGuide && hasConnections(paper)}
+            contents={guideOn
+              ? <GuideContents guide={guideData} paper={paper} current={guideAt} onGo={(at) => { goInGuide(at); if (window.innerWidth < 900) setPanel(false); }} />
+              : <ContentsList outline={ready ? outline : undefined} current={currentEntry} guide={guideData} phone={phone} onJump={jumpToEntry} onNotes={showGuideSection} />}
+            askSeed={askSeed} page={page} paperText={paperText} paperPdf={paperPdf} guideSummary={guideSummary} onSaveNote={appendNote}
             ready={ready}
             onJump={jumpTo} onClose={() => setPanel(false)}
             // The editor opens beside the panel, next to the passage the list just scrolled to.
@@ -843,19 +960,19 @@ export default function PaperReader() {
       </div>
 
       {/* Toolbar hidden: a quiet page counter, like a reading app's footer. */}
-      {ready && !barShown && !panel && (
+      {(guideOn ? guideReady : ready) && !barShown && !panel && (
         <div aria-hidden className="grove-chrome" style={{ position: 'absolute', left: '50%', transform: 'translateX(-50%)', bottom: 'calc(10px + env(safe-area-inset-bottom, 0px))', zIndex: 40, pointerEvents: 'none',
-          padding: '4px 10px', borderRadius: 20, background: 'color-mix(in srgb, var(--surface) 88%, transparent)', border: '1px solid var(--line)', fontFamily: 'var(--mono)', fontSize: 11, color: 'var(--ink-2)', animation: 'groveFadeIn .2s both' }}>
-          {page} / {pages}
+          padding: '4px 10px', borderRadius: 20, background: 'color-mix(in srgb, var(--surface) 88%, transparent)', border: '1px solid var(--line)', whiteSpace: 'nowrap', fontFamily: guideOn ? 'var(--ui)' : 'var(--mono)', fontSize: 11, color: 'var(--ink-2)', animation: 'groveFadeIn .2s both' }}>
+          {guideOn ? `${partTitle ? `${partTitle.length > 34 ? `${partTitle.slice(0, 33).trimEnd()}…` : partTitle} · ` : ''}${guidePct}%` : `${page} / ${pages}`}
         </div>
       )}
 
-      {sheet && ready && (
+      {sheet && (ready || guideOn) && (
         <ReadingSheet prefs={textPrefs} onPrefs={setTextPrefs} onClose={() => setSheet(false)}
           actions={{
-            view, onView: switchView,
+            view: mode, views: modes, onView: switchMode,
             zoom, onZoom: setZoom, darkPages, onDarkPages: setDarkPages,
-            hasGuide: marks.length > 0, showGuide, onShowGuide: toggleGuide,
+            hasGuide: marks.length > 0 && !guideOn, showGuide, onShowGuide: toggleGuide,
             onPanel: (t) => { setTab(t); setPanel(true); setSheet(false); },
             onContents: () => { setTab('contents'); setPanel(true); setSheet(false); },
             highlights: anns.length,
@@ -1072,19 +1189,20 @@ function PageJump({ page, pages, onJump }: { page: number; pages: number; onJump
 /** A thin divider between toolbar groups (wide screens only). */
 const Sep = ({ mid }: { mid?: boolean }) => <span aria-hidden className={mid ? 'pr-wide pr-mid' : 'pr-wide'} style={{ width: 1, height: 20, background: 'var(--line-2)', margin: '0 4px', flex: 'none' }} />;
 
-/** Page or text: a segmented control that shows which view is on. */
-function ViewSwitch({ view, onChange }: { view: 'page' | 'text'; onChange: (v: 'page' | 'text') => void }) {
-  const opt = (v: 'page' | 'text', label: string, icon: ReactNode, tip: string) => (
-    <button role="radio" aria-checked={view === v} title={tip} onClick={() => onChange(v)}
-      style={{ display: 'inline-flex', alignItems: 'center', gap: 5, height: 26, padding: '0 9px', border: 'none', borderRadius: 7, fontSize: 12.5, fontWeight: 600,
+/** Guide, text or page: a segmented control that shows which is on. Phones get guide or paper, without icons. */
+function ViewSwitch({ view, modes, onChange, phone }: { view: Mode; modes: Mode[]; onChange: (v: Mode) => void; phone?: boolean }) {
+  const opt = (v: Mode, label: string, icon: ReactNode, tip: string) => (
+    <button key={v} role="radio" aria-checked={view === v} title={tip} onClick={() => onChange(v)}
+      style={{ display: 'inline-flex', alignItems: 'center', gap: 5, height: phone ? 32 : 26, padding: '0 9px', border: 'none', borderRadius: 7, fontSize: 12.5, fontWeight: 600,
         background: view === v ? 'var(--surface)' : 'transparent', color: view === v ? 'var(--ink)' : 'var(--ink-3)', boxShadow: view === v ? '0 1px 2px rgba(0,0,0,0.14)' : 'none' }}>
-      {icon}{label}
+      {!phone && icon}{label}
     </button>
   );
   return (
-    <div role="radiogroup" aria-label="View" className="pr-wide" style={{ display: 'inline-flex', padding: 2, borderRadius: 9, background: 'var(--surface-2)', flex: 'none' }}>
-      {opt('page', 'Page', <I.doc size={14} />, 'The printed pages')}
-      {opt('text', 'Text', <I.type size={14} />, 'Text view: reflowed for any screen')}
+    <div role="radiogroup" aria-label="View" className={phone ? undefined : 'pr-wide'} style={{ display: 'inline-flex', padding: 2, borderRadius: 9, background: 'var(--surface-2)', flex: 'none' }}>
+      {modes.includes('guide') && opt('guide', 'Guide', <I.layers size={14} />, 'Reading guide: summary, chapters and verdict (G)')}
+      {modes.includes('text') && opt('text', phone ? 'Paper' : 'Text', <I.type size={14} />, 'Text view: reflowed for any screen')}
+      {modes.includes('page') && opt('page', phone ? 'Paper' : 'Page', <I.doc size={14} />, 'The printed pages')}
     </div>
   );
 }
@@ -1118,21 +1236,18 @@ function GuidePopover({ mark, at, phone, onClose, onKeep, onAsk }: { mark: Guide
   );
 }
 
-function SidePanel({ paper, anns, state, own, phone, onJump, onEdit, onClose, onRemoveOwn, onOwnFile, tab, onTab, guide, marks, anchored, onJumpMark, onAsk, onLookup, askSeed, page, paperText, paperPdf, guideSummary, onSaveNote, ready, contents, guideFocus, ownMeta, generator, onDeleteOwn, mine }: {
+function SidePanel({ paper, anns, state, own, phone, onJump, onEdit, onClose, onRemoveOwn, onOwnFile, tab, onTab, askSeed, page, paperText, paperPdf, guideSummary, onSaveNote, ready, contents, connections, mine }: {
   paper: Paper; anns: Annotation[]; state?: PaperState; own: string | null; phone: boolean;
   onJump: (a: Annotation) => void; onEdit: (a: Annotation, r: DOMRect) => void; onClose: () => void;
   onRemoveOwn: () => void; onOwnFile: (f: File) => void;
   tab: PanelTab; onTab: (t: PanelTab) => void;
-  guide: Guide | null | undefined; marks: GuideMark[]; anchored: Set<string>; onJumpMark: (m: GuideMark) => void;
-  onAsk: (q: string) => void; onLookup: (term: string, x: number, y: number) => void; askSeed: AskSeed | null; page: number; paperText: () => Promise<string>; paperPdf: () => Promise<string | null>; guideSummary: string;
+  askSeed: AskSeed | null; page: number; paperText: () => Promise<string>; paperPdf: () => Promise<string | null>; guideSummary: string;
   onSaveNote: (text: string) => Promise<void>; ready: boolean;
-  contents: ReactNode; guideFocus: { section: number; at: number } | null;
-  ownMeta: GuideMeta | null; generator?: Parameters<typeof GuidePanel>[0]['generator']; onDeleteOwn: () => void; mine: boolean;
+  contents: ReactNode; mine: boolean;
+  /** Books have no guide to list their links to other papers: show them with the notes. */
+  connections: boolean;
 }) {
-  // Books and documents with no guide, nothing to generate one with and no links to other papers have nothing for a Guide tab to show.
-  const hasGuideTab = !!(paper.guide || guide || generator || paper.related?.length || paper.cites?.length || citedByOf(paper.id).length);
-  const tabs: [PanelTab, string, number?][] = [['contents', 'Contents'], ...(hasGuideTab ? [['guide', 'Guide'] as [PanelTab, string]] : []), ['marks', 'Highlights', anns.length], ['ask', 'Ask AI'], ['paper', 'Notes']];
-  const shownTab = tab === 'guide' && !hasGuideTab ? 'marks' : tab;
+  const tabs: [PanelTab, string, number?][] = [['contents', 'Contents'], ['marks', 'Highlights', anns.length], ['ask', 'Ask AI'], ['paper', 'Notes']];
   return (
     <aside className="grove-scroll pr-side" role={phone ? 'dialog' : 'complementary'} aria-label="Side panel">
       <div className="grove-chrome" style={{ position: 'sticky', top: 0, background: 'var(--surface)', zIndex: 2, borderBottom: '1px solid var(--line)', padding: phone ? '6px 12px 10px' : '10px 10px 10px 12px' }}>
@@ -1140,25 +1255,24 @@ function SidePanel({ paper, anns, state, own, phone, onJump, onEdit, onClose, on
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
           <div role="tablist" aria-label="Side panel" style={{ display: 'flex', flex: 1, minWidth: 0, padding: 2, borderRadius: 10, background: 'var(--surface-2)' }}>
             {tabs.map(([t, label, n]) => (
-              <button key={t} role="tab" aria-selected={shownTab === t} onClick={() => onTab(t)}
+              <button key={t} role="tab" aria-selected={tab === t} onClick={() => onTab(t)}
                 style={{ flex: 1, minWidth: 0, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 5, height: phone ? 36 : 30, padding: '0 6px', border: 'none', borderRadius: 8,
-                  fontSize: 12.5, fontWeight: 600, whiteSpace: 'nowrap', background: shownTab === t ? 'var(--surface)' : 'transparent', color: shownTab === t ? 'var(--ink)' : 'var(--ink-3)',
-                  boxShadow: shownTab === t ? '0 1px 2px rgba(0,0,0,0.14)' : 'none' }}>
-                {label}{n ? <span style={{ fontSize: 11, fontWeight: 600, color: shownTab === t ? 'var(--accent)' : 'var(--ink-3)', fontVariantNumeric: 'tabular-nums' }}>{n}</span> : null}
+                  fontSize: 12.5, fontWeight: 600, whiteSpace: 'nowrap', background: tab === t ? 'var(--surface)' : 'transparent', color: tab === t ? 'var(--ink)' : 'var(--ink-3)',
+                  boxShadow: tab === t ? '0 1px 2px rgba(0,0,0,0.14)' : 'none' }}>
+                {label}{n ? <span style={{ fontSize: 11, fontWeight: 600, color: tab === t ? 'var(--accent)' : 'var(--ink-3)', fontVariantNumeric: 'tabular-nums' }}>{n}</span> : null}
               </button>
             ))}
           </div>
           <button className="pr-icon" aria-label="Close panel" title="Close" style={iconBtn} onClick={onClose}><I.close size={16} /></button>
         </div>
       </div>
-      {shownTab === 'contents' && contents}
-      {shownTab === 'guide' && <GuidePanel paper={paper} guide={guide} marks={marks} anchored={anchored} onJump={onJumpMark} onAsk={onAsk} onLookup={onLookup} focus={guideFocus}
-        own={ownMeta} generator={generator} onDeleteOwn={onDeleteOwn} />}
-      {shownTab === 'marks' && <MarksTab anns={anns} onJump={onJump} onEdit={onEdit} />}
-      {shownTab === 'ask' && (ready
+      {tab === 'contents' && contents}
+      {tab === 'marks' && <MarksTab anns={anns} onJump={onJump} onEdit={onEdit} />}
+      {tab === 'ask' && (ready
         ? <AskPanel paper={paper} page={page} seed={askSeed} paperText={paperText} paperPdf={paperPdf} guideSummary={guideSummary} onSaveNote={onSaveNote} />
         : <p style={{ fontSize: 13.5, color: 'var(--ink-2)', lineHeight: 1.55, margin: 16 }}>Ask AI is available once the paper has opened.</p>)}
-      {shownTab === 'paper' && <NotesTab paper={paper} anns={anns} state={state} own={own} onRemoveOwn={onRemoveOwn} onOwnFile={onOwnFile} mine={mine} />}
+      {tab === 'paper' && <NotesTab paper={paper} anns={anns} state={state} own={own} onRemoveOwn={onRemoveOwn} onOwnFile={onOwnFile} mine={mine} />}
+      {tab === 'paper' && connections && <div style={{ padding: '0 16px 24px' }}><Connections paper={paper} guide={null} /></div>}
     </aside>
   );
 }

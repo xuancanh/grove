@@ -456,7 +456,7 @@ function ArticleReader({ path }: { path: string | null }) {
         <ReadingSheet prefs={prefs} onPrefs={setPrefs} onClose={() => setSheet(false)}
           actions={{
             hasGuide: false, showGuide: false, onShowGuide: () => {},
-            onPanel: (t) => { setTab(t === 'paper' ? 'notes' : t === 'guide' ? 'toc' : t); setPanel(true); setSheet(false); },
+            onPanel: (t) => { setTab(t === 'paper' ? 'notes' : t); setPanel(true); setSheet(false); },
             onContents: doc?.toc.length ? () => { setTab('toc'); setPanel(true); setSheet(false); } : undefined,
             highlights: marks.length, collect,
             original: { label: 'Interview site', href: url },

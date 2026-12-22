@@ -101,8 +101,10 @@ catalog's source for that id and caches it at the edge.
 
 ### Reading guides, AI and the graph
 
-- **Reading guides** (`public/guides/<id>.json`): a section-by-section walk through each paper with notes pinned to
-  passages. Each note names its page and a short quote; the reader finds the quote in the page's text layer and
+- **Reading guides** (`public/guides/<id>.json`): a view of their own beside Text and Page (`GuideView.tsx`, key G). In
+  order (`guideParts` in `src/lib/papers/guide.ts`): in short, context, why it matters, contributions, key terms, chapter
+  by chapter, evaluation, strengths, weaknesses, hindsight, a design for today, questions and what to read next. The
+  guide and the paper each keep their place. Each note names its page and a short quote; the reader finds the quote in the page's text layer and
   highlights it, so no geometry is stored. Readers can keep any guide note as their own highlight.
 - **Ask AI**: questions about the open paper, sent from the browser straight to Anthropic with the reader's own API
   key (kept in localStorage, never sent to Grove). The paper's text is a cached system block; scanned PDFs are sent

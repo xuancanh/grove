@@ -107,6 +107,8 @@ test('reading guides: every shipped guide is well formed and links only to catal
   const ids = new Set(catalog.papers.map((p) => p.id));
   const kinds = new Set(['key', 'method', 'result', 'definition', 'limitation', 'context', 'critique', 'hindsight']);
   const files = readdirSync(dir).filter((f) => f.endsWith('.json'));
+  const { guideMinutes, guideParts } = await import('../src/lib/papers/guide');
+  const order = ['short', 'context', 'why', 'contributions', 'terms', 'chapters', 'evaluation', 'strengths', 'weaknesses', 'hindsight', 'today', 'questions', 'next'];
   for (const f of files) {
     const g = JSON.parse(readFileSync(new URL(f, dir), 'utf8'));
     assert.equal(`${g.id}.json`, f);
@@ -119,6 +121,9 @@ test('reading guides: every shipped guide is well formed and links only to catal
       for (const r of n.refs ?? []) assert.ok(ids.has(r), `${g.id} ref ${r}`);
     }
     for (const r of g.related) assert.ok(ids.has(r.id), `${g.id} related ${r.id}`);
+    assert.deepEqual(guideParts(g).map((p) => p.key), order, `${g.id} has every part, in reading order`);
+    assert.ok(g.sections.every((s: { summary: string }) => s.summary), `${g.id} summarises every chapter`);
+    assert.ok(guideMinutes(g, true) > guideMinutes(g, false), `${g.id} takes longer with its notes`);
     // Version 2: the critical review parts, answered questions and refs that point into the catalog.
     if (g.version === 2) {
       assert.ok(g.context && g.evaluation && g.hindsight && g.future, `${g.id} has the review parts`);
