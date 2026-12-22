@@ -1,4 +1,4 @@
-/** Sideways swipes with one finger, for turning pages. Leaves selections, pinches and things that scroll sideways alone. */
+/** Sideways swipes with one finger, for turning pages; other drags do nothing, so the page never slides. Leaves selections, pinches and things that scroll sideways alone. */
 import { useEffect, useRef, type RefObject } from 'react';
 
 export interface Swipe {
@@ -19,23 +19,29 @@ export function useSwipe(ref: RefObject<HTMLElement | null>, swipe: Swipe): () =
     if (!el || !enabled) return;
     let start: { x: number; y: number; t: number } | null = null;
     let dx = 0;
+    // A drag that is not a turn is held for its whole length: iOS would otherwise move the page or the window.
+    let held = false;
+    const zoomed = () => (window.visualViewport?.scale ?? 1) > 1.01;
     const s = state.current;
     const selecting = () => window.getSelection()?.isCollapsed === false;
     const cancel = () => { if (s.dragging) latest.current.onDrag(null); start = null; s.dragging = false; };
     const down = (e: TouchEvent) => {
+      held = false;
       if (e.touches.length !== 1) { cancel(); return; }
-      if (selecting() || ownsGesture(e.target as Element, el)) return;
+      if (selecting() || zoomed() || ownsGesture(e.target as Element, el)) return;
       start = { x: e.touches[0].clientX, y: e.touches[0].clientY, t: e.timeStamp };
       dx = 0;
     };
     const move = (e: TouchEvent) => {
+      if (held && !selecting() && e.cancelable) e.preventDefault();
       if (!start) return;
       dx = e.touches[0].clientX - start.x;
       const dy = e.touches[0].clientY - start.y;
       if (!s.dragging) {
         if (Math.hypot(dx, dy) < 9) return;
         // A slow start is a long press (selecting words); a steep one is not a page turn.
-        if (e.timeStamp - start.t > 450 || selecting() || Math.abs(dx) < Math.abs(dy) * 1.2) { start = null; return; }
+        if (e.timeStamp - start.t > 450 || selecting()) { start = null; return; }
+        if (Math.abs(dx) < Math.abs(dy) * 1.2) { start = null; held = true; if (e.cancelable) e.preventDefault(); return; }
         s.dragging = true;
       }
       if (e.cancelable) e.preventDefault();
@@ -65,7 +71,7 @@ export function useSwipe(ref: RefObject<HTMLElement | null>, swipe: Swipe): () =
 }
 
 /** A dialog, a field, or a block that scrolls sideways itself (code, a wide table) keeps the gesture. */
-function ownsGesture(target: Element, root: Element): boolean {
+export function ownsGesture(target: Element, root: Element): boolean {
   if (target.closest('[role="dialog"], input, textarea, select')) return true;
   for (let n: Element | null = target; n && n !== root; n = n.parentElement) {
     if (n.scrollWidth > n.clientWidth + 4 && /(auto|scroll)/.test(getComputedStyle(n).overflowX)) return true;

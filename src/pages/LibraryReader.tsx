@@ -414,7 +414,7 @@ function ArticleReader({ path }: { path: string | null }) {
 
       <div style={{ flex: 1, display: 'flex', minHeight: 0, position: 'relative' }}>
         <div ref={scroller} className="grove-scroll lr-scroll" onPointerUp={ready ? onPointerUp : undefined}
-          style={{ flex: 1, overflowY: 'auto', overflowX: 'hidden', position: 'relative', touchAction: paged ? 'none' : undefined, background: theme.bg }}>
+          style={{ flex: 1, overflowY: paged ? 'hidden' : 'auto', overflowX: 'hidden', position: 'relative', touchAction: paged ? 'none' : undefined, background: theme.bg }}>
           <div aria-hidden style={{ height: 'var(--lr-bar-h)' }} />
           {load.kind === 'loading' && <ArticleSkeleton />}
           {load.kind === 'error' && <ErrorState status={load.status} path={path} url={url} title={located?.article.title} summary={located?.article.summary} onRetry={retry} onLibrary={() => navigate(backTo)} inBook={!!book} />}

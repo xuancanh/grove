@@ -260,10 +260,10 @@ export function TextView({ doc, pages, marks, anns, showGuide, night, margin, pa
   );
 }
 
-/** The element that scrolls the text view. */
+/** The element that scrolls the text view (hidden overflow while reading by the page: only turns move it). */
 function scrollerOf(tv: HTMLElement | null) {
   let el = tv?.parentElement ?? null;
-  while (el && !/(auto|scroll)/.test(getComputedStyle(el).overflowY)) el = el.parentElement;
+  while (el && !/(auto|scroll|hidden)/.test(getComputedStyle(el).overflowY)) el = el.parentElement;
   return el;
 }
 

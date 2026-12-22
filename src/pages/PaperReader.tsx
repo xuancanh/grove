@@ -1121,7 +1121,7 @@ export default function PaperReader() {
         <div style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex', position: 'relative' }}>
         {/* While the guide is read the paper stays laid out underneath, so it opens and scrolls in the background. */}
         <div ref={scroller} className="grove-scroll pr-scroll paper-scroller" data-ink={drawing ? ink.tool : undefined} onPointerUp={onPointerUp} inert={guideOn}
-          style={{ flex: 1, visibility: guideOn ? 'hidden' : 'visible', overflow: 'auto', position: 'relative', touchAction: paged ? 'none' : 'pan-x pan-y', overflowX: paged ? 'hidden' : 'auto', background: textView ? 'var(--page)' : 'var(--surface-2)' }}>
+          style={{ flex: 1, visibility: guideOn ? 'hidden' : 'visible', overflow: paged ? 'hidden' : 'auto', position: 'relative', touchAction: paged ? 'none' : 'pan-x pan-y', background: textView ? 'var(--page)' : 'var(--surface-2)' }}>
           <div aria-hidden style={{ height: 'var(--pr-bar-h)' }} />
           {load.kind === 'loading' && (
             <ReaderSkeleton view={view} width={pageWidth}
@@ -1168,7 +1168,7 @@ export default function PaperReader() {
                 if (touch) setChrome((c) => !c); else setChrome(true);
               }, 0);
             }}
-            style={{ position: 'absolute', inset: 0, zIndex: 4, visibility: guideOn ? 'visible' : 'hidden', overflowX: 'hidden', overflowY: 'auto', touchAction: guidePaged ? 'none' : 'pan-y pinch-zoom', background: 'var(--page)' }}>
+            style={{ position: 'absolute', inset: 0, zIndex: 4, visibility: guideOn ? 'visible' : 'hidden', overflowX: 'hidden', overflowY: guidePaged ? 'hidden' : 'auto', touchAction: guidePaged ? 'none' : 'pan-y pinch-zoom', background: 'var(--page)' }}>
             <div aria-hidden style={{ height: 'var(--pr-bar-h)' }} />
             <GuideView key={paper.id} paper={paper} guide={guideData} marks={marks} prefs={textPrefs} margin={phone ? PHONE_MARGIN[textPrefs.width] : 24} paged={guidePaged}
               onJump={jumpToMark} onPage={(n) => { showGuidePage(false); scrollToPage(n); }} onAsk={askAI}

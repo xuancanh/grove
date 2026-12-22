@@ -2,9 +2,10 @@
  * Page-by-page reading for text that is laid out as one long scroll (papers as text, library articles). A turn moves the
  * scroll to the first line that did not fit; covers over the top and bottom edges hide the lines cut there, so a page
  * always starts and ends on a whole line, whatever the text holds (figures, tables, pages still being prepared).
+ * The scroller itself must be `overflow: hidden` while enabled: only turns and jumps move it, never a finger or wheel.
  */
 import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
-import { tapZone, useSwipe } from './useSwipe';
+import { ownsGesture, tapZone, useSwipe } from './useSwipe';
 
 const TOP = 16;
 const BOTTOM = 40;
@@ -163,6 +164,25 @@ export function usePagedScroll({ scroller, content, enabled, onTurn, onEdge }: {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [enabled, turn]);
+
+  // A mouse wheel or trackpad turns one page per gesture; its momentum keeps sending events, so only a fresh burst counts.
+  useEffect(() => {
+    const sc = scroller.current;
+    if (!enabled || !sc) return;
+    let last = 0;
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey) return;
+      const sideways = Math.abs(e.deltaX) > Math.abs(e.deltaY);
+      if (sideways && ownsGesture(e.target as Element, sc)) return;
+      e.preventDefault();
+      const d = sideways ? e.deltaX : e.deltaY;
+      const fresh = e.timeStamp - last > 320;
+      last = e.timeStamp;
+      if (fresh && Math.abs(d) >= 4) turn(d > 0 ? 1 : -1);
+    };
+    sc.addEventListener('wheel', onWheel, { passive: false });
+    return () => sc.removeEventListener('wheel', onWheel);
+  }, [enabled, scroller, turn]);
 
   const covers = (colour: string): ReactNode => enabled && (
     <>
