@@ -1,0 +1,469 @@
+{
+ "id": "ownership-2021",
+ "version": 2,
+ "tldr": "This paper redesigns the control plane of Ray so that a remote call can return a reference to a possibly remote, possibly unfinished value, with garbage collection and failure recovery, at roughly 1 ms per task. The idea that makes it work is to stop asking a central service who holds what: the worker that calls a task becomes the owner of the returned future and keeps its location, reference count and lineage in its own memory. If an owner dies, everything that refers to its futures dies with it and is rebuilt by re-running the owner's parent. Verdict: the metadata half was right and became Ray 1.0's architecture; the transparent recovery half is elegant but, by the authors' own admission, little used, because the failure unit it chooses is often larger than an application wants.",
+ "why": "Ray is widely used underneath machine learning training, data processing and serving, and this paper explains its behaviour: why small tasks are cheap, why a dead process can make healthy data unreadable, why one driver eventually becomes the limit. For anyone designing a scheduler, workflow engine or actor runtime it is a clean lesson in partitioning control state by who uses it rather than by hash. In interviews it is a good answer to 'how would you remove the central master without needing consensus everywhere?'",
+ "context": "By 2020 a family of systems had converged on the same programming interface. CIEL (2011), Dask (2015), Ray (2018) and PyTorch's RPC layer let a program call a function remotely, receive a future at once, and pass that future to another call before the value exists. The value itself sits in some node's memory. The programmer writes something close to sequential code and the system decides where work runs and when bytes move.\n\nThe interface was born for coarse work. MapReduce, Dryad and Spark RDDs run tasks of seconds under one master, and the master's cost disappears into the task. The workloads that interested the Berkeley group were different: reinforcement learning rollouts, model serving with latency targets of 10 to 100 ms, and video pipelines whose stages take 1 to tens of milliseconds per frame. At that size an extra round trip to a scheduler is a visible fraction of the job.\n\nOrdinary RPC handles fine-grained calls well because it shares nothing: arguments are copied in, results are copied out, and a failed call is retried by its caller. Distributed futures break that independence. The caller, the process computing the value, the node storing it and every process holding a reference must agree on where the value is, whether anyone still needs it, and what to do if it vanishes. Worse, a reference may exist before the value has any location at all, so a waiting process cannot distinguish 'still running' from 'lost'.\n\nPrior systems took two routes. CIEL and Dask centralised the bookkeeping in a master, which makes failure handling easy but puts a round trip and a throughput ceiling on every task. The original Ray sharded its metadata store, which raises the ceiling without removing the round trip, and Ray v0.7 wrote metadata asynchronously and used **leases** to discover dead tasks. That was fast in normal running but made recovery wait on timers, and it left the team unable to build multi-object protocols such as automatic garbage collection with any confidence. Lineage stash (2019), from several of the same authors, had already moved lineage logging off the critical path, but it did not settle failure detection or memory management.\n\nThe bet in this paper is about program structure. Most futures are created and consumed within the scope of one caller, so that caller is the natural place to keep the metadata, and writes become local memory operations. Processes that receive a reference are usually descendants of the caller, so if the caller dies they can be discarded and recreated by re-running it. Both observations are familiar from structured parallelism and from Erlang's supervision trees. The new step is applying them to the ownership of data as well as of processes, inside a runtime that people were already using in production.",
+ "contributions": [
+  "A control plane for distributed futures in which the caller of a task owns the returned future's location, reference count and lineage, so the metadata writes needed before dispatch are synchronous but local.",
+  "A scheduling protocol that routes each placement decision back through the owner and lets it reuse leased workers directly, bypassing the scheduler for repeated tasks of the same shape.",
+  "A hierarchical reference counting protocol that supports first-class futures, spreading the count over a tree of borrowers instead of concentrating it at the owner.",
+  "A recovery scheme that combines owner-driven lineage reconstruction for lost objects with fate sharing for lost owners, avoiding any replicated metadata on the normal path.",
+  "An implementation in Ray, about 14k lines of C++, compared with pass-by-value RPC, a lease-based Ray and a centralised variant on microbenchmarks, model serving and online video stabilisation."
+ ],
+ "sections": [
+  {
+   "title": "1 Introduction",
+   "page": 1,
+   "summary": "The authors start from RPC and add two features: references into distributed memory, which avoid copying large arguments, and futures, which let the system run calls in parallel. Combining them gives distributed futures, a pleasant interface with a nasty side effect: processes now share state. A central master makes that state easy to manage but too slow for millisecond tasks. The proposal is to spread the state over the callers, justified by two claims about how programs behave: references mostly stay in the caller's scope, and those that escape mostly go to the caller's descendants. The first claim buys speed and the second buys simple recovery.",
+   "notes": [
+    {
+     "page": 1,
+     "quote": "an increasingly popular interface for developing distributed ap-",
+     "kind": "context",
+     "note": "The four systems cited behind this phrase do not agree on what the reference means. In PyTorch's RRef protocol the 'owner' is the worker where the value lives, and other processes hold forks of the reference that report back to it. Here the owner is the process that asked for the value, wherever it ends up. That small difference decides failure behaviour: with RRef the metadata dies with the data, while in this paper the data can die and the owner still knows how to rebuild it. The price is the mirror image, a surviving value whose owner is gone.",
+     "refs": []
+    },
+    {
+     "page": 2,
+     "quote": "shared state between processes. In particular, an object and",
+     "kind": "key",
+     "note": "This is the real problem statement. A future plus a remote value means four parties hold partial knowledge: the caller, the executor, the storage node and any reference holders. Plain RPC gets scalability and simple retries precisely because no such joint state exists. Once you see it this way, the design space is the usual one for distributed state: one authority, many authorities with timeouts, or a partition chosen so that each piece has a single obvious authority. The paper takes the third.",
+     "refs": []
+    },
+    {
+     "page": 2,
+     "quote": "by reference, but most distributed futures are shared within",
+     "kind": "key",
+     "note": "The whole performance case rests on this empirical claim, and the paper never measures it. No trace of real Ray programs shows what fraction of futures leave their creator's scope, how deep borrower chains get, or how long they live. It is plausible for driver programs that fan out and collect. It is weaker for the paper's own serving example, where every image reference is handed to a router and then to a model. A single table of reference statistics from production jobs would have turned an intuition into evidence.",
+     "refs": []
+    },
+    {
+     "page": 2,
+     "quote": "is in contrast to an application-agnostic method of sharding,",
+     "kind": "context",
+     "note": "Consistent hashing would spread objects evenly and keep working whichever process dies, but the shard for a given object would almost always be on another machine, so every write costs a network round trip. Ownership gives up even balance and independent durability to get locality. This is the general rule for partitioning control state: hash when access is unpredictable, partition by accessor when one party does most of the reading and writing. The cost appears when that party becomes hot or dies, and both cases return later in the paper.",
+     "refs": [
+      "consistent-hashing-1997"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "2 Distributed Futures",
+   "page": 2,
+   "summary": "This part fixes the programming model. A task call returns a DFut at once; passing a DFut to another task makes the system wait for and fetch the value; objects never change once written. Casting to SharedDFut passes the reference itself, which creates a borrower. Actors are long-lived tasks with state, managed through references in the same way. Two applications motivate the details: GPU model serving, where a router should forward references and not images, and live video stabilisation, where frames depend on one another and must be freed promptly.",
+   "notes": [
+    {
+     "page": 3,
+     "quote": "call the process that receives the DFut a borrower , to differ-",
+     "kind": "definition",
+     "note": "Borrower is used much as in Rust: someone may use the value without being responsible for it. The resemblance ends there. Rust proves at compile time that a borrow does not outlive its owner, whereas here nothing prevents it, so a runtime protocol must track borrowers and a failure rule must deal with the ones left dangling. Every hard part of the paper (the reference tree, fate sharing, the restriction on actors) exists because first-class futures let references escape. Without them, a local counter at the owner would do.",
+     "refs": [
+      "rustbelt-securing-the-foundations-of-the-rust-pr-2018"
+     ]
+    },
+    {
+     "page": 3,
+     "quote": "buffers the preprocessed DFuts until it has a batch of requests",
+     "kind": "critique",
+     "note": "Set this beside the rule in Section 4.3 that an actor must not store borrowed DFuts in its local state if transparent recovery is to work. The router is an actor, the client owns the preprocessed image, and the router's buffer is exactly such a store. So the leading example of first-class futures falls outside the recovery guarantee. The paper permits this, since applications may handle failures themselves, but it never points out the overlap, and the serving experiment injects no failures.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "3 Overview",
+   "page": 4,
+   "summary": "The section works out the minimum bookkeeping. To dereference, collect, detect failure and recover, a system must know each object's location, whether it is referenced, where each pending task runs, and the lineage that produced each value. It then asks where to keep these and when to write them. A synchronous master is simple and slow. Asynchronous writes with leases are fast but recover on a timer, and they leave open who should do the recovering. Ownership keeps the master's synchronous semantics but gives each worker its own small master.",
+   "notes": [
+    {
+     "page": 4,
+     "quote": "the system must record the locations of all tasks , i.e. pending",
+     "kind": "key",
+     "note": "This is the subtle consequence of combining futures with remote memory. With only one of the two, a reference always comes with something to check: a location, or a caller waiting on a reply. With both, a consumer may hold a name for a value that has never existed anywhere, and silence tells it nothing. The system therefore has to track intentions as well as data, and do so before the task starts. That ordering requirement, record then dispatch, is what makes a remote master expensive and a local one nearly free.",
+     "refs": []
+    },
+    {
+     "page": 4,
+     "quote": "previous systems [34, 37, 56], assume idempotence for cor-",
+     "kind": "limitation",
+     "note": "Idempotence is doing more work than it seems. Lineage re-execution, as in Spark RDDs, is safe when tasks are deterministic functions of their inputs. Ray tasks are arbitrary Python: they sample, call services, write files, read clocks. If a parent is re-run and takes a different branch, its new children need not match the outputs a surviving consumer has already seen. The paper excludes this and points to lineage stash for nondeterminism. In 2023 ExoFlow, led by the same first author, made these properties explicit annotations so the system could choose when a checkpoint is required.",
+     "refs": [
+      "spark-rdds-2012",
+      "exoflow-2023"
+     ]
+    },
+    {
+     "page": 5,
+     "quote": "tency overhead is fundamental. Each task invocation must",
+     "kind": "critique",
+     "note": "For a task that must be recorded remotely before dispatch, one round trip is indeed a floor. It is not fatal by itself: within a data centre a round trip can be far below a millisecond, so a well-built master could serve millisecond tasks if its throughput held up. What hurts in practice is queueing at the master, and the serving result shows exactly that, equal medians but a tail nine times longer. A reader should take away 'the master saturates' more than 'the master is far away'.",
+     "refs": []
+    },
+    {
+     "page": 5,
+     "quote": "can slow recovery (Figure 14). Furthermore, this method",
+     "kind": "method",
+     "note": "Leases turn a question about failure into a question about time, and no setting is comfortable: short leases mean constant renewals and false alarms, long ones mean slow detection. Ownership does not abolish the timer, since node death is still found by heartbeat, but there is one heartbeat per node instead of one lease per task. It also settles who acts. With shared metadata, several survivors may notice a loss and must agree on a recoverer; with a single owner there is nothing to agree on.",
+     "refs": [
+      "failure-detectors-1996"
+     ]
+    },
+    {
+     "page": 5,
+     "quote": "driver’s throughput. Nor indeed will any system for dynamic",
+     "kind": "limitation",
+     "note": "This honest sentence marks the boundary of the design. Ownership does not make a flat loop in one driver scale; it lets the programmer scale by restructuring the loop into nested tasks. The sharding key is the call tree, so the application developer has become responsible for control-plane capacity planning, often without knowing it. Execution templates and, later, Ray's own Compiled Graphs attack the same ceiling from another side: cache the repeated graph and stop issuing tasks one by one.",
+     "refs": []
+    },
+    {
+     "page": 6,
+     "quote": "fate share the object and any reference holders with the owner,",
+     "kind": "context",
+     "note": "The term comes from David Clark's 1988 account of the Internet's design, where fate sharing means keeping connection state in the endpoint, so that it is lost only when the endpoint itself is lost. Here the idea is stretched. The owner's metadata does share the owner's fate in Clark's sense, but healthy borrowers and perfectly readable copies are then destroyed as well to keep the system consistent. That second step is nearer to Erlang supervision, which the related work section credits, or to crash-only thinking: reset to a known state in preference to repairing an unknown one.",
+     "refs": [
+      "the-design-philosophy-of-the-darpa-internet-prot-1988",
+      "crash-only-software-2003"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "4 Ownership Design",
+   "page": 6,
+   "summary": "Each node runs workers, a scheduler and a shared-memory object store. Workers hold the ownership tables, so the per-node services stay thin. The reference itself carries the owner's address, which removes any need for a lookup service: to learn about an object, ask the process named in its reference. Owners store every field, borrowers a subset. Actors use the same table, with the actor's address in the location field.",
+   "notes": [
+    {
+     "page": 6,
+     "quote": "is a tuple of the ObjectID and the owner’s address ( Owner ).",
+     "kind": "method",
+     "note": "Embedding the owner's address, including its worker ID, is what makes the design decentralised in practice: no directory maps object to owner. It is also why ownership cannot move. Handing a future to another process for safekeeping would require rewriting every copy of the reference, or a forwarding layer. The paper offers no transfer operation, and this explains a later Ray surprise: an object created by a short-lived worker becomes unreadable when that worker exits, even while its bytes sit safely on another node.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "4.1 Task scheduling",
+   "page": 6,
+   "summary": "The owner asks a scheduler for resources, and the scheduler either grants a leased worker or names another node to try. Each answer returns to the owner, which records the new location before moving on, so its table is never behind reality. A granted worker can be kept and reused for further tasks of the same shape without consulting the scheduler. The first task to a remote node may therefore cost more round trips than in older designs, and later ones cost far fewer.",
+   "notes": [
+    {
+     "page": 7,
+     "quote": "is synchronously updated. This also allows the owner to by-",
+     "kind": "key",
+     "note": "The redirect-through-owner protocol looks wasteful until you see what it guarantees. If schedulers forwarded requests among themselves, a task could sit on a node its owner had never heard of, and that node's death would go unnoticed. By making the owner take every hop, the invariant 'the table names the task's next location before the task goes there' holds without distributed agreement. It is the write-ahead rule applied to placement, with a hash table entry in place of a disk write.",
+     "refs": []
+    },
+    {
+     "page": 7,
+     "quote": "The worst-case number of RTTs before a task executes is",
+     "kind": "result",
+     "note": "Read Figure 8e carefully, because it does not flatter the design. A remote task under leases costs one local and half a remote round trip. Under ownership it is anywhere from half a remote round trip, with a reused worker, to one local plus one and a half remote on a cold path. The advantage therefore depends on the reuse rate. The benchmarks submit thousands of identical no-op or short tasks to predetermined nodes, close to the best case. Mixed resource shapes or varied large arguments, which the paper says prevent reuse, would see less.",
+     "refs": []
+    },
+    {
+     "page": 7,
+     "quote": "lease revocation and worker reuse for future work.",
+     "kind": "critique",
+     "note": "An owner holding leased workers is keeping cluster capacity on its own judgement, until a configurable timeout or until it runs out of tasks. With several competing drivers that is a fairness problem: a busy owner can hold workers another job needs, and the scheduler has no stated means of taking them back. Sparrow and Mesos had already explored how decentralised or two-level placement interacts with sharing. The paper evaluates one application at a time, so the question never comes up in its results.",
+     "refs": [
+      "sparrow-2013",
+      "mesos-2011"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "4.2 Memory management",
+   "page": 7,
+   "summary": "Small values are returned inline to the owner and copied to whoever needs them; large ones stay in the object store and only a pointer travels. The first copy of a large object is pinned until the owner releases it, while other copies are a cache that can be evicted freely. Tasks wait for arguments through the owner's table. Reclamation is driven by reference counts kept by every holder, arranged as a tree with the owner at the root.",
+   "notes": [
+    {
+     "page": 7,
+     "quote": "This copy is pinned (step 1, Figure 9b) until the owner releases",
+     "kind": "method",
+     "note": "Pinning one copy and treating the rest as cache is a neat division of authority. The store can evict secondaries under pressure without asking anyone, and the owner need worry about just one copy. The hole is capacity: if pinned primaries fill memory, nothing here can be evicted. The paper does not discuss spilling to disk. Ray later spilled objects to external storage, and Exoshuffle, which runs large shuffles over the same interface, depends on that ability.",
+     "refs": [
+      "exoshuffle-2023"
+     ]
+    },
+    {
+     "page": 8,
+     "quote": "forms a tree of borrowers with the owner at the root (see",
+     "kind": "critique",
+     "note": "The tree spreads the counting work, but the classic weakness of reference counting remains: cycles are never collected. Immutable values limit the danger, since an object cannot be altered to point back at itself, yet actors are mutable and can hold references to one another. The paper justifies counting over tracing by the wish to avoid global pauses and does not mention cycles. In a long-running service, two actors holding each other's handles would each keep the other alive until something explicitly killed them.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "4.3 Failure recovery",
+   "page": 8,
+   "summary": "Failures are broadcast and each worker scans its table for affected entries. If a value is lost, the owner looks for another copy, and failing that resubmits the creating task, recursing through its arguments. If an owner is lost, all holders of its references are killed, and the task that was running on the owner is resubmitted by its own owner one level up. The correctness argument shows that any borrower must be a descendant or ancestor of the task that created the object, so re-execution recreates it. The driver is the exception: nobody owns it.",
+   "notes": [
+    {
+     "page": 8,
+     "quote": "or node ID are published to all workers. Workers do not",
+     "kind": "critique",
+     "note": "Here the design leans on something global. Every worker failure is announced to every worker, which then scans its table, so detection costs grow as failures multiplied by workers. How the announcements are delivered, and what happens if one is missed, is not described. That matters because the liveness argument needs each holder to learn of the owner's death eventually. Decentralising the per-object metadata did not remove the need for a membership service; it only made its traffic infrequent.",
+     "refs": []
+    },
+    {
+     "page": 8,
+     "quote": "it simply waits for X ’s owner to handle the failure.",
+     "kind": "method",
+     "note": "The strongest simplification in the recovery design is that a borrower does not reason about object loss at all. It cannot know whether a missing location means a late write or a dead node, and it does not have to. Its one duty is to watch for the death of the owner. Compare the lease design, where any holder may have to diagnose the loss. Reducing each participant's failure question to 'is my one authority alive?' is a trick worth reusing elsewhere.",
+     "refs": []
+    },
+    {
+     "page": 9,
+     "quote": "rower will be recreated with W ′ as the new owner. Note that",
+     "kind": "key",
+     "note": "This is the core of the correctness argument, and it is an argument about the shape of the call tree. References move only by being passed down to a child or returned up to a parent, so every holder sits on a line through the creating task, and re-running that task or its ancestor regenerates it. Actors break the property because a stored reference outlives the call that delivered it. The proof therefore covers structured programs only, and real Ray applications full of long-lived actors that swap references fall outside it.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "5 Evaluation",
+   "page": 9,
+   "summary": "Ownership is compared with a pass-by-value RPC system, Ray v0.7 with leases, and Ray v0.7 altered to write synchronously to a central store. Microbenchmarks cover throughput up to 100 worker nodes, latency for a single worker, and recovery in a 10 s chain of tasks. Two applications follow. The general result is that ownership equals plain RPC on small values, beats the other futures systems on throughput and tail latency, and recovers within about twice the normal run time.",
+   "notes": [
+    {
+     "page": 9,
+     "quote": "futures (Ray v0.7 modified to write to a centralized master",
+     "kind": "critique",
+     "note": "The baselines come from the authors' own older release, and ownership comes from a rewrite. The text says ownership and pass-by-value use gRPC between workers; the v0.7 systems route tasks through per-node processes and Redis. The measured gap therefore mixes the architectural idea with the effect of a substantial rewrite. The centralised variant is also a retrofit, not a master designed for speed. The direction of the results is believable, but the ratios say more about Ray 0.7 against Ray 1.0 than about ownership against the best possible master.",
+     "refs": []
+    },
+    {
+     "page": 10,
+     "quote": "(2 shards) scales linearly to ∼ 60 nodes. Adding more shards",
+     "kind": "result",
+     "note": "The colocated and spread plots answer different questions. Spread drivers show horizontal scaling, where leases also scale linearly, so ownership's gain there is a constant factor and vanishes for 1 MB objects. Colocated drivers show how much one node can submit, and there the baselines flatten because the node's scheduler saturates. The authors add that ownership's advantage in that case comes from reusing leased workers. So the most striking graphs owe as much to scheduler bypass as to where the metadata lives.",
+     "refs": []
+    },
+    {
+     "page": 10,
+     "quote": "achieves on average 1.6 × lower latency. This is due to (1)",
+     "kind": "result",
+     "note": "Useful but modest: 1.6 times on average, for 3,000 tasks from one driver to one worker, with nothing else running. It is the uncontended case, so it isolates the saved round trips. The effect that matters to applications is under load, and there the figures are far larger: a 108 ms tail against roughly 1 s in serving. When you quote this paper, quote the tail, and mention that the microbenchmark reports averages with standard deviations, which hide it.",
+     "refs": []
+    },
+    {
+     "page": 11,
+     "quote": "restarting the application. This is because a task’s lease must",
+     "kind": "critique",
+     "note": "The verdict on leases is partly a verdict on one configuration. The paper says Ray v0.7 repeatedly doubled the lease period, so long tasks waited longer to be declared dead, and that shorter leases can be unstable. No sweep of lease lengths is shown, so we do not see where the balance falls. There is an asymmetry too: ownership still depends on a 1 s heartbeat timeout in this test. The structural argument, that one owner removes the question of who recovers, is stronger than the measured gap.",
+     "refs": []
+    },
+    {
+     "page": 11,
+     "quote": "must re-execute from the beginning (8.8s in O;OF). To bound",
+     "kind": "result",
+     "note": "These three numbers contain the paper's lesson. A lost worker costs 1.9 s, a lost owner 8.8 s, and a lost owner with once-a-second application checkpoints 1.1 s. The owner failure comes about 10 s into the stream, so 8.8 s is mostly replay, and it would keep growing with uptime. The remedy is not ownership but a checkpoint written by the application to Redis. For any long-lived stream, transparent recovery alone is not enough, and the authors' own best result says so.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "6 Related Work",
+   "page": 11,
+   "summary": "The authors separate their work from centralised futures systems, from batch and streaming engines with fixed graphs, from actor frameworks that copy values, and from distributed shared memory, which failed largely because mutable shared pages need costly coherence. Execution templates are presented as complementary. The inspiration they name for the failure model is actor supervision, here extended to objects.",
+   "notes": []
+  },
+  {
+   "title": "7 Discussion",
+   "page": 12,
+   "summary": "The closing section reports that ownership is the basis of Ray 1.0 and gives the practical motive: with leases it had become too hard to add protocols that span several objects, such as garbage collection. It then admits that users value the speed and dependable cleanup more than transparent recovery, which was not yet widely used. The authors conclude that recovery should be optional and paid for only by those who want it.",
+   "notes": [
+    {
+     "page": 12,
+     "quote": "based transparent recovery is not yet widely used.",
+     "kind": "hindsight",
+     "note": "A rare and valuable admission: the feature that takes up most of the correctness argument was not what users wanted. The two reasons given have held up. Training jobs checkpoint model weights, serving systems retry requests, and data jobs want exactly-once output, which re-execution cannot promise by itself. Ray's current documentation still says it does not recover an object automatically when its owner dies; a reader receives an OwnerDiedError to handle. Detection and cleanup became the lasting product, with reconstruction a useful extra for stateless tasks.",
+     "refs": []
+    },
+    {
+     "page": 12,
+     "quote": "distributed protocols involving multiple objects, such as for",
+     "kind": "key",
+     "note": "This may be the best reason for the design, and it is hidden on the last page. Performance could have been bought other ways, but the team found that asynchronous shared metadata made every new feature a fresh concurrency problem. Giving each object one authority turned global protocols into local code plus messages. The appendix supports this: a model checker covered more than 44 million states of the core design. It omitted first-class futures and actors, though, which is where the difficult interleavings are.",
+     "refs": []
+    }
+   ]
+  }
+ ],
+ "evaluation": "The evaluation has two parts: microbenchmarks that isolate throughput, latency and recovery, and two applications. Everything runs on AWS EC2 with m5 instances, plus four p3.16xlarge GPU nodes for serving. The baselines are pass-by-value RPC with futures, lease-based Ray v0.7, and Ray v0.7 modified to write to a central master before each task.\n\n**What matters.** Throughput on up to 100 worker nodes shows ownership and leases both scaling linearly when drivers are spread, while the centralised version with two shards bends at about 60 nodes. For small results ownership matches plain RPC, which is the most important finding: the richer interface costs almost nothing when it is not needed. Latency is 1.6 times lower on average than the other futures systems. In serving at 2,300 requests per second, ownership and the centralised design share a 54 ms median, but the tail is 108 ms against about 1 s. Video shows the same shape: all systems near 65 ms at the median, with leases reaching 1,208 ms and the centralised design 1,923 ms in the tail.\n\n**How to read it.** The baselines are the authors' own previous generation, so architecture and implementation quality are mixed together. There is no Dask, no hand-written gRPC version of the applications, and no serving system such as Clockwork, which the paper cites for its latency range. Tasks are pinned to predetermined nodes and are mostly identical no-ops, which removes scheduling variance and favours worker reuse. The pass-by-value system could not be run stably with large objects.\n\n**What is missing.** Failure tests kill one process or node, 5 or 10 s after the start. The centralised baseline is left out of the recovery test because of implementation effort, although simple recovery is its main selling point. Nothing measures memory held by lineage and ownership tables, the cost of broadcasting failures on a large cluster, deep borrower chains, several failures together, or several jobs competing. The serving test, the one that uses first-class futures most heavily, has no failure injected.\n\n**Do the claims follow?** Low overhead and scalable submission: yes, for programs whose control logic is already divided. Fast recovery from worker loss: yes at this scale, within twice the normal run time. Fast recovery from owner loss: only with application checkpoints, 1.1 s against 8.8 s. The paper reports that contrast plainly, and readers should remember it.",
+ "strengths": [
+  {
+   "point": "Partitions state by its main user",
+   "detail": "The caller creates the future, passes it on and usually consumes it, so putting the metadata there makes the frequent writes local. This is why ownership matches pass-by-value RPC for small results while still offering references. It avoids both the master's round trip and the uncertainty of asynchronous updates."
+  },
+  {
+   "point": "One authority per object",
+   "detail": "Leases leave survivors to work out who should recover a lost object. Ownership names that process in the reference itself, so no election or timeout per task is needed. The authors say this is what finally made multi-object protocols such as garbage collection practical in Ray."
+  },
+  {
+   "point": "No cost on the normal path for recovery",
+   "detail": "Lineage is recorded in the same local table that dispatch already writes, and nothing is replicated. Applications that never use reconstruction pay very little for it. The video test bears this out: even with application checkpoints added, the overhead was described as negligible."
+  },
+  {
+   "point": "A real system, not a prototype",
+   "detail": "The design was the basis of Ray 1.0 onwards, about 14k lines of C++, and the benchmark code was published. It was already in outside hands when the paper appeared. That makes the discussion of what users actually valued more credible than the benchmarks alone."
+  },
+  {
+   "point": "Honest about limits",
+   "detail": "The paper reports that the worst-case round trips are higher than in earlier designs, that lease-based Ray runs up to 1.18 times faster in one benchmark, and that transparent recovery was not widely used. These admissions let a reader judge the trade instead of guessing at it."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "Healthy data dies with its owner",
+   "detail": "When an owner fails, borrowers are killed and intact copies are freed, because nobody else has the metadata. A short-lived worker that produces a valuable dataset therefore puts it at risk. There is no way to transfer ownership or persist the table, which the paper leaves to future work; Ray users learn to let the driver or a long-lived actor own what matters."
+  },
+  {
+   "point": "Recovery cost grows with owner lifetime",
+   "detail": "Losing an owner replays its work from the start: 8.8 s in a stream that had run about 10 s. A stream running for a day would be hopeless without checkpoints. The fix shown is application code writing to Redis every second, not something the system provides."
+  },
+  {
+   "point": "The key workload claims are unmeasured",
+   "detail": "Two statements about programs carry the design: most futures stay in the caller's scope, and holders are mostly descendants. Neither is backed by a trace. The motivating serving application violates the first by design, and its buffering router breaks the condition needed for the second."
+  },
+  {
+   "point": "Scaling is left to the programmer",
+   "detail": "A single driver submitting every task is still a bottleneck, and the remedy is to restructure the program into nested tasks. That also changes who owns what, and so what fails together. Performance tuning and fault isolation become entangled in one decision, the shape of the call tree."
+  },
+  {
+   "point": "Leaves a small centre unexplained",
+   "detail": "Failure notices reach every worker, and the evaluated futures systems all keep an unreplicated global store on Redis. The paper does not say how the system behaves if that part fails or lags. Ray's global control store remained a single point of failure until later releases added optional persistence for it."
+  },
+  {
+   "point": "Verification skips the hard cases",
+   "detail": "The TLA+ model covers scheduling, collection and worker failure for up to three levels of nested calls, but not first-class futures or actors. Those are what require the borrower tree and the restriction on stored references. The safety claim is therefore well supported for the simple core and argued informally for the rest."
+  }
+ ],
+ "hindsight": "**The architecture lasted.** Ownership has been Ray's design since version 1.0 in 2020. The parts that aged best are the unglamorous ones: inline small results, direct calls to leased workers, owner-side reference counts and clear errors when something is lost. The rule that a reference names its authority proved a good base to build on. Exoshuffle (2023) showed that large shuffles, long the preserve of monolithic engines, could be written as an application library over distributed futures, with the runtime handling pipelining, spilling and recovery.\n\n**Transparent recovery stayed a minority feature.** Ray offers lineage reconstruction for objects that tasks create, but not for values stored directly with `ray.put`, and results of actor calls need explicit retry settings. If the owner dies, readers get an error. That is the paper's failure detection without its automatic owner recovery. ExoFlow (2023), with the same first author, reads as a correction: it separates how a workflow executes from how it recovers, and lets programmers say which steps are deterministic or can be rolled back.\n\n**The 1 ms target moved.** For serving and training on accelerators, a millisecond per call is too much, and passing tensors through host memory is wasteful. Ray's answer was Compiled Graphs, which fixes a repeated graph in advance and is documented at under 50 microseconds of overhead against about 1 ms for ordinary tasks. This is the execution-template idea the paper called complementary, and it gives up dynamic scheduling to get there. Pathways (2022) took another path at Google: it kept futures, but had a central controller dispatch large compiled programs over many accelerators at once, so control cost is spread over big units of work.\n\n**Centralisation was not refuted.** Dask kept a central scheduler and remained useful for many workloads. Dirigent (2024), in the serverless setting, showed that a control plane with a centralised design can be fast if it keeps most state in memory and persists very little. The lasting lesson is narrower than 'decentralise': avoid synchronous remote writes on the critical path, and know which state you can afford to rebuild.\n\n**What was not anticipated** is how much Ray would be used for a modest number of long-lived actors, such as training workers and inference replicas, and not for floods of tiny tasks. In that world the ownership of an actor, and whether it should outlive its creator, matters more than task throughput. Ray's detached actors, whose lifetime is not tied to their creator, are a deliberate opt-out from the paper's central rule.",
+ "future": "**Keep** the caller as the default authority, synchronous local writes before dispatch, inline small values and the borrower tree. They remain the cheapest known way to give dynamic tasks dependable cleanup.\n\n**Change the failure unit.** Ownership and lifetime should be separable. A program ought to be able to transfer a future to a longer-lived owner, or mark it durable so that its metadata, and if necessary its bytes, go to replicated storage. The interesting part is doing this only for the few objects that need it, since most futures are short-lived. The paper lists persistence of the ownership table as future work, and cheap cloud object storage makes the data half easy.\n\n**Make recovery policy explicit.** Let tasks declare whether they are deterministic, have side effects or are costly, and let the system choose between replay, checkpoint and error, as ExoFlow began to do. Pick checkpoint intervals from measured replay cost, not from a constant in application code.\n\n**Treat the graph as cacheable.** Many dynamic programs repeat themselves. A runtime could notice the repetition, install a compiled schedule with reserved channels, and fall back to one-by-one dispatch when the pattern breaks. The hard question is keeping precise failure semantics across that switch.\n\n**Extend to device memory.** Values now often live on GPUs, and moving them through a host store costs more than the control plane does. The owner should track device buffers and choose the transport, while accepting that such memory is scarce and cannot be pinned casually.\n\n**Still open:** fairness when many owners hold leased workers, collecting cycles among actors, and debugging. When a deep call tree partly dies, working out which owner's failure caused which error is still harder than it should be.",
+ "refs": [
+  "mapreduce-2004",
+  "dryad-2007",
+  "spark-rdds-2012",
+  "ray-2018",
+  "exoshuffle-2023",
+  "exoflow-2023",
+  "pathways-2022",
+  "dirigent-lightweight-serverless-orchestration-2024"
+ ],
+ "terms": [
+  {
+   "term": "Distributed future (DFut)",
+   "meaning": "A reference to a value that may not exist yet and may be stored on another node. It consists of an object ID and the owner's address."
+  },
+  {
+   "term": "Owner",
+   "meaning": "The worker that called the task producing a value. It holds the authoritative location, reference count and lineage, and it coordinates recovery."
+  },
+  {
+   "term": "Borrower",
+   "meaning": "Any process other than the owner that holds a reference to a future. It keeps its own local count and asks the owner for the value or its location."
+  },
+  {
+   "term": "First-class future (SharedDFut)",
+   "meaning": "A future passed to a task as a reference, without waiting for or fetching its value. It lets work be delegated, and it is what makes distributed reference counting necessary."
+  },
+  {
+   "term": "Ownership table",
+   "meaning": "The per-worker record of futures in scope: ID, owner, value or pointer, references, creating task and locations."
+  },
+  {
+   "term": "Lineage reconstruction",
+   "meaning": "Rebuilding a lost object by re-running the task that made it, recursively recreating missing inputs. It assumes tasks are idempotent."
+  },
+  {
+   "term": "Fate sharing",
+   "meaning": "Here, deliberately ending every holder of a reference when the reference's owner fails, so that re-running the owner recreates them all consistently."
+  },
+  {
+   "term": "Worker lease",
+   "meaning": "Permission from a node's scheduler for an owner to use a worker for a time. Not the same as the per-task failure-detection leases of the Ray v0.7 baseline."
+  },
+  {
+   "term": "Primary copy",
+   "meaning": "The first stored copy of a large object, pinned until the owner releases it. Other copies are cache and may be evicted."
+  },
+  {
+   "term": "Lineage reference count",
+   "meaning": "The number of tasks depending on a future that might still be re-run. It decides when the creating task's description can be dropped, separately from when the value can."
+  },
+  {
+   "term": "Nested task",
+   "meaning": "A task called from within another task. Its caller becomes an owner, so nesting is how an application spreads control state over workers."
+  }
+ ],
+ "questions": [
+  {
+   "q": "Why make the caller the owner and not the worker that computes the value?",
+   "a": "The caller exists before the value does, knows the arguments, and is usually the one passing the reference on, so its metadata writes are local. It also survives the most common failure, the loss of the executor, and can resubmit the task. If the executor were the owner, losing it would lose value and recipe together. The cost is the opposite failure: when the caller dies, a healthy value has no authority left. That trade suits short tasks under a stable parent and suits short-lived producers badly."
+  },
+  {
+   "q": "How does ownership avoid both the master's round trip and the uncertainty of leases?",
+   "a": "It keeps the master's rule, record the location before dispatching, but the record lives in the caller's memory, so the synchronous write is almost free. Leases write asynchronously, so after a crash nobody is sure what was running and all must wait for a timer. With ownership the table is never behind reality, and node failure is detected with one heartbeat per node. In the paper's chain benchmark, recovery under leases took more than double the time, worse than restarting, while ownership stayed within twice the normal time."
+  },
+  {
+   "q": "A driver creates a dataset through a helper actor, the actor exits, and the data becomes unreadable though its node is healthy. Why, and what would you do?",
+   "a": "If the actor made the calls that created the objects, the actor owns them. When it exits, its metadata goes too, and the system treats the references as failed because no process can count or rebuild them. Have the driver submit the producing tasks, return the values themselves in place of references created inside, or keep the actor alive as long as the data. For anything expensive, write it to durable storage. A redesign would add ownership transfer or a persistent table for chosen objects."
+  },
+  {
+   "q": "When would a centralised scheduler be the better choice?",
+   "a": "When tasks last seconds, when placement needs a global view such as gang scheduling or strict fairness, or when the cluster is small. A master sees everything, recovers simply and is easier to debug. The paper's own centralised version matched the others until about 60 nodes, and at the serving median it was no slower. The case for ownership is tail latency and submission rate with millisecond tasks. If you can batch submissions or compile a repeated graph, a central design stays viable much longer."
+  },
+  {
+   "q": "What is the weakest part of the evaluation?",
+   "a": "The baselines are Ray v0.7 and a modified v0.7, while ownership is a newer implementation that uses gRPC directly between workers. Architecture and code quality therefore change together. The authors also attribute part of the throughput gain to lease reuse, which is separate from metadata placement. I would ask for an ablation with reuse turned off, a sweep of lease durations, and a master built for speed. I would still accept the tail latency argument, because queueing at a shared service explains it."
+  },
+  {
+   "q": "Is lineage reconstruction enough for fault tolerance in a streaming application?",
+   "a": "No, and the paper demonstrates it. Losing the owner in the video pipeline forced replay from the beginning, 8.8 s for a stream about 10 s old, and that grows with uptime. Checkpointing state to Redis once a second cut recovery to 1.1 s with negligible overhead. Reconstruction also assumes re-running is harmless, which is untrue once a step sends output outside. A stream needs bounded replay, so periodic checkpoints and an idempotent or transactional sink."
+  },
+  {
+   "q": "How does the reference counting scheme stay cheap, and where does it fail?",
+   "a": "Each process counts its own pending uses and records the borrowers it created, so counts form a tree with the owner at the root. Most borrows end when the child task ends, so the news travels with the task's reply and needs no extra message. Spreading the count allowed a doubling of throughput when submission was delegated to several borrowers. It fails to collect cycles, for example actors holding one another, and it depends on failure notices to remove dead borrowers."
+  },
+  {
+   "q": "You need calls with 50 microseconds of overhead. What do you change?",
+   "a": "Stop scheduling each call. Ownership already removes remote metadata writes, but it still builds a task description, resolves arguments and counts references every time. If the same graph repeats, compile it once: fix the placement, allocate channels between actors, and just signal that new input is ready. Ray's Compiled Graphs does this and documents overhead under 50 microseconds. You lose per-call placement, easy load balancing and per-object recovery, so failures are handled for the whole graph."
+  }
+ ],
+ "related": [
+  {
+   "id": "ray-2018",
+   "why": "The system this paper rebuilds: it replaces Ray's sharded global metadata store with per-caller ownership and adds automatic memory management."
+  },
+  {
+   "id": "exoshuffle-2023",
+   "why": "Builds large-scale shuffle as a library on the distributed futures runtime described here, testing whether the interface is general enough."
+  },
+  {
+   "id": "exoflow-2023",
+   "why": "Follow-up by the same first author that separates execution from recovery, answering the finding that one fixed recovery scheme does not fit users."
+  },
+  {
+   "id": "spark-rdds-2012",
+   "why": "Source of lineage-based recovery for in-memory data; ownership moves the lineage from a central driver to whichever worker made each call."
+  },
+  {
+   "id": "pathways-2022",
+   "why": "A contrasting use of futures for machine learning, with a central controller dispatching large compiled programs across many accelerators."
+  },
+  {
+   "id": "the-design-philosophy-of-the-darpa-internet-prot-1988",
+   "why": "Clark's paper introduced fate sharing as a rule for where to keep state, which this paper adapts and extends to killing dependants."
+  },
+  {
+   "id": "cloudburst-stateful-functions-as-a-service-2020",
+   "why": "Another Berkeley system for low-latency stateful functions, cited here as a distributed futures implementation, built around a key-value store."
+  }
+ ]
+}
