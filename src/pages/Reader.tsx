@@ -12,6 +12,7 @@ import type { BookDetail, ChapterContent, Highlight } from '../lib/types';
 import { Glyph, I } from '../components/icons';
 import { useStore } from '../lib/store';
 import { LookupCard, type LookupRequest } from '../components/LookupCard';
+import { TranslateCard, type TranslateAsk } from '../components/Translate';
 import { guessLanguage } from '../lib/dictionaries';
 import type { AiInit } from '../components/AICompanion';
 import { LINE_BREAK } from '../lib/text-import';
@@ -116,6 +117,7 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
   const [noteDraft, setNoteDraft] = useState('');
   const [toast, setToast] = useState<{ icon: string; msg: string } | null>(null);
   const [lookup, setLookup] = useState<LookupRequest | null>(null);
+  const [translating, setTranslating] = useState<TranslateAsk | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const headerRef = useRef<HTMLDivElement>(null);
   const titleRef = useRef<HTMLDivElement>(null);
@@ -463,6 +465,12 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
     if (term) setLookup({ term, x: window.innerWidth / 2, y: Math.min(y, window.innerHeight - 300), lang: bookLang });
   };
 
+  const doTranslate = () => {
+    if (!sel) return;
+    setTranslating({ text: selText(), x: window.innerWidth / 2, y: sel.bottom, lang: bookLang, title: book?.title });
+    closeSel();
+  };
+
   const openThread = async () => {
     setDigestKey(chapterKey);
     setShowType(false);
@@ -726,7 +734,7 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
         else if (showType || showTOC) { setShowType(false); setShowTOC(false); }
         return;
       }
-      if (digest || noteOpen || lookup) return;
+      if (digest || noteOpen || lookup || translating) return;
       const k = e.key;
       if (paged) {
         if (k === 'ArrowRight' || k === 'PageDown' || (k === ' ' && !e.shiftKey)) { e.preventDefault(); turn(1); }
@@ -1300,10 +1308,11 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
                   );
                 })}
               </div>
-              <div style={{ display: 'flex', gap: 6, borderTop: `1px solid var(--line)`, paddingTop: 10 }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, borderTop: `1px solid var(--line)`, paddingTop: 10 }}>
                 <button onClick={startNote} style={{ ...barBtn(), flex: 1, justifyContent: 'center' }}><I.note size={17} /> Note</button>
                 {serverMode && <button onClick={makeCard} style={{ ...barBtn(), flex: 1, justifyContent: 'center' }}><I.cards size={17} /> Card</button>}
                 <button onClick={doLookup} style={{ ...barBtn(), flex: 1, justifyContent: 'center' }}><I.book size={17} /> Look up</button>
+                <button onClick={doTranslate} style={{ ...barBtn(), flex: 1, justifyContent: 'center' }}><I.translate size={17} /> Translate</button>
                 {serverMode && (
                   <button
                     onClick={() => {
@@ -1342,6 +1351,7 @@ export default function Reader({ openAI }: { openAI: (init?: AiInit) => void }) 
       )}
 
       {/* LOOK UP SHEET */}
+      {translating && <TranslateCard key={translating.text} ask={translating} phone={vp.w < 640} onClose={() => setTranslating(null)} />}
       {lookup && <LookupCard req={lookup} onClose={() => setLookup(null)} />}
 
       {/* TOAST */}

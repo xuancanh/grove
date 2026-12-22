@@ -23,11 +23,13 @@ const loadHighlighter = () => {
 import { GUIDE_KINDS, locateQuote, type GuideMark } from '../../lib/papers/guide';
 import { PAPER_TAGS, TAG_WASH, type Annotation } from '../../lib/papers/store';
 import { I } from '../icons';
+import { InTextSlot } from '../Translate';
+import { useInText } from './useInText';
 import { FONTS, TEXT_BASE, textWidth, type ReadingPrefs } from '../../lib/reading-prefs';
 
 type PageState = { kind: 'text'; blocks: Block[] } | { kind: 'scan'; src: string; photos?: string; w: number; h: number };
 
-export function TextView({ doc, pages, marks, anns, showGuide, night, margin, paged, prefs, flash, onGuide, onAnn, onViewPage, onShift, bib }: {
+export function TextView({ doc, pages, marks, anns, showGuide, night, margin, paged, prefs, flash, onGuide, onAnn, onViewPage, onShift, bib, translated = false, title, onAddKey }: {
   doc: PDFDocumentProxy;
   pages: number;
   marks: GuideMark[];
@@ -47,6 +49,11 @@ export function TextView({ doc, pages, marks, anns, showGuide, night, margin, pa
   onShift?: () => void;
   /** The paper's bibliography: citations in the text open their card (see CitationCard). */
   bib?: Bibliography | null;
+  /** Show a translation under each paragraph; the paper's title helps get its terms right. */
+  translated?: boolean;
+  title?: string;
+  /** Where an Anthropic key is added, for browsers with no translator. */
+  onAddKey?: () => void;
 }) {
   const jobs = useRef(new Map<number, Promise<PageState>>());
   const [done, setDone] = useState<Map<number, PageState>>(() => new Map());
@@ -57,6 +64,11 @@ export function TextView({ doc, pages, marks, anns, showGuide, night, margin, pa
   const anchor = useRef<Anchor | null>(null);
   const shifted = useRef(onShift);
   useEffect(() => { shifted.current = onShift; });
+
+  const tr = useInText({ on: translated, title, root, content: done, before: () => { anchor.current = findAnchor(root.current); } });
+  /** The place for a block's translation, straight after it. */
+  const slot = (n: number, bi: number, style?: CSSProperties) => (translated
+    ? <InTextSlot key={`tr${bi}`} id={`${n}:${bi}`} slot={tr.slots?.get(`${n}:${bi}`)} to={tr.to} onRetry={tr.retry} onAddKey={onAddKey} style={style} /> : null);
 
   // Reflow pages as they come within a couple of screens of the viewport.
   useEffect(() => {
@@ -137,7 +149,7 @@ export function TextView({ doc, pages, marks, anns, showGuide, night, margin, pa
     const moved = contentTop(sc, a.el) - a.at;
     if (Math.abs(moved) >= 1) { shifted.current?.(); sc.scrollTop += moved; }
     anchor.current = findAnchor(root.current);
-  }, [done, prefs.size, prefs.font, prefs.lineHeight, prefs.width, prefs.paragraphs, prefs.justify]);
+  }, [done, tr.slots, prefs.size, prefs.font, prefs.lineHeight, prefs.width, prefs.paragraphs, prefs.justify]);
 
   // Pictures of the page (figures, scans) are dimmed whenever the text is on a dark theme, chosen here or by the app.
   // The reader sets the theme's colours on its root (themeVars), so these follow it.
@@ -188,7 +200,7 @@ export function TextView({ doc, pages, marks, anns, showGuide, night, margin, pa
                 const H = b.level === 1 ? 'h2' : b.level === 2 ? 'h3' : b.level === 3 ? 'h4' : 'h5';
                 const size = b.level === 1 ? 25 : b.level === 2 ? 21 : b.level === 3 ? 18.5 : 16.5;
                 const margin = b.level === 4 ? '0.9em 0 0.2em' : b.level === 3 ? '1.2em 0 0.35em' : '1.5em 0 0.5em';
-                return <H key={bi} style={{ fontFamily: FONTS[prefs.font].family, fontSize: size * scale, lineHeight: 1.3, fontWeight: b.level === 4 ? 650 : 600, fontStyle: 'normal', margin, textAlign: 'left', letterSpacing: b.level === 1 ? '-0.01em' : undefined, color: b.level === 4 ? theme.ink : undefined }}>{content}</H>;
+                return [<H key={bi} style={{ fontFamily: FONTS[prefs.font].family, fontSize: size * scale, lineHeight: 1.3, fontWeight: b.level === 4 ? 650 : 600, fontStyle: 'normal', margin, textAlign: 'left', letterSpacing: b.level === 1 ? '-0.01em' : undefined, color: b.level === 4 ? theme.ink : undefined }}>{content}</H>, slot(n, bi, { margin: '0 0 0.7em' })];
               }
               // A caption with no picture just before a code block heads that block (an algorithm's title).
               if (b.type === 'caption' && !b.region && state.blocks[bi + 1]?.type === 'code') return null;
@@ -197,6 +209,7 @@ export function TextView({ doc, pages, marks, anns, showGuide, night, margin, pa
                   <figure key={bi} style={{ margin: '1em 0', padding: '10px 12px', borderRadius: 10, background: theme.line, fontSize: 14.5 * scale, lineHeight: 1.5, color: theme.ink2, textAlign: 'left' }}>
                     {b.region && <FigureCrop doc={doc} page={n} region={b.region} dark={night} label={b.text.slice(0, 60)} onOpen={() => onViewPage(n)} />}
                     <figcaption>{content}</figcaption>
+                    {slot(n, bi)}
                     <button data-popover onClick={() => onViewPage(n)} style={{ marginTop: 6, border: 'none', background: 'none', padding: 0, color: 'var(--accent)', fontSize: 13, fontWeight: 600, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                       <I.doc size={13} />{b.region ? `Full page ${n}` : `See it on page ${n}`}
                     </button>
@@ -238,7 +251,7 @@ export function TextView({ doc, pages, marks, anns, showGuide, night, margin, pa
                 const more = bi > 0 && state.blocks[bi - 1].type === 'note';
                 return <p key={bi} style={{ margin: more ? '0 0 1em' : '1em 0', paddingTop: more ? 0 : 8, borderTop: more ? undefined : `1px solid ${theme.line}`, fontSize: 13 * scale, lineHeight: 1.5, color: theme.ink2, textAlign: 'left' }}>{content}</p>;
               }
-              return <p key={bi} style={{ ...para, ...(afterBreak && prefs.paragraphs === 'indented' ? { textIndent: 0 } : {}) }}>{content}</p>;
+              return [<p key={bi} style={{ ...para, ...(afterBreak && prefs.paragraphs === 'indented' ? { textIndent: 0 } : {}), ...(translated ? { marginBottom: '0.35em' } : {}) }}>{content}</p>, slot(n, bi)];
             })}
           </section>
         );

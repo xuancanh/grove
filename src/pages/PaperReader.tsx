@@ -32,6 +32,8 @@ import { usePagedScroll } from '../hooks/usePagedScroll';
 import { useKeepAwake, usePageColour, useReadingMinutes } from '../hooks/useReadingSession';
 import { usePinchZoom } from '../components/papers/usePinchZoom';
 import { LookupCard, type LookupRequest } from '../components/LookupCard';
+import { TranslateCard, type TranslateAsk } from '../components/Translate';
+import { setTranslatePrefs, useTranslatePrefs } from '../lib/translate';
 import { EditHighlight, Floating, Grabber, NewHighlight, type At } from '../components/papers/Popovers';
 import { usePaperCitations } from '../components/papers/CitationCard';
 import { PdfPage, type Anchors } from '../components/papers/PdfPage';
@@ -205,6 +207,8 @@ export default function PaperReader() {
   const [tab, setTab] = useState<PanelTab>('contents');
   const [askSeed, setAskSeed] = useState<AskSeed | null>(null);
   const [lookup, setLookup] = useState<LookupRequest | null>(null);
+  const [translating, setTranslating] = useState<(TranslateAsk & { parts: NonNullable<typeof pending>['parts'] }) | null>(null);
+  const { inText } = useTranslatePrefs();
   const [textPrefs, setTextPrefsState] = useState<ReadingPrefs>(loadPrefs);
   const setTextPrefs = (p: ReadingPrefs) => { setTextPrefsState(p); savePrefs(p); };
   const [sheet, setSheet] = useState(false);
@@ -364,7 +368,7 @@ export default function PaperReader() {
   const [trace, setTrace] = useState<{ term: string; result: Trace | null; at: number } | null>(null);
   const openTrace = (term: string) => {
     window.getSelection()?.removeAllRanges();
-    setPending(null); setEditing(null); setHeadingOpen(null); setGuideOpen(null); setLookup(null);
+    setPending(null); setEditing(null); setHeadingOpen(null); setGuideOpen(null); setLookup(null); setTranslating(null);
     if (phone) setPanel(false);
     setTrace({ term, result: null, at: -1 });
     paperText().then((text) => {
@@ -807,7 +811,7 @@ export default function PaperReader() {
     const onKey = (e: KeyboardEvent) => {
       const typing = (e.target as HTMLElement)?.closest('input, textarea, select');
       if (e.key === 'Escape') {
-        setPending(null); setEditing(null); setGuideOpen(null); setLookup(null); setHeadingOpen(null);
+        setPending(null); setEditing(null); setGuideOpen(null); setLookup(null); setHeadingOpen(null); setTranslating(null);
         setTrace(null); setBeside(null); setInkOn(false); listenRef.current.close();
         // The panel is an overlay on narrow screens: Escape closes it too (but not while typing in it).
         if (!typing && window.matchMedia(NARROW_Q).matches) setPanel(false);
@@ -866,7 +870,8 @@ export default function PaperReader() {
     // A plain tap on a phone (no selection, nothing under the finger) shows or hides the toolbar, the way reading
     // apps do; when a popover is open, the tap only closes it.
     const touchTap = e.pointerType === 'touch' && phone;
-    const hadPopover = !!(pending || editing || guideOpen);
+    const hadPopover = !!(pending || editing || guideOpen || translating);
+    setTranslating(null);
     // A tap toggles the toolbar; a mouse click only brings it back (clicking to read should not hide it).
     // Reading by the page, a tap at the sides turns it.
     const tapChrome = () => { if (hadPopover) return; if (paged && !chrome && turning.tap(at.x)) return; if (touchTap) setChrome((c) => !c); else setChrome(true); };
@@ -935,6 +940,22 @@ export default function PaperReader() {
     setPending(null);
     if (withNote && first) setEditing({ id: first.id, x, y, top, focus: true });
   };
+
+  /** The selected passage in the reader's language; a word goes with its sentence, which decides what it means. */
+  const translatePending = () => {
+    if (!paper || !pending) return;
+    const text = pending.parts.map((p) => p.text).join(' ');
+    const sel = window.getSelection(), root = pageText(scroller.current, pending.parts[0].page);
+    const r = text.length <= 60 && sel?.rangeCount ? sel.getRangeAt(0) : null;
+    const spot = root && r ? textAtNode(root, r.startContainer, r.startOffset) : null;
+    const { x, y, top, parts } = pending;
+    setTranslating({ text, x, y, top, parts, lang: 'en', title: paper.title, context: (spot && sentenceAt(spot.text, spot.at)) || undefined });
+    sel?.removeAllRanges();
+    setPending(null);
+  };
+  /** Translations under the paragraphs show in the text view, so turning them on goes there. */
+  const showTranslated = (on: boolean) => { setTranslatePrefs({ inText: on }); if (on && view !== 'text') switchMode('text'); };
+  const addKey = () => { setTranslating(null); setTab('ask'); setPanel(true); };
 
   /** Blank space under the selected passage, ready to type in. */
   const openSpaceBelow = () => {
@@ -1067,6 +1088,7 @@ export default function PaperReader() {
             )}
             {ready && <button className="pr-icon pr-wide" aria-label="Draw on the page" title="Draw on the page (D)" aria-pressed={drawing} onClick={startDrawing} style={iconBtn}><I.pen size={17} /></button>}
             {ready && canSpeak() && <button className="pr-icon pr-wide" aria-label="Listen" title="Read aloud from here (L)" aria-pressed={listen.on} onClick={() => (listen.on ? listen.close() : void startListening())} style={iconBtn}><I.headphones size={18} /></button>}
+            {ready && !guideOn && view === 'text' && <button className="pr-icon pr-wide" aria-label="Translation under each paragraph" title={inText ? 'Hide the translation' : 'Show a translation under each paragraph'} aria-pressed={inText} onClick={() => showTranslated(!inText)} style={iconBtn}><I.translate size={18} /></button>}
             {!guideOn && <button className="pr-icon pr-wide" aria-label="Dark pages" title="Dark pages" aria-pressed={darkPages} style={iconBtn} onClick={() => setDarkPages((d) => !d)}><I.moon size={17} /></button>}
             <button className="pr-icon" aria-label="Reading options" title="Reading options: text, theme, view and more" aria-expanded={sheet} onClick={() => setSheet((v) => !v)}
               style={{ ...iconBtn, fontFamily: 'var(--read)', fontSize: 17, fontWeight: 600 }}>Aa</button>
@@ -1113,7 +1135,7 @@ export default function PaperReader() {
           )}
           {ready && view === 'text' && (
             <TextView doc={load.doc} pages={load.sizes.length} marks={marks} anns={anns} showGuide={showGuide} night={isDarkTheme(textTheme, settings.theme)} margin={phone ? PHONE_MARGIN[textPrefs.width] : 24} paged={paged} prefs={textPrefs} bib={citations.bib}
-              flash={flash}
+              flash={flash} translated={inText} title={paper.title} onAddKey={addKey}
               onGuide={(m, x, y) => { setPending(null); setEditing(null); setGuideOpen({ key: m.key, x, y, top: y - 24 }); }}
               onAnn={(a, x, y) => { setPending(null); setGuideOpen(null); setEditing({ id: a.id, x, y, top: y - 24 }); }}
               onViewPage={(n) => { setView('page'); requestAnimationFrame(() => requestAnimationFrame(() => scrollToPage(n))); }}
@@ -1215,12 +1237,19 @@ export default function PaperReader() {
             highlights: markCount,
             onDraw: ready ? () => { setSheet(false); if (!drawing) startDrawing(); } : undefined,
             onListen: ready && canSpeak() ? () => { setSheet(false); void startListening(); } : undefined,
+            translated: inText && view === 'text', onTranslated: ready ? showTranslated : undefined,
             downloadHref,
             collect,
           }} />
       )}
       {(toast || margin.error) && <Toast message={toast || margin.error} />}
       {lookup && <LookupCard req={lookup} onClose={() => setLookup(null)} onAskAI={(q) => askAI(q, 'low')} />}
+      {translating && <TranslateCard key={`${translating.x}|${translating.text}`} ask={translating} phone={phone} onClose={() => setTranslating(null)} onAddKey={addKey}
+        onLookup={translating.text.split(/\s+/).length <= 6 ? () => { setLookup({ term: translating.text, x: translating.x, y: translating.y, paperId: paper.guide || ownGuide ? paper.id : undefined, hint: 'computing', lang: 'en' }); setTranslating(null); } : undefined}
+        onSave={async (note) => {
+          for (const [i, p] of translating.parts.entries()) await addAnnotation({ paperId: paper.id, page: p.page, rects: p.rects, text: p.text, tag: 'key', ...(i ? {} : { note }) });
+          setTranslating(null);
+        }} />}
       {citations.node}
       {pending && <NewHighlight at={pending} short={pending.parts.map((p) => p.text).join(' ').split(/\s+/).length <= 6} phone={phone} onPick={create}
         onTrace={pending.parts.length === 1 && pending.parts[0].text.length <= 60 && pending.parts[0].text.split(/\s+/).length <= 5 ? () => openTrace(pending.parts[0].text) : undefined}
@@ -1233,6 +1262,7 @@ export default function PaperReader() {
           void startListening({ page: n, text: (spot && sentenceAt(spot.text, spot.at)) || pending.parts[0].text });
         } : undefined}
         onCancel={() => { window.getSelection()?.removeAllRanges(); setPending(null); }}
+        onTranslate={translatePending}
         onLookup={() => {
           const text = pending.parts.map((p) => p.text).join(' ');
           window.getSelection()?.removeAllRanges();

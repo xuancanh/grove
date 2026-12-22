@@ -71,8 +71,8 @@ export function Floating({ at, width, label, phone, modal = true, onClose, child
 export const Grabber = () => <div aria-hidden style={{ width: 36, height: 5, borderRadius: 3, background: 'var(--line-2)', margin: '2px auto 10px' }} />;
 
 /** The menu for a fresh selection: highlight with a tag, highlight and write a note, ask AI, look a short phrase up. */
-export function NewHighlight({ at, short, phone, onPick, onCancel, onAsk, onLookup, onTrace, onSpace, onListen }: {
-  at: At; short: boolean; phone: boolean; onPick: (t: PaperTag, note?: boolean) => void; onCancel: () => void; onAsk: () => void; onLookup: () => void;
+export function NewHighlight({ at, short, phone, onPick, onCancel, onAsk, onLookup, onTranslate, onTrace, onSpace, onListen }: {
+  at: At; short: boolean; phone: boolean; onPick: (t: PaperTag, note?: boolean) => void; onCancel: () => void; onAsk: () => void; onLookup: () => void; onTranslate?: () => void;
   /** Papers: where the term is used, room to write under the passage, and reading aloud from it. */
   onTrace?: () => void; onSpace?: () => void; onListen?: () => void;
 }) {
@@ -95,6 +95,7 @@ export function NewHighlight({ at, short, phone, onPick, onCancel, onAsk, onLook
         <button onClick={() => onPick('key', true)} style={act}><I.note size={15} />Note</button>
         <button onClick={onAsk} style={act}><I.ask size={15} />Ask AI</button>
         {short && <button onClick={onLookup} style={act}><I.search size={15} />Look up</button>}
+        {onTranslate && <button onClick={onTranslate} style={act}><I.translate size={15} />Translate</button>}
         {onTrace && <button onClick={onTrace} title="Where it is defined, and everywhere it is used" style={act}><I.trace size={15} />Where used</button>}
         {onSpace && <button onClick={onSpace} title="Open blank space under this passage to work in" style={act}><I.space size={15} />Open space</button>}
         {onListen && <button onClick={onListen} title="Read aloud from here" style={act}><I.headphones size={15} />Listen</button>}

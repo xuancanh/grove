@@ -6,6 +6,7 @@
 import { useEffect, type CSSProperties, type ReactNode } from 'react';
 import { I } from '../icons';
 import { ReadingOptions, Row, Seg, Toggle } from '../ReadingOptions';
+import { LanguageSelect } from '../Translate';
 import type { ReadingPrefs } from '../../lib/reading-prefs';
 
 export interface SheetActions {
@@ -29,6 +30,9 @@ export interface SheetActions {
   /** Papers: draw on the printed page; read aloud from here. */
   onDraw?: () => void;
   onListen?: () => void;
+  /** Papers: a translation under each paragraph of the text view. */
+  translated?: boolean;
+  onTranslated?: (on: boolean) => void;
   /** The same text elsewhere (library articles: the interview site). */
   original?: { label: string; href: string };
 }
@@ -72,6 +76,13 @@ export function ReadingSheet({ prefs, onPrefs, actions, onClose }: { prefs: Read
             {actions.onDraw && <button style={tile} onClick={actions.onDraw}><I.pen size={16} />Draw on the page</button>}
             {actions.onListen && <button style={tile} onClick={actions.onListen}><I.headphones size={16} />Listen from here</button>}
           </div>
+        )}
+
+        {actions.onTranslated && actions.view !== 'guide' && (
+          <Row label="Translation">
+            <LanguageSelect />
+            <Toggle on={!!actions.translated} onChange={(on) => actions.onTranslated?.(on)} label="Show a translation under each paragraph" />
+          </Row>
         )}
 
         {actions.view !== 'page' ? (

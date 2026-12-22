@@ -7,6 +7,7 @@ import { I } from '../components/icons';
 import { InstallButton, useInstall } from '../components/AppStatus';
 import { ReadingOptions } from '../components/ReadingOptions';
 import { FONTS, loadPrefs, savePrefs, themeVars, type ReadingPrefs } from '../lib/reading-prefs';
+import { EngineSelect, LanguageSelect } from '../components/Translate';
 import { DictionaryPicker } from '../components/DictionaryPicker';
 import { ScreenHead, Toast, fieldStyle, primaryBtn, secondaryBtn, useIsPhone, wrap } from '../components/ui';
 
@@ -195,6 +196,17 @@ export default function SettingsPage() {
           Looking up a word shows these, in this order. Wiktionary and Wikipedia are fetched from Wikimedia when you look a word up.
         </div>
         <DictionaryPicker variant="settings" />
+      </div>
+      <div style={{ padding: '14px 0', borderBottom: '1px solid var(--line)' }}>
+        <div style={{ fontSize: 15 }}>Translation</div>
+        <div style={{ fontSize: 13, color: 'var(--ink-3)', margin: '3px 0 12px', lineHeight: 1.45 }}>
+          The language you translate into, and what translates. This browser (Chrome and Edge) does it on your device, for free. Claude uses
+          the Anthropic key from a paper’s Ask AI tab. Automatic uses the browser when it can.
+        </div>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, maxWidth: 460 }}>
+          <LanguageSelect style={{ flex: '2 1 220px', height: 40 }} />
+          <EngineSelect style={{ flex: '1 1 130px', height: 40 }} />
+        </div>
       </div>
 
       {/* Intelligence — AI runs on the backend; offline builds hide it. */}

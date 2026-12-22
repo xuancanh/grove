@@ -8,6 +8,7 @@ import { Link } from 'react-router-dom';
 import { I } from './icons';
 import { Skeleton } from './ui';
 import { DictionaryPicker } from './DictionaryPicker';
+import { WordTranslation } from './Translate';
 import { paperById } from '../lib/papers/catalog';
 import { loadReaderGuide } from '../lib/papers/guide';
 import { dictSource, useDicts, type DictSource } from '../lib/dictionaries';
@@ -137,6 +138,8 @@ export function LookupCard({ req, onClose, onAskAI, subject = 'paper' }: { req: 
             <Link to="/settings" onClick={onClose} style={{ ...link, color: 'var(--ink-2)', fontWeight: 500 }}>Change the order in Settings ›</Link>
           </Section>
         )}
+
+        <WordTranslation term={term} lang={req.lang} />
 
         {own && <Section title="In this paper"><p style={body}>{own}</p></Section>}
 

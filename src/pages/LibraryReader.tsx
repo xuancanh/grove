@@ -15,6 +15,7 @@ import { useStore } from '../lib/store';
 import { goBack } from '../lib/nav';
 import { AddToList } from '../components/AddToList';
 import { LookupCard, type LookupRequest } from '../components/LookupCard';
+import { TranslateCard, type TranslateAsk } from '../components/Translate';
 import { AskPanel, type AskSeed } from '../components/papers/AskPanel';
 import { PAGED_MAX, ReadingSheet } from '../components/papers/ReadingSheet';
 import { FONTS, PHONE_MARGIN, TEXT_BASE, clampSize, isDarkTheme, loadPrefs, savePrefs, textWidth, themeVars, type ReadingPrefs } from '../lib/reading-prefs';
@@ -66,6 +67,7 @@ function ArticleReader({ path }: { path: string | null }) {
   const [editing, setEditing] = useState<Editing | null>(null);
   const [flash, setFlash] = useState<string | null>(null);
   const [lookup, setLookup] = useState<LookupRequest | null>(null);
+  const [translating, setTranslating] = useState<(TranslateAsk & { block: NonNullable<typeof pending>['block'] }) | null>(null);
   const [askSeed, setAskSeed] = useState<AskSeed | null>(null);
   const [section, setSection] = useState<string>('');
   const [chrome, setChrome] = useState(true);
@@ -221,7 +223,7 @@ function ArticleReader({ path }: { path: string | null }) {
     const onKey = (e: KeyboardEvent) => {
       const typing = (e.target as HTMLElement)?.closest('input, textarea, select');
       if (e.key === 'Escape') {
-        setPending(null); setEditing(null); setLookup(null);
+        setPending(null); setEditing(null); setLookup(null); setTranslating(null);
         if (!typing && window.matchMedia('(max-width: 900px)').matches) setPanel(false);
         return;
       }
@@ -266,7 +268,8 @@ function ArticleReader({ path }: { path: string | null }) {
   const onPointerUp = (e: React.PointerEvent) => {
     if ((e.target as HTMLElement).closest('[data-popover], a, button, mark[data-hl]') || turning.swiped()) return;
     const touchTap = e.pointerType === 'touch' && phone;
-    const hadPopover = !!(pending || editing);
+    const hadPopover = !!(pending || editing || translating);
+    setTranslating(null);
     const at = { x: e.clientX, y: e.clientY };
     window.setTimeout(() => {
       const p = pickSelection(at);
@@ -463,9 +466,14 @@ function ArticleReader({ path }: { path: string | null }) {
           }} />
       )}
       {lookup && <LookupCard req={lookup} subject="article" onClose={() => setLookup(null)} onAskAI={(q) => askAI(q, 'low')} />}
+      {translating && path && <TranslateCard key={`${translating.x}|${translating.text}`} ask={translating} phone={phone} onClose={() => setTranslating(null)}
+        onAddKey={() => { setTranslating(null); setTab('ask'); setPanel(true); }}
+        onLookup={translating.text.split(/\s+/).length <= 6 ? () => { setLookup({ term: translating.text, x: translating.x, y: translating.y, hint: 'computing', lang: 'en' }); setTranslating(null); } : undefined}
+        onSave={async (note) => { const row = await addMark(path, translating.block, translating.text, 'key'); await updateMark(row.id, { note }); setTranslating(null); }} />}
       {pending && (
         <NewHighlight at={pending} short={pending.text.split(/\s+/).length <= 6} phone={phone} onPick={create}
           onCancel={() => { window.getSelection()?.removeAllRanges(); setPending(null); }}
+          onTranslate={() => { const { text, x, y, top, block } = pending; window.getSelection()?.removeAllRanges(); setTranslating({ text, x, y, top, block, lang: 'en', title }); setPending(null); }}
           onLookup={() => { window.getSelection()?.removeAllRanges(); setLookup({ term: pending.text, x: pending.x, y: pending.y, hint: 'computing', lang: 'en' }); setPending(null); }}
           onAsk={() => {
             const text = pending.text;
