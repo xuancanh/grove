@@ -1,0 +1,560 @@
+{
+ "id": "mamba-2024",
+ "version": 2,
+ "tldr": "Mamba is a sequence model with no attention: a stack of recurrent blocks that read a sequence in linear time and generate each token from a fixed-size state. The idea that makes it work is selection, which lets the current input set the step size and the input and output projections of a state space model, so each token decides what is written, kept or forgotten. A fused GPU kernel makes that recurrence fast enough to train, now that the convolution trick of earlier models no longer applies. Verdict: the mechanism and the kernel were right and lasting, but the evidence stops at small models and short-context language tasks, and the field adopted Mamba layers mixed with a few attention layers, not as the replacement the paper hoped for.",
+ "why": "Mamba is the paper that made recurrent models a serious option again for language, and its descendants now run inside production hybrids from AI21, NVIDIA and IBM. For anyone who serves models, it is the clearest statement of a basic trade: a KV cache keeps everything and grows, a state is constant and forgets. For interviews it links algorithm, memory hierarchy and architecture in one design, and it is a good exercise in separating what a benchmark shows from what a title claims.",
+ "context": "By late 2023 nearly every large language model was a Transformer (Attention is all you need). Its cost structure was well understood. Training work grows with the square of the context length, and generation keeps the keys and values of every past token, so both the memory per user and the bytes read per new token grow with the conversation. FlashAttention had removed the quadratic memory of training, and GQA and vLLM were attacking the size and the waste of the cache, but none of them changed the underlying growth.\n\nThe alternative was old. A recurrent network such as the LSTM carries a fixed state and has constant cost per token. It lost to attention for two reasons: it trained sequentially, which wastes a GPU, and its state forgot things. **Structured state space models** repaired the first problem. S4 (Gu, Goel and Ré, 2022) used a linear recurrence whose coefficients never change, so the whole sequence can be computed as one long convolution during training and as a recurrence during generation. Careful initialisation, from the earlier HiPPO work, also gave it long memory. These models did very well on the Long Range Arena benchmark and on raw audio.\n\nThey did poorly on text. H3 (2023) added multiplicative gates around the state space layer and still used a couple of attention layers in its larger models; Hyena (2023) swapped the layer for a learned long convolution; RetNet and RWKV (both 2023) approached the same place from linear attention. The authors' diagnosis is that all of these share one flaw. A convolution kernel is fixed, so it knows how long ago something occurred but not what it was. Text needs the second.\n\nThe people matter here. Albert Gu had led HiPPO and S4. Tri Dao had led FlashAttention and co-led H3, and thought about models in terms of bytes moved between GPU memories. The paper is what you get when those two lines meet: give up the time invariance that made S4 fast, then win back the speed with a kernel designed around the memory hierarchy.\n\n**The bet** was that quality comes from letting the data control the recurrence, and that the loss of the convolution is an engineering problem and not a law. It was a real gamble, since every structured state space model the authors knew of had kept time invariance for speed. The work was done at two universities, with models up to 2.8B parameters, and that budget shapes both its ambition and its gaps.",
+ "contributions": [
+  "A selection mechanism that computes the step size, input projection and output projection of a state space model from the current input, replacing fixed dynamics with input-dependent ones.",
+  "A fused selective scan kernel that builds the large per-step state only in on-chip memory and recomputes it in the backward pass, giving a 20 to 40 times speed-up over a plain PyTorch scan.",
+  "The Mamba block, which folds the sequence layer and the MLP into one gated unit and is stacked without attention or separate MLP layers.",
+  "Evidence that an attention-free model can match a modern Transformer recipe in perplexity up to about 1.3B parameters, and beat the open Pythia and RWKV models of similar size in zero-shot tests up to 2.8B.",
+  "Results on DNA and audio in which quality keeps improving with context up to about a million steps, with tokens per batch held fixed.",
+  "Ablations that separate the effect of selection from the block design, and an honest negative result showing that selection hurts on raw audio."
+ ],
+ "sections": [
+  {
+   "title": "1 Introduction",
+   "page": 1,
+   "summary": "The paper opens with the two costs of attention, a finite window and quadratic work, and argues that cheaper variants usually give up what made attention good. State space models have the right cost but have been weak on text. The authors propose to fix that by making the model's parameters depend on the input, then to repair the speed that this destroys. They preview three claims: high quality on dense data such as language, linear training with constant-time generation, and real gains from context up to a million steps.",
+   "notes": [
+    {
+     "page": 1,
+     "quote": "matches Transformers twice its size, both in pretraining and downstream",
+     "kind": "critique",
+     "note": "The Transformers in this sentence are mainly Pythia, a 2023 suite built for studying training and not for winning benchmarks. Against the paper's own stronger baseline, Transformer++, the claim in Section 4.2.1 is only that Mamba matches it, and only up to about 1.3B parameters. So two different baselines support two different claims: 'twice the size' against an ordinary recipe, 'about equal' against a good one. Quote the second when someone asks whether the architecture itself is better.",
+     "refs": []
+    },
+    {
+     "page": 2,
+     "quote": "constant time per step since it does not require a cache",
+     "kind": "key",
+     "note": "This is the property that survived everything else. The state per layer has a fixed size, so the thousandth and the millionth generated token cost the same and a server's memory plan does not depend on how long users talk. It also defines the weakness. A fixed state holds a bounded amount of information, so constant cost and perfect recall of an arbitrary context cannot both be had. The paper presents the first half of that sentence and says little about the second.",
+     "refs": [
+      "vllm-pagedattention-2023"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "2 State Space Models",
+   "page": 2,
+   "summary": "This section gives the background in a mechanical style. A continuous linear system is turned into a discrete recurrence by a step size, and the recurrence can be unrolled into a convolution. The two forms are equivalent only if the parameters never change over time, a property called linear time invariance. Diagonal structure makes the state cheap to store, but each input channel has its own state of size N, so the total is large. The section then places H3, Hyena, RetNet and RWKV as variations on the same fixed linear recurrence.",
+   "notes": [
+    {
+     "page": 4,
+     "quote": "a core insight of this work is that LTI models have",
+     "kind": "key",
+     "note": "Time invariance is what let S4 train through a fast Fourier transform, so the property that made the family practical is the one being blamed. A fixed kernel weights a token by its distance and nothing else. In text, the distance between a name and its next use varies freely, so no fixed weighting is right. Once this is accepted, the rest of the paper follows: parameters must depend on the token, the convolution is lost, and a fast scan becomes a necessity and not an optimisation.",
+     "refs": []
+    },
+    {
+     "page": 4,
+     "quote": "the total hidden state has dimension",
+     "kind": "method",
+     "note": "Work out what this means for serving. A 1.4B Mamba following the paper's sizes has about 48 blocks, each with 4,096 inner channels and N = 16, or some 3.1 million state values. A Transformer with 24 layers and width 2,048 stores 98,304 values of keys and values per token. By my arithmetic, then, the whole recurrent state equals the KV cache of about 32 tokens. That ratio is both the efficiency argument and the reason to doubt exact recall over long prompts.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "3.1 Motivation: Selection as a Means of Compression",
+   "page": 5,
+   "summary": "The authors recast sequence modelling as compressing the past into a state. Attention avoids compression by storing everything, which is why it is accurate and expensive. Recurrent models compress, so their quality depends on what they choose to keep. Two toy tasks expose the need for choice: Selective Copying, where the useful tokens appear at random positions among noise, and Induction Heads, where the model must recall what followed an earlier token. A fixed kernel cannot do either reliably.",
+   "notes": [
+    {
+     "page": 5,
+     "quote": "inefficient because it explicitly does not compress context at all",
+     "kind": "key",
+     "note": "This is the most useful sentence in the paper for a systems reader. It moves the debate from FLOPs to state size: every sequence model sits somewhere between keeping all the past and keeping a fixed summary. GQA, sliding windows and DeepSeek's latent attention shrink the constant but stay on the growing side. Hybrids, which became the common answer from 2024, buy exact storage in a few layers and summaries in the rest.",
+     "refs": [
+      "gqa-2023",
+      "deepseek-v3-insights-2025"
+     ]
+    },
+    {
+     "page": 5,
+     "quote": "The Induction Heads task is a well-known mechanism hypothesized to explain",
+     "kind": "critique",
+     "note": "The step from 'solves the induction task' to 'has the abilities of in-context learning' is a hypothesis stacked on a hypothesis. The task in Section 4.1.2 uses 16 symbols and tests the recall of one association, which a tiny state can hold. Real in-context learning asks for many associations, chosen by a query that arrives after the data. That is where a fixed state is under most pressure, and where Mamba models were later found wanting.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "3.2 Improving SSMs with Selection",
+   "page": 5,
+   "summary": "The change itself is small. The matrices B and C and the step size become linear functions of the current input, so they gain a length dimension, while A stays a fixed learned parameter. The step size is produced through a softplus and, in the basic form, one shared scalar per token. Algorithms 1 and 2 show the two versions side by side. The price is stated plainly: with parameters that vary over time, the convolution form no longer exists.",
+   "notes": [
+    {
+     "page": 5,
+     "quote": "We specifically choose",
+     "kind": "method",
+     "note": "Note what the parameters depend on: the current input only, never the previous state. An LSTM gate looks at both. Leaving the state out keeps the recurrence linear in the state, and linear updates compose associatively, which is what allows a parallel scan. So the restriction is the price of training speed. The model gets context into its gates another way, because the input to layer k already summarises earlier tokens through the layers below.",
+     "refs": [
+      "lstm-1997"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "3.3 Efficient Implementation of Selective SSMs",
+   "page": 6,
+   "summary": "Computing the recurrence naively means writing a state of size batch by length by channels by N to GPU memory, N times larger than the input. Earlier models avoided this through convolution. The selective scan avoids it by fusing discretisation, scan and output projection into one kernel, so the large tensors exist only in on-chip memory. A parallel scan removes the sequential bottleneck, and the backward pass recomputes the states and does not load them. The claimed result is linear time with memory similar to a Transformer using FlashAttention.",
+   "notes": [
+    {
+     "page": 7,
+     "quote": "levels of the memory hierarchy. In particular, most operations",
+     "kind": "context",
+     "note": "This is the FlashAttention argument applied to a recurrence: count bytes moved between memory levels, not operations. The exception in brackets, matrix multiplication, matters most. GPUs spend much of their silicon on units for dense matrix products, and a scan does not use them. Mamba-2 was motivated in large part by this mismatch and rewrote the layer so that most of the work becomes matrix multiplication, reporting training 2 to 8 times faster than Mamba.",
+     "refs": [
+      "flashattention-2022"
+     ]
+    },
+    {
+     "page": 7,
+     "quote": "To avoid the sequential recurrence, we observe that despite not being",
+     "kind": "critique",
+     "note": "The wording misleads. The update is not time-invariant, but it is still linear in the hidden state, and that linearity is exactly why a scan works: two steps compose into another step of the same form. A nonlinear update such as an LSTM's would not. If an interviewer asks why Mamba parallelises and an LSTM does not, the answer is associativity of affine maps, and this sentence would lead you to the wrong one.",
+     "refs": [
+      "lstm-1997"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "3.4 A Simplified SSM Architecture",
+   "page": 7,
+   "summary": "A Transformer alternates a layer that mixes tokens with an MLP that mixes channels. Mamba merges the two: the input is expanded by a factor of two, one branch passes through a short convolution and the selective scan, and the other branch gates the result. Two such blocks have the same parameter count as one attention layer plus one MLP. Most parameters sit in the linear projections and few in the state space layer. The model is this one block repeated with normalisation and residual connections.",
+   "notes": [
+    {
+     "page": 7,
+     "quote": "simplify this architecture by combining these two components into one",
+     "kind": "hindsight",
+     "note": "The elegance did not last in large systems. Many later hybrids, including Jamba (2024), put a separate MLP or mixture-of-experts layer after each Mamba layer, partly because experts need an MLP to live in. The paper's own Appendix E.2.2 finds that interleaving MLPs is only slightly worse, so the merged block was a matter of taste more than need. What survived is the inner layer with its short convolution and gate, not the principle of having only one kind of block.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "3.5 Properties of Selection Mechanisms",
+   "page": 8,
+   "summary": "The section interprets the mechanism. With a one-dimensional state and fixed A and B, the selective recurrence reduces exactly to a gated recurrent update, so the step size is a generalised gate. A small step ignores the current token and keeps the state; a large one overwrites the state. This gives three behaviours: skipping filler, dropping stale context, and resetting at boundaries between documents. The authors argue that B and C add finer control over what enters and leaves the state.",
+   "notes": [
+    {
+     "page": 8,
+     "quote": "prior work, we adopt the view that discretization of SSMs is the",
+     "kind": "definition",
+     "note": "Theorem 1 says that a softplus step size with an exponential discretisation is algebraically a sigmoid gate, with write strength equal to one minus the keep factor. The honest reading runs in both directions. Gating is a case of discretisation, and Mamba is a gated linear RNN with a larger state per channel. QRNN (2016) and SRU (2017) had already used gates without nonlinearity in time. What is new is the expansion to N = 16, selective B and C, and the kernel.",
+     "refs": [
+      "lstm-1997"
+     ]
+    },
+    {
+     "page": 8,
+     "quote": "to remove extraneous history, and thus their performance in principle improves",
+     "kind": "critique",
+     "note": "The words 'in principle' hide a condition. The model must decide to forget or keep a token when it sees it, before knowing what will be asked. Attention defers that choice until the query arrives. A model that resets at the right moments is not hurt by extra context, but it may still discard the one line needed later. Table 13 in the appendix is a concrete warning: Mamba's accuracy does not rise steadily with length on the DNA classification task.",
+     "refs": [
+      "lost-in-the-middle-2024"
+     ]
+    },
+    {
+     "page": 9,
+     "quote": "selectivity in ( 𝑨 , 𝑩 ) , and is the main source of improvement. We hypothesize",
+     "kind": "critique",
+     "note": "The hypothesis is offered without an experiment, although the paper runs many smaller ablations. There is an expressive limit here: with A fixed, one step size per channel scales all N decay rates in that channel together, so the model cannot forget one component and keep another by its decay alone. Selective B and C recover some of that control, which may be why Table 7 shows a large gain from adding them to a selective step size.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "3.6 Additional Model Details",
+   "page": 9,
+   "summary": "Practical choices are recorded here. States are real-valued by default, although earlier models used complex ones, and complex values return for one audio experiment. The diagonal of A starts at the negative integers. The step size projection is widened from one dimension to a low rank R, and its bias is initialised so that steps fall between 0.001 and 0.1. The authors name the selective layer S6.",
+   "notes": [
+    {
+     "page": 9,
+     "quote": "video) but not discrete (e.g. text, DNA).",
+     "kind": "hindsight",
+     "note": "A real negative A can only decay; a complex one can also rotate, which lets a state count or track phase. The authors guessed that text does not need this. Mamba-3 (2026), from a team including both authors, brings complex-valued state back for language and describes it as equivalent to a data-dependent rotary embedding that enables state tracking which Mamba-2 lacked. The original hypothesis fitted perplexity at small scale and missed a class of tasks.",
+     "refs": [
+      "rope-2021"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "4.1 Synthetic Tasks",
+   "page": 10,
+   "summary": "Two toy problems test the motivation directly. On Selective Copying, swapping a fixed state space layer for a selective one lifts accuracy from 18.3% to 97.0% with no gating around it, while gated architectures with fixed layers reach only 57.0%. On Induction Heads, a two-layer Mamba trained at length 256 stays perfect up to 1,048,576 tokens. The attention and convolution baselines fall apart soon after the training length.",
+   "notes": [
+    {
+     "page": 10,
+     "quote": "tokens. In particular architecture gating is not an instance of a selection",
+     "kind": "key",
+     "note": "This is the paper's best conceptual clean-up. By 2023 'gated' and 'data-dependent' were applied to any elementwise product, and H3 and Hyena leaned on that to claim content awareness. Table 1 separates the two ideas with a two-way test: a gated block with a fixed layer gets 56.4%, an ungated selective layer gets 97.0%. A gate at position t can scale what is there, but it cannot change how far back the layer reaches.",
+     "refs": []
+    },
+    {
+     "page": 10,
+     "quote": "perfectly to million-length sequences, or 4000 × longer than it saw during",
+     "kind": "result",
+     "note": "Read this as a result about position handling, not memory. The attention models fail because their positional encodings break beyond the trained range, not because attention cannot look up a pair. Mamba has no position signal to break, and one remembered association survives any amount of ignored noise. The training is not identical either: attention ran for 50 or 25 epochs at a learning rate of 2e-4, and Mamba for 25 at 1e-3, which the authors say extrapolated better.",
+     "refs": [
+      "rope-2021"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "4.2 Language Modeling",
+   "page": 11,
+   "summary": "This is the central experiment. Models from about 125M to 1.3B parameters are trained on the Pile with token budgets that follow Chinchilla, against a GPT-3 style Transformer, a stronger Transformer++ with rotary positions and SwiGLU, and four attention-free rivals. Mamba tracks Transformer++ and beats the rest. Larger models up to 2.8B are then trained on 300B tokens and compared with open models on short zero-shot tasks, where Mamba leads at each size.",
+   "notes": [
+    {
+     "page": 11,
+     "quote": "parameters. Mamba is the first attention-free model to match the performance",
+     "kind": "result",
+     "note": "This is the load-bearing claim and Figure 4 is the evidence. Its strength is that Transformer++ is an in-house baseline sharing the improved recipe, data and token budget. Its limits are the range, roughly one decade of size ending at 1.3B, and a single run per point as far as the text says. Scaling curves can converge or cross beyond the range that was fitted, so parity here is an existence proof and not a forecast.",
+     "refs": [
+      "chinchilla-2022",
+      "scaling-laws-2020"
+     ]
+    },
+    {
+     "page": 12,
+     "quote": "(GPT-NeoX-20B). For each model size, Mamba is best-in-class on every",
+     "kind": "critique",
+     "note": "Check the table before quoting it. Two of Mamba's own averages do not follow from their rows: the six accuracies for Mamba-370M average 51.7, not the printed 50.0, and those for Mamba-790M average 56.1, not 57.1. Pythia-160M's Pile perplexity of 29.64 also looks out of line beside 9.95 for Pythia-410M, and the text does not comment. None of this overturns the ranking, but the summary column was not carefully checked.",
+     "refs": []
+    },
+    {
+     "page": 12,
+     "quote": "models. (Note that Mamba and Pythia are trained with context length 2048,",
+     "kind": "critique",
+     "note": "The language models in a paper about long sequences were trained at a context of 2,048 tokens, and no language test exceeds that. So the paper has no evidence on whether a language Mamba can use 100,000 tokens of text, only on DNA, audio and a toy task. This is the largest gap between title and data. Later work filled it with mixed results: hybrids with a few attention layers did well at long recall, pure models did not.",
+     "refs": [
+      "lost-in-the-middle-2024"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "4.3 DNA Modeling",
+   "page": 12,
+   "summary": "DNA suits the thesis because its alphabet is tiny and its dependencies are long. On one human genome, Mamba needs about a third to a quarter of the parameters of HyenaDNA or Transformer++ to reach the same perplexity at 40M parameters. With model size fixed, its perplexity keeps improving as context grows to about a million bases, while HyenaDNA's worsens. A harder downstream task, telling five great apes apart, is then used to test whether long context helps in practice.",
+   "notes": [
+    {
+     "page": 14,
+     "quote": "tuning on sequences of length 2 10 = 1024 up to 2 20",
+     "kind": "critique",
+     "note": "Look up Table 13 behind this figure. At equal size (1.4M), HyenaDNA is ahead at lengths 4,096, 16,384 and 65,536, by 41.17% to 27.66% at the middle one, and Mamba is ahead at the shortest and the two longest. Mamba itself gets worse between 1,024 and 4,096. Only a single run was done at the longest length, by the authors' account. The million-base win, 71.67% to 54.87%, is large, but the smooth story of more context helping is not in the numbers.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "4.4 Audio Modeling and Generation",
+   "page": 14,
+   "summary": "The audio tests replace the S4 and MLP blocks inside SaShiMi's U-Net with Mamba blocks. On piano recordings, Mamba has lower bits per byte at every length and the gap widens towards one-minute clips. On one-second spoken digits, a 6.1M parameter model reaches an FID of 0.94 against 1.99 for SaShiMi, and a 24.3M model reaches 0.67. An ablation varies the outer and centre blocks separately.",
+   "notes": [
+    {
+     "page": 14,
+     "quote": "to complex (Section 3.6). We show additional ablations in Appendix E.4.",
+     "kind": "critique",
+     "note": "Follow this pointer, because the appendix changes the meaning of the section. Figure 10 shows that on raw audio the selective layer is significantly worse than the plain S4 layer inside the same Mamba block. So a gain over SaShiMi at the waveform level cannot simply be credited to selection; the block design may be doing much of the work. Selection helps, or stops hurting, only in the inner layers after the signal has been pooled.",
+     "refs": []
+    },
+    {
+     "page": 14,
+     "quote": "and diffusion- based models. A larger model parameter-matched to the baselines",
+     "kind": "critique",
+     "note": "The larger model has a worse likelihood than the smaller one, 1.860 against 1.852, and Appendix E.4 reports significant overfitting after 100 epochs on a small dataset. Its FID and inception scores still improved throughout. When likelihood says memorising and sample metrics say better, the metrics may be rewarding closeness to the training clips. There is no listening test and no check for near copies, so treat 'dramatically' with care.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "4.5 Speed and Memory Benchmarks",
+   "page": 15,
+   "summary": "The selective scan is compared with convolution and FlashAttention-2 as an isolated operation on one A100, where it wins beyond about 2,000 tokens. End-to-end generation is then measured for models of about 1.4B and 6.9B parameters with a 2,048-token prompt and 128 generated tokens. Mamba reaches 1,814 tokens per second at batch 128, while the similar Transformer peaks at 364 at batch 32 and then runs out of memory. Training memory is roughly equal.",
+   "notes": [
+    {
+     "page": 15,
+     "quote": "in PyTorch. Mamba achieves 4-5 × higher inference throughput than a Transformer",
+     "kind": "result",
+     "note": "The five-fold figure compares each model at its best batch size. At batch 1 the ratio is 140 to 79, or 1.8 times, and at batch 32 it is about 4. The rest comes from the Transformer running out of memory. By my estimate the 1.3B model's cache is about 0.43 GB per sequence in 16-bit, so 64 sequences need some 27 GB of an 80 GB card. The failure therefore looks like an implementation limit, not a law of attention.",
+     "refs": [
+      "vllm-pagedattention-2023",
+      "gqa-2023"
+     ]
+    },
+    {
+     "page": 15,
+     "quote": "KV cache it can use much higher batch sizes. For example, a Mamba-6.9B",
+     "kind": "critique",
+     "note": "The comparison is true only for large batches. At batch 8 and below, the 1.3B Transformer is faster (265 to 261 tokens per second at batch 8, 79 to 58 at batch 1); Mamba-6.9B moves ahead from 16. The baseline is a GPT-3 style model in the Hugging Face library, without grouped-query attention, paged memory or continuous batching. A real server in 2023 would have closed part of the gap.",
+     "refs": [
+      "gqa-2023",
+      "vllm-pagedattention-2023",
+      "orca-2022"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "4.6 Model Ablations",
+   "page": 15,
+   "summary": "At about 350M parameters, the ablations show that exchanging one fixed layer for another barely matters, while selection cuts perplexity from 10.56 to 8.69 in the Mamba block. Making only the step size selective helps most among the three single changes, and all three together help much more. Growing the state from 1 to 16 lowers perplexity by about one point, but only when B and C are selective. Random initialisation of A works as well as the structured one.",
+   "notes": [
+    {
+     "page": 16,
+     "quote": "perplexity improvement for a cost of only 1% additional parameters. This validates",
+     "kind": "critique",
+     "note": "Parameters are the wrong currency here. Going from N = 1 to N = 16 multiplies the recurrent state and the work in the scan by 16, even though it adds about 1% to the weights. The table's caption calls the FLOPs cost negligible, which holds only because the linear projections dominate the total. For serving, state size is memory per user. The finding itself is important, and it pointed straight at Mamba-2, whose main gift is a larger state at acceptable speed.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "5 Discussion",
+   "page": 16,
+   "summary": "The authors state three limits. Selection is a poor fit for smooth, uniformly sampled signals. It is unknown whether tools built around Transformers, from prompting to quantisation, carry over. And the models are small, below the scale of the strong open models of the day and of RWKV and RetNet, so larger comparisons remain to be done. The conclusion nonetheless calls Mamba a strong candidate for a general backbone.",
+   "notes": [
+    {
+     "page": 17,
+     "quote": "It remains to assess whether Mamba still",
+     "kind": "hindsight",
+     "note": "The assessment came quickly. NVIDIA's 2024 study trained 8B models on up to 3.5T tokens: pure Mamba models trailed Transformers on tasks that need copying or in-context learning, and a hybrid with only 4 attention layers out of 56 beat the matching Transformer on all 12 standard tasks tested. So the design scales, but the winning form was not the attention-free one. TII's Falcon Mamba 7B (2024) showed that a pure model at that size can be competitive.",
+     "refs": []
+    }
+   ]
+  },
+  {
+   "title": "A to C: Selection, related work and proof",
+   "page": 24,
+   "summary": "Appendix A separates selection from gating, hypernetworks and data dependence, arguing that those labels cover any multiplication and so explain nothing. Appendix B is a careful map of state space models, their architectures, older RNNs and linear attention, with a specific difference stated for each. It also reviews claims of very long context and finds most weakly tested. Appendix C proves Theorem 1 by substituting the simple parameter choices into the discretisation formula.",
+   "notes": []
+  },
+  {
+   "title": "D Hardware-aware Algorithm For Selective SSMs",
+   "page": 28,
+   "summary": "The kernel is described step by step: read the compact parameters, discretise, scan and project within on-chip memory, and write back only the output. This reduces memory traffic by a factor of the state size. Sequences too long for on-chip memory are processed in chunks, passing the state between them. The backward pass recomputes the states. The section ends with a count of activation bytes showing that two Mamba layers cost about the same as one attention layer and one MLP.",
+   "notes": [
+    {
+     "page": 28,
+     "quote": "sequences into chunks and perform the fused scan on each chunk. As long as",
+     "kind": "method",
+     "note": "Chunking works because the state is a complete summary of the past, so any prefix can be handed over as one small tensor. The same property allows cheap pausing and migration of a session in serving. The reverse is awkward: a state cannot be cut back to an earlier token the way a KV cache can. Prefix sharing and speculative decoding both need rollback, so a Mamba server must save snapshots at chosen points.",
+     "refs": [
+      "sglang-2024",
+      "speculative-decoding-2023"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "E Experimental Details and Additional Results",
+   "page": 29,
+   "summary": "The appendix gives sizes, schedules, learning rates and full tables. It is where the qualifications live: which models got the improved training recipe, how epochs were counted for DNA, why the largest audio model overfits, and how throughput was timed. It also reports that interleaving Mamba with MLP or attention changes perplexity little, and that selection harms raw audio modelling.",
+   "notes": [
+    {
+     "page": 31,
+     "quote": "Transformer++. The Mamba-MHA architecture is only slightly better, which is",
+     "kind": "hindsight",
+     "note": "The authors ran the hybrid that would win, saw a small change in perplexity, and moved on. Average perplexity is dominated by tokens that local context predicts; exact recall affects few tokens and so barely shows. Jamba (AI21, 2024) shipped one attention layer for every seven Mamba layers, and reported that the attention mattered for in-context learning. The lesson for architecture work is to pair loss curves with tests of recall.",
+     "refs": []
+    }
+   ]
+  }
+ ],
+ "evaluation": "The breadth is unusual: two toy tasks, language, DNA, two audio sets, kernel timings and a full set of ablations. The quality of the evidence varies between them.\n\n**Strongest: the ablations.** At about 350M parameters, selection alone lowers perplexity from 10.56 to 8.69 in one block and from 10.34 to 8.95 in another. The effect is larger than any other choice tested, and it repeats across architectures. This supports the central thesis well.\n\n**Good but narrow: Figure 4.** Mamba matches an in-house Transformer++ with the same data and recipe up to 1.3B parameters. The Table 3 comparison is weaker, because Pythia, OPT and RWKV used their own recipes. Mamba-2.8B averages 63.3 against 59.1 for Pythia-2.8B and 61.7 for Pythia-6.9B, but how much is architecture and how much is recipe cannot be separated. No Transformer++ was trained to 300B tokens, and that is the missing baseline.\n\n**Weakest: long context.** The million-step results are on DNA, audio and a one-association toy task. Language models were trained at 2,048 tokens and tested on short prompts. There is no needle-in-a-haystack test, no few-shot curve, no long-document task and no Long Range Arena table, even though the introduction cites that benchmark.\n\n**Speed.** The scan timing is for an isolated operation at batch 1 with width 1,024, excluding the projections around it. The appendix claim of up to 7 times faster than attention at 32K tokens is therefore not a training speed-up. End-to-end training time is not reported. The generation test uses a plain library Transformer, one prompt length and one GPU; the five-fold gain is reached partly because the baseline runs out of memory. Latency per token, prefill time and mixed traffic, which decide serving cost, are absent. In Table 15 Mamba uses slightly more training memory, 38.2 GB against 34.5 GB at batch 32.\n\n**Threats to validity.** I found no error bars and no mention of seeds for the main results. Learning rates differ by model, usually with a reason given. DNA pretraining uses one human genome read many times over: about 330B tokens from a 4.5B-token split.\n\nThe claim that selection fixes a real defect in earlier state space models follows from the data. The claim that Mamba is a general backbone equal to the Transformer does not yet follow; it is a promising conjecture with evidence at small scale.",
+ "strengths": [
+  {
+   "point": "A diagnosis that explains the failures",
+   "detail": "The paper does not just propose a layer; it says why earlier ones failed on text. Fixed kernels know distance and not content, and a simple toy task separates the two: 18.3% accuracy for a fixed layer against 97.0% for a selective one. The language ablations then show the same split on real data."
+  },
+  {
+   "point": "Algorithm and hardware designed together",
+   "detail": "Dropping the convolution would have been fatal without a fast scan. By keeping the state in on-chip memory and recomputing it for the backward pass, the authors made the more expressive model practical to train. The 20 to 40 times gain over a plain scan is what separates a usable model from a curiosity."
+  },
+  {
+   "point": "Real parity with a strong baseline",
+   "detail": "Many papers on efficient models compare with a weak Transformer. This one builds Transformer++ with rotary positions, SwiGLU and a better recipe, and gives most rivals the same training improvements. Matching it up to 1.3B parameters was new for an attention-free model."
+  },
+  {
+   "point": "Clean ablations",
+   "detail": "Tables 6 to 10 vary one factor at a time: layer, block, each selective parameter, initialisation and state size. They show that the famous initialisation theory hardly matters here, that the step size is the most useful single change, and that state size pays only with selective B and C."
+  },
+  {
+   "point": "Candour about where it fails",
+   "detail": "The appendix reports that selection hurts on raw audio, that the largest speech model overfits, and that learning rates may be suboptimal. The discussion names small scale as a limit. The released code and checkpoints let others test the claims within weeks."
+  }
+ ],
+ "weaknesses": [
+  {
+   "point": "No long-context language evidence",
+   "detail": "The title promises long sequences, but the language models were trained at 2,048 tokens and tested on short tasks. DNA and audio do not test whether a model can find one fact in a long document. NVIDIA's 2024 study supplied harder tests and found pure Mamba models behind Transformers on phonebook lookup."
+  },
+  {
+   "point": "The information limit is barely discussed",
+   "detail": "A fixed state cannot hold an arbitrary context exactly. The paper frames compression as a virtue and never measures how much a state can hold. Jelassi and colleagues (2024) argued both theoretically and empirically that this limits copying. Hybrids solved it by restoring attention in a few layers."
+  },
+  {
+   "point": "Mixed baselines behind the headline",
+   "detail": "'Twice its size' is measured mainly against Pythia, and parity against Transformer++. A reader of the abstract would not know that these are different comparisons. Training one Transformer++ on 300B tokens would have settled how much of the zero-shot lead was the recipe."
+  },
+  {
+   "point": "Serving numbers flatter the design",
+   "detail": "The Transformer baseline runs in a general library with no grouped-query attention, paged cache or continuous batching, and it exhausts an 80 GB card at batch 64. The peak ratio of 5 falls to 1.8 at batch 1. vLLM, published the same year, had already shown how much cache memory was wasted by simple serving code."
+  },
+  {
+   "point": "A scan does not use the best part of a GPU",
+   "detail": "The selective scan avoids memory traffic but cannot use the matrix units that supply most of a modern accelerator's throughput. It also needs a custom kernel for each platform, which slowed adoption. Mamba-2 (Dao and Gu, 2024) restricted A so that the layer could be computed mainly with matrix products."
+  },
+  {
+   "point": "Uneven results behind smooth claims",
+   "detail": "On great apes classification at equal size, HyenaDNA beats Mamba at three of six lengths, and Mamba's own accuracy falls before it rises. On audio, the selective layer loses to the plain one at the waveform level. The main text presents both domains as clear wins and leaves the qualifications to figures and appendices."
+  },
+  {
+   "point": "Limits on tracking state",
+   "detail": "With real, diagonal, non-negative transitions, the model can decay information but not rotate or swap it. Merrill and colleagues ('The Illusion of State in State-Space Models', 2024) showed that such linear models share the Transformer's difficulty with some inherently sequential problems. Being recurrent does not by itself give the power of a general RNN."
+  }
+ ],
+ "hindsight": "**Reception.** The preprint appeared in December 2023 and spread at once, with vision, graph and medical imaging variants within months. ICLR 2024 rejected it, which became a small scandal; it was published at the first COLM conference later that year. For DNA, Caduceus (2024) extended the design to read both directions and respect the reverse-complement symmetry of the strands.\n\n**What aged well.** Three ideas are now common ground. A linear recurrence needs data-dependent decay to handle text. State size matters as much as parameter count. And an architecture should be designed with its kernel. The first idea spread beyond this family: Gated DeltaNet and similar layers, used by Qwen3-Next and, in a modified form, by Kimi Linear (both 2025), are linear attention with input-dependent forgetting.\n\n**What the authors replaced.** Mamba-2 (2024) showed that a selective state space model with a restricted A is a form of masked linear attention. That gave larger states and training 2 to 8 times faster, and it became the version most products use. Mamba-3 (2026) turned to inference efficiency and restored complex-valued state.\n\n**What did not hold.** The homogeneous, attention-free stack was not the form that won. Jamba (2024) used one attention layer per seven Mamba layers inside a mixture-of-experts model. NVIDIA's study the same year found that pure Mamba models lagged on copying and few-shot tasks, and that a hybrid with about 7% attention layers overtook the Transformer on the standard tasks. IBM's Granite 4.0 and NVIDIA's Nemotron 3 (both 2025) follow that pattern: mostly Mamba-2 layers with a few attention layers. Pure models exist, such as Falcon Mamba and Mistral's Codestral Mamba (both 2024), but they have remained the exception.\n\n**What the paper did not foresee.** Attention kept getting cheaper. GQA became standard, DeepSeek's latent attention compressed the cache, FlashAttention-3 sped up kernels on newer GPUs, and serving systems learned to share and move caches. Transformers with contexts of 100,000 tokens and more became ordinary products, which weakened the case that quadratic cost was a wall. Serving practice also grew around caches that can be shared by prefix and cut back to any token, something a recurrent state does not offer.\n\nThe question is still not closed. MiniMax used a linear-attention hybrid for M1 and returned to full attention for M2 (both 2025), while other laboratories moved the opposite way. My reading is that the paper was right about the mechanism and right about the cost, and wrong, or at least too early, about needing no attention at all.",
+ "future": "**Keep** the selection principle, the fused kernel mindset and the habit of controlling for tokens when claiming that context helps.\n\n**Change the stack.** I would start from a hybrid: mostly recurrent layers, with one attention layer in every eight or so. The recurrent layers carry the running summary at constant cost, and the few attention layers give exact recall. The KV cache then shrinks roughly in proportion to the share of attention layers, and grouped-query attention reduces it further. I would use a Mamba-2 or later layer, so that training runs on matrix units, and put separate MLP or expert layers between them.\n\n**Change the evaluation.** Perplexity did not reveal the value of attention in the paper's own hybrid test. A redesign should report, from the first small model, copying accuracy against string length, multi-key lookup, few-shot curves and state tracking, each plotted against bytes of state. Serving should be compared with vLLM or SGLang at equal latency targets, including prefill and shared prefixes.\n\n**Exploit the workloads that fit.** Long generations and agents produce many tokens per request, and there constant memory pays most. Speech, sensor streams and genomics have long inputs and tolerate lossy summaries. Small devices with little memory are another natural home.\n\n**Open problems.**\n- How much can a state of a given size hold in practice, and can a model signal that it has lost something?\n- How should servers handle prefix caching and speculative rollback when only snapshots of a state exist?\n- Can a model choose when to write to exact memory and when to summarise, so that the split is learned and not fixed by layer?\n- Do linear recurrences keep parity at the largest scale? Published controlled comparisons there remain rare.",
+ "refs": [
+  "attention-is-all-you-need-2017",
+  "lstm-1997",
+  "flashattention-2022",
+  "gqa-2023",
+  "vllm-pagedattention-2023",
+  "chinchilla-2022",
+  "deepseek-v3-insights-2025",
+  "flashattention-3-2024",
+  "sglang-2024"
+ ],
+ "terms": [
+  {
+   "term": "State space model (SSM)",
+   "meaning": "Here, only the S4 family: a linear recurrence with a hidden state, derived from a continuous system and applied to each channel separately. The paper warns that the wider term covers Kalman filters, hidden Markov models and more."
+  },
+  {
+   "term": "Selection",
+   "meaning": "Making the recurrence parameters depend on the current input, so that a token controls what is written to, kept in or read from the state along the sequence."
+  },
+  {
+   "term": "Linear time invariance (LTI)",
+   "meaning": "The property that the recurrence uses the same coefficients at every step. It permits computation as a convolution and prevents the model from reacting to content."
+  },
+  {
+   "term": "Discretisation",
+   "meaning": "The formula that turns continuous parameters and a step size into the decay and input weights of the discrete recurrence. In practice it is the first step of the forward pass."
+  },
+  {
+   "term": "Step size (Δ)",
+   "meaning": "A positive value per token and channel that sets how strongly the state is overwritten. Near zero, the token is ignored; when large, the past is erased."
+  },
+  {
+   "term": "State dimension (N)",
+   "meaning": "The number of state values per channel, 16 by default. The whole state is N times the inner width of the block, for every layer."
+  },
+  {
+   "term": "S6",
+   "meaning": "The authors' short name for the selective layer: S4 plus selection, computed with a scan. Mamba is the full architecture around it."
+  },
+  {
+   "term": "Selective scan",
+   "meaning": "The fused GPU kernel that discretises, runs the recurrence and applies the output projection in on-chip memory, writing back only the final output."
+  },
+  {
+   "term": "Parallel scan",
+   "meaning": "An algorithm that computes all prefixes of an associative operation in logarithmic depth. It applies because composing two linear updates gives another linear update."
+  },
+  {
+   "term": "Selective Copying",
+   "meaning": "A toy task in which data tokens must be recalled from among randomly placed noise tokens. Random spacing defeats models that only count time."
+  },
+  {
+   "term": "Induction head",
+   "meaning": "A pattern that finds an earlier occurrence of the current token and predicts what followed it. Used here as a test of associative recall."
+  },
+  {
+   "term": "Transformer++",
+   "meaning": "The paper's strong baseline: a GPT-3 style model with rotary positions, SwiGLU, RMSNorm, no bias terms and a higher learning rate."
+  },
+  {
+   "term": "Architectural gating",
+   "meaning": "Elementwise multiplication by a learned branch, as in GLU. It scales a position's own value and does not move information between positions, unlike an RNN gate."
+  }
+ ],
+ "questions": [
+  {
+   "q": "Why can Mamba be trained in parallel when an LSTM cannot?",
+   "a": "Mamba's update multiplies the previous state by a decay and adds an input term, and both depend only on the current input. Two such steps compose into one step of the same form, so the operation is associative and a parallel scan applies. An LSTM computes its gates from the previous hidden state and applies nonlinearities, so step t cannot be described before step t-1 is finished. The cost is that Mamba's gates cannot look at the state in the same layer. Depth compensates in part, since inputs to higher layers already contain context."
+  },
+  {
+   "q": "When would you choose a Mamba-style model over a Transformer in production?",
+   "a": "Choose it when sequences are long, memory per user is the limit, and the task tolerates a lossy summary: streaming audio, genomics, long generations, small devices. Avoid a pure version when prompts contain facts that must be quoted exactly, or when many-shot prompting matters. In most language products a hybrid is the safer choice, because a few attention layers restored recall in NVIDIA's 2024 study. Shared prompt prefixes also favour attention, since a KV cache can be reused at any prefix while a state needs a saved snapshot."
+  },
+  {
+   "q": "The paper reports five times the inference throughput. How would you challenge that number?",
+   "a": "It compares peak throughput at different batch sizes: 1,814 tokens per second at batch 128 against 364 at batch 32. At batch 1 the gap is 140 to 79. The Transformer stops because it runs out of memory in a general library, and a rough count puts 64 caches at about 27 GB on an 80 GB card, so better memory handling should allow more. I would rerun against a serving engine with grouped-query attention, fix a latency target, vary prompt length and include prefill. I would still expect Mamba to win at long contexts, where cache reads dominate."
+  },
+  {
+   "q": "Why did perplexity miss the weakness that later studies found?",
+   "a": "Perplexity averages over all tokens, and most are predictable from nearby text. Exact recall of something distant decides only a small fraction, so a model can lose it and hardly change its average. The paper's own test of Mamba with attention layers showed only a slight gain and was not pursued. Targeted tests, such as copying strings or looking up an entry in a long list, expose the gap at once. When comparing architectures, use loss for general quality and probes for specific abilities."
+  },
+  {
+   "q": "Is Mamba really new, or a gated RNN with better marketing?",
+   "a": "Theorem 1 concedes that a simple case is exactly a gated recurrent update, and QRNN and SRU already had linear recurrences with input-dependent gates. Three additions matter: a state of 16 values per channel, selective input and output projections, and a kernel that makes them affordable. Table 10 shows the first two take perplexity from 9.88 to 8.71. The result was also new, since no earlier recurrent model had matched a modern Transformer recipe at 1B scale. So the parts have ancestors, while the combination and the evidence are original."
+  },
+  {
+   "q": "Why does selection help on text and hurt on raw audio?",
+   "a": "A waveform is sampled uniformly and changes smoothly, so the same linear filter is suitable everywhere, and a fixed recurrence has the right built-in assumption. Input-dependent parameters add freedom that the data does not reward. Text consists of discrete tokens of very unequal importance at irregular spacing, so choosing per token is essential. The paper's Figure 10 supports this: once outer layers have pooled the audio, the penalty for selection in the inner layers mostly disappears. The design rule is to match the layer to the signal at each depth."
+  },
+  {
+   "q": "How large should the state be, and what does it cost?",
+   "a": "Perplexity improves steadily from N = 1 to 16 when B and C are selective, by about one point, with the gains slowing but not finished at 16. In weights the cost is about 1%, but the scan's work and the memory per sequence grow linearly with N. The paper does not say why it stops at 16; my reading is that Mamba's kernel makes larger states slow. Mamba-2 gave up a general diagonal A to make larger states cheap. The right size depends on how much the task must remember, which the paper does not measure directly."
+  },
+  {
+   "q": "Design a hybrid model for a long-context assistant. Where do you place attention?",
+   "a": "Start with roughly one attention layer in eight, spaced through the stack, and use grouped-query attention there. Jamba and NVIDIA's 2024 study both found ratios near this sufficient. The cache then costs about an eighth of a full Transformer's, before other savings, while recurrent layers do the bulk of the mixing. I would validate with retrieval and few-shot tests at the target length, not with loss alone. The operational cost is two kinds of per-session memory: growing pages for attention and fixed snapshots for the recurrent layers, which must be saved together for prefix reuse."
+  }
+ ],
+ "related": [
+  {
+   "id": "attention-is-all-you-need-2017",
+   "why": "The architecture Mamba competes with: it keeps the whole past and pays with growing memory, where Mamba keeps a fixed state."
+  },
+  {
+   "id": "lstm-1997",
+   "why": "The ancestor of selection: Theorem 1 shows a simple selective state space model is a gated recurrent update, but one linear enough to train in parallel."
+  },
+  {
+   "id": "flashattention-2022",
+   "why": "Shares an author and a method: count memory traffic, fuse the kernel, recompute in the backward pass. Its second version is also the speed baseline."
+  },
+  {
+   "id": "chinchilla-2022",
+   "why": "Supplies the rule for how training tokens grow with model size in the scaling comparison of Figure 4."
+  },
+  {
+   "id": "gpt-3-2020",
+   "why": "Provides the model sizes and base training recipe used for the language experiments."
+  },
+  {
+   "id": "rope-2021",
+   "why": "The rotary positions that define the stronger Transformer++ baseline, and whose failure to extrapolate shows in the induction test."
+  },
+  {
+   "id": "gqa-2023",
+   "why": "The competing answer to the same problem: shrink the KV cache by a constant factor and keep exact recall."
+  },
+  {
+   "id": "vllm-pagedattention-2023",
+   "why": "Attacks cache waste in the serving layer and not the model, which makes the paper's simple inference baseline look weak."
+  }
+ ]
+}
