@@ -64,10 +64,10 @@ const THEME_KEY = 'grove:theme';
 const cachedTheme = (() => { try { return localStorage.getItem(THEME_KEY); } catch { return null; } })();
 
 /** The browser and OS chrome (status bar, task switcher) follow the app's background. */
-function useThemeColor(theme: string, inReader: boolean, inBookReader: boolean) {
+function useThemeColor(theme: string, inReader: boolean, ownColour: boolean) {
   useEffect(() => {
-    // The book reader sets its own (its page can be white or night whatever the app theme).
-    if (inBookReader) return;
+    // The readers set their own (a page can be white or black whatever the app theme): see usePageColour.
+    if (ownColour) return;
     const root = document.querySelector('.grove-root');
     if (!root) return;
     const cs = getComputedStyle(root);
@@ -77,7 +77,7 @@ function useThemeColor(theme: string, inReader: boolean, inBookReader: boolean) 
     if (!meta) { meta = document.createElement('meta'); meta.setAttribute('name', 'theme-color'); document.head.appendChild(meta); }
     meta.setAttribute('content', color);
     document.body.style.background = color;
-  }, [theme, inReader, inBookReader]);
+  }, [theme, inReader, ownColour]);
 }
 
 export default function App() {
@@ -99,7 +99,7 @@ export default function App() {
   const density = settings.density;
   const denseScale = density === 'compact' ? 0.94 : density === 'comfy' ? 1.06 : 1.0;
   const inReader = location.pathname.startsWith('/read/') || location.pathname.startsWith('/paper/') || location.pathname.startsWith('/lib/') || location.pathname === '/papers/graph';
-  useThemeColor(theme, inReader, location.pathname.startsWith('/read/'));
+  useThemeColor(theme, inReader, inReader && location.pathname !== '/papers/graph');
 
   if (!authReady) return null;
 
@@ -118,7 +118,7 @@ export default function App() {
       data-readfont={settings.readFont}
       data-uifont={settings.uiFont}
       // Older offline profiles stored an accent name ('ember'), which is not a colour: keep the theme's accent then.
-      style={{ ...(accent ? { ['--accent' as string]: accent } : {}), fontSize: `${denseScale * 16}px` }}
+      style={{ ...(accent ? { ['--accent' as string]: accent, ['--accent-raw' as string]: settings.accent } : {}), fontSize: `${denseScale * 16}px` }}
     >
       {inReader ? (
         <Routes>

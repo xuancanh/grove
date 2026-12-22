@@ -28,7 +28,10 @@ import { AskPanel, type AskSeed } from '../components/papers/AskPanel';
 import { TextView } from '../components/papers/TextView';
 import { ContentsList, HeadingCard, entryForHeading, textHeadingFor, useCurrentEntry, useHeadingHover, type HeadingOpen } from '../components/papers/ContentsList';
 import { entryAt, onOutlineUpdate, outlineFor, sectionText, type Outline, type OutlineEntry } from '../lib/papers/outline';
-import { ReadingSheet, TEXT_THEMES, loadTextPrefs, saveTextPrefs, type TextPrefs } from '../components/papers/ReadingSheet';
+import { PAGED_MAX, ReadingSheet } from '../components/papers/ReadingSheet';
+import { PHONE_MARGIN, clampSize, isDarkTheme, loadPrefs, savePrefs, themeVars, type ReadingPrefs } from '../lib/reading-prefs';
+import { usePagedScroll } from '../hooks/usePagedScroll';
+import { useKeepAwake, usePageColour, useReadingMinutes } from '../hooks/useReadingSession';
 import { usePinchZoom } from '../components/papers/usePinchZoom';
 import { LookupCard, type LookupRequest } from '../components/LookupCard';
 import { EditHighlight, Floating, Grabber, NewHighlight, type At } from '../components/papers/Popovers';
@@ -191,8 +194,8 @@ export default function PaperReader() {
   const [tab, setTab] = useState<PanelTab>(paper?.guide ? 'guide' : 'contents');
   const [askSeed, setAskSeed] = useState<AskSeed | null>(null);
   const [lookup, setLookup] = useState<LookupRequest | null>(null);
-  const [textPrefs, setTextPrefsState] = useState<TextPrefs>(loadTextPrefs);
-  const setTextPrefs = (p: TextPrefs) => { setTextPrefsState(p); saveTextPrefs(p); };
+  const [textPrefs, setTextPrefsState] = useState<ReadingPrefs>(loadPrefs);
+  const setTextPrefs = (p: ReadingPrefs) => { setTextPrefsState(p); savePrefs(p); };
   const [sheet, setSheet] = useState(false);
   const [view, setViewState] = useState<'page' | 'text'>(readViewPref);
   const setView = (v: 'page' | 'text') => { setViewState(v); try { localStorage.setItem(VIEW_PREF, v); } catch { /* storage blocked */ } };
@@ -264,6 +267,18 @@ export default function PaperReader() {
     const bar = BAR_H; // the toolbar overlays the top of the reading area
     el.scrollTo({ top: node.offsetTop - 16 - bar + y * node.offsetHeight - (y ? el.clientHeight * 0.3 : 0), behavior: 'auto' });
   };
+  // ── text view: the page's colours, and reading it a page at a time on phones and tablets ──
+  const textView = view === 'text' && load.kind === 'ready';
+  const textTheme = textPrefs.theme === 'app' && darkPages && settings.theme !== 'night' ? 'night' : textPrefs.theme;
+  const small = useMedia(`(max-width: ${PAGED_MAX - 1}px)`);
+  const paged = textView && small && textPrefs.layout !== 'scroll';
+  usePageColour(textView ? textTheme : 'app', settings.theme);
+  useKeepAwake();
+  const turning = usePagedScroll({
+    scroller, enabled: paged,
+    content: () => scroller.current?.querySelector<HTMLElement>('.paper-textview') ?? null,
+    onTurn: () => { quietUntil.current = Date.now() + 500; setChrome(false); setPending(null); setEditing(null); setGuideOpen(null); setHeadingOpen(null); },
+  });
   const reopen = () => { setLoad({ kind: 'loading' }); setReloadKey((k) => k + 1); setAnchors(new Map()); };
   // Citations: the bibliography (read in idle time), the card on hover or tap, and "Go to reference".
   const citations = usePaperCitations({ doc: load.kind === 'ready' ? load.doc : null, paperId: paper?.id ?? '', root: scroller, phone, view, scrollToPage });
@@ -444,22 +459,12 @@ export default function PaperReader() {
   }, [load.kind, pages, paper]);
 
   // ── reading time: one minute at a time while the tab is visible and the reader is active ──
-  useEffect(() => {
+  useReadingMinutes(() => {
     if (!paper || load.kind !== 'ready') return;
-    let active = Date.now();
-    const mark = () => { active = Date.now(); };
-    const tick = window.setInterval(() => {
-      if (document.visibilityState === 'visible' && Date.now() - active < 120_000) {
-        addMinutes(paper.id, 1);
-        // Offline builds count papers in the week's reading; the backend only takes sessions for its own books.
-        if (!serverMode) api.logSession(`paper:${paper.id}`, 1).catch(() => {});
-      }
-    }, 60_000);
-    window.addEventListener('pointermove', mark);
-    window.addEventListener('keydown', mark);
-    window.addEventListener('wheel', mark, { passive: true });
-    return () => { clearInterval(tick); window.removeEventListener('pointermove', mark); window.removeEventListener('keydown', mark); window.removeEventListener('wheel', mark); };
-  }, [paper, load.kind]);
+    addMinutes(paper.id, 1);
+    // Offline builds count papers in the week's reading; the backend only takes sessions for its own books.
+    if (!serverMode) api.logSession(`paper:${paper.id}`, 1).catch(() => {});
+  });
 
   // Highlights made in the text view carry no rectangles; the page view finds them by their quote.
   const annsView = anns.map((a) => (a.rects.length ? a : { ...a, rects: anchors.get(`a:${a.id}`)?.rects ?? [] }));
@@ -557,11 +562,11 @@ export default function PaperReader() {
       }
       if (typing) return;
       // In the text view, + and - change the text size; on the printed page, the zoom.
-      const sizeBy = (d: number) => setTextPrefsState((p) => { const n = { ...p, size: Math.min(2, Math.max(0.75, +(p.size + d).toFixed(2))) }; saveTextPrefs(n); return n; });
+      const sizeBy = (d: number) => setTextPrefsState((p) => { const n = { ...p, size: clampSize(p.size + d) }; savePrefs(n); return n; });
       const text = viewRef.current === 'text';
       if (e.key === '+' || e.key === '=') { if (text) sizeBy(0.05); else setZoom((z) => Math.min(3, +(z + 0.1).toFixed(2))); }
       if (e.key === '-') { if (text) sizeBy(-0.05); else setZoom((z) => Math.max(0.5, +(z - 0.1).toFixed(2))); }
-      if (e.key === '0') { if (text) setTextPrefsState((p) => { const n = { ...p, size: 1 }; saveTextPrefs(n); return n; }); else setZoom(1); }
+      if (e.key === '0') { if (text) setTextPrefsState((p) => { const n = { ...p, size: 1 }; savePrefs(n); return n; }); else setZoom(1); }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -595,7 +600,7 @@ export default function PaperReader() {
 
   // ── selection → highlight; click → edit ──
   const onPointerUp = (e: React.PointerEvent) => {
-    if ((e.target as HTMLElement).closest('[data-popover]')) return;
+    if ((e.target as HTMLElement).closest('[data-popover]') || turning.swiped()) return;
     // A click on a citation opens its card (see CitationCard); a selection that ends on one still highlights.
     // Checked before the heading paths below, so a citation inside a heading opens the citation card only.
     if ((e.target as HTMLElement).closest('[data-cite]') && window.getSelection()?.isCollapsed !== false) {
@@ -608,7 +613,8 @@ export default function PaperReader() {
     const touchTap = e.pointerType === 'touch' && phone;
     const hadPopover = !!(pending || editing || guideOpen);
     // A tap toggles the toolbar; a mouse click only brings it back (clicking to read should not hide it).
-    const tapChrome = () => { if (hadPopover) return; if (touchTap) setChrome((c) => !c); else setChrome(true); };
+    // Reading by the page, a tap at the sides turns it.
+    const tapChrome = () => { if (hadPopover) return; if (paged && !chrome && turning.tap(at.x)) return; if (touchTap) setChrome((c) => !c); else setChrome(true); };
     window.setTimeout(() => {
       const sel = window.getSelection();
       if (view === 'text') {
@@ -719,14 +725,14 @@ export default function PaperReader() {
     : undefined;
   const downloadHref = paper.pdfSource && ready && !load.own ? downloadAddress(paper) : undefined;
   // The minus/plus pair zooms the printed page, and sets the text size in the text view.
-  const sizeTo = (n: number) => setTextPrefs({ ...textPrefs, size: Math.min(2, Math.max(0.75, +n.toFixed(2))) });
+  const sizeTo = (n: number) => setTextPrefs({ ...textPrefs, size: clampSize(n) });
   const scaleBy = (d: number) => (view === 'text' ? sizeTo(textPrefs.size + d / 2) : setZoom((z) => Math.min(3, Math.max(0.5, +(z + d).toFixed(2)))));
   const scalePct = Math.round((view === 'text' ? textPrefs.size : zoom) * 100);
   const switchView = (v: 'page' | 'text') => { if (v === view) return; const at = page; setView(v); requestAnimationFrame(() => requestAnimationFrame(() => scrollToPage(at))); };
   const collect = <AddToList compact item={{ ref: `paper:${paper.id}`, title: paper.title, by: paper.authors }} />;
 
   return (
-    <div className="paper-reader" style={{ ...rootStyle, ['--pr-bar-offset' as string]: barShown ? 'var(--pr-bar-h)' : '0px' }}>
+    <div className="paper-reader" data-paged={paged || undefined} style={{ ...rootStyle, ...(textView ? themeVars(textTheme) : {}), ['--pr-bar-offset' as string]: barShown ? 'var(--pr-bar-h)' : '0px' }}>
       <style>{READER_CSS}</style>
       {/* toolbar: overlays the reading area and slides away while reading */}
       <header className="pr-bar grove-chrome" onFocus={() => setChrome(true)} style={{
@@ -780,7 +786,7 @@ export default function PaperReader() {
 
       <div style={{ flex: 1, display: 'flex', minHeight: 0, position: 'relative' }}>
         <div ref={scroller} className="grove-scroll pr-scroll paper-scroller" onPointerUp={onPointerUp}
-          style={{ flex: 1, overflow: 'auto', position: 'relative', touchAction: 'pan-x pan-y', background: view === 'text' && ready ? TEXT_THEMES[textPrefs.theme === 'app' && darkPages ? 'night' : textPrefs.theme].bg : 'var(--surface-2)' }}>
+          style={{ flex: 1, overflow: 'auto', position: 'relative', touchAction: paged ? 'none' : 'pan-x pan-y', overflowX: paged ? 'hidden' : 'auto', background: textView ? 'var(--page)' : 'var(--surface-2)' }}>
           <div aria-hidden style={{ height: 'var(--pr-bar-h)' }} />
           {load.kind === 'loading' && (
             <ReaderSkeleton view={view} width={pageWidth}
@@ -793,7 +799,7 @@ export default function PaperReader() {
               onFile={async (f) => { await saveFile(paper.id, f); reopen(); }} />
           )}
           {ready && view === 'text' && (
-            <TextView doc={load.doc} pages={load.sizes.length} marks={marks} anns={anns} showGuide={showGuide} dark={darkPages} prefs={textPrefs} bib={citations.bib}
+            <TextView doc={load.doc} pages={load.sizes.length} marks={marks} anns={anns} showGuide={showGuide} night={isDarkTheme(textTheme, settings.theme)} margin={phone ? PHONE_MARGIN[textPrefs.width] : 24} paged={paged} prefs={textPrefs} bib={citations.bib}
               flash={flash}
               onGuide={(m, x, y) => { setPending(null); setEditing(null); setGuideOpen({ key: m.key, x, y, top: y - 24 }); }}
               onAnn={(a, x, y) => { setPending(null); setGuideOpen(null); setEditing({ id: a.id, x, y, top: y - 24 }); }}
@@ -813,6 +819,8 @@ export default function PaperReader() {
             </div>
           )}
         </div>
+
+        {turning.covers('var(--page)')}
 
         {panel && narrow && (
           <div aria-hidden onClick={() => setPanel(false)}

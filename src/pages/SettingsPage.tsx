@@ -5,8 +5,10 @@ import { api, serverMode } from '../lib/data';
 import { loomAvailable, loomConnected, loomAccountEmail, connectLoom, disconnectLoom, syncCardsToLoom } from '../lib/loom';
 import { I } from '../components/icons';
 import { InstallButton, useInstall } from '../components/AppStatus';
+import { ReadingOptions } from '../components/ReadingOptions';
+import { FONTS, loadPrefs, savePrefs, themeVars, type ReadingPrefs } from '../lib/reading-prefs';
 import { DictionaryPicker } from '../components/DictionaryPicker';
-import { ScreenHead, Toast, fieldStyle, primaryBtn, secondaryBtn, wrap } from '../components/ui';
+import { ScreenHead, Toast, fieldStyle, primaryBtn, secondaryBtn, useIsPhone, wrap } from '../components/ui';
 
 const THEME_META: [string, string, string, string][] = [
   ['indigo', 'Indigo', '#E9EAF3', '#4B45D1'],
@@ -27,12 +29,30 @@ const PROVIDERS: [string, string, string][] = [
   ['none', 'Off', 'Disable AI features for your account.'],
 ];
 
+/** How books, papers and articles look, with a passage to try it on. The same choices sit under Aa in every reader. */
+function ReadingSettings({ phone }: { phone: boolean }) {
+  const [prefs, setPrefs] = useState(loadPrefs);
+  const change = (p: ReadingPrefs) => { setPrefs(p); savePrefs(p); };
+  return (
+    <div style={{ display: 'grid', gridTemplateColumns: phone ? 'minmax(0, 1fr)' : 'minmax(0, 1fr) minmax(0, 1fr)', gap: phone ? 14 : 28, alignItems: 'start' }}>
+      <div style={{ ...themeVars(prefs.theme), background: 'var(--page)', color: 'var(--ink)', border: '1px solid var(--line-2)', borderRadius: 14, padding: phone ? '18px 18px' : '26px 26px', maxHeight: phone ? 230 : 470, overflow: 'hidden' }}>
+        <div className={`reader-text${prefs.justify ? ' reader-justify' : ''}${prefs.paragraphs === 'indented' ? ' reader-indented' : ''}`} lang="en" style={{ fontFamily: FONTS[prefs.font].family, fontSize: 18 * prefs.size, lineHeight: prefs.lineHeight }}>
+          <p className="reader-p">Call me Ishmael. Some years ago—never mind how long precisely—having little or no money in my purse, and nothing particular to interest me on shore, I thought I would sail about a little and see the watery part of the world.</p>
+          <p className="reader-p">It is a way I have of driving off the spleen and regulating the circulation.</p>
+        </div>
+      </div>
+      <div><ReadingOptions prefs={prefs} onPrefs={change} phone={phone} layouts={phone ? ['scroll', 'page'] : ['scroll', 'page', 'spread']} /></div>
+    </div>
+  );
+}
+
 export default function SettingsPage() {
   const { settings, updateSettings, signOut, authEnabled, session } = useStore();
   const [toast, setToast] = useState('');
   const [apiKey, setApiKey] = useState('');
   const [savingAi, setSavingAi] = useState(false);
   const install = useInstall();
+  const phone = useIsPhone();
 
   const flash = (msg: string) => {
     setToast(msg);
@@ -146,8 +166,10 @@ export default function SettingsPage() {
       </div>
 
       {/* Reading & interface */}
-      <div className="eyebrow" style={{ marginBottom: 4 }}>Reading</div>
-      {seg('Reading face', 'readFont', [['newsreader', 'Newsreader'], ['spectral', 'Spectral'], ['lora', 'Lora'], ['literata', 'Literata'], ['fraunces', 'Fraunces']])}
+      <div className="eyebrow" style={{ marginBottom: 14 }}>Reading</div>
+      <ReadingSettings phone={phone} />
+      <div className="eyebrow" style={{ margin: '34px 0 4px' }}>Interface</div>
+      {seg('Title face', 'readFont', [['newsreader', 'Newsreader'], ['spectral', 'Spectral'], ['lora', 'Lora'], ['literata', 'Literata'], ['fraunces', 'Fraunces']])}
       {seg('Interface face', 'uiFont', [['hanken', 'Hanken'], ['inter', 'Inter']])}
       {seg('Density', 'density', [['compact', 'Compact'], ['regular', 'Regular'], ['comfy', 'Comfy']])}
       {serverMode && seg('AI surface', 'aiSurface', [['sheet', 'Sheet'], ['drawer', 'Drawer']])}

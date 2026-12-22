@@ -131,6 +131,18 @@ their coverage and for who chose each one: a list either follows something its s
 Grove. Readers can search by title, author or source, filter by topic and availability, and open a public list at
 `/c/:id`. Sharing copies a link to the full public list. The public-domain shelves are in `src/lib/curated/shelves.ts`.
 
+### Reading
+
+Books, papers read as text and library articles share one set of reading choices (`src/lib/reading-prefs.ts`), under
+**Aa** in every reader and in Settings: seven fonts, eight page themes, size, spacing, margins and layout. Every theme
+keeps text at 7:1 contrast or more, checked in `tests/reading-prefs.test.ts`.
+
+The layout is scrolling or page by page. Pages turn by swipe, by tapping the sides, or with the arrow keys; the middle
+of the page shows the menu, and a long press selects words. Books are laid out in CSS columns (`src/pages/Reader.tsx`);
+papers and articles stay one long scroll that moves a screenful of whole lines at a time (`src/hooks/usePagedScroll.tsx`),
+below 1100px only. A paper's printed pages always scroll. A book's place is saved as a sentence, so it survives a change
+of font, size or layout.
+
 ### Adding a file or a link
 
 **File or link** takes a PDF, EPUB, MOBI, AZW, AZW3, PRC, HTML, text or Markdown file, or the address of one. Pages from

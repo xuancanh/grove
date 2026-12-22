@@ -22,18 +22,22 @@ const loadHighlighter = () => {
 import { GUIDE_KINDS, locateQuote, type GuideMark } from '../../lib/papers/guide';
 import { PAPER_TAGS, TAG_WASH, type Annotation } from '../../lib/papers/store';
 import { I } from '../icons';
-import { TEXT_FONTS, TEXT_THEMES, TEXT_WIDTHS, type TextPrefs } from './ReadingSheet';
+import { FONTS, TEXT_BASE, textWidth, type ReadingPrefs } from '../../lib/reading-prefs';
 
 type PageState = { kind: 'text'; blocks: Block[] } | { kind: 'scan'; src: string; w: number; h: number };
 
-export function TextView({ doc, pages, marks, anns, showGuide, dark, prefs, flash, onGuide, onAnn, onViewPage, onShift, bib }: {
+export function TextView({ doc, pages, marks, anns, showGuide, night, margin, paged, prefs, flash, onGuide, onAnn, onViewPage, onShift, bib }: {
   doc: PDFDocumentProxy;
   pages: number;
   marks: GuideMark[];
   anns: Annotation[];
   showGuide: boolean;
-  dark: boolean;
-  prefs: TextPrefs;
+  /** The text is on a dark page: pictures of the printed page are inverted. */
+  night: boolean;
+  /** Side margin, and whether the text is read a page at a time (the last page then needs room below it). */
+  margin: number;
+  paged: boolean;
+  prefs: ReadingPrefs;
   flash: string | null;
   onGuide: (m: GuideMark, x: number, y: number) => void;
   onAnn: (a: Annotation, x: number, y: number) => void;
@@ -132,20 +136,20 @@ export function TextView({ doc, pages, marks, anns, showGuide, dark, prefs, flas
     anchor.current = findAnchor(root.current);
   }, [done, prefs.size, prefs.font, prefs.lineHeight, prefs.width, prefs.paragraphs, prefs.justify]);
 
-  // Pictures of the page (figures, scans) are dimmed whenever the text is on the night theme, chosen here or by the app.
-  const night = prefs.theme === 'night' || (prefs.theme === 'app' && dark);
-  const theme = TEXT_THEMES[night ? 'night' : prefs.theme];
+  // Pictures of the page (figures, scans) are dimmed whenever the text is on a dark theme, chosen here or by the app.
+  // The reader sets the theme's colours on its root (themeVars), so these follow it.
+  const theme = { ink: 'var(--ink)', ink2: 'var(--ink-2)', line: 'var(--line)' };
   const scale = prefs.size;
   const textStyle: CSSProperties = {
-    fontFamily: TEXT_FONTS[prefs.font].family, fontSize: 18 * scale, lineHeight: prefs.lineHeight, color: theme.ink,
+    fontFamily: FONTS[prefs.font].family, fontSize: TEXT_BASE * scale, lineHeight: prefs.lineHeight, color: theme.ink,
     textAlign: prefs.justify ? 'justify' : 'left',
   };
   // Syntax colours: the app's tag colours drawn toward the theme's ink, so they stay readable on every theme (darker
   // on the light ones, lighter at night).
-  const tones = useMemo(() => toneStyles(theme.ink, theme.ink2, night), [theme.ink, theme.ink2, night]);
+  const tones = useMemo(() => toneStyles('var(--ink)', 'var(--ink-2)', night), [night]);
   const para: CSSProperties = prefs.paragraphs === 'indented' ? { margin: 0, textIndent: '1.5em', hyphens: 'auto' } : { margin: '0 0 1em', hyphens: 'auto' };
   return (
-    <div ref={root} className="paper-textview" style={{ maxWidth: TEXT_WIDTHS[prefs.width], margin: '0 auto', padding: '20px 18px 120px', overflowWrap: 'anywhere', overflowAnchor: 'none', ...textStyle }}>
+    <div ref={root} className="paper-textview" style={{ maxWidth: textWidth(prefs) + 2 * margin, margin: '0 auto', padding: `20px ${margin}px ${paged ? '100dvh' : '120px'}`, overflowWrap: 'anywhere', overflowAnchor: 'none', ...textStyle }}>
       {Array.from({ length: pages }, (_, i) => i + 1).map((n) => {
         const state = done.get(n);
         const pageMarks = showGuide ? marks.filter((m) => Math.abs(m.page - n) <= 1) : [];
@@ -176,7 +180,7 @@ export function TextView({ doc, pages, marks, anns, showGuide, dark, prefs, flas
                 const H = b.level === 1 ? 'h2' : b.level === 2 ? 'h3' : b.level === 3 ? 'h4' : 'h5';
                 const size = b.level === 1 ? 25 : b.level === 2 ? 21 : b.level === 3 ? 18.5 : 16.5;
                 const margin = b.level === 4 ? '0.9em 0 0.2em' : b.level === 3 ? '1.2em 0 0.35em' : '1.5em 0 0.5em';
-                return <H key={bi} style={{ fontFamily: TEXT_FONTS[prefs.font].family, fontSize: size * scale, lineHeight: 1.3, fontWeight: b.level === 4 ? 650 : 600, fontStyle: 'normal', margin, textAlign: 'left', letterSpacing: b.level === 1 ? '-0.01em' : undefined, color: b.level === 4 ? theme.ink : undefined }}>{content}</H>;
+                return <H key={bi} style={{ fontFamily: FONTS[prefs.font].family, fontSize: size * scale, lineHeight: 1.3, fontWeight: b.level === 4 ? 650 : 600, fontStyle: 'normal', margin, textAlign: 'left', letterSpacing: b.level === 1 ? '-0.01em' : undefined, color: b.level === 4 ? theme.ink : undefined }}>{content}</H>;
               }
               // A caption with no picture just before a code block heads that block (an algorithm's title).
               if (b.type === 'caption' && !b.region && state.blocks[bi + 1]?.type === 'code') return null;
@@ -216,7 +220,7 @@ export function TextView({ doc, pages, marks, anns, showGuide, dark, prefs, flas
               if (b.type === 'code') {
                 const cap = bi > 0 && state.blocks[bi - 1].type === 'caption' && !state.blocks[bi - 1].region ? state.blocks[bi - 1] : null;
                 return (
-                  <CodeBlock key={bi} block={b} theme={theme} scale={scale} font={TEXT_FONTS[prefs.font].family} continued={!cap && bi > 0 && state.blocks[bi - 1].type === 'code'}
+                  <CodeBlock key={bi} block={b} theme={theme} scale={scale} font={FONTS[prefs.font].family} continued={!cap && bi > 0 && state.blocks[bi - 1].type === 'code'}
                     caption={cap ? highlight(cap.text, cap.styles, pageMarks, pageAnns, flash, onGuide, onAnn, undefined, undefined, bib) : null}
                     render={(extra) => highlight(b.text, [...(b.styles ?? []), ...extra], pageMarks, pageAnns, flash, onGuide, onAnn, undefined, tones)} />
                 );

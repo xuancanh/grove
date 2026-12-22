@@ -7,7 +7,7 @@
  * The markdown is rendered to sanitised HTML (src/lib/library/markdown.ts). Highlights are anchored by block (the
  * article's top-level paragraph, heading, list, table…) plus the quoted text, and painted into the rendered HTML.
  */
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, useSyncExternalStore } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { Cover, I } from '../components/icons';
 import { Skeleton, Toast, fieldStyle, linkBtn, primaryBtn, secondaryBtn, useIsPhone } from '../components/ui';
@@ -16,7 +16,10 @@ import { goBack } from '../lib/nav';
 import { AddToList } from '../components/AddToList';
 import { LookupCard, type LookupRequest } from '../components/LookupCard';
 import { AskPanel, type AskSeed } from '../components/papers/AskPanel';
-import { ReadingSheet, TEXT_FONTS, TEXT_THEMES, TEXT_WIDTHS, loadTextPrefs, saveTextPrefs, type TextPrefs } from '../components/papers/ReadingSheet';
+import { PAGED_MAX, ReadingSheet } from '../components/papers/ReadingSheet';
+import { FONTS, PHONE_MARGIN, TEXT_BASE, clampSize, isDarkTheme, loadPrefs, savePrefs, textWidth, themeVars, type ReadingPrefs } from '../lib/reading-prefs';
+import { usePagedScroll } from '../hooks/usePagedScroll';
+import { useKeepAwake, usePageColour } from '../hooks/useReadingSession';
 import { EditHighlight, Grabber, NewHighlight, type At } from '../components/papers/Popovers';
 import { PAPER_TAGS, TAG_WASH, type Annotation, type PaperTag } from '../lib/papers/store';
 import { locateQuote } from '../lib/papers/guide';
@@ -37,6 +40,8 @@ type PanelTab = 'toc' | 'marks' | 'ask' | 'notes';
 type Pending = { block: number; text: string } & At;
 type Editing = { id: string; focus?: boolean } & At;
 
+const onResize = (cb: () => void) => { window.addEventListener('resize', cb); return () => window.removeEventListener('resize', cb); };
+
 export default function LibraryReader() {
   const { pathname } = useLocation();
   const path = routePath(pathname);
@@ -51,8 +56,8 @@ function ArticleReader({ path }: { path: string | null }) {
   const [load, setLoad] = useState<Load>(path ? { kind: 'loading' } : { kind: 'error', status: 404, message: 'Not found' });
   const [attempt, setAttempt] = useState(0);
   const [located, setLocated] = useState<Located | null>(null);
-  const [prefs, setPrefsState] = useState<TextPrefs>(loadTextPrefs);
-  const setPrefs = (p: TextPrefs) => { setPrefsState(p); saveTextPrefs(p); };
+  const [prefs, setPrefsState] = useState<ReadingPrefs>(loadPrefs);
+  const setPrefs = (p: ReadingPrefs) => { setPrefsState(p); savePrefs(p); };
   const [sheet, setSheet] = useState(false);
   const [panel, setPanel] = useState(() => window.innerWidth > 1180);
   const [tab, setTab] = useState<PanelTab>('toc');
@@ -144,8 +149,11 @@ function ArticleReader({ path }: { path: string | null }) {
   const title = article?.title ?? located?.article.title ?? '';
   const group = article?.group ?? located?.group.title ?? '';
   const url = article?.url ?? (path ? interviewUrl(path) : '');
-  const isDark = prefs.theme === 'night' || (prefs.theme === 'app' && settings.theme === 'night');
-  const theme = TEXT_THEMES[prefs.theme];
+  const isDark = isDarkTheme(prefs.theme, settings.theme);
+  // The theme's colours are set on the reader's root (themeVars), so its bars and panels follow the page.
+  const theme = { bg: 'var(--page)', ink: 'var(--ink)', ink2: 'var(--ink-2)', line: 'var(--line)' };
+  usePageColour(prefs.theme, settings.theme);
+  useKeepAwake();
 
   // ── paint highlights into the rendered article ──
   useLayoutEffect(() => {
@@ -218,10 +226,10 @@ function ArticleReader({ path }: { path: string | null }) {
         return;
       }
       if (typing) return;
-      const by = (d: number) => setPrefsState((p) => { const n = { ...p, size: Math.min(2, Math.max(0.75, +(p.size + d).toFixed(2))) }; saveTextPrefs(n); return n; });
+      const by = (d: number) => setPrefsState((p) => { const n = { ...p, size: clampSize(p.size + d) }; savePrefs(n); return n; });
       if (e.key === '+' || e.key === '=') by(0.05);
       if (e.key === '-') by(-0.05);
-      if (e.key === '0') setPrefsState((p) => { const n = { ...p, size: 1 }; saveTextPrefs(n); return n; });
+      if (e.key === '0') setPrefsState((p) => { const n = { ...p, size: 1 }; savePrefs(n); return n; });
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -256,7 +264,7 @@ function ArticleReader({ path }: { path: string | null }) {
   }, []);
 
   const onPointerUp = (e: React.PointerEvent) => {
-    if ((e.target as HTMLElement).closest('[data-popover], a, button, mark[data-hl]')) return;
+    if ((e.target as HTMLElement).closest('[data-popover], a, button, mark[data-hl]') || turning.swiped()) return;
     const touchTap = e.pointerType === 'touch' && phone;
     const hadPopover = !!(pending || editing);
     const at = { x: e.clientX, y: e.clientY };
@@ -266,7 +274,7 @@ function ArticleReader({ path }: { path: string | null }) {
       setPending(null);
       setEditing(null);
       // A tap toggles the toolbar; a mouse click only brings it back.
-      if (!hadPopover) { if (touchTap) setChrome((c) => !c); else setChrome(true); }
+      if (!hadPopover) { if (paged && !chrome && turning.tap(at.x)) return; if (touchTap) setChrome((c) => !c); else setChrome(true); }
     }, 0);
   };
 
@@ -352,13 +360,23 @@ function ArticleReader({ path }: { path: string | null }) {
   const backTo = book ? bookRoute(book.group.id) : '/c/interview';
   const access = article?.access ?? located?.article.access;
 
+  // Phones and tablets can read a page at a time; past the end of a chapter, a turn opens the next one.
+  const small = useSyncExternalStore(onResize, () => window.innerWidth < PAGED_MAX, () => false);
+  const paged = ready && small && prefs.layout !== 'scroll';
+  const turning = usePagedScroll({
+    scroller, enabled: paged, content: () => scroller.current?.querySelector<HTMLElement>('article') ?? null,
+    onTurn: () => { quietUntil.current = Date.now() + 500; setChrome(false); setPending(null); setEditing(null); },
+    onEdge: (dir) => { const to = dir > 0 ? nextChapter : prevChapter; if (to) goChapter(to); },
+  });
+  const margin = phone ? PHONE_MARGIN[prefs.width] : 28;
+
   const textStyle: CSSProperties = {
-    fontFamily: TEXT_FONTS[prefs.font].family, fontSize: 18 * prefs.size, lineHeight: prefs.lineHeight,
+    fontFamily: FONTS[prefs.font].family, fontSize: TEXT_BASE * prefs.size, lineHeight: prefs.lineHeight,
     ['--lp-bg' as string]: theme.bg, ['--lp-ink' as string]: theme.ink, ['--lp-ink2' as string]: theme.ink2, ['--lp-line' as string]: theme.line,
   };
 
   return (
-    <div className="lib-reader" data-dark={isDark} style={{ ...rootStyle, ['--lr-bar-offset' as string]: barShown ? 'var(--lr-bar-h)' : '0px' }}>
+    <div className="lib-reader" data-dark={isDark} data-paged={paged || undefined} style={{ ...rootStyle, ...themeVars(prefs.theme), ['--lr-bar-offset' as string]: barShown ? 'var(--lr-bar-h)' : '0px' }}>
       <style>{READER_CSS}</style>
       <header className="lr-bar grove-chrome" onFocus={() => setChrome(true)} style={{ ...barStyle, position: 'absolute', top: 0, left: 0, right: 0, zIndex: 50, transform: barShown ? 'none' : 'translateY(-100%)' }}>
         <button className="lr-icon" aria-label={book ? `Back to ${book.group.title}` : 'Back'} title={book ? book.group.title : 'Back'} onClick={() => (book ? navigate(backTo) : goBack(navigate, backTo))} style={iconBtn}><I.back size={19} /></button>
@@ -393,12 +411,12 @@ function ArticleReader({ path }: { path: string | null }) {
 
       <div style={{ flex: 1, display: 'flex', minHeight: 0, position: 'relative' }}>
         <div ref={scroller} className="grove-scroll lr-scroll" onPointerUp={ready ? onPointerUp : undefined}
-          style={{ flex: 1, overflowY: 'auto', overflowX: 'hidden', position: 'relative', background: ready ? theme.bg : 'var(--surface-2)' }}>
+          style={{ flex: 1, overflowY: 'auto', overflowX: 'hidden', position: 'relative', touchAction: paged ? 'none' : undefined, background: theme.bg }}>
           <div aria-hidden style={{ height: 'var(--lr-bar-h)' }} />
           {load.kind === 'loading' && <ArticleSkeleton />}
           {load.kind === 'error' && <ErrorState status={load.status} path={path} url={url} title={located?.article.title} summary={located?.article.summary} onRetry={retry} onLibrary={() => navigate(backTo)} inBook={!!book} />}
           {ready && doc && (
-            <article style={{ maxWidth: TEXT_WIDTHS[prefs.width], margin: '0 auto', padding: phone ? '16px 16px calc(96px + env(safe-area-inset-bottom, 0px))' : '28px 24px 120px' }}>
+            <article style={{ maxWidth: textWidth(prefs) + 2 * margin, margin: '0 auto', padding: `${phone ? 16 : 28}px ${margin}px ${paged ? '100dvh' : phone ? 'calc(96px + env(safe-area-inset-bottom, 0px))' : '120px'}` }}>
               {(located?.article.hasLecture || located?.article.hasLesson || doc.interactive > 0) && (
                 <div className="grove-chrome" style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 14 }}>
                   {located?.article.hasLecture && <a className="lr-pill" href={lectureUrl(located.article.path)} target="_blank" rel="noopener noreferrer"><I.layers size={13} />Narrated lecture ↗</a>}
@@ -421,6 +439,7 @@ function ArticleReader({ path }: { path: string | null }) {
           )}
         </div>
 
+        {turning.covers(theme.bg)}
         {panel && ready && phone && <div aria-hidden onClick={() => setPanel(false)} style={{ position: 'fixed', inset: 0, zIndex: 59, background: 'rgba(0,0,0,0.32)', animation: 'groveFadeIn .2s both' }} />}
         {panel && ready && !phone && <div aria-hidden className="lr-scrim" onClick={() => setPanel(false)} />}
         {panel && ready && doc && path && (
