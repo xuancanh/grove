@@ -129,7 +129,7 @@ const ShareIcon = () => (
   </svg>
 );
 
-function IosGuide({ onClose }: { onClose: () => void }) {
+export function IosGuide({ onClose }: { onClose: () => void }) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
     window.addEventListener('keydown', onKey);

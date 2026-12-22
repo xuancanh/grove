@@ -55,7 +55,7 @@ const KIT_CSS = `
 .gk-sheet-backdrop { position: fixed; inset: 0; z-index: 120; background: rgba(0,0,0,0.36); animation: groveFadeIn .2s both; }
 .gk-sheet { position: fixed; z-index: 121; background: var(--surface); color: var(--ink); border: 1px solid var(--line);
   box-shadow: 0 24px 60px -24px rgba(0,0,0,0.55); display: flex; flex-direction: column; overscroll-behavior: contain;
-  left: 50%; top: min(14vh, 120px); transform: translateX(-50%); width: min(440px, calc(100vw - 32px)); max-height: 76vh;
+  left: 0; right: 0; margin: 0 auto; top: min(14vh, 120px); width: min(440px, calc(100vw - 32px)); max-height: 76vh;
   border-radius: 18px; animation: groveScaleIn .2s both; }
 .gk-sheet-body { overflow-y: auto; overscroll-behavior: contain; padding: 0 8px 10px; }
 .gk-sheet-handle { display: none; }

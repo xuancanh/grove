@@ -21,7 +21,8 @@ import SearchPage from './pages/SearchPage';
 import SettingsPage from './pages/SettingsPage';
 import CollectionRoute from './pages/Collection';
 import LibraryBook from './pages/LibraryBook';
-import { AppStatus, InstallButton, InstallCard } from './components/AppStatus';
+import { Sheet } from './components/CollectionKit';
+import { AppStatus, InstallButton, InstallCard, IosGuide, useInstall } from './components/AppStatus';
 import Glossary from './pages/Glossary';
 import { lazy, Suspense } from 'react';
 // pdf.js is large: load the paper reader only when a paper is opened.
@@ -36,7 +37,7 @@ const papersHome = import.meta.env.VITE_GROVE_HOME === 'papers';
 const libraryPath = '/library';
 const librariesPath = '/libraries';
 
-// [path, label, icon]. The phone tab bar shows at most five: Search is in the sidebar only, and Libraries opens from Discover.
+// [path, label, icon]. The phone tab bar has room for five: the four main places, then More, which holds every other entry.
 const NAV: [string, string, string][] = [
   ['/library', 'Your reading', 'library'],
   ['/discover', 'Discover', 'compass'],
@@ -47,13 +48,15 @@ const NAV: [string, string, string][] = [
   ...(serverMode ? [['/search', 'Search', 'search'] as [string, string, string]] : []),
   ['/settings', 'Settings', 'settings'],
 ];
-const TABS = NAV.filter(([path]) => path !== '/search' && path !== librariesPath);
+const TAB_PATHS = [libraryPath, '/discover', librariesPath, '/study'];
+const TABS = NAV.filter(([path]) => TAB_PATHS.includes(path));
+const MORE = NAV.filter(([path]) => !TAB_PATHS.includes(path));
 
-/** The nav entry a route belongs to: books and the reader's lists sit under Your reading, curated lists under Discover, the built-in catalogs under Libraries (Discover on phones). */
-function navOwner(pathname: string, phone: boolean): string {
+/** The nav entry a route belongs to: books and the reader's lists sit under Your reading, curated lists under Discover, the built-in catalogs under Libraries. */
+function navOwner(pathname: string): string {
   if (pathname.startsWith('/book/') || pathname === '/library' || pathname === '/') return libraryPath;
   if (pathname.startsWith('/c/list-')) return libraryPath;
-  if (pathname === librariesPath || pathname.startsWith('/c/interview/') || (pathname.startsWith('/c/') && builtInById(pathname.slice(3)))) return phone ? '/discover' : librariesPath;
+  if (pathname === librariesPath || pathname.startsWith('/c/interview/') || (pathname.startsWith('/c/') && builtInById(pathname.slice(3)))) return librariesPath;
   if (pathname.startsWith('/c/')) return '/discover';
   return pathname;
 }
@@ -180,7 +183,7 @@ function PaperRoute() {
 function Sidebar() {
   const navigate = useNavigate();
   const location = useLocation();
-  const owner = navOwner(location.pathname, false);
+  const owner = navOwner(location.pathname);
   const { library } = useStore();
   const papers = useReadingPapers() ?? [];
   const reading = [...library.books, ...papers].filter((x) => x.status === 'reading').length;
@@ -243,47 +246,84 @@ function Sidebar() {
   );
 }
 
-/** Phone navigation: five tabs, the active one marked by colour and a pill behind its icon, clear of the home bar. */
+/** Phone navigation: four places and More, the active one marked by colour and a pill behind its icon, clear of the home bar. */
 function BottomTabs() {
   const navigate = useNavigate();
-  const location = useLocation();
-  const owner = navOwner(location.pathname, true);
+  const { pathname } = useLocation();
+  const owner = navOwner(pathname);
+  const { mode, install } = useInstall();
+  const [guide, setGuide] = useState(false);
+  // The sheet belongs to the page it was opened on, so going back also closes it.
+  const [moreAt, setMoreAt] = useState<string | null>(null);
+  const moreOpen = moreAt === pathname;
+  const closeMore = () => setMoreAt(null);
+  const go = (path: string) => {
+    closeMore();
+    // Choosing the current page again returns to its top, as native tab bars do.
+    if (pathname === path) window.scrollTo({ top: 0, behavior: 'smooth' });
+    else navigate(path);
+  };
   return (
-    <nav
-      aria-label="Main"
-      className="grove-bottom grove-chrome"
+    <>
+      <nav
+        aria-label="Main"
+        className="grove-bottom grove-chrome"
+        style={{
+          position: 'fixed', left: 0, right: 0, bottom: 0, zIndex: 45,
+          display: 'none', gridTemplateColumns: `repeat(${TABS.length + 1}, 1fr)`,
+          background: 'color-mix(in srgb, var(--surface) 90%, transparent)', backdropFilter: 'blur(16px)', WebkitBackdropFilter: 'blur(16px)',
+          borderTop: '1px solid var(--line)', paddingBottom: 'env(safe-area-inset-bottom, 0px)',
+          paddingLeft: 'env(safe-area-inset-left, 0px)', paddingRight: 'env(safe-area-inset-right, 0px)',
+        }}
+      >
+        {TABS.map(([path, label, icon]) => (
+          <Tab key={path} label={path === libraryPath ? 'Reading' : label} icon={icon} on={owner === path} onClick={() => go(path)} />
+        ))}
+        <Tab label="More" icon="more" on={MORE.some(([path]) => path === owner)} expanded={moreOpen} onClick={() => setMoreAt(pathname)} />
+      </nav>
+      <Sheet open={moreOpen} onClose={closeMore} title="More">
+        {MORE.map(([path, label, icon]) => {
+          const on = owner === path;
+          return (
+            <button key={path} type="button" className="gk-sheet-item" aria-current={on ? 'page' : undefined} onClick={() => go(path)}>
+              <span style={sheetIcon}><Glyph name={icon} size={20} style={{ color: on ? 'var(--accent)' : 'var(--ink-2)' }} /></span>
+              <span style={{ flex: 1, fontWeight: on ? 600 : 400 }}>{label}</span>
+            </button>
+          );
+        })}
+        {mode && (
+          <button type="button" className="gk-sheet-item" onClick={() => { closeMore(); if (mode === 'prompt') install(); else setGuide(true); }}>
+            <span style={sheetIcon}><Glyph name="upload" size={20} style={{ color: 'var(--ink-2)', transform: 'rotate(180deg)' }} /></span>
+            <span style={{ flex: 1 }}>Install Grove</span>
+          </button>
+        )}
+      </Sheet>
+      {guide && <IosGuide onClose={() => setGuide(false)} />}
+    </>
+  );
+}
+
+const sheetIcon = { width: 24, display: 'grid', placeItems: 'center' } as const;
+
+/** One tab of the phone bar. `expanded` marks a tab that opens a sheet instead of a page. */
+function Tab({ label, icon, on, expanded, onClick }: { label: string; icon: string; on: boolean; expanded?: boolean; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-current={on ? 'page' : undefined}
+      aria-haspopup={expanded === undefined ? undefined : 'dialog'}
+      aria-expanded={expanded}
       style={{
-        position: 'fixed', left: 0, right: 0, bottom: 0, zIndex: 45,
-        display: 'none', gridTemplateColumns: `repeat(${TABS.length}, 1fr)`,
-        background: 'color-mix(in srgb, var(--surface) 90%, transparent)', backdropFilter: 'blur(16px)', WebkitBackdropFilter: 'blur(16px)',
-        borderTop: '1px solid var(--line)', paddingBottom: 'env(safe-area-inset-bottom, 0px)',
-        paddingLeft: 'env(safe-area-inset-left, 0px)', paddingRight: 'env(safe-area-inset-right, 0px)',
+        display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 3, height: 58, padding: 0,
+        border: 'none', background: 'transparent', color: on ? 'var(--accent)' : 'var(--ink-3)', minWidth: 0,
       }}
     >
-      {TABS.map(([path, label, icon]) => {
-        const on = owner === path;
-        return (
-          <button
-            key={path}
-            onClick={() => {
-              // Tapping the current tab again returns to its top, as native tab bars do.
-              if (location.pathname === path) window.scrollTo({ top: 0, behavior: 'smooth' });
-              else navigate(path);
-            }}
-            aria-current={on ? 'page' : undefined}
-            style={{
-              display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 3, height: 58, padding: 0,
-              border: 'none', background: 'transparent', color: on ? 'var(--accent)' : 'var(--ink-3)', minWidth: 0,
-            }}
-          >
-            <span style={{ display: 'grid', placeItems: 'center', width: 52, height: 28, borderRadius: 14, background: on ? 'color-mix(in srgb, var(--accent) 14%, transparent)' : 'transparent', transition: 'background 0.2s' }}>
-              <Glyph name={icon} size={21} />
-            </span>
-            <span style={{ fontSize: 11, fontWeight: on ? 600 : 500, color: on ? 'var(--ink)' : 'var(--ink-3)', whiteSpace: 'nowrap' }}>{path === libraryPath ? 'Reading' : label}</span>
-          </button>
-        );
-      })}
-    </nav>
+      <span style={{ display: 'grid', placeItems: 'center', width: 52, height: 28, borderRadius: 14, background: on ? 'color-mix(in srgb, var(--accent) 14%, transparent)' : 'transparent', transition: 'background 0.2s' }}>
+        <Glyph name={icon} size={21} />
+      </span>
+      <span style={{ fontSize: 11, fontWeight: on ? 600 : 500, color: on ? 'var(--ink)' : 'var(--ink-3)', whiteSpace: 'nowrap' }}>{label}</span>
+    </button>
   );
 }
 
