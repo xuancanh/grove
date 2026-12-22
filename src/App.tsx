@@ -316,7 +316,7 @@ function OldPapersLink() {
   const list = params.get('list');
   params.delete('list');
   const rest = params.toString();
-  return <Navigate to={`/c/${list === 'swp' ? 'software-papers' : 'systems-papers'}${rest ? `?${rest}` : ''}`} replace />;
+  return <Navigate to={`/c/${list === 'swp' ? 'software-papers' : list === 'open' ? 'open-books' : 'papers'}${rest ? `?${rest}` : ''}`} replace />;
 }
 
 /** What a lazily loaded full-screen view (the paper reader, the graph) shows while its code arrives: its shape. */

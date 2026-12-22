@@ -3,7 +3,7 @@
  * search, and your own collections get this page: rename, describe, reorder, read, download or share as Markdown.
  */
 import { useEffect, useState } from 'react';
-import { Navigate, useNavigate, useParams } from 'react-router-dom';
+import { Navigate, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { BookThumb, I } from '../components/icons';
 import { refCover } from '../lib/books/covers';
 import { primaryBtn, secondaryBtn } from '../components/ui';
@@ -31,13 +31,17 @@ import { curatedById } from '../lib/curated';
 import { VolumePicker } from '../components/curated/VolumePicker';
 import { volumesFor } from '../lib/curated/types';
 import { australianEdition, ebookDetails, fadedPage } from '../lib/curated/ebooks';
-import { externalAction, externalReading } from '../lib/curated/links';
+import { currentRef, externalAction, externalReading } from '../lib/curated/links';
 import PublicCollectionPage from './PublicCollection';
 
 export default function CollectionRoute() {
   const { id = '' } = useParams();
+  const { search } = useLocation();
+  // The papers used to be two overlapping catalogs. The second is a published list, which Discover still has.
+  if (id === 'systems-papers' || (id === 'software-papers' && search)) return <Navigate to={{ pathname: '/c/papers', search }} replace />;
+  if (id === 'software-papers') return <Navigate to="/c/papers-for-software-engineers" replace />;
   const built = builtInById(id);
-  if (built?.kind === 'catalog') return <Papers key={id} fixed={built.collection} />;
+  if (built?.kind === 'catalog') return <Papers key={id} holds={built.holds ?? 'papers'} />;
   if (built?.kind === 'gutenberg') return <Classics />;
   if (built?.kind === 'standard') return <StandardEbooks />;
   if (built?.kind === 'faded-page' || built?.kind === 'gutenberg-australia') return <ArchiveLibrary key={id} source={built.kind} />;
@@ -49,7 +53,8 @@ export default function CollectionRoute() {
 }
 
 /** What kind of thing a collection item is, and where its download lives. */
-function describe(item: ListItem, archive?: ArchiveBook) {
+function describe(saved: ListItem, archive?: ArchiveBook) {
+  const item = { ...saved, ref: currentRef(saved.ref) };
   const source = archiveOf(item.ref);
   if (source) {
     const [main, ...rest] = archive ? archiveLinks(archive) : [];

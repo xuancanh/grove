@@ -16,6 +16,11 @@
 //            licence was checked and allows sharing copies are marked `redistributable`, so the worker may keep them in
 //            R2. `cover` is an official cover image (the book's own site, its publisher, or Open Library by ISBN); the
 //            worker fetches it once and serves it from R2 at /api/cover/doc/<id>.
+// --more     optional papers Grove adds beyond those two lists, for the parts of computer science they leave out:
+//            [{id, topic, short, title, authors, venue, year, arxiv, note, pdf, alternates, landing}]. `note` is one
+//            sentence of ours on what the paper is; every pdf was opened and its title checked.
+// --topics   {subjects, merge, move}: the subjects the library is sorted by and the topics in each. `merge` maps a source
+//            list's own group to a topic here; `move` places single papers. Open books keep their own topics.
 // --citations optional {id: [cited ids]} from scripts/build-paper-citations.mjs.
 // --corrections optional {papers: [{id, title, short, authors, venue, year, pdfRev}], aliases: [{from, to}]}: fixes for
 //            entries whose library row or list row describes them wrongly (a PDF that is a different version, a heading
@@ -39,12 +44,14 @@ const metaFile = arg('meta');
 const alternatesFile = arg('alternates');
 const abstractsFile = arg('abstracts');
 const swpFile = arg('swp');
+const moreFile = arg('more');
+const topicsFile = arg('topics');
 const citationsFile = arg('citations');
 const openBooksFile = arg('open-books');
 const guidesDir = arg('guides');
 const correctionsFile = arg('corrections');
 const origin = arg('origin', 'https://interview.xuancanh.dev');
-if (!libraryDir) throw new Error('--library is required');
+if (!libraryDir || !topicsFile) throw new Error('--library and --topics are required');
 
 const cells = (l) => l.trim().replace(/^\||\|$/g, '').split(/(?<!\\)\|/).map((s) => s.trim());
 const strip = (s) => s.replace(/\*\*|`/g, '').replace(/\[([^\]]+)\]\([^)]*\)/g, '$1');
@@ -66,7 +73,6 @@ const seen = new Map();
 for (const f of readdirSync(libraryDir).filter((f) => f.endsWith('.md') && f !== 'papers_overview.md').sort()) {
   const lines = readFileSync(`${libraryDir}/${f}`, 'utf8').split('\n');
   const topicId = f.replace(/\.md$/, '');
-  topics.push({ id: topicId, label: lines[0].replace(/^#\s*/, '').split(':')[0].trim(), collection: 'library' });
   const h2s = lines.filter((l) => /^## /.test(l)).map((l) => l.slice(3).trim()).filter((h) => /\(.*\d{4}[^()]*\)\s*$/.test(h));
   const at = lines.findIndex((l) => /^## The papers at a glance/.test(l));
   let i = lines.findIndex((l, k) => k > at && l.startsWith('| Paper')) + 2;
@@ -74,8 +80,9 @@ for (const f of readdirSync(libraryDir).filter((f) => f.endsWith('.md') && f !==
     const m = strip(cells(lines[i])[0]).match(/^(.*?)\s*\((.*)\)\s*$/);
     if (!m) continue;
     const [, short, cite] = m;
+    // Some tables write "ICDE, 2012", most "ICDE 2012".
     // A row can name two works ("Melnik et al., VLDB 2010; retrospective VLDB 2020"): describe the first.
-    const first = cite.match(/([A-Za-z][A-Za-z.\/&' -]*?)\s+(\d{4})/);
+    const first = cite.match(/([A-Za-z][A-Za-z.\/&' -]*?),?\s+(\d{4})/);
     const venue = first?.[1].trim() ?? '';
     const year = first ? +first[2] : null;
     const tableAuthors = first ? cite.slice(0, first.index).replace(/[;,]\s*$/, '').trim() : '';
@@ -120,12 +127,11 @@ for (const f of readdirSync(libraryDir).filter((f) => f.endsWith('.md') && f !==
   }
 }
 
-// The second collection: classic papers from the software-papers list, grouped as the list groups them.
+// Classic papers from the software-papers list, grouped as the list groups them.
 if (swpFile) {
   const rows = JSON.parse(readFileSync(swpFile, 'utf8'));
   for (const r of rows) {
     const topicId = `swp-${String(r.group).padStart(2, '0')}`;
-    if (!topics.some((t) => t.id === topicId)) topics.push({ id: topicId, label: r.groupTopics.join(' & '), collection: 'swp' });
     const known = r.dup && papers.find((p) => p.id === r.dup);
     if (known) { if (!known.collections.includes('swp')) known.collections.push('swp'); continue; }
     papers.push(Object.fromEntries(Object.entries({
@@ -137,7 +143,33 @@ if (swpFile) {
   }
 }
 
-// The third collection: free and open books.
+// Papers Grove adds itself. They name their topic directly.
+if (moreFile) {
+  for (const r of JSON.parse(readFileSync(moreFile, 'utf8'))) {
+    if (papers.some((p) => p.id === r.id)) throw new Error(`more: ${r.id} is already in the catalog`);
+    papers.push(Object.fromEntries(Object.entries({
+      id: r.id, short: r.short, title: r.title, authors: r.authors, venue: r.venue, year: r.year, topicId: r.topic,
+      collections: ['more'], note: r.note, pdfSource: r.pdf, pdfAlternates: r.alternates,
+      landing: r.landing || (r.arxiv ? `https://arxiv.org/abs/${r.arxiv}` : undefined), arxiv: r.arxiv,
+    }).filter(([, v]) => v !== undefined && v !== '')));
+  }
+}
+
+// Sort every paper into the library's subjects.
+const { subjects: subjectRows, merge, move } = JSON.parse(readFileSync(topicsFile, 'utf8'));
+const subjects = subjectRows.map(({ topics: rows, ...subject }) => {
+  topics.push(...rows.map((t) => ({ ...t, subject: subject.id })));
+  return subject;
+});
+for (const id of Object.keys(move)) if (!papers.some((p) => p.id === id)) throw new Error(`topics: no paper ${id}`);
+for (const p of papers) {
+  p.topicId = move[p.id] ?? merge[p.topicId] ?? p.topicId;
+  if (!topics.some((t) => t.id === p.topicId)) throw new Error(`topics: ${p.id} has unknown topic ${p.topicId}`);
+}
+for (const t of topics) if (!papers.some((p) => p.topicId === t.id)) throw new Error(`topics: ${t.id} is empty`);
+for (const s of subjects) for (const id of s.samples) if (!papers.some((p) => p.id === id)) throw new Error(`topics: ${s.id} shows unknown ${id}`);
+
+// Free and open books.
 const OPEN_TOPICS = {
   'operating-systems': 'Operating systems', 'distributed-systems': 'Distributed systems', databases: 'Databases',
   networking: 'Networking', algorithms: 'Algorithms and data structures', 'languages-compilers': 'Languages and compilers',
@@ -148,7 +180,7 @@ const OPEN_LICENCE = /^(CC[ -]|Creative Commons|MIT|Apache|ISC|GFDL|GNU Free|pub
 if (openBooksFile && existsSync(openBooksFile)) {
   for (const b of JSON.parse(readFileSync(openBooksFile, 'utf8'))) {
     const topicId = `ob-${b.topic in OPEN_TOPICS ? b.topic : 'programming'}`;
-    if (!topics.some((t) => t.id === topicId)) topics.push({ id: topicId, label: OPEN_TOPICS[topicId.slice(3)], collection: 'open' });
+    if (!topics.some((t) => t.id === topicId)) topics.push({ id: topicId, label: OPEN_TOPICS[topicId.slice(3)] });
     const pdf = b.format === 'pdf' ? b.url : undefined;
     papers.push(Object.fromEntries(Object.entries({
       id: `book-${b.id}`, short: b.short || b.title, title: b.title, authors: b.authors, venue: b.publisher || 'Open book',
@@ -211,6 +243,6 @@ if (guidesDir) {
 }
 
 const out = new URL('../src/assets/papers.json', import.meta.url);
-writeFileSync(out, JSON.stringify({ generatedAt: new Date().toISOString().slice(0, 10), libraryOrigin: origin, topics, papers, aliases }, null, 1) + '\n');
+writeFileSync(out, JSON.stringify({ generatedAt: new Date().toISOString().slice(0, 10), libraryOrigin: origin, subjects, topics, papers, aliases }, null, 1) + '\n');
 const withPdf = papers.filter((p) => p.pdfSource).length;
 console.log(`${papers.length} papers in ${topics.length} topics; ${withPdf} with a PDF, ${papers.filter((p) => p.abstract).length} with an abstract, ${papers.filter((p) => p.guide).length} with a guide, ${papers.reduce((n, p) => n + (p.cites?.length ?? 0), 0)} citations.`);

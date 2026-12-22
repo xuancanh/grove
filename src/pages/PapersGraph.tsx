@@ -1,6 +1,6 @@
 /**
  * The papers graph: every paper as a node, sized by how often the rest of the catalog cites it and coloured by
- * topic, with edges for citations found in the PDFs and for the connections the reading guides draw.
+ * subject, with edges for citations found in the PDFs and for the connections the reading guides draw.
  *
  * Hover a paper to light up its neighbours, click it for details, or focus it to see only its neighbourhood.
  * Layout is computed once per filter with d3-force; pan and zoom move one SVG group without re-rendering.
@@ -13,7 +13,7 @@ import { zoom as d3zoom, zoomIdentity, type ZoomBehavior } from 'd3-zoom';
 import { I } from '../components/icons';
 import { primaryBtn, secondaryBtn } from '../components/ui';
 import { Chip, FilterIcon, IconButton, KitStyle, OptionGroup, Sheet } from '../components/CollectionKit';
-import { COLLECTIONS, citedByOf, citeLine, paperById, papers, topicLabel, topics, type Collection, type Paper } from '../lib/papers/catalog';
+import { citedByOf, citeLine, isBook, paperById, papers, subjectById, subjectOf, subjects, topicLabel, topics, type Paper } from '../lib/papers/catalog';
 import { loadGuide, type Guide } from '../lib/papers/guide';
 import { goBack } from '../lib/nav';
 
@@ -22,7 +22,8 @@ interface Node extends SimulationNodeDatum { id: string; p: Paper; r: number; co
 interface Edge { source: string; target: string; kind: EdgeKind }
 interface Placed { nodes: Node[]; top: Set<string>; clusters: { id: string; x: number; y: number; size: number }[]; edges: { a: Node; b: Node; kind: EdgeKind }[] }
 
-const topicColor = new Map(topics.map((t, i) => [t.id, `hsl(${Math.round((i * 137.508) % 360)} ${t.collection === 'library' ? 58 : 42}% ${t.collection === 'library' ? 50 : 46}%)`]));
+const topicColor = new Map(topics.map((t) => [t.id, subjectOf(t.id)?.accent]));
+const topicOrder = new Map(topics.map((t, i) => [t.id, i]));
 /** Layout space: landscape on wide screens, portrait on phones, so the graph fills the screen either way. */
 const LANDSCAPE = { W: 1600, H: 1100 }, PORTRAIT = { W: 1000, H: 1500 };
 
@@ -30,7 +31,7 @@ export default function PapersGraph() {
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
   const focus = params.get('focus') ?? '';
-  const [collection, setCollection] = useState<Collection | ''>((params.get('list') as Collection) || '');
+  const [subject, setSubject] = useState(subjectById(params.get('subject') ?? undefined)?.id ?? '');
   const [topic, setTopic] = useState(params.get('topic') ?? '');
   const [kinds, setKinds] = useState<Record<EdgeKind, boolean>>({ cites: true, related: true });
   const [connectedOnly, setConnectedOnly] = useState(true);
@@ -49,7 +50,7 @@ export default function PapersGraph() {
 
   // ── which papers and edges are in view ──
   const graph = useMemo(() => {
-    const inScope = (p: Paper) => (!collection || p.collections.includes(collection)) && (!topic || p.topicId === topic);
+    const inScope = (p: Paper) => !isBook(p) && (!subject || subjectOf(p.topicId)?.id === subject) && (!topic || p.topicId === topic);
     let pool = papers.filter(inScope);
     const ids = new Set(pool.map((p) => p.id));
     const edges: Edge[] = [];
@@ -75,7 +76,7 @@ export default function PapersGraph() {
       pool = pool.filter((p) => linked.has(p.id));
     }
     return { pool, edges };
-  }, [collection, topic, kinds, connectedOnly, focus]);
+  }, [subject, topic, kinds, connectedOnly, focus]);
 
   useEffect(() => {
     const el = stage.current;
@@ -87,7 +88,8 @@ export default function PapersGraph() {
 
   // ── layout: topics pull their papers towards points on a ring, links pull neighbours together ──
   const placed = useMemo<Placed>(() => {
-    const topicIds = [...new Set(graph.pool.map((p) => p.topicId))];
+    // In library order, so the topics of one subject sit next to each other on the ring.
+    const topicIds = [...new Set(graph.pool.map((p) => p.topicId))].sort((a, b) => topicOrder.get(a)! - topicOrder.get(b)!);
     const anchor = new Map(topicIds.map((t, i) => {
       const a = (i / Math.max(1, topicIds.length)) * Math.PI * 2;
       const many = topicIds.length > 1;
@@ -168,7 +170,7 @@ export default function PapersGraph() {
   const matches = query.trim().length > 1
     ? placed.nodes.filter((n) => `${n.p.short} ${n.p.title} ${n.p.authors}`.toLowerCase().includes(query.trim().toLowerCase())).slice(0, 8)
     : [];
-  const topicOptions = topics.filter((t) => !collection || t.collection === collection);
+  const topicOptions = topics.filter((t) => t.subject && (!subject || t.subject === subject));
   const setFocus = (id: string | null) => {
     const next = new URLSearchParams(params);
     if (id) next.set('focus', id); else next.delete('focus');
@@ -177,8 +179,8 @@ export default function PapersGraph() {
   };
   const sel = selected ? paperById(selected) : undefined;
 
-  const listLabel = collection ? COLLECTIONS[collection].label : 'Every collection';
-  const filterCount = (collection ? 1 : 0) + (topic ? 1 : 0) + (!kinds.cites || !kinds.related ? 1 : 0) + (connectedOnly ? 0 : 1);
+  const listLabel = subjectById(subject)?.label ?? 'Every subject';
+  const filterCount = (subject ? 1 : 0) + (topic ? 1 : 0) + (!kinds.cites || !kinds.related ? 1 : 0) + (connectedOnly ? 0 : 1);
   const findBox = (
     <div style={{ position: 'relative', flex: '1 1 180px', maxWidth: 260 }} className="pg-find">
       <input aria-label="Find a paper" type="search" enterKeyHint="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Find a paper…"
@@ -207,9 +209,9 @@ export default function PapersGraph() {
         <h1 style={{ fontFamily: 'var(--read)', fontWeight: 400, fontSize: 18, margin: '0 6px 0 0', whiteSpace: 'nowrap' }} className="pg-title">Papers graph</h1>
         <span className="gk-desk" style={{ display: 'contents' }}>
           {findBox}
-          <select aria-label="Collection" className="gk-select" value={collection} onChange={(e) => { setCollection(e.target.value as Collection | ''); setTopic(''); }} style={{ height: 36 }}>
-            <option value="">Every collection</option>
-            {(Object.keys(COLLECTIONS) as Collection[]).filter((c) => c !== 'open').map((c) => <option key={c} value={c}>{COLLECTIONS[c].label}</option>)}
+          <select aria-label="Subject" className="gk-select" value={subject} onChange={(e) => { setSubject(e.target.value); setTopic(''); }} style={{ height: 36, maxWidth: 220 }}>
+            <option value="">Every subject</option>
+            {subjects.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}
           </select>
           <select aria-label="Topic" className="gk-select" value={topic} onChange={(e) => setTopic(e.target.value)} style={{ height: 36, maxWidth: 220 }}>
             <option value="">All topics</option>
@@ -300,8 +302,8 @@ export default function PapersGraph() {
       </div>
 
       <Sheet open={filtersOpen} onClose={() => setFiltersOpen(false)} title="Show in the graph">
-        <OptionGroup title="Collection" value={collection} onChange={(v) => { setCollection(v as Collection | ''); setTopic(''); }}
-          options={[['', 'Every collection'], ...(Object.keys(COLLECTIONS) as Collection[]).filter((c) => c !== 'open').map((c) => [c, COLLECTIONS[c].label] as [string, string])]} />
+        <OptionGroup title="Subject" value={subject} onChange={(v) => { setSubject(v); setTopic(''); }}
+          options={[['', 'Every subject'], ...subjects.map((s) => [s.id, s.label] as [string, string])]} />
         <div style={{ borderTop: '1px solid var(--line)', margin: '6px 0', paddingTop: 6 }}>
           <div className="eyebrow" style={{ fontSize: 10, padding: '6px 12px 8px' }}>Links</div>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', padding: '0 12px 8px' }}>

@@ -54,11 +54,13 @@ Grove data never leaves the device except for what you explicitly push.
 
 ## Papers
 
-A second shelf for **systems papers**: the 392 papers critiqued in the
-interview library's papers section (GFS and Dynamo to vLLM and Mooncake),
-grouped by its 30 topics.
+One library of about 700 computer science papers, sorted into 14 subjects
+(AI and machine learning, databases, distributed systems and so on) and the
+topics inside them. It combines the papers critiqued in the interview library,
+Facundo Olano's "papers every developer should read" list, and the ones Grove
+adds for subjects those two leave thin.
 
-- **Discover** (`/papers`): search by title, author, venue or year; filter
+- **Library** (`/c/papers`, `?subject=databases`): search by title, author, venue or year; filter
   by topic and by your own shelves (reading list, reading, read,
   annotated); continue-reading cards; abstracts and links to each paper's
   critique in the library (login there) and to the original.
@@ -80,9 +82,7 @@ The catalog (`src/assets/papers.json`) is generated from the library's
 critique pages plus a checked list of open PDF links:
 
 ```bash
-node scripts/build-papers-catalog.mjs --library <interview_prep_react>/private/domain/papers \
-  --links papers-sources/links.json --alternates papers-sources/alternates.json \
-  --abstracts papers-sources/abstracts.json --meta papers-sources/semantic-scholar.json
+npm run papers:catalog
 ```
 
 `papers-sources/` keeps the inputs: the PDF links found per paper (each
@@ -93,6 +93,10 @@ PDF is replaced by a different document (the app then asks for `?v=<rev>`, so
 copies cached on devices are not reused), and lists `aliases` for merged entries:
 an old id keeps working in links, the worker and on-device highlights, notes and
 collections, which move to the new id at start-up.
+
+`topics.json` holds the subjects and their topics, and says which topic each source's own
+groups and single papers go to. `more-papers.json` holds the papers Grove adds: to add one, open
+its PDF, check the title, and give it a topic and a one-sentence note.
 
 It holds public facts only (titles, authors, venues, years, abstracts,
 links). PDFs are served same-origin by `GET /api/papers/:id/pdf`
@@ -111,7 +115,7 @@ catalog's source for that id and caches it at the edge.
   as a document instead.
 - **Graph** (`/papers/graph`): papers as nodes, edges from citations found in the PDFs
   (`scripts/build-paper-citations.mjs` → `papers-sources/citations.json`) and from the guides' related papers.
-- **Two reading lists**: the interview library's systems papers, and Facundo Olano's
+- **Sources**: the interview library's systems papers, `more-papers.json`, and Facundo Olano's
   [software-papers](https://github.com/facundoolano/software-papers) list (MIT licence), in
   `papers-sources/software-papers.json`.
 
@@ -124,11 +128,12 @@ paper on the shelves. `?c=<id>` opens one collection of books. `/` goes there, e
 build, which opens on Discover because nothing has been saved yet. Collections and copies of reading lists stay on this
 device in IndexedDB. Old `/collections`, `/browse` and `/papers` links still land in the right place.
 
-**Libraries** (`/libraries`) lists the catalogs Grove can search: systems papers, open books, open textbooks, Standard
+**Libraries** (`/libraries`) lists the catalogs Grove can search: papers by subject, open books, open textbooks, Standard
 Ebooks, Project Gutenberg, Faded Page and Project Gutenberg Australia. It is in the sidebar on desktop and opens from
 the top of Discover on phones.
 
-**Discover** (`/discover`) holds the curated reading lists, by topic. See the [source index](docs/reading-lists.md) for
+**Discover** (`/discover`) holds the curated reading lists, by topic. Paper lists have their own section, which
+readers can hide (remembered on the device). See the [source index](docs/reading-lists.md) for
 their coverage and for who chose each one: a list either follows something its source published, or is credited to
 Grove. Readers can search by title, author or source, filter by topic and availability, and open a public list at
 `/c/:id`. Sharing copies a link to the full public list. Grove’s own shelves are in

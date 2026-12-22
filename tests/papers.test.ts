@@ -28,6 +28,25 @@ test('catalog: unique ids, known topics, PDF sources are web addresses (the work
   }
 });
 
+test('catalog: every paper has a subject, every subject and topic has papers, and added papers say what they are', () => {
+  const subjects = new Map(catalog.subjects.map((s) => [s.id, 0]));
+  const topics = new Map(catalog.topics.map((t) => [t.id, t as { id: string; label: string; subject?: string }]));
+  assert.equal(new Set(catalog.topics.map((t) => t.id)).size, catalog.topics.length);
+  for (const p of catalog.papers as { id: string; kind?: string; topicId: string; collections: string[]; note?: string; authors?: string; year?: number | null }[]) {
+    const subject = topics.get(p.topicId)?.subject;
+    if (p.kind === 'book') { assert.equal(subject, undefined, p.id); continue; }
+    assert.ok(subject && subjects.has(subject), `${p.id} subject`);
+    subjects.set(subject, subjects.get(subject)! + 1);
+    assert.ok(p.authors && p.year, `${p.id} authors and year`);
+    if (p.collections.includes('more')) assert.match(p.note ?? '', /^[A-Z0-9].{20,}\.$/, `${p.id} note`);
+  }
+  for (const [id, count] of subjects) assert.ok(count >= 10, `${id} has ${count}`);
+  for (const t of topics.keys()) assert.ok(catalog.papers.some((p) => p.topicId === t), t);
+  // The same PDF twice means the same paper twice.
+  const pdfs = catalog.papers.map((p) => (p as { pdfSource?: string }).pdfSource?.replace(/v\d+$|\.pdf$/g, '')).filter(Boolean);
+  assert.deepEqual(pdfs.filter((u, i) => pdfs.indexOf(u) !== i), []);
+});
+
 test('toPageRects: merges a line, splits columns and lines, clips to the page', () => {
   const page = { left: 100, top: 50, width: 600, height: 800 };
   const rects = toPageRects([

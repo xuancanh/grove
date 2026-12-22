@@ -5,7 +5,7 @@
  *
  * Styles that need media queries or :active live in one <style> block (KIT_CSS), scoped by `gk-` class names.
  */
-import { useEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
 import { I } from './icons';
@@ -178,7 +178,12 @@ export function Toolbar({ children }: { children: ReactNode }) {
 
 /** Chips wrap on desktop and become one horizontally scrolling rail on phones. */
 export function ChipRail({ children, label, style }: { children: ReactNode; label: string; style?: CSSProperties }) {
-  return <div className="grove-chiprow" role="group" aria-label={label} style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 12, ...style }}>{children}</div>;
+  // Phones scroll the row sideways: start with the chosen chip in view, also when it came from a link.
+  const row = useCallback((el: HTMLDivElement | null) => {
+    const chosen = el?.querySelector<HTMLElement>('[aria-pressed=true]');
+    if (el && chosen && el.scrollWidth > el.clientWidth) el.scrollLeft = chosen.offsetLeft - el.offsetLeft - (el.clientWidth - chosen.offsetWidth) / 2;
+  }, []);
+  return <div ref={row} className="grove-chiprow" role="group" aria-label={label} style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 12, ...style }}>{children}</div>;
 }
 
 export function Chip({ on, onClick, count, children, title }: { on: boolean; onClick: () => void; count?: number; children: ReactNode; title?: string }) {

@@ -1,15 +1,15 @@
 /**
- * Papers: discover the systems papers the interview library critiques and the classic "papers every developer should
- * read", keep a reading list, pick up where you left off, and jump to the graph of how they connect.
+ * The papers library, by subject and topic: search it, keep a reading list, pick up where you left off, and jump to
+ * the graph of how papers connect. The free and open books use the same page without subjects.
  */
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { BookThumb, I } from '../components/icons';
 import { docCover } from '../lib/books/covers';
 import { card } from '../components/ui';
-import { COLLECTIONS, citedByOf, citeLine, downloadAddress, papers, searchText, topicLabel, topics, type Collection, type Paper } from '../lib/papers/catalog';
+import { citedByOf, citeLine, downloadAddress, isBook, papers, searchText, subjectById, subjectOf, subjects, topicLabel, topics, type Paper } from '../lib/papers/catalog';
 import { loadGuide, type Guide } from '../lib/papers/guide';
-import { builtInFor } from '../lib/collections';
+import { builtInById } from '../lib/collections';
 import { AddToList } from '../components/AddToList';
 import {
   Badge, Chip, ChipRail, DownloadGlyph, FilterIcon, GroupHeader, IconButton, ListCount, ListHeader, ListMessage, ListPage, LoadMore, OptionGroup,
@@ -27,6 +27,9 @@ const SORTS: [Sort, string][] = [['topic', 'By topic'], ['cited', 'Most cited he
 const STEP = 60;
 const haystack = new Map(papers.map((p) => [p.id, searchText(p)]));
 const topicOrder = new Map(topics.map((t, i) => [t.id, i]));
+const halves = { papers: papers.filter((p) => !isBook(p)), books: papers.filter(isBook) };
+/** The papers of one subject, or all the papers, or the books. */
+const scopes = new Map<string, Paper[]>([...Object.entries(halves), ...subjects.map((s) => [s.id, halves.papers.filter((p) => subjectOf(p.topicId) === s)] as const)]);
 
 function usePaperShelves() {
   const [states, setStates] = useState<Map<string, PaperState>>(new Map());
@@ -45,21 +48,23 @@ function usePaperShelves() {
   return { states, counts };
 }
 
-/** One catalog collection (`fixed`), or every catalog document when no collection is given. */
-export default function Papers({ fixed }: { fixed?: Collection }) {
+export default function Papers({ holds }: { holds: 'papers' | 'books' }) {
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
-  const meta = fixed ? builtInFor(fixed) : undefined;
+  const meta = builtInById(holds === 'books' ? 'open-books' : 'papers')!;
   const { states, counts } = usePaperShelves();
   const [query, setQuery] = useState(params.get('q') ?? '');
   const [filters, setFilters] = useState(false);
   // Long lists render in steps of 60 rows as you scroll, so a phone does not lay out 400 rows at once.
   const [limit, setLimit] = useState(STEP);
-  const topic = params.get('topic') ?? '';
-  const collection = fixed ?? ((params.get('list') ?? '') as Collection | '');
+  const inHolds = topics.filter((t) => !t.subject === (holds === 'books'));
+  // A topic brings its subject along. Topics from before the subjects existed are ignored.
+  const chosen = inHolds.find((t) => t.id === params.get('topic'));
+  const topic = chosen?.id ?? '';
+  const subject = holds === 'papers' ? subjectById(chosen?.subject ?? params.get('subject') ?? undefined) : undefined;
   const shelf = (params.get('shelf') ?? 'all') as Shelf;
   const sort = (params.get('sort') ?? 'topic') as Sort;
-  const noun = collection === 'open' ? 'book' : 'paper';
+  const noun = holds === 'books' ? 'book' : 'paper';
 
   const set = (key: string, value: string, fallback = '') => {
     const next = new URLSearchParams(params);
@@ -67,15 +72,16 @@ export default function Papers({ fixed }: { fixed?: Collection }) {
     setParams(next, { replace: true });
   };
 
-  const viewKey = `${query}|${topic}|${collection}|${shelf}|${sort}`;
+  const viewKey = `${query}|${topic}|${subject?.id}|${shelf}|${sort}`;
   const [lastView, setLastView] = useState(viewKey);
   if (viewKey !== lastView) { setLastView(viewKey); setLimit(STEP); }
 
-  const list = useMemo(() => {
+  const scope = scopes.get(subject?.id ?? holds)!;
+  // Not memoised by hand: a pass over 700 rows is quick.
+  const list = (() => {
     const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-    const rows = papers.filter((p) => {
+    const rows = scope.filter((p) => {
       if (topic && p.topicId !== topic) return false;
-      if (collection && !p.collections.includes(collection)) return false;
       const st = states.get(p.id);
       if (shelf === 'annotated' ? !counts.get(p.id) : shelf !== 'all' && st?.status !== shelf) return false;
       const hay = haystack.get(p.id)!;
@@ -88,19 +94,20 @@ export default function Papers({ fixed }: { fixed?: Collection }) {
     else if (sort === 'title') rows.sort((a, b) => a.title.localeCompare(b.title));
     else if (sort === 'recent') rows.sort((a, b) => last(b).localeCompare(last(a)));
     else if (sort === 'cited') rows.sort((a, b) => citedByOf(b.id).length - citedByOf(a.id).length);
-    else rows.sort((a, b) => topicOrder.get(a.topicId)! - topicOrder.get(b.topicId)!);
+    else rows.sort((a, b) => topicOrder.get(a.topicId)! - topicOrder.get(b.topicId)! || year(a) - year(b));
     return rows;
-  }, [query, topic, collection, shelf, sort, states, counts]);
+  })();
 
-  const reading = useMemo(
-    () => [...states.values()].filter((s) => s.status === 'reading').sort((a, b) => (b.lastReadAt ?? '').localeCompare(a.lastReadAt ?? '')).slice(0, 3),
-    [states],
-  );
-  const scope = collection ? papers.filter((p) => p.collections.includes(collection)) : papers;
+  const reading = [...states.values()].filter((s) => s.status === 'reading' && scope.some((p) => p.id === s.paperId)).sort((a, b) => (b.lastReadAt ?? '').localeCompare(a.lastReadAt ?? '')).slice(0, 3);
   const shelfCount = (s: Shelf) => s === 'all' ? scope.length : s === 'annotated' ? scope.filter((p) => counts.get(p.id)).length : scope.filter((p) => states.get(p.id)?.status === s).length;
-  const topicChoices = (Object.keys(COLLECTIONS) as Collection[]).filter((c) => !collection || c === collection)
-    .flatMap((c) => topics.filter((t) => t.collection === c));
-  const graph = collection !== 'open' ? () => navigate(`/papers/graph${collection ? `?list=${collection}` : ''}`) : undefined;
+  const topicChoices = subject ? inHolds.filter((t) => t.subject === subject.id) : inHolds;
+  const setSubject = (id: string) => {
+    const next = new URLSearchParams(params);
+    next.delete('topic');
+    if (id) next.set('subject', id); else next.delete('subject');
+    setParams(next, { replace: true });
+  };
+  const graph = holds === 'papers' ? () => navigate(`/papers/graph${subject ? `?subject=${subject.id}` : ''}`) : undefined;
   const filtered = (topic ? 1 : 0) + (sort !== 'topic' ? 1 : 0);
   const onSearch = (v: string) => { setQuery(v); set('q', v); };
 
@@ -108,10 +115,10 @@ export default function Papers({ fixed }: { fixed?: Collection }) {
     <ListPage>
       <ListHeader
         back={{ label: 'Libraries', to: '/libraries' }}
-        eyebrow={meta ? `Collection · ${meta.count}` : 'Every collection'}
-        title={meta?.title ?? 'Everything in the catalog'}
-        sub={meta ? meta.blurb : `${papers.length} documents across every collection.`}
-        source={meta?.source}
+        eyebrow={subject ? `Papers · ${scope.length}` : `Library · ${meta.count}`}
+        title={subject?.label ?? meta.title}
+        sub={subject?.blurb ?? meta.blurb}
+        source={meta.source}
         phoneAction={graph && <IconButton label="Graph of how they connect" onClick={graph} style={{ color: 'var(--accent)' }}><I.layers size={20} /></IconButton>}
       />
 
@@ -141,11 +148,13 @@ export default function Papers({ fixed }: { fixed?: Collection }) {
         <span className="gk-desk" style={{ display: 'contents' }}>
           <SelectField label="Topic" value={topic} onChange={(v) => set('topic', v)} style={{ maxWidth: 280 }}>
             <option value="">All topics ({scope.length})</option>
-            {(Object.keys(COLLECTIONS) as Collection[]).filter((c) => !collection || c === collection).map((c) => (
-              <optgroup key={c} label={COLLECTIONS[c].label}>
-                {topics.filter((t) => t.collection === c).map((t) => <option key={t.id} value={t.id}>{t.label} ({t.count})</option>)}
-              </optgroup>
-            ))}
+            {holds === 'papers' && !subject
+              ? subjects.map((s) => (
+                <optgroup key={s.id} label={s.label}>
+                  {inHolds.filter((t) => t.subject === s.id).map((t) => <option key={t.id} value={t.id}>{t.label} ({t.count})</option>)}
+                </optgroup>
+              ))
+              : topicChoices.map((t) => <option key={t.id} value={t.id}>{t.label} ({t.count})</option>)}
           </SelectField>
           <SelectField label="Sort" value={sort} onChange={(v) => set('sort', v, 'topic')}>
             {SORTS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
@@ -158,15 +167,10 @@ export default function Papers({ fixed }: { fixed?: Collection }) {
           {filtered > 0 && <span style={{ position: 'absolute', top: -5, right: -5, minWidth: 18, height: 18, borderRadius: 9, background: 'var(--accent)', color: 'var(--accent-ink)', fontSize: 11, display: 'grid', placeItems: 'center' }}>{filtered}</span>}
         </button>
       </Toolbar>
-      {!fixed && (
-        <ChipRail label="Collection">
-          <Chip on={!collection} onClick={() => set('list', '')}>Every collection</Chip>
-          {(Object.keys(COLLECTIONS) as Collection[]).map((c) => (
-            <Chip key={c} on={collection === c} title={COLLECTIONS[c].long} count={papers.filter((p) => p.collections.includes(c)).length}
-              onClick={() => { const next = new URLSearchParams(params); next.set('list', c); next.delete('topic'); setParams(next, { replace: true }); }}>
-              {COLLECTIONS[c].label}
-            </Chip>
-          ))}
+      {holds === 'papers' && (
+        <ChipRail label="Subject">
+          <Chip on={!subject} onClick={() => setSubject('')}>All subjects</Chip>
+          {subjects.map((s) => <Chip key={s.id} on={subject === s} title={s.blurb} onClick={() => setSubject(s.id)}>{s.label}</Chip>)}
         </ChipRail>
       )}
       <ChipRail label="Your shelves">
@@ -176,7 +180,7 @@ export default function Papers({ fixed }: { fixed?: Collection }) {
       <ListCount right={topic ? <button type="button" className="press" onClick={() => set('topic', '')} aria-label={`Clear topic ${topicLabel(topic)}`} style={{ ...rowSecondary, height: 28, fontSize: 12 }}>{topicLabel(topic)} <I.close size={12} /></button> : undefined}>
         {list.length} {list.length === 1 ? noun : `${noun}s`}
       </ListCount>
-      <ResultList label={meta?.title ?? 'Catalog'}>
+      <ResultList label={subject?.label ?? meta.title}>
         {list.length === 0 && (
           shelf === 'all'
             ? <ListMessage title={`No ${noun} matches that search`} sub="Try fewer words, or search by author, venue or year." action={query ? <button type="button" className="press" style={rowSecondary} onClick={() => onSearch('')}>Clear the search</button> : undefined} />
@@ -186,7 +190,7 @@ export default function Papers({ fixed }: { fixed?: Collection }) {
           const showTopic = sort === 'topic' && !topic && (i === 0 || list[i - 1].topicId !== p.topicId);
           return (
             <div key={p.id} style={{ display: 'contents' }}>
-              {showTopic && <GroupHeader first={i === 0}>{topicLabel(p.topicId)}</GroupHeader>}
+              {showTopic && <GroupHeader first={i === 0}>{holds === 'papers' && !subject ? `${subjectOf(p.topicId)?.label}: ` : ''}{topicLabel(p.topicId)}</GroupHeader>}
               <PaperRow paper={p} state={states.get(p.id)} notes={counts.get(p.id) ?? 0} showTopic={sort !== 'topic' && !topic}
                 onRead={() => navigate(`/paper/${p.id}`)} />
             </div>
@@ -288,7 +292,7 @@ function PaperDetails({ p, state, graphLink }: { p: Paper; state?: PaperState; g
   );
 }
 
-/** The guide's summary when there is one, else the abstract. */
+/** The guide's summary when there is one, else the abstract, else our one sentence on it. */
 function Summary({ paper: p }: { paper: Paper }) {
   const [guide, setGuide] = useState<Guide | null>(null);
   useEffect(() => {
@@ -305,6 +309,7 @@ function Summary({ paper: p }: { paper: Paper }) {
     );
   }
   if (p.abstract) return <p style={{ margin: '0 0 10px', maxWidth: 820, userSelect: 'text', display: '-webkit-box', WebkitLineClamp: 8, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{p.abstract}</p>;
+  if (p.note) return <p style={{ margin: '0 0 10px', maxWidth: 820, userSelect: 'text' }}>{p.note}</p>;
   if (p.guide) {
     return (
       <div aria-busy="true" style={{ display: 'grid', gap: 7, margin: '2px 0 12px', maxWidth: 620 }}>

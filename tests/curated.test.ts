@@ -13,7 +13,7 @@ import {
 } from '../src/lib/curated';
 import { ebookDetails, ebookFor, ebooks, fadedPage } from '../src/lib/curated/ebooks';
 import { publicListsCsv } from '../src/lib/curated/export';
-import { accessFor, externalAction, externalReading, goodreadsUrl, hasOpenFile, openFiles } from '../src/lib/curated/links';
+import { accessFor, currentRef, externalAction, externalReading, goodreadsUrl, hasOpenFile, openFiles } from '../src/lib/curated/links';
 import { ownedEditions } from '../src/lib/curated/owned';
 import { volumesFor } from '../src/lib/curated/types';
 import { paperById } from '../src/lib/papers/catalog';
@@ -209,6 +209,17 @@ test('systems, database, theory, and AI/ML paper shelves resolve cleanly to Grov
   assert.ok(tycs.picks.filter((p) => accessFor(p.ref) === 'Buy ebook').every((p) => hasOpenFile(p.ref)));
 });
 
+test('papers on every list are in the library, and links saved before they joined it still open them', () => {
+  const outside = curated.flatMap((c) => c.picks).map((p) => p.ref).filter((ref) => ref.startsWith('source:'));
+  // The extended Raft paper: the library holds the conference version.
+  assert.deepEqual([...new Set(outside)], ['source:raftExtended']);
+  assert.equal(currentRef('source:bert'), 'paper:bert-2019');
+  assert.equal(externalReading('source:bert'), undefined);
+  assert.equal(accessFor('source:bert'), 'In Grove');
+  assert.ok(hasOpenFile('source:bert'));
+  for (const ref of ['source:toString', 'source:raftExtended', 'pg:1342']) assert.equal(currentRef(ref), ref);
+});
+
 function checkEdition(p: ReadingPick) {
   const ref = p.ref;
   assert.ok(p.title && p.by, ref);
@@ -264,7 +275,7 @@ test('Open EPUB/PDF includes complete downloadable sets and excludes protected, 
   ]) assert.ok(hasOpenFile(ref), ref);
   for (const ref of [
     'ebook:toKillAMockingbird', 'ebook:wideSargassoSea', 'ebook:newStoicism',
-    'source:go', 'ebook:unknown',
+    'paper:go-2022', 'ebook:unknown',
   ]) assert.ok(!hasOpenFile(ref), ref);
   assert.equal(externalAction('ebook:wideSargassoSea'), 'Borrow ebook');
   assert.equal(externalAction('ebook:bookOfCommonPrayer'), 'Free PDF');
@@ -334,13 +345,13 @@ test('one Olano list preserves all original sections and MIT retains the assigne
   assert.equal(papers.length, software.length);
   assert.equal(new Set(papers.map((p) => p.section)).size, 20);
   for (const row of software) {
-    const ref = row.title === 'The Ubiquitous B-Tree' ? 'source:comer' : 'paper:' + row.id;
+    const ref = row.title === 'The Ubiquitous B-Tree' ? 'paper:the-ubiquitous-b-tree-1979' : 'paper:' + row.id;
     const pick = papers.find((p) => p.ref === ref);
     assert.ok(pick?.section?.startsWith(row.group + '. '), ref);
   }
   assert.equal(papers[2].ref, 'paper:recursive-programming-1960');
   const mit = collection('mit-65840-spring-2026');
-  assert.equal(mit.picks.find((p) => p.label === 'Lecture 18')?.ref, 'source:ownership');
+  assert.equal(mit.picks.find((p) => p.label === 'Lecture 18')?.ref, 'paper:ownership-2021');
   assert.equal(mit.picks[4].ref, 'source:raftExtended');
   assert.match(externalReading(mit.picks[4].ref)!, /raft-extended\.pdf$/);
 });

@@ -53,7 +53,7 @@ import { bounds, type Sketch } from '../lib/papers/ink';
 import { boxFraction, closeUp, cutsOf, gapBox, pagePoint, shownHeight } from '../lib/papers/space';
 import { openPdf } from '../lib/papers/openPdf';
 import { AddToList } from '../components/AddToList';
-import { builtInFor } from '../lib/collections';
+import { libraryPageOf } from '../lib/collections';
 import { api, serverMode } from '../lib/data';
 import { goBack } from '../lib/nav';
 import {
@@ -1034,7 +1034,7 @@ export default function PaperReader() {
   for (const a of anns) if (!a.rects.length) quoteAnns.set(a.page, [...(quoteAnns.get(a.page) ?? []), { key: `a:${a.id}`, quote: a.text.slice(0, 300) }]);
   const ready = load.kind === 'ready';
   const mine = isMineId(paper.id);
-  const backTo = mine ? '/library' : `/c/${builtInFor(paper.collections[0])?.id ?? (isOpenId(paper.id) ? 'open-library' : 'systems-papers')}`;
+  const backTo = mine ? '/library' : isOpenId(paper.id) ? '/c/open-library' : libraryPageOf(paper);
   const generator = canGenerate
     ? (o: { onClose?: () => void; onStarted: () => void; replacing?: 'own' | 'shipped' }) => (
       <GenerateGuide paper={paper} ready={ready} paperText={paperText} paperPdf={paperPdf} onKeySetup={() => { setTab('ask'); setPanel(true); }} {...o} />

@@ -1,19 +1,13 @@
-/** The libraries built into Grove: the paper catalogs, the open books, and the free archives. Shown on the Libraries page. */
+/** The libraries built into Grove: papers by subject, the open books, and the free archives. Shown on the Libraries page. */
 import type { CSSProperties, ReactNode } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { I } from './icons';
 import { card } from './ui';
 import { KitStyle } from './CollectionKit';
+import '../styles/libraries.css';
 import { BUILT_IN, type BuiltIn } from '../lib/collections';
-import { papers } from '../lib/papers/catalog';
+import { isBook, paperById, papers, subjectOf, subjects, topics } from '../lib/papers/catalog';
 
-/** A few well-known titles per collection, as a taste of what is inside. */
-const SAMPLES: Record<string, string[]> = {
-  'systems-papers': ['gfs-2003', 'dynamo-2007', 'spanner-2012', 'raft-2014', 'vllm-pagedattention-2023'],
-  'software-papers': [],
-  'open-books': [],
-  classics: [],
-};
 const CLASSIC_SAMPLES = ['Pride and Prejudice', 'Moby Dick', 'Frankenstein', 'The Odyssey', 'Meditations'];
 const OTHER_SAMPLES: Record<string, string[]> = {
   standard: ['Middlemarch', 'The Brothers Karamazov', 'Meditations', 'Dracula', 'The Art of War'],
@@ -27,23 +21,19 @@ export function Libraries() {
     if (c.samples) return c.samples;
     if (c.kind === 'gutenberg') return CLASSIC_SAMPLES;
     if (c.kind !== 'catalog') return OTHER_SAMPLES[c.kind] ?? [];
-    const picked = SAMPLES[c.id]?.length ? SAMPLES[c.id].map((id) => papers.find((p) => p.id === id)).filter(Boolean) : [];
-    const pool = picked.length ? picked : papers.filter((p) => c.collection && p.collections.includes(c.collection)).slice(0, 5);
-    return pool.map((p) => p!.short);
+    return papers.filter(isBook).slice(0, 5).map((p) => p.short);
   };
-  const isCatalog = (c: BuiltIn) => c.kind === 'catalog';
-  const groups: [string, string, BuiltIn[], ReactNode?][] = [
-    ['Papers and open books', 'Engineering and computer science', BUILT_IN.filter(isCatalog),
-      <button key="g" type="button" className="press" onClick={() => navigate('/papers/graph')} style={sectionLink}><I.layers size={15} /> See how they connect</button>],
-    ['Free libraries', 'Search tens of thousands of free books', BUILT_IN.filter((c) => !isCatalog(c))],
+  const groups: [string, string, BuiltIn[]][] = [
+    ['Books', 'Free textbooks, academic books and the classics', BUILT_IN.filter((c) => c.holds !== 'papers')],
   ];
 
   return (
     <div className="gk-ui">
       <KitStyle />
-      {groups.map(([name, note, items, extra]) => (
+      <PaperSubjects />
+      {groups.map(([name, note, items]) => (
         <section key={name} style={{ marginBottom: 28 }} aria-labelledby={`dg-${name.replace(/\s/g, '-')}`}>
-          <SectionHead id={`dg-${name.replace(/\s/g, '-')}`} title={name} note={note} right={extra} />
+          <SectionHead id={`dg-${name.replace(/\s/g, '-')}`} title={name} note={note} />
           <div className="gk-desk" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))', gap: 12 }}>
             {items.map((c) => (
               <button key={c.id} type="button" className="press dc-card" onClick={() => navigate(`/c/${c.id}`)}
@@ -61,7 +51,7 @@ export function Libraries() {
               <button key={c.id} type="button" className="gk-row-main" onClick={() => navigate(`/c/${c.id}`)}
                 style={{ width: '100%', minHeight: 72, padding: '12px 14px 12px 16px', borderTop: i ? '1px solid var(--line)' : 'none' }}>
                 <span aria-hidden style={{ width: 40, height: 40, borderRadius: 11, flex: 'none', display: 'grid', placeItems: 'center', background: `color-mix(in srgb, ${c.accent} 16%, transparent)`, color: c.accent }}>
-                  {c.kind === 'library' ? <I.notes size={20} /> : c.kind === 'catalog' && c.collection !== 'open' ? <I.doc size={20} /> : <I.book size={20} />}
+                  {c.kind === 'library' ? <I.notes size={20} /> : <I.book size={20} />}
                 </span>
                 <span style={{ flex: 1, minWidth: 0 }}>
                   <span style={{ display: 'block', fontFamily: 'var(--read)', fontSize: 16.5, lineHeight: 1.25 }}>{c.title}</span>
@@ -77,6 +67,33 @@ export function Libraries() {
   );
 }
 
+const paperCount = new Map(subjects.map((s) => [s.id, papers.filter((p) => subjectOf(p.topicId) === s).length]));
+const allPapers = [...paperCount.values()].reduce((a, b) => a + b, 0);
+
+/** Papers, one card per subject, with the topics inside it. */
+function PaperSubjects() {
+  return (
+    <section style={{ marginBottom: 32 }} aria-labelledby="dg-Papers">
+      <SectionHead id="dg-Papers" title="Papers" note="Computer science by subject" right={
+        <span style={{ display: 'inline-flex', gap: 18 }}>
+          <Link to="/papers/graph" className="press gk-desk" style={sectionLink}><I.layers size={15} /> See how they connect</Link>
+          <Link to="/c/papers" className="press" style={sectionLink}>All {allPapers} papers <I.arrowRight size={15} /></Link>
+        </span>
+      } />
+      <div className="ps-grid">
+        {subjects.map((s) => (
+          <Link key={s.id} to={`/c/papers?subject=${s.id}`} className="press ps-card" style={{ ['--ps' as string]: s.accent }}>
+            <span className="ps-name">{s.label}</span>
+            <span className="ps-count">{paperCount.get(s.id)} papers</span>
+            <span className="ps-topics">{topics.filter((t) => t.subject === s.id).map((t) => t.label).join(' · ')}</span>
+            <span className="ps-samples">{s.samples.map((id) => paperById(id)?.short).join(', ')}</span>
+          </Link>
+        ))}
+      </div>
+    </section>
+  );
+}
+
 function SectionHead({ id, title, note, right }: { id: string; title: string; note?: string; right?: ReactNode }) {
   return (
     <div style={{ display: 'flex', alignItems: 'baseline', gap: '2px 10px', marginBottom: 10, flexWrap: 'wrap' }}>
@@ -88,4 +105,4 @@ function SectionHead({ id, title, note, right }: { id: string; title: string; no
 }
 
 const sectionTitle: CSSProperties = { fontFamily: 'var(--read)', fontWeight: 400, fontSize: 21, margin: 0 };
-const sectionLink: CSSProperties = { display: 'inline-flex', alignItems: 'center', gap: 5, height: 32, border: 'none', background: 'none', color: 'var(--accent)', fontSize: 13, fontWeight: 600, padding: 0 };
+const sectionLink: CSSProperties = { display: 'inline-flex', alignItems: 'center', gap: 5, height: 32, border: 'none', background: 'none', color: 'var(--accent)', fontSize: 13, fontWeight: 600, padding: 0, textDecoration: 'none' };

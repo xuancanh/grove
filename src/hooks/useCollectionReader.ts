@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { api } from '../lib/data';
-import { externalReading } from '../lib/curated/links';
+import { currentRef, externalReading } from '../lib/curated/links';
 import { editions } from '../lib/curated/editions';
 import { ownedEditions } from '../lib/curated/owned';
 import { volumesFor, type ReadingPick } from '../lib/curated/types';
@@ -40,8 +40,9 @@ export function useCollectionReader() {
     return id ? library.books.find((b) => b.id === id) : undefined;
   }
 
-  async function open({ ref, title, by, startAt }: Item, archive?: ArchiveBook) {
+  async function open({ ref: saved, title, by, startAt }: Item, archive?: ArchiveBook) {
     if (busy) return;
+    const ref = currentRef(saved);
     setError('');
     setFailedRef('');
     const volumes = volumesFor(ref);
