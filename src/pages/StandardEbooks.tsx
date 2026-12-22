@@ -51,7 +51,7 @@ export default function StandardEbooks() {
 
   return (
     <ListPage>
-      <ListHeader back={{ label: 'Libraries', to: '/library?tab=libraries' }} eyebrow={`Collection · ${meta.count}`} title={meta.title}
+      <ListHeader back={{ label: 'Libraries', to: '/libraries' }} eyebrow={`Collection · ${meta.count}`} title={meta.title}
         sub="Public-domain books proofread and typeset by Standard Ebooks."
         source={{ label: 'Support Standard Ebooks', url: 'https://standardebooks.org/donate' }} />
 

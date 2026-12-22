@@ -1,4 +1,4 @@
-/** The libraries built into Grove: the paper catalogs, the open books, and the free archives. Shown on the Library page. */
+/** The libraries built into Grove: the paper catalogs, the open books, and the free archives. Shown on the Libraries page. */
 import type { CSSProperties, ReactNode } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { I } from './icons';

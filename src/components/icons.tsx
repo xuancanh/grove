@@ -75,6 +75,7 @@ export const I: Record<string, (p: IconProps) => ReactNode> = {
   tag: (p) => <Icon {...p}><path d="M4 4h7l9 9-7 7-9-9z"/><circle cx="8.5" cy="8.5" r="1.3" fill="currentColor" stroke="none"/></Icon>,
   star: (p) => <Icon {...p}><path d="M12 4l2.3 5 5.4.5-4.1 3.6 1.2 5.3L12 16.8 7.2 18.4l1.2-5.3L4.3 9.5 9.7 9z"/></Icon>,
   trash: (p) => <Icon {...p}><path d="M5 7h14M9 7V5h6v2M7 7l1 12h8l1-12"/></Icon>,
+  building: (p) => <Icon {...p}><path d="M4 9l8-5 8 5z"/><path d="M6.5 9v8M12 9v8M17.5 9v8M4 20h16"/></Icon>,
   compass: (p) => <Icon {...p}><circle cx="12" cy="12" r="8.5"/><path d="M15.6 8.4l-2.1 5.1-5.1 2.1 2.1-5.1z"/></Icon>,
   doc: (p) => <Icon {...p}><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/><path d="M9 12h6M9 16h6"/></Icon>,
   trend: (p) => <Icon {...p}><path d="M4 16l5-5 3 3 7-7"/><path d="M15 7h4v4"/></Icon>,

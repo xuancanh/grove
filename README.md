@@ -118,10 +118,13 @@ Rebuild everything with `npm run papers:catalog` (needs the interview library ch
 ### Your reading and Discover
 
 **Your reading** (`/library`) is the home page: what to resume, the week's reading time, collections, and every book and
-paper on the shelves. `?c=<id>` opens one collection of books, and `?tab=libraries` the free libraries (systems papers,
-open books, Project Gutenberg, Faded Page and Project Gutenberg Australia). `/` goes there, except on a first visit to
-the papers build, which opens on Discover because nothing has been saved yet. Collections and copies of reading lists
-stay on this device in IndexedDB. Old `/collections`, `/browse` and `/papers` links still land in the right place.
+paper on the shelves. `?c=<id>` opens one collection of books. `/` goes there, except on a first visit to the papers
+build, which opens on Discover because nothing has been saved yet. Collections and copies of reading lists stay on this
+device in IndexedDB. Old `/collections`, `/browse` and `/papers` links still land in the right place.
+
+**Libraries** (`/libraries`) lists the catalogs Grove can search: systems papers, open books, open textbooks, Standard
+Ebooks, Project Gutenberg, Faded Page and Project Gutenberg Australia. It is in the sidebar on desktop and opens from
+the top of Discover on phones.
 
 **Discover** (`/discover`) holds the curated reading lists, by topic. See the [source index](docs/reading-lists.md) for
 their coverage and for who chose each one: a list either follows something its source published, or is credited to
@@ -227,7 +230,8 @@ VITE_GROVE_SERVER=1 GROVE_API=http://localhost:8787 npm run dev
 ## What's inside
 
 - **Your reading** — continue reading, weekly rhythm with a daily goal, collections,
-  books and papers on one shelf, and a tab for the free libraries.
+  and books and papers on one shelf.
+- **Libraries** — papers, open books and the free book archives to search.
 - **Discover** — curated reading lists in 19 topics.
 - **Add a file or link** — PDF, EPUB, MOBI/AZW, HTML, plain text and Markdown.
 - **Reader** — tap a sentence to highlight (4 semantic tags), margin notes,

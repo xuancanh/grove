@@ -107,7 +107,7 @@ export default function Papers({ fixed }: { fixed?: Collection }) {
   return (
     <ListPage>
       <ListHeader
-        back={{ label: 'Libraries', to: '/library?tab=libraries' }}
+        back={{ label: 'Libraries', to: '/libraries' }}
         eyebrow={meta ? `Collection · ${meta.count}` : 'Every collection'}
         title={meta?.title ?? 'Everything in the catalog'}
         sub={meta ? meta.blurb : `${papers.length} documents across every collection.`}

@@ -125,7 +125,7 @@ export function CuratedReading({ lists }: { lists: ReadingList[] | null }) {
         {error && <div role="alert" className="cr-error">{error}</div>}
         {matches.length === 0 ? (
           <ListMessage title="No collections found" sub="Try another title or author, or look in the full libraries."
-            action={<Link className="cr-text-link" to="/library?tab=libraries">See the free libraries <I.arrowRight size={15} /></Link>} />
+            action={<Link className="cr-text-link" to="/libraries">See the free libraries <I.arrowRight size={15} /></Link>} />
         ) : (
           <div className="cr-grid">
             {matches.slice(0, limit).map((c) => {

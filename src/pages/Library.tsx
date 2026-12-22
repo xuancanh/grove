@@ -1,9 +1,9 @@
 /**
  * "Your reading", the home page: what to pick up next, the week, collections, and everything on the shelves (books and
- * papers together). A second tab holds the free libraries. `?c=` opens one collection.
+ * papers together). `?c=` opens one collection.
  */
 import { useDeferredValue, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { Link, Navigate, useNavigate, useSearchParams } from 'react-router-dom';
 import { useStore } from '../lib/store';
 import { api } from '../lib/data';
 import type { Highlight, LibraryBook, Rhythm } from '../lib/types';
@@ -11,7 +11,6 @@ import { CoverImage, Glyph, I } from '../components/icons';
 import { bookCoverUrl } from '../lib/books/covers';
 import { UploadModal } from '../components/UploadModal';
 import { MyPapers } from '../components/papers/MyPapers';
-import { Libraries } from '../components/Libraries';
 import { CollectionTiles, Shelf, isShelf } from '../components/reading/Collections';
 import { EditionCover } from '../components/curated/CollectionArt';
 import { useLists } from '../components/AddToList';
@@ -34,6 +33,8 @@ export default function Library() {
   const { library } = useStore();
   const [params] = useSearchParams();
   const open = params.get('c') ?? '';
+  // The libraries were a tab here.
+  if (params.get('tab') === 'libraries') return <Navigate to="/libraries" replace />;
   // Keyed, so filters never carry over from one collection to the next. An unknown id shows the whole page.
   return isShelf(open, library.collections) ? <Shelf key={open} id={open} /> : <YourReading />;
 }
@@ -74,8 +75,6 @@ function YourReading() {
   const { library, settings, refreshLibrary } = useStore();
   const navigate = useNavigate();
   const phone = useIsPhone();
-  const [params] = useSearchParams();
-  const libraries = params.get('tab') === 'libraries';
   const lists = useLists();
   const items = useItems();
   const [rhythm, setRhythm] = useState<Rhythm | null>(null);
@@ -92,33 +91,25 @@ function YourReading() {
   const loading = !items || !lists;
   const empty = !loading && !items.length && !lists.length && !library.collections.length;
   const [hero, ...next] = (items ?? []).filter((i) => i.status === 'reading' && i.resume && i.at);
-  // An empty chart says nothing: show the week once there is a minute in it.
-  const active = !!rhythm?.week.some((d) => d.min > 0);
   const found = q ? (items ?? []).filter((i) => `${i.title} ${i.by}`.toLowerCase().includes(q)) : items ?? [];
   const listed = !!q && ((lists ?? []).some((l) => l.name.toLowerCase().includes(q)) || library.collections.some((c) => c.label.toLowerCase().includes(q)));
 
   return (
     <div className="grove-enter grove-page" style={wrap}>
       <ScreenHead bar title="Your reading"
-        right={!libraries && !loading && !empty && (
+        right={!loading && !empty && (
           <div className="br-actions">
             <SearchField value={query} onChange={setQuery} placeholder="Search your reading" style={{ flex: phone ? 1 : undefined, width: phone ? undefined : 270, minWidth: 0 }} />
             <button type="button" className="press" style={{ ...primaryBtn, flex: 'none' }} onClick={() => setUploadOpen('any')}><I.plus size={16} /> Add</button>
           </div>
         )}
       />
-      <nav className="cr-nav" aria-label="Your reading" style={{ marginTop: phone ? 0 : -14, justifyContent: 'flex-start', gap: phone ? 24 : undefined }}>
-        <Link to={{ search: '' }} aria-current={libraries ? undefined : 'page'}>Your shelves</Link>
-        <Link to={{ search: 'tab=libraries' }} aria-current={libraries ? 'page' : undefined}>Free libraries</Link>
-      </nav>
-
-      {libraries ? <Libraries /> : loading ? null : empty ? (
-        <>
+      {loading ? null : empty ? (
           <div style={{ ...card, display: 'flex', alignItems: 'center', gap: 20, padding: phone ? 18 : 24, marginBottom: 30, flexWrap: 'wrap' }}>
             <div style={{ flex: '1 1 240px', minWidth: 0 }}>
               <div style={{ fontFamily: 'var(--read)', fontSize: 21, lineHeight: 1.2 }}>Nothing on your shelves yet</div>
               <div style={{ fontSize: 13.5, color: 'var(--ink-2)', marginTop: 5, lineHeight: 1.5 }}>
-                Pick a reading list in Discover, open a free library below, or add a PDF, EPUB or MOBI from a file or a link.
+                Pick a reading list in Discover, search the free <Link to="/libraries" style={{ color: 'var(--accent)' }}>libraries</Link>, or add a PDF, EPUB or MOBI from a file or a link.
               </div>
             </div>
             <div style={{ display: 'flex', gap: 10, ...(phone ? { flexBasis: '100%' } : {}) }}>
@@ -130,18 +121,15 @@ function YourReading() {
               </button>
             </div>
           </div>
-          <Libraries />
-        </>
       ) : (
         <>
-          {!q && (hero || active) && (
+          {!q && (
             <div className="yr-top">
               {hero && <Hero item={hero} />}
-              {/* The week takes the side once there is one; until then, what else is open does. */}
-              {active ? <RhythmCard rhythm={rhythm} goal={settings.dailyGoalMinutes} /> : next.length > 0 && <AlsoReading items={next} />}
+              <RhythmCard rhythm={rhythm} goal={settings.dailyGoalMinutes} />
             </div>
           )}
-          {!q && active && next.length > 0 && <AlsoReading items={next} />}
+          {!q && next.length > 0 && <AlsoReading items={next} />}
           {!q && note && (
             <div className="yr-quote">
               <I.quote size={18} style={{ color: 'var(--accent)', flex: 'none' }} />

@@ -1,6 +1,6 @@
-/** Discover: published and selected reading lists. The libraries and the reader's own lists live under Your reading. */
+/** Discover: published and selected reading lists. The catalogs have their own page, Libraries, and the reader's own lists live under Your reading. */
 import { useState } from 'react';
-import { Navigate, useNavigate, useSearchParams } from 'react-router-dom';
+import { Link, Navigate, useNavigate, useSearchParams } from 'react-router-dom';
 import { useStore } from '../lib/store';
 import { I } from '../components/icons';
 import { secondaryBtn } from '../components/ui';
@@ -18,7 +18,7 @@ export default function Discover() {
 
   // Both used to be tabs of this page; keep links to them working.
   const tab = params.get('tab');
-  if (tab === 'libraries') return <Navigate to="/library?tab=libraries" replace />;
+  if (tab === 'libraries') return <Navigate to="/libraries" replace />;
   if (tab === 'yours') return <Navigate to="/library" replace />;
 
   return (
@@ -29,6 +29,12 @@ export default function Discover() {
           <I.upload size={16} /><span>File or link</span>
         </button>
       </header>
+      {/* Libraries has no room in the phone's tab bar. */}
+      <Link to="/libraries" className="cr-libraries">
+        <I.building size={20} />
+        <span><b>Libraries</b><small>Papers, open books and Project Gutenberg</small></span>
+        <I.chevron size={16} />
+      </Link>
       <CuratedReading lists={lists} />
       {adding && <UploadModal onClose={() => setAdding(false)} onDone={(id) => { setAdding(false); refreshLibrary(); navigate(`/book/${id}`); }}
         onPaper={(id) => { setAdding(false); navigate(`/paper/${id}`); }} />}

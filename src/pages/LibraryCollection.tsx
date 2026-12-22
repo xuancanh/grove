@@ -99,7 +99,7 @@ export default function LibraryCollection() {
 
   return (
     <ListPage>
-      <ListHeader back={{ label: 'Discover', to: '/discover' }}
+      <ListHeader back={{ label: 'Libraries', to: '/libraries' }}
         eyebrow={`Collection · ${data ? `${total.toLocaleString('en-GB')} articles` : INTERVIEW_LIBRARY.count}`}
         title={INTERVIEW_LIBRARY.title} sub={INTERVIEW_LIBRARY.blurb} source={INTERVIEW_LIBRARY.source} />
       {connectCard}

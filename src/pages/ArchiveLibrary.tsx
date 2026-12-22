@@ -59,7 +59,7 @@ export default function ArchiveLibrary({ source }: { source: Archive }) {
 
   return (
     <ListPage>
-      <ListHeader back={{ label: 'Libraries', to: '/library?tab=libraries' }}
+      <ListHeader back={{ label: 'Libraries', to: '/libraries' }}
         eyebrow={meta.country + ' · ' + number(meta.count) + ' books'} title={meta.title} source={meta.source}
         sub={canadian
           ? 'Choose a format on Faded Page. Import your download to read in Grove.'

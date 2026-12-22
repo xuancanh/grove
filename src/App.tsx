@@ -4,6 +4,7 @@ import { Navigate, Route, Routes, useLocation, useNavigate, useParams } from 're
 import { useStore } from './lib/store';
 import { api, serverMode } from './lib/data';
 import { allLists, allMine, allStates } from './lib/papers/store';
+import { useReadingPapers } from './lib/papers/reading';
 import { recentProgress } from './lib/library/store';
 import { aliases } from './lib/papers/catalog';
 import { Glyph, Logo } from './components/icons';
@@ -12,6 +13,7 @@ import Login from './pages/Login';
 import Library from './pages/Library';
 import { builtInById } from './lib/collections';
 import Discover from './pages/Discover';
+import LibrariesPage from './pages/Libraries';
 import BookPage from './pages/BookPage';
 import Reader from './pages/Reader';
 import Study from './pages/Study';
@@ -31,25 +33,28 @@ const LibraryReader = lazy(() => import('./pages/LibraryReader'));
 // A build focused on papers (VITE_GROVE_HOME=papers) opens on the papers catalog; books stay one tab away.
 const papersHome = import.meta.env.VITE_GROVE_HOME === 'papers';
 
-// [path, label, icon]. The phone tab bar shows at most five: Search is in the sidebar only.
+const libraryPath = '/library';
+const librariesPath = '/libraries';
+
+// [path, label, icon]. The phone tab bar shows at most five: Search is in the sidebar only, and Libraries opens from Discover.
 const NAV: [string, string, string][] = [
   ['/library', 'Your reading', 'library'],
   ['/discover', 'Discover', 'compass'],
+  [librariesPath, 'Libraries', 'building'],
   ['/glossary', 'Glossary', 'tag'],
   ['/study', 'Study', 'layers'],
   // AI search over highlights is an account feature (backend only).
   ...(serverMode ? [['/search', 'Search', 'search'] as [string, string, string]] : []),
   ['/settings', 'Settings', 'settings'],
 ];
-const TABS = NAV.filter(([path]) => path !== '/search');
-const libraryPath = '/library';
+const TABS = NAV.filter(([path]) => path !== '/search' && path !== librariesPath);
 
-/** The nav entry a route belongs to: books, the reader's lists and the built-in libraries sit under Your reading, curated lists under Discover. */
-function navOwner(pathname: string): string {
+/** The nav entry a route belongs to: books and the reader's lists sit under Your reading, curated lists under Discover, the built-in catalogs under Libraries (Discover on phones). */
+function navOwner(pathname: string, phone: boolean): string {
   if (pathname.startsWith('/book/') || pathname === '/library' || pathname === '/') return libraryPath;
   if (pathname.startsWith('/c/list-')) return libraryPath;
-  if (pathname === '/papers' || pathname.startsWith('/lib/') || pathname.startsWith('/c/interview/')) return libraryPath;
-  if (pathname.startsWith('/c/')) return builtInById(pathname.slice(3)) ? libraryPath : '/discover';
+  if (pathname === librariesPath || pathname.startsWith('/c/interview/') || (pathname.startsWith('/c/') && builtInById(pathname.slice(3)))) return phone ? '/discover' : librariesPath;
+  if (pathname.startsWith('/c/')) return '/discover';
   return pathname;
 }
 
@@ -136,6 +141,7 @@ export default function App() {
               <Route path="/collections" element={<OldCollectionsLink />} />
               <Route path="/browse" element={<Navigate to="/library" replace />} />
               <Route path="/discover" element={<Discover />} />
+              <Route path={librariesPath} element={<LibrariesPage />} />
               <Route path="/study" element={<Study />} />
               <Route path="/search" element={<SearchPage />} />
               <Route path="/settings" element={<SettingsPage />} />
@@ -174,7 +180,14 @@ function PaperRoute() {
 function Sidebar() {
   const navigate = useNavigate();
   const location = useLocation();
-  const owner = navOwner(location.pathname);
+  const owner = navOwner(location.pathname, false);
+  const { library } = useStore();
+  const papers = useReadingPapers() ?? [];
+  const reading = [...library.books, ...papers].filter((x) => x.status === 'reading').length;
+  const counts = [
+    library.books.length > 0 && `${library.books.length} ${library.books.length === 1 ? 'book' : 'books'}`,
+    papers.length > 0 && `${papers.length} ${papers.length === 1 ? 'paper' : 'papers'}`,
+  ].filter(Boolean).join(' · ');
 
   return (
     <aside
@@ -217,6 +230,14 @@ function Sidebar() {
       </nav>
       <div style={{ marginTop: 'auto', paddingTop: 20, display: 'flex', flexDirection: 'column', gap: 10 }}>
         <InstallButton style={{ justifyContent: 'center' }} />
+        {counts && (
+          <button onClick={() => navigate(libraryPath)} className="row-hover"
+            style={{ textAlign: 'left', padding: '14px 14px', borderRadius: 14, background: 'var(--surface)', border: '1px solid var(--line)', color: 'inherit' }}>
+            <span className="eyebrow" style={{ display: 'block', marginBottom: 6 }}>Your library</span>
+            <span style={{ display: 'block', fontFamily: 'var(--read)', fontSize: 15, lineHeight: 1.35 }}>{counts}</span>
+            {reading > 0 && <span style={{ display: 'block', fontSize: 12.5, color: 'var(--ink-3)', marginTop: 2 }}>{reading} reading now</span>}
+          </button>
+        )}
       </div>
     </aside>
   );
@@ -226,7 +247,7 @@ function Sidebar() {
 function BottomTabs() {
   const navigate = useNavigate();
   const location = useLocation();
-  const owner = navOwner(location.pathname);
+  const owner = navOwner(location.pathname, true);
   return (
     <nav
       aria-label="Main"
