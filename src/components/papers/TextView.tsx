@@ -5,6 +5,7 @@
  */
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { OPS, type PDFDocumentProxy } from 'pdfjs-dist';
+import { DARK_PAGE, DARK_PHOTO, layPhotos } from '../../lib/papers/photos';
 import { reflowPage, hasText, documentBodySize, type Block, type Region, type Style, type Tone } from '../../lib/papers/reflow';
 import type { CodeTones } from '../../lib/papers/codeHighlight';
 import type { Bibliography } from '../../lib/papers/references';
@@ -24,7 +25,7 @@ import { PAPER_TAGS, TAG_WASH, type Annotation } from '../../lib/papers/store';
 import { I } from '../icons';
 import { FONTS, TEXT_BASE, textWidth, type ReadingPrefs } from '../../lib/reading-prefs';
 
-type PageState = { kind: 'text'; blocks: Block[] } | { kind: 'scan'; src: string; w: number; h: number };
+type PageState = { kind: 'text'; blocks: Block[] } | { kind: 'scan'; src: string; photos?: string; w: number; h: number };
 
 export function TextView({ doc, pages, marks, anns, showGuide, night, margin, paged, prefs, flash, onGuide, onAnn, onViewPage, onShift, bib }: {
   doc: PDFDocumentProxy;
@@ -84,7 +85,9 @@ export function TextView({ doc, pages, marks, anns, showGuide, night, margin, pa
       canvas.width = vp.width;
       canvas.height = vp.height;
       await page.render({ canvas, viewport: vp }).promise;
-      return { kind: 'scan', src: canvas.toDataURL('image/jpeg', 0.82), w: vp.width, h: vp.height };
+      const over = document.createElement('canvas');
+      const some = await layPhotos(over, page, OPS, canvas, 1.6).catch(() => false);
+      return { kind: 'scan', src: canvas.toDataURL('image/jpeg', 0.82), photos: some ? over.toDataURL('image/png') : undefined, w: vp.width, h: vp.height };
     };
     const job = (n: number) => {
       let p = jobs.current.get(n);
@@ -169,7 +172,12 @@ export function TextView({ doc, pages, marks, anns, showGuide, night, margin, pa
                 {[100, 100, 96, 100, 64].map((w, k) => <div key={k} className="grove-skel" style={{ height: '0.6em', width: `${w}%`, background: theme.line, animation: 'groveShimmer 1.6s infinite' }} />)}
               </div>
             )}
-            {state?.kind === 'scan' && <img src={state.src} width={state.w} height={state.h} alt={`Page ${n} as printed`} style={{ display: 'block', width: '100%', height: 'auto', borderRadius: 4, filter: night ? 'invert(0.9) hue-rotate(180deg)' : undefined }} />}
+            {state?.kind === 'scan' && (
+              <div style={{ position: 'relative' }}>
+                <img src={state.src} width={state.w} height={state.h} alt={`Page ${n} as printed`} style={{ display: 'block', width: '100%', height: 'auto', borderRadius: 4, filter: night ? DARK_PAGE : undefined }} />
+                {night && state.photos && <img src={state.photos} alt="" aria-hidden style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', filter: DARK_PHOTO, pointerEvents: 'none' }} />}
+              </div>
+            )}
             {state?.kind === 'text' && state.blocks.map((b, bi) => {
               if (b.type === 'figure') {
                 return b.region ? <div key={bi} style={{ margin: '1em 0' }}><FigureCrop doc={doc} page={n} region={b.region} dark={night} label={`Figure on page ${n}`} onOpen={() => onViewPage(n)} /></div> : null;
@@ -275,7 +283,10 @@ function findAnchor(tv: HTMLElement | null): Anchor | null {
  */
 function FigureCrop({ doc, page, region, dark, label, onOpen }: { doc: PDFDocumentProxy; page: number; region: Region; dark: boolean; label: string; onOpen: () => void }) {
   const canvas = useRef<HTMLCanvasElement>(null);
+  const photos = useRef<HTMLCanvasElement>(null);
   const [visible, setVisible] = useState(false);
+  /** The scale the figure was drawn at, once complete (see layPhotos). */
+  const [drawn, setDrawn] = useState(0);
   const [x0, y0, x1, y1] = region;
   const w = x1 - x0, h = y1 - y0;
   useEffect(() => {
@@ -297,16 +308,26 @@ function FigureCrop({ doc, page, region, dark, label, onOpen }: { doc: PDFDocume
       el.height = Math.ceil(h * scale);
       const viewport = p.getViewport({ scale, offsetX: -x0 * scale, offsetY: -y0 * scale });
       task = p.render({ canvas: el, viewport });
-      try { await task.promise; } catch { /* cancelled */ }
+      try { await task.promise; setDrawn(scale); } catch { /* cancelled */ }
     })();
     return () => task?.cancel();
   }, [visible, doc, page, x0, y0, w, h]);
+  // Photos keep their own colours on a dark page.
+  useEffect(() => {
+    if (!dark || !drawn) return;
+    let live = true;
+    doc.getPage(page).then((p) => {
+      if (live && canvas.current && photos.current) return layPhotos(photos.current, p, OPS, canvas.current, drawn, [x0, y0]);
+    }).catch(() => undefined);
+    return () => { live = false; };
+  }, [dark, drawn, doc, page, x0, y0]);
   return (
     // Shown no larger than about its printed size, and never taller than most of the screen: a small icon is not
     // blown up to the full width, and a tall narrow figure does not run on for several screens.
     <button data-popover onClick={onOpen} aria-label={`${label} (tap for the full page)`} title="Tap for the full page"
-      style={{ display: 'block', width: '100%', maxWidth: `min(${Math.round(w * 1.7)}px, calc(70vh * ${(w / h).toFixed(4)}))`, padding: 0, border: 'none', background: dark ? 'transparent' : '#fff', borderRadius: 6, overflow: 'hidden', margin: '0 auto 8px', cursor: 'zoom-in' }}>
-      <canvas ref={canvas} style={{ display: 'block', width: '100%', aspectRatio: `${w} / ${h}`, filter: dark ? 'invert(0.9) hue-rotate(180deg)' : undefined }} />
+      style={{ display: 'block', position: 'relative', width: '100%', maxWidth: `min(${Math.round(w * 1.7)}px, calc(70vh * ${(w / h).toFixed(4)}))`, padding: 0, border: 'none', background: dark ? 'transparent' : '#fff', borderRadius: 6, overflow: 'hidden', margin: '0 auto 8px', cursor: 'zoom-in' }}>
+      <canvas ref={canvas} style={{ display: 'block', width: '100%', aspectRatio: `${w} / ${h}`, filter: dark ? DARK_PAGE : undefined }} />
+      {dark && drawn > 0 && <canvas ref={photos} aria-hidden width={1} height={1} style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', filter: DARK_PHOTO, pointerEvents: 'none' }} />}
     </button>
   );
 }

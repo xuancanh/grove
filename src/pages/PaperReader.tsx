@@ -15,6 +15,7 @@ import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import jbig2Wasm from 'pdfjs-dist/wasm/jbig2.wasm?url';
 import openjpegWasm from 'pdfjs-dist/wasm/openjpeg.wasm?url';
 import 'pdfjs-dist/web/pdf_viewer.css';
+import { DARK_PAGE, DARK_PHOTO, layPhotos } from '../lib/papers/photos';
 import { I } from '../components/icons';
 import { Skeleton, fieldStyle, linkBtn, primaryBtn, secondaryBtn, useIsPhone } from '../components/ui';
 import { useStore } from '../lib/store';
@@ -1077,8 +1078,11 @@ function PdfPage({ doc, n, width, size, dark, bib, anns, flash, active, onMarker
   useEffect(() => { marksRef.current = [...marks, ...quoteAnns]; anchorsRef.current = onAnchors; });
   const box = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
+  const photos = useRef<HTMLCanvasElement>(null);
   const text = useRef<HTMLDivElement>(null);
   const [near, setNear] = useState(false);
+  /** The scale the page was last drawn at, once it is complete: photos are then looked for on a dark page. */
+  const [drawn, setDrawn] = useState(0);
   const height = Math.round((width * size.h) / size.w);
   // A guide that arrives after the page has rendered (one just generated) is pinned to the text layer already there.
   const markSig = marks.map((m) => `${m.key}:${m.quote}`).join('|');
@@ -1107,6 +1111,7 @@ function PdfPage({ doc, n, width, size, dark, bib, anns, flash, active, onMarker
       const viewport = page.getViewport({ scale: width / size.w });
       const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
       const c = canvas.current;
+      setDrawn(0);
       c.width = Math.floor(viewport.width * dpr);
       c.height = Math.floor(viewport.height * dpr);
       task = page.render({ canvas: c, viewport, transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined });
@@ -1115,7 +1120,7 @@ function PdfPage({ doc, n, width, size, dark, bib, anns, flash, active, onMarker
       container.style.setProperty('--total-scale-factor', String(viewport.scale));
       layer = new pdfjs.TextLayer({ textContentSource: page.streamTextContent(), container, viewport });
       try {
-        await Promise.all([task.promise, layer.render()]);
+        await Promise.all([task.promise.then(() => { if (!cancelled) setDrawn(viewport.scale * dpr); }), layer.render()]);
         // Lets a drag that leaves the text keep selecting (same trick as pdf.js's own viewer).
         const end = document.createElement('div');
         end.className = 'endOfContent';
@@ -1127,9 +1132,20 @@ function PdfPage({ doc, n, width, size, dark, bib, anns, flash, active, onMarker
     return () => { cancelled = true; window.clearTimeout(t); task?.cancel(); layer?.cancel(); };
   }, [near, doc, n, width, size.w]);
 
+  // On a dark page, photos keep their own colours (the page is shown inverted, which suits only text and diagrams).
+  useEffect(() => {
+    if (!dark || !drawn || !near) return;
+    let live = true;
+    doc.getPage(n).then((page) => {
+      if (live && canvas.current && photos.current) return layPhotos(photos.current, page, pdfjs.OPS, canvas.current, drawn);
+    }).catch(() => undefined);
+    return () => { live = false; };
+  }, [dark, drawn, near, doc, n]);
+
   return (
     <div ref={box} data-page={n} style={{ position: 'relative', width, height, flex: 'none', background: '#fff', boxShadow: '0 1px 3px rgba(0,0,0,0.12), 0 8px 24px -12px rgba(0,0,0,0.25)', borderRadius: 2 }}>
-      {near && <canvas ref={canvas} style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', filter: dark ? 'invert(0.9) hue-rotate(180deg)' : undefined }} />}
+      {near && <canvas ref={canvas} style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', filter: dark ? DARK_PAGE : undefined }} />}
+      {near && dark && drawn > 0 && <canvas ref={photos} aria-hidden width={1} height={1} style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', filter: DARK_PHOTO, pointerEvents: 'none' }} />}
       {headings.map((h) => (
         <div key={`h${h.i}`} aria-hidden className={`pr-head-mark${h.i === headingOn ? ' on' : ''}`}
           style={{ left: `calc(${h.box[0] * 100}% - 3px)`, top: `calc(${h.box[1] * 100}% - 2px)`, width: `calc(${h.box[2] * 100}% + 6px)`, height: `calc(${h.box[3] * 100}% + 4px)` }}><i /></div>

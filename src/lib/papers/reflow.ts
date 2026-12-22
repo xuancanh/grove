@@ -40,7 +40,7 @@ interface Item { x: number; y: number; w: number; size: number; text: string; b:
 interface Line { x: number; x2: number; y: number; size: number; runs: Run[]; text: string; font: string; fonts: Map<string, number>; its: Item[] }
 
 interface TextItemLike { str: string; transform: number[]; width: number; height: number; fontName: string }
-interface PageLike {
+export interface PageLike {
   view: number[];
   pageNumber?: number;
   getViewport(o: { scale: number }): { width: number; height: number };
