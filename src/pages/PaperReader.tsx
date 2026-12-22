@@ -822,6 +822,8 @@ export default function PaperReader() {
   const switchView = (v: 'page' | 'text') => { if (v === view) return; const at = page; setView(v); requestAnimationFrame(() => requestAnimationFrame(() => scrollToPage(at))); };
   const switchMode = (m: Mode) => { showGuidePage(m === 'guide'); if (m !== 'guide') switchView(m); };
   const modes: Mode[] = hasGuide ? ['guide', 'text', 'page'] : ['text', 'page'];
+  // A guide that is already written can be read whether or not the PDF opens.
+  const guideWritten = !!paper.guide || !!ownGuide;
   const partTitle = guideData && (/^chapter-/.test(guideAt) ? guideData.sections[+guideAt.slice(8)]?.title : guideParts(guideData).find((p) => p.key === guideAt)?.title);
   const collect = <AddToList compact item={{ ref: `paper:${paper.id}`, title: paper.title, by: paper.authors }} />;
 
@@ -862,6 +864,12 @@ export default function PaperReader() {
               style={{ ...iconBtn, fontFamily: 'var(--read)', fontSize: 17, fontWeight: 600 }}>Aa</button>
           </>
         )}
+        {!ready && !guideOn && guideWritten && (
+          <>
+            <ViewSwitch view={mode} modes={modes} onChange={switchMode} />
+            {phone && <ViewSwitch phone view={view} modes={['guide', view]} onChange={switchMode} />}
+          </>
+        )}
         <Sep />
         <span className="pr-wide" style={{ display: 'inline-flex' }}>{collect}</span>
         {downloadHref && (
@@ -891,7 +899,7 @@ export default function PaperReader() {
               progress={load.total ? (load.loaded ?? 0) / load.total : undefined} />
           )}
           {(load.kind === 'missing' || load.kind === 'error') && (
-            <Fallback paper={paper} error={load.kind === 'error' ? load.message : null} onRetry={reopen}
+            <Fallback paper={paper} error={load.kind === 'error' ? load.message : null} onRetry={reopen} onGuide={guideWritten ? () => showGuidePage(true) : undefined}
               onFile={async (f) => { await saveFile(paper.id, f); reopen(); }} />
           )}
           {ready && view === 'text' && (
@@ -1432,7 +1440,7 @@ function StateCard({ title, body, children, footer }: { title: string; body: str
   );
 }
 
-function Fallback({ paper, error, onFile, onRetry }: { paper: Paper; error: string | null; onFile: (f: File) => void; onRetry: () => void }) {
+function Fallback({ paper, error, onFile, onRetry, onGuide }: { paper: Paper; error: string | null; onFile: (f: File) => void; onRetry: () => void; onGuide?: () => void }) {
   const original = paper.pdfSource ?? paper.landing;
   const offline = typeof navigator !== 'undefined' && !navigator.onLine;
   return (
@@ -1446,7 +1454,8 @@ function Fallback({ paper, error, onFile, onRetry }: { paper: Paper; error: stri
       footer={paper.critique && (
         <a href={paper.critique} target="_blank" rel="noreferrer" className="pr-btn" style={{ display: 'inline-block', marginTop: 16, fontSize: 13, fontWeight: 600, color: 'var(--accent)', textDecoration: 'none' }}>Read the critique in the interview library ↗</a>
       )}>
-      {error && <button style={{ ...primaryBtn, fontSize: 13.5, padding: '11px 18px' }} onClick={onRetry}><I.refresh size={15} />Try again</button>}
+      {onGuide && <button style={{ ...primaryBtn, fontSize: 13.5, padding: '11px 18px' }} onClick={onGuide}><I.layers size={15} />Read the guide</button>}
+      {error && <button style={{ ...(onGuide ? secondaryBtn : primaryBtn), fontSize: 13.5, padding: '11px 18px' }} onClick={onRetry}><I.refresh size={15} />Try again</button>}
       {original && <a href={original} target="_blank" rel="noreferrer" className="pr-btn" style={{ ...secondaryBtn, textDecoration: 'none', fontSize: 13.5, padding: '11px 16px' }}>Open the original ↗</a>}
       <FilePick label="Open a PDF from this device" onFile={onFile} />
     </StateCard>
