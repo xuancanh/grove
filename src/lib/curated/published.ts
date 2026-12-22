@@ -4,7 +4,6 @@ import { linkedPaper } from './links';
 
 const ordered = (...keys: (Edition | [Edition, string] | ReadingPick)[]) => keys.map((key) =>
   typeof key === 'string' ? work(key) : Array.isArray(key) ? { ...work(key[0]), label: key[1] } : key);
-const dated = (entries: [number, Edition][]) => entries.map(([year, key]) => ({ ...work(key), label: String(year) }));
 const lecture = (number: string, item: ReadingPick): ReadingPick => ({ ...item, label: `Lecture${number.includes('–') ? 's' : ''} ${number}` });
 
 export const published: Selection[] = [
@@ -138,20 +137,6 @@ export const published: Selection[] = [
       'portrait', 'darkness', 'northAndSouth', 'handmaidsTale', 'giovannisRoom', 'godfather', 'womanInWhite',
       'oneDayInTheLifeOf', ['whiteNights', 'In White Nights and Other Stories'], 'hardTimes',
     ),
-  },
-  {
-    id: 'loc-america', title: 'Books That Shaped America', topic: 'History',
-    source: 'Library of Congress', series: 'Exhibition · 1850–1950', excerpt: '30 selected',
-    url: 'https://www.loc.gov/exhibits/books-that-shaped-america/',
-    scope: '30 works with Grove editions from the 1850–1900 and 1900–1950 galleries. Dates and order follow the exhibition labels.',
-    picks: dated([
-      [1850, 'scarletLetter'], [1851, 'moby'], [1852, 'uncle'], [1853, 'uncleKey'], [1854, 'walden'], [1855, 'whitman'],
-      [1867, 'mysteriousKey'], [1868, 'littleWomen'], [1869, 'mark'], [1869, 'home'], [1884, 'huck'], [1890, 'dickinson'],
-      [1890, 'riis'], [1895, 'badge'],
-      [1900, 'oz'], [1901, 'harriet'], [1903, 'wild'], [1903, 'souls'], [1904, 'standardOil'], [1906, 'jungle'],
-      [1907, 'education'], [1907, 'james'], [1912, 'riders'], [1914, 'tarzan'], [1914, 'family'], [1923, 'newHampshire'],
-      [1925, 'gatsby'], [1926, 'weary'], [1929, 'fury'], [1929, 'redHarvest'],
-    ]),
   },
   {
     id: 'yale-plsc-114', title: 'Introduction to Political Philosophy', topic: 'Philosophy',

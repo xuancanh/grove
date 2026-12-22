@@ -57,6 +57,10 @@ export function work(key: Work): ReadingPick {
   return { ref: key, title: paper.title, by: paper.authors };
 }
 
+/** Named works, or Project Gutenberg books given as [number, title, author]. */
+export const books = (...entries: (Work | [id: number, title: string, by: string])[]): ReadingPick[] =>
+  entries.map((e) => (typeof e === 'string' ? work(e) : { ref: `pg:${e[0]}`, title: e[1], by: e[2] }));
+
 /** Keep a multi-volume publication in a single position on the source list. */
 export function volumesFor(ref: string) {
   if (!ref.startsWith('set:')) return;

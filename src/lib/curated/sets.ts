@@ -81,4 +81,40 @@ export const sets = {
     title: 'A Tour Through the Whole Island of Great Britain', by: 'Daniel Defoe',
     volumes: ['tour1', 'tour2', 'tour3', 'tour4'],
   },
+  herodotus: {
+    title: 'The Histories', by: 'Herodotus',
+    volumes: ['herodotus1', 'herodotus2'],
+  },
+  polybius: {
+    title: 'The Histories of Polybius', by: 'Polybius',
+    volumes: ['polybius1', 'polybius2'],
+  },
+  livy: {
+    title: 'The History of Rome', by: 'Livy',
+    volumes: ['livy1', 'livy2', 'livy3', 'livy4'],
+  },
+  cityOfGod: {
+    title: 'The City of God', by: 'Saint Augustine',
+    volumes: ['cityOfGod1', 'cityOfGod2'],
+  },
+  plotinusEnneads: {
+    title: 'The Enneads (Complete Works)', by: 'Plotinus',
+    volumes: ['plotinus1', 'plotinus2', 'plotinus3', 'plotinus4'],
+  },
+  schopenhauerWorld: {
+    title: 'The World as Will and Idea', by: 'Arthur Schopenhauer',
+    volumes: ['schopenhauerWorld1', 'schopenhauerWorld2', 'schopenhauerWorld3'],
+  },
+  marcoPolo: {
+    title: 'The Travels of Marco Polo', by: 'Marco Polo',
+    volumes: ['marcoPolo1', 'marcoPolo2'],
+  },
+  malay: {
+    title: 'The Malay Archipelago', by: 'Alfred Russel Wallace',
+    volumes: ['malay1', 'malay2'],
+  },
+  malory: {
+    title: 'Le Morte d’Arthur', by: 'Thomas Malory',
+    volumes: ['malory1', 'malory2'],
+  },
 } satisfies Record<string, VolumeSet>;

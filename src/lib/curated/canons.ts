@@ -1,5 +1,5 @@
 /** Evergreen canons, university syllabi, and DRM-free genre shelves across standard book topics. */
-import { work, type Edition, type Selection, type Work } from './types';
+import { books, work, type Edition, type Selection, type Work } from './types';
 
 const list = (...keys: Work[]) => keys.map((key) => work(key));
 const labelled = (entries: [Edition | Work, string][]) => entries.map(([key, label]) => ({ ...work(key), label }));
@@ -21,21 +21,26 @@ export const canons: Selection[] = [
     format: 'Short stories',
     source: 'Standard Ebooks', series: 'Short fiction · Public domain',
     url: 'https://standardebooks.org/subjects/shorts',
-    scope: 'Nine celebrated short story collections and novellas in the public domain, all readable directly in Grove.',
-    picks: list(
-      'dubliners', 'chekhovStories', 'metamorphosis', 'whiteNights', 'yellowWallpaper',
-      'giftOfTheMagi', 'adventuresOfSherlockHolmes', 'kingInYellow', 'talesFromShakespeare',
+    scope: 'Collections and novellas by the writers who made the short story, from Hawthorne and Gogol to Mansfield and Borges.',
+    picks: books(
+      [508, 'Twice-Told Tales', 'Nathaniel Hawthorne'], [2147, 'The Works of Edgar Allan Poe, Volume 1', 'Edgar Allan Poe'],
+      [36238, 'The Mantle, and Other Stories', 'Nikolai Gogol'], 'whiteNights', [8597, 'A Sportsman’s Sketches, Volume 1', 'Ivan Turgenev'],
+      [21327, 'Boule de Suif and Other Stories', 'Guy de Maupassant'], [689, 'The Kreutzer Sonata and Other Stories', 'Leo Tolstoy'],
+      'adventuresOfSherlockHolmes', [1858, 'Plain Tales from the Hills', 'Rudyard Kipling'],
+      [13415, 'The Lady with the Dog and Other Stories', 'Anton Chekhov'], 'darkness', 'giftOfTheMagi', [269, 'Beasts and Super-Beasts', 'Saki'],
+      'dubliners', 'metamorphosis', [2518, 'The Hungry Stones, and Other Stories', 'Rabindranath Tagore'],
+      [1429, 'The Garden Party, and Other Stories', 'Katherine Mansfield'], 'ficciones',
     ),
   },
   {
     id: 'early-science-fiction', title: 'Foundations of Science Fiction', topic: 'Science fiction & fantasy',
     source: 'Standard Ebooks', series: 'Science fiction · Public domain & early dystopias',
     url: 'https://standardebooks.org/subjects/science-fiction',
-    scope: 'Twelve pioneering works that invented science fiction and dystopian literature, from Frankenstein (1818) to 1984 (1949). Ten open directly in Grove; two also have Canadian/Australian public-domain editions.',
-    picks: list(
-      'frankenstein', 'twentyThousandLeagues', 'erewhon', 'flatland', 'timeMachine',
-      'islandOfDoctorMoreau', 'invisibleManWells', 'warOfTheWorlds', 'princessOfMars',
-      'herland', 'braveNewWorld', 'book1984',
+    scope: 'The novels and plays that invented science fiction, from Frankenstein (1818) to 1984 (1949).',
+    picks: books(
+      'frankenstein', [18247, 'The Last Man', 'Mary Shelley'], [83, 'From the Earth to the Moon', 'Jules Verne'], 'twentyThousandLeagues', 'erewhon',
+      'flatland', 'timeMachine', 'islandOfDoctorMoreau', 'invisibleManWells', 'warOfTheWorlds', [1013, 'The First Men in the Moon', 'H. G. Wells'],
+      'princessOfMars', 'herland', [59112, 'R.U.R. (Rossum’s Universal Robots)', 'Karel Čapek'], 'we', 'braveNewWorld', 'book1984',
     ),
   },
   {
@@ -52,172 +57,199 @@ export const canons: Selection[] = [
     id: 'classic-fantasy-folklore', title: 'Classic Fantasy & Fairy Tales', topic: 'Science fiction & fantasy',
     source: 'Standard Ebooks', series: 'Fantasy & folklore',
     url: 'https://standardebooks.org/subjects/fantasy',
-    scope: 'Ten enduring works of fantasy, folklore, and imaginative fiction. Nine open directly in Grove, and C. S. Lewis is in ebook stores and, in Canada, on Faded Page.',
-    picks: list(
-      'grimmsFairyTales', 'phantastes', 'alice', 'throughTheLookingGlass', 'oz',
-      'peterPan', 'willows', 'garden', 'lolly', 'lion',
+    scope: 'Fairy tales, legends and fantasy from Malory and the Brothers Grimm to Tolkien. The later books are in ebook stores.',
+    picks: books(
+      'malory', 'grimmsFairyTales', [27200, 'Fairy Tales of Hans Christian Andersen', 'Hans Christian Andersen'], 'phantastes', 'alice',
+      'throughTheLookingGlass', 'oz', 'peterPan', 'willows', 'lolly', 'hobbit', 'lion', 'onceAndFutureKing',
     ),
   },
   {
     id: 'gothic-weird-fiction', title: 'Gothic & Weird Fiction', topic: 'Mystery, thriller & horror',
     source: 'Standard Ebooks', series: 'Horror & Gothic',
     url: 'https://standardebooks.org/subjects/horror',
-    scope: 'Twelve foundational novels and collections of Gothic, supernatural, and weird fiction, from Frankenstein to The Haunting of Hill House.',
-    picks: list(
-      'frankenstein', 'nightmare', 'eyre', 'heights', 'carmilla', 'hyde',
-      'dorian', 'kingInYellow', 'dracula', 'turnOfTheScrew', 'phantom', 'hauntingOfHillHouse',
+    scope: 'Gothic, supernatural and weird fiction, from The Castle of Otranto to The Haunting of Hill House.',
+    picks: books(
+      [696, 'The Castle of Otranto', 'Horace Walpole'], [3268, 'The Mysteries of Udolpho', 'Ann Radcliffe'], [601, 'The Monk', 'Matthew Lewis'],
+      'frankenstein', [6087, 'The Vampyre', 'John William Polidori'], 'nightmare', 'eyre', 'heights', 'carmilla', 'hyde', 'dorian', 'kingInYellow',
+      'dracula', 'turnOfTheScrew', 'phantom', 'rebecca', 'hauntingOfHillHouse',
     ),
   },
   {
     id: 'classic-detective-mystery', title: 'Classic Detective & Mystery Fiction', topic: 'Mystery, thriller & horror',
     source: 'Standard Ebooks', series: 'Mystery & detective',
     url: 'https://standardebooks.org/subjects/mystery',
-    scope: 'Eleven landmarks of sensation and Golden Age detective fiction, including the complete nine-volume Sherlock Holmes set.',
-    picks: list(
-      'womanInWhite', 'moonstone', 'sherlockHolmes', 'fatherBrown', 'trentsLastCase',
-      'steps', 'mysteriousAffairAtStyles', 'whoseBody', 'ackroyd', 'murderOnTheOrientExpress', 'gaudyNight',
+    scope: 'Detective fiction from Wilkie Collins and Gaboriau to Christie, Tey and Yokomizo, including the complete nine-volume Sherlock Holmes.',
+    picks: books(
+      'womanInWhite', 'moonstone', [3802, 'The Lerouge Case', 'Émile Gaboriau'], 'sherlockHolmes', 'fatherBrown',
+      [11128, 'The Red Thumb Mark', 'R. Austin Freeman'], 'trentsLastCase', 'mysteriousAffairAtStyles', 'whoseBody', 'ackroyd',
+      'murderOnTheOrientExpress', 'gaudyNight', 'andThenThereWereNone', 'honjinMurders', 'daughterOfTime',
     ),
   },
   {
     id: 'hardboiled-noir-espionage', title: 'Noir, Crime & Espionage Classics', topic: 'Mystery, thriller & horror',
-    source: 'Library of America', series: 'Crime & espionage landmarks',
-    url: 'https://www.loa.org/',
-    scope: 'Seven defining works of hard-boiled crime, espionage, and literary noir, from Joseph Conrad and Dashiell Hammett to Truman Capote.',
-    picks: list(
-      'secretAgent', 'redHarvest', 'maltese', 'postmanAlwaysRingsTwice',
-      'bigSleep', 'quietAmerican', 'inColdBlood',
+    source: 'Crime Writers’ Association', series: 'Crime & espionage landmarks',
+    url: 'https://thecwa.co.uk/',
+    scope: 'Hard-boiled crime, spies and noir from Britain, France, Japan, Italy and the United States.',
+    picks: books(
+      'secretAgent', 'redHarvest', 'maltese', 'pietr', 'postmanAlwaysRingsTwice', 'bigSleep', 'coffinForDimitrios', 'longGoodbye', 'talentedMrRipley',
+      'quietAmerican', 'tokyoExpress', 'spyWhoCameIn', 'dayOfTheJackal', 'nameOfTheRose',
     ),
   },
   {
-    id: 'western-epic-poetry', title: 'Great Epic Poetry', topic: 'Poetry & drama',
-    source: 'Harvard Classics', series: 'Epic & narrative verse',
-    url: 'https://en.wikipedia.org/wiki/Harvard_Classics',
-    scope: 'Ten monumental narrative and epic poems from antiquity through the nineteenth century. All ten open directly in Grove.',
-    picks: list(
-      'iliad', 'odyssey', 'aeneid', 'ovid', 'beowulf',
-      'divine', 'canterbury', 'gawain', 'paradise', 'onegin',
+    id: 'western-epic-poetry', title: 'Epic Poetry of the World', topic: 'Poetry & drama',
+    source: 'Wikipedia', series: 'From Gilgamesh to Onegin',
+    url: 'https://en.wikipedia.org/wiki/Epic_poetry',
+    scope: 'Epics and long narrative poems from Babylon, Greece, India, Finland, Persia and Europe. All open in Grove.',
+    picks: books(
+      [11000, 'An Old Babylonian Version of the Gilgamesh Epic', 'Morris Jastrow & Albert T. Clay'], 'iliad', 'odyssey', 'aeneid', 'ovid',
+      [24869, 'The Ramayan of Valmiki', 'Ralph T. H. Griffith'], [19630, 'Maha-bharata: The Epic of Ancient India', 'Romesh Chunder Dutt'], 'beowulf',
+      [391, 'The Song of Roland', 'Anonymous'], 'divine', 'canterbury', 'gawain', [615, 'Orlando Furioso', 'Ludovico Ariosto'],
+      [32528, 'The Lusiad', 'Luís de Camões'], [392, 'Jerusalem Delivered', 'Torquato Tasso'], 'paradise', 'onegin',
+      [5186, 'Kalevala', 'Elias Lönnrot'],
     ),
   },
   {
     id: 'essential-poetry', title: 'Essential Poetry Collections', topic: 'Poetry & drama',
     source: 'Standard Ebooks', series: 'Poetry · Public domain',
     url: 'https://standardebooks.org/subjects/poetry',
-    scope: 'Thirteen landmark poetry volumes from Shakespeare’s Sonnets to the Harlem Renaissance. All thirteen open directly in Grove.',
-    picks: list(
-      'sonnets', 'blake', 'lyricalBallads', 'keatsPoems', 'poePoems', 'whitman',
-      'flowersOfEvil', 'dickinson', 'yeatsPoems', 'eliot', 'newHampshire', 'prophet', 'weary',
+    scope: 'Poetry from China, Persia, India and Europe, from Horace to T. S. Eliot. All open in Grove.',
+    picks: books(
+      [5432, 'The Odes and Carmen Saeculare', 'Horace'], [42290, 'A Hundred and Seventy Chinese Poems', 'Arthur Waley (translator)'],
+      [246, 'The Rubaiyat of Omar Khayyam', 'Omar Khayyam'], [17650, 'The Sonnets, Triumphs, and Other Poems', 'Petrarch'], 'sonnets', 'blake',
+      'lyricalBallads', [1279, 'Poems and Songs', 'Robert Burns'], 'keatsPoems', [4800, 'The Complete Poetical Works', 'Percy Bysshe Shelley'],
+      [5131, 'Childe Harold’s Pilgrimage', 'Lord Byron'], 'whitman', 'flowersOfEvil', 'dickinson',
+      [16950, 'Goblin Market, The Prince’s Progress, and Other Poems', 'Christina Rossetti'], [5720, 'A Shropshire Lad', 'A. E. Housman'],
+      [7164, 'Gitanjali', 'Rabindranath Tagore'], 'yeatsPoems', 'eliot', 'prophet',
     ),
   },
   {
     id: 'classic-drama', title: 'Classic Drama & Tragedy', topic: 'Poetry & drama',
     source: 'Standard Ebooks', series: 'Drama · Public domain',
     url: 'https://standardebooks.org/subjects/drama',
-    scope: 'Thirteen canonical plays from fifth-century Athens, Shakespearean England, and modern European theater. All thirteen open directly in Grove.',
-    picks: list(
-      'oresteia', 'oedipusTrilogy', 'medea', 'bacchae', 'hamlet', 'kingLear', 'macbeth',
-      'tempest', 'tartuffe', 'dollsHouse', 'earnest', 'chekhovPlays', 'pygmalion',
+    scope: 'European and Asian drama from Athens to Shaw, in rough order of writing. All open in Grove.',
+    picks: books(
+      'oresteia', 'oedipusTrilogy', 'medea', [779, 'Doctor Faustus', 'Christopher Marlowe'], 'hamlet', 'kingLear', 'macbeth', 'tempest',
+      [2587, 'Life Is a Dream', 'Pedro Calderón de la Barca'], [4039, 'Volpone', 'Ben Jonson'], [2232, 'The Duchess of Malfi', 'John Webster'],
+      'tartuffe', [1977, 'Phaedra', 'Jean Racine'], [1929, 'The School for Scandal', 'Richard Brinsley Sheridan'],
+      [3023, 'Faust, Part 1', 'Johann Wolfgang von Goethe'], [3735, 'The Inspector-General', 'Nikolai Gogol'], 'dollsHouse',
+      [4093, 'Hedda Gabler', 'Henrik Ibsen'], [8499, 'Plays: The Father and Countess Julie', 'August Strindberg'], 'earnest', 'chekhovPlays',
+      [1254, 'Cyrano de Bergerac', 'Edmond Rostand'], [1240, 'The Playboy of the Western World', 'J. M. Synge'], 'pygmalion',
     ),
   },
   {
     id: 'ancient-historians', title: 'Ancient & Classical History', topic: 'History',
     source: 'Harvard Classics', series: 'Greece & Rome',
     url: 'https://en.wikisource.org/wiki/The_Harvard_Classics',
-    scope: 'Eight foundational histories of Greece and Rome, culminating in Edward Gibbon’s Decline and Fall. All eight open directly in Grove.',
-    picks: list(
-      'herodotus1', 'peloponnesianWar', 'anabasis', 'gallicWar',
-      'plutarchLives', 'tacitusAnnals', 'twelveCaesars', 'gibbon',
+    scope: 'The historians of Greece, Rome and Han China, then the great later histories of Rome. Multi-volume works have a volume picker.',
+    picks: books(
+      'herodotus', 'peloponnesianWar', 'anabasis', [1174, 'Hellenica', 'Xenophon'], 'polybius',
+      [7990, 'The Conspiracy of Catiline and the Jugurthine War', 'Sallust'], 'gallicWar', 'livy', 'grandHistorian',
+      [2850, 'The Wars of the Jews', 'Flavius Josephus'], 'plutarchLives', 'tacitusAnnals', [16927, 'The Histories', 'Tacitus'], 'twelveCaesars',
+      [46976, 'The Anabasis of Alexander', 'Arrian'], [28587, 'The Roman History', 'Ammianus Marcellinus'], 'gibbon',
+      [10706, 'The History of Rome', 'Theodor Mommsen'], 'spqr',
     ),
   },
   {
     id: 'revolutions-modern-history', title: 'Revolutions & Modern History', topic: 'History',
     source: 'Open Syllabus', series: 'Primary historical texts',
     url: 'https://www.opensyllabus.org/',
-    scope: 'Nine influential historical accounts and primary sources from the French Revolution through the twentieth century.',
-    picks: list(
-      'burke', 'rightsOfMan', 'democracy1', 'democracy2', 'communistManifesto',
-      'reed', 'keynes', 'hiroshima', 'makingOfTheEnglishWorkingClass',
+    scope: 'Eyewitness accounts, arguments and later histories, from the French and Haitian revolutions to the wars of the twentieth century.',
+    picks: books(
+      'burke', 'rightsOfMan', [1301, 'The French Revolution', 'Thomas Carlyle'], 'blackJacobins',
+      [1346, 'The Eighteenth Brumaire of Louis Bonaparte', 'Karl Marx'], 'communistManifesto',
+      [17306, 'The Condition of the Working-Class in England in 1844', 'Friedrich Engels'], 'makingOfTheEnglishWorkingClass',
+      [73882, 'Memoirs of a Revolutionist', 'Peter Kropotkin'], 'leopoldsGhost', 'gunsOfAugust', 'reed', 'keynes', 'originsOfTotalitarianism',
+      'hiroshima', 'postwar', 'indiaAfterGandhi',
     ),
   },
   {
     id: 'classic-autobiographies', title: 'Classic Autobiographies & Memoirs', topic: 'Biography & memoir',
     source: 'Standard Ebooks', series: 'Autobiography · Public domain',
     url: 'https://standardebooks.org/subjects/autobiography',
-    scope: 'Thirteen classic life stories, diaries, and memoirs from St. Augustine to Robert Graves. All thirteen open directly in Grove.',
-    picks: list(
-      'augustineConfessions', 'celliniAutobiography', 'diary', 'franklin', 'equiano',
-      'douglass', 'wonderfulAdventuresOfMrsSeacoleIn', 'millAutobiography', 'darwinAutobiography',
-      'mississippi', 'grant', 'education', 'goodbyeToAllThat',
+    scope: 'Classic life stories and diaries, from St. Augustine to Robert Graves. All open in Grove.',
+    picks: books(
+      'augustineConfessions', [8120, 'The Life of St. Teresa of Jesus', 'Teresa of Ávila'], 'celliniAutobiography', 'diary',
+      [3913, 'Confessions', 'Jean-Jacques Rousseau'], [6031, 'Memoirs of My Life and Writings', 'Edward Gibbon'], 'franklin', 'equiano',
+      [5733, 'Autobiography: Truth and Fiction Relating to My Life', 'Johann Wolfgang von Goethe'], 'douglass', 'wonderfulAdventuresOfMrsSeacoleIn',
+      [2142, 'Childhood', 'Leo Tolstoy'], 'millAutobiography', 'darwinAutobiography', [73882, 'Memoirs of a Revolutionist', 'Peter Kropotkin'],
+      [2540, 'Father and Son', 'Edmund Gosse'], [22217, 'My Reminiscences', 'Rabindranath Tagore'], 'goodbyeToAllThat',
     ),
   },
   {
     id: 'classic-biographies', title: 'Classic Biographies', topic: 'Biography & memoir',
     source: 'Standard Ebooks', series: 'Biography · Public domain',
     url: 'https://standardebooks.org/subjects/biography',
-    scope: 'Seven landmark biographical works and investigative portraits, including multi-volume editions of Aubrey, Boswell, and Gaskell. All open directly in Grove.',
-    picks: list(
-      'plutarchLives', 'briefLives', 'lifeOfSamuelJohnsonLld', 'lifeOfCharlotteBronte',
-      'harriet', 'standardOil', 'victorians',
+    scope: 'Lives of artists, writers, rulers and commanders, from Plutarch to Lytton Strachey. Multi-volume works have a volume picker. All open in Grove.',
+    picks: books(
+      'plutarchLives', 'twelveCaesars', [25326, 'Lives of the Most Eminent Painters, Sculptors and Architects, Volume 1', 'Giorgio Vasari'],
+      [13139, 'Lives of Donne, Wotton, Hooker and Herbert, Volume 2', 'Izaak Walton'], 'briefLives',
+      [9823, 'Lives of the Poets, Volume 1', 'Samuel Johnson'], 'lifeOfSamuelJohnsonLld', [947, 'The Life of Horatio, Lord Nelson', 'Robert Southey'],
+      'lifeOfCharlotteBronte', [16581, 'The Life of Jesus', 'Ernest Renan'], 'victorians', [1265, 'Queen Victoria', 'Lytton Strachey'],
     ),
   },
   {
     id: 'st-johns-philosophy', title: 'Great Books of Philosophy', topic: 'Philosophy',
     source: 'St. John’s College', series: 'Great Books Reading List · Philosophy',
     url: 'https://www.sjc.edu/academic-programs/undergraduate/great-books-reading-list',
-    scope: 'Thirteen core philosophical works from the St. John’s College curriculum, spanning Plato and Aristotle to Nietzsche and William James. All open directly in Grove.',
-    picks: list(
-      'symposium', 'nicomacheanEthics', 'lucretiusNature', 'meditations', 'descartesMethod',
-      'spinozaEthics', 'essayConcerningHumanUnderstanding', 'treatise', 'critiqueOfPureReason',
-      'utilitarianism', 'beyondGoodAndEvil', 'zarathustra', 'james',
+    scope: 'Works by philosophers on the college’s four-year reading list, in rough order of writing. Grove links complete editions where the college assigns a selection.',
+    picks: books(
+      'apology', 'crito', [1658, 'Phaedo', 'Plato'], [1643, 'Meno', 'Plato'], [1672, 'Gorgias', 'Plato'], 'symposium', 'republic',
+      [1636, 'Phaedrus', 'Plato'], [1687, 'Parmenides', 'Plato'], [1726, 'Theaetetus', 'Plato'], [1735, 'Sophist', 'Plato'],
+      [1572, 'Timaeus', 'Plato'], 'nicomacheanEthics', 'politics', 'aristotleMetaphysics', 'lucretiusNature', 'discourses', 'plotinusEnneads',
+      'augustineConfessions', [73584, 'The Guide for the Perplexed', 'Moses Maimonides'], [17611, 'Summa Theologica, Part I', 'Thomas Aquinas'],
+      'prince', 'montaigneEssays', [45988, 'Novum Organum', 'Francis Bacon'], 'descartesMethod',
+      [70091, 'Six Metaphysical Meditations', 'René Descartes'], 'hobbes', 'spinozaEthics', [18269, 'Pensées', 'Blaise Pascal'], 'secondTreatise',
+      'treatise', 'inequality', 'contract', 'wealth', 'critiqueOfPureReason',
+      [5682, 'Fundamental Principles of the Metaphysic of Morals', 'Immanuel Kant'], 'hegelPhenomenology', 'kierkegaardFear', 'marxCapital',
+      'beyondGoodAndEvil',
     ),
   },
   {
-    id: 'classic-essays-criticism', title: 'Essays, Rhetoric & Social Criticism', topic: 'Politics & society',
+    id: 'classic-essays-criticism', title: 'Essays & Criticism', topic: 'Politics & society',
     source: 'Standard Ebooks', series: 'Nonfiction & essays',
     url: 'https://standardebooks.org/subjects/nonfiction',
-    scope: 'Eleven landmarks of the essay form and public argument, from Montaigne and Bacon to Virginia Woolf. All are free to read.',
-    picks: list(
-      'montaigneEssays', 'baconEssays', 'areopagitica', 'modest', 'vindication',
-      'emerson', 'liberty', 'subjectionOfWomen', 'cultureAndAnarchy', 'deProfundis', 'roomOfOnesOwn',
-    ),
-  },
-  {
-    id: 'american-civic-thought', title: 'Foundations of American Civic Thought', topic: 'Politics & society',
-    source: 'Columbia University', series: 'Contemporary Civilization · American texts',
-    url: 'https://www.college.columbia.edu/core-curriculum/classes/contemporary-civilization',
-    scope: 'Eight defining texts of American political, constitutional, and social thought, from Thomas Paine and the Federalist Papers to James Baldwin.',
-    picks: list(
-      'commonSense', 'federalistPapers', 'democracy1', 'douglass', 'walden',
-      'domesticMannersOfTheAmericans', 'souls', 'notesOfANativeSon',
+    scope: 'The essay from Montaigne to Virginia Woolf, with some of the great pamphlets.',
+    picks: books(
+      'montaigneEssays', 'baconEssays', 'areopagitica', 'modest', 'vindication', [3020, 'Table Talk: Essays on Men and Manners', 'William Hazlitt'],
+      'opium', 'emerson', [71, 'On the Duty of Civil Disobedience', 'Henry David Thoreau'], 'subjectionOfWomen', 'cultureAndAnarchy',
+      [386, 'Virginibus Puerisque, and Other Papers', 'Robert Louis Stevenson'], [887, 'Intentions', 'Oscar Wilde'], 'deProfundis',
+      [470, 'Heretics', 'G. K. Chesterton'], 'praiseOfShadows', 'roomOfOnesOwn', 'mythOfSisyphus',
     ),
   },
   {
     id: 'political-economy-classics', title: 'Classics of Political Economy', topic: 'Business & economics',
     source: 'Online Library of Liberty', series: 'Foundational economic texts',
     url: 'https://oll.libertyfund.org/',
-    scope: 'Eight foundational texts of economic and strategic thought, from Adam Smith and David Ricardo to Veblen and Keynes. All open directly in Grove.',
-    picks: list(
-      'wealth', 'malthusPopulation', 'ricardoPoliticalEconomy', 'bastiatLaw',
-      'progressAndPoverty', 'leisureClass', 'keynes', 'artOfWar',
+    scope: 'Foundational texts of economic thought, from Adam Smith to Polanyi, with rival schools side by side.',
+    picks: books(
+      'wealth', 'malthusPopulation', 'ricardoPoliticalEconomy', [30107, 'Principles of Political Economy', 'John Stuart Mill'], 'bastiatLaw',
+      [360, 'What Is Property?', 'Pierre-Joseph Proudhon'], [36541, 'Unto This Last, and Other Essays on Political Economy', 'John Ruskin'],
+      'marxCapital', 'progressAndPoverty', 'leisureClass', 'protestantEthic', 'keynes',
+      [71223, 'Religion and the Rise of Capitalism', 'R. H. Tawney'], 'generalTheory', 'capitalismSocialismDemocracy', 'roadToSerfdom',
+      'greatTransformation',
     ),
   },
   {
     id: 'classics-of-psychology', title: 'Classics in the History of Psychology', topic: 'Psychology',
     source: 'York University', series: 'Historical primary texts',
     url: 'https://psychclassics.yorku.ca/',
-    scope: 'Eight primary texts that shaped modern psychology, from Darwin and William James to Freud, Jung, and John Dewey. All open directly in Grove.',
-    picks: list(
-      'expressionOfEmotions', 'principlesOfPsychology1', 'principlesOfPsychology2',
-      'crowd', 'interpretationOfDreams', 'varieties', 'jungUnconscious', 'deweyHumanNature',
+    scope: 'Primary texts that shaped modern psychology, from Darwin and William James to Piaget. The older books open in Grove; the later ones are in ebook stores.',
+    picks: books(
+      'expressionOfEmotions', 'principlesOfPsychology1', 'principlesOfPsychology2', 'crowd', 'interpretationOfDreams', 'varieties',
+      [44138, 'Elements of Folk Psychology', 'Wilhelm Wundt'], [48225, 'Collected Papers on Analytical Psychology', 'Carl Gustav Jung'],
+      'jungUnconscious', 'deweyHumanNature', 'manAndHisSymbols', 'psychologyOfTheChild',
     ),
   },
   {
     id: 'landmarks-of-science', title: 'Landmarks of Science & Mathematics', topic: 'Science & math',
     source: 'St. John’s College', series: 'Great Books · Mathematics & natural science',
     url: 'https://www.sjc.edu/academic-programs/undergraduate/subjects/mathematics',
-    scope: 'Nine classic texts of scientific discovery and mathematical thought, from Euclid and Newton to Einstein and Thomas Kuhn.',
-    picks: list(
-      'euclidElements', 'opticks', 'origin', 'chemicalHistoryOfACandle', 'flatland',
-      'scienceAndHypothesis', 'calculusMadeEasy', 'einsteinRelativity', 'structureOfScientificRevolutions',
+    scope: 'Works that changed what we know, from Euclid and Galileo to the double helix.',
+    picks: books(
+      'euclidElements', [46036, 'The Sidereal Messenger', 'Galileo Galilei'], [67065, 'On the Motion of the Heart and Blood', 'William Harvey'],
+      'opticks', [30775, 'Elements of Chemistry', 'Antoine Lavoisier'], 'chemicalHistoryOfACandle', 'origin',
+      [2300, 'The Descent of Man', 'Charles Darwin'], [2931, 'Man’s Place in Nature', 'Thomas Henry Huxley'], 'scienceAndHypothesis',
+      'einsteinRelativity', 'whatIsLife', 'structureOfScientificRevolutions', 'silentSpring', 'doubleHelix',
     ),
   },
   {
@@ -241,13 +273,15 @@ export const canons: Selection[] = [
     ]),
   },
   {
-    id: 'natural-history-exploration', title: 'Natural History & Exploration', topic: 'Science & math',
+    id: 'natural-history-exploration', title: 'Natural History & Nature Writing', topic: 'Science & math',
     source: 'Standard Ebooks', series: 'Nature & voyages · Public domain',
     url: 'https://standardebooks.org/subjects/travel',
-    scope: 'Ten classic accounts of natural history, expeditions, and voyages of discovery. All ten open directly in Grove.',
-    picks: list(
-      'selborne', 'travelsInTheInteriorDistrictsOf', 'lewisAndClark', 'cookFirstVoyage',
-      'beagle', 'walden', 'roughingIt', 'sailingAlone', 'muirSierra', 'shackletonSouth',
+    scope: 'Close observation of animals, plants and places, from an English parish to the Amazon and the Cairngorms.',
+    picks: books(
+      'selborne', 'beagle', 'malay', [2440, 'The Naturalist on the River Amazons', 'Henry Walter Bates'],
+      [14565, 'Cosmos, Volume 1', 'Alexander von Humboldt'], [1887, 'The Life of the Spider', 'Jean-Henri Fabre'],
+      [67000, 'Fabre’s Book of Insects', 'Jean-Henri Fabre'], 'walden', 'muirSierra', 'silentSpring', 'peregrine', 'livingMountain',
+      'sixthExtinction',
     ),
   },
 ];

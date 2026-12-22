@@ -40,7 +40,7 @@ const groveMade = new Set([
   'ml-systems-infrastructure', 'cloud-storage-distributed-sql', 'drm-free-software-classics', 'vector-search-retrieval',
   'stream-batch-dataflow', 'classic-short-fiction', 'open-ai-ml-textbooks', 'caching-indexing-structures',
   'classic-fantasy-folklore', 'hardboiled-noir-espionage', 'security-runtimes-p2p', 'cmu-15721-advanced-db',
-  'revolutions-modern-history', 'american-civic-thought', 'open-systems-engineering-books',
+  'revolutions-modern-history', 'open-systems-engineering-books',
   ...shelves.filter((l) => !rolls.has(l.id)).map((l) => l.id),
 ]);
 export const groveCredit = 'Selected by Grove';
@@ -71,7 +71,7 @@ export const curatedById = (id: string) => byId.get(id);
 const front = [
   // The first cards show every topic once
   'ai-ml-foundations', 'distributed-theory-consensus', 'columbia-lit-hum',
-  'st-johns-philosophy', 'loc-america', 'open-math-cs',
+  'st-johns-philosophy', 'world-history', 'open-math-cs',
   'modern-drm-free-scifi', 'gothic-weird-fiction', 'classic-autobiographies',
   'western-epic-poetry', 'political-economy-classics', 'guardian-nonfiction',
   'classics-of-psychology', 'childrens-classics', 'sacred-texts', 'voyages-of-exploration',
@@ -81,7 +81,7 @@ const front = [
   'early-science-fiction', 'classic-detective-mystery', 'ancient-historians',
   'landmarks-of-science', 'yale-plsc-114', 'core-econ',
   'essential-poetry', 'classic-essays-criticism', 'five-books-behavioral-science',
-  'classic-biographies', 'newbery-medal-1920s', 'pulitzer-novels-1920s', 'myths-legends', 'classic-travel-writing',
+  'classic-biographies', 'myths-legends', 'classic-travel-writing',
   'design-and-architecture', 'history-of-medicine', 'education-classics',
   // Remaining collections
   'guardian-novels-2026', 'reinforcement-learning-planning', 'mit-65840-spring-2026', 'penguin-classics',
@@ -92,7 +92,7 @@ const front = [
   'open-ai-ml-textbooks', 'five-books-stoicism', 'caching-indexing-structures',
   'classic-fantasy-folklore', 'sigops-hall-of-fame', 'hardboiled-noir-espionage',
   'security-runtimes-p2p', 'modern-library-novels', 'cmu-15721-advanced-db',
-  'revolutions-modern-history', 'teach-yourself-cs', 'american-civic-thought',
+  'revolutions-modern-history', 'teach-yourself-cs',
   'papers-for-software-engineers', 'five-books-chinese-philosophy', 'open-systems-engineering-books',
 ];
 function requireList(id: string) {

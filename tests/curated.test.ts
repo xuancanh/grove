@@ -72,8 +72,8 @@ test('public lists do not repeat the same selection under multiple names', () =>
 
 test('short stories, open economics, and DRM-free lists expose direct links and open file filters', () => {
   const stories = collection('classic-short-fiction');
-  assert.equal(stories.count, '9 short stories');
-  assert.equal(stories.inGrove, 9);
+  assert.equal(stories.count, `${stories.picks.length} short stories`);
+  assert.equal(stories.inGrove, stories.picks.length - 1);
   assert.ok(findCollections('', '', '', 'Short stories').includes(stories));
   assert.ok(!findCollections('', '', '', 'Books').includes(stories));
   const texts = collection('core-econ');
@@ -141,8 +141,25 @@ test('every topic has at least two lists, and the public-domain shelves open in 
     assert.ok(list.picks.every((p) => p.title && p.by), id);
     if (list.scope.includes('All open in Grove')) assert.equal(list.inGrove, list.picks.length, id);
   }
-  assert.deepEqual(collection('newbery-medal-1920s').picks.map((p) => p.label), ['1922', '1923', '1924', '1925', '1926', '1927', '1928', '1929']);
-  assert.equal(collection('pulitzer-novels-1920s').picks.length, 10);
+});
+
+test('the St. John’s list holds only works on the college’s own reading list', () => {
+  const titles = collection('st-johns-philosophy').picks.map((p) => p.title);
+  for (const title of ['Meditations', 'Utilitarianism', 'Thus Spake Zarathustra', 'Pragmatism', 'An Essay Concerning Human Understanding']) assert.ok(!titles.includes(title), title);
+  for (const title of ['Phaedo', 'The Republic', 'Leviathan', 'Ethics']) assert.ok(titles.includes(title), title);
+});
+
+test('philosophy covers its main periods and traditions', () => {
+  const has = (id: string, ...authors: string[]) => {
+    for (const by of authors) assert.ok(collection(id).picks.some((p) => p.by.includes(by)), `${id}: ${by}`);
+  };
+  assert.equal(collection('plato-dialogues').picks.length, 19);
+  has('ancient-philosophy', 'Plato', 'Aristotle', 'Cicero', 'Seneca', 'Epictetus', 'Plotinus');
+  has('medieval-philosophy', 'Augustine', 'Averroes', 'Maimonides', 'Aquinas');
+  has('early-modern-philosophy', 'Descartes', 'Spinoza', 'Leibniz', 'Berkeley', 'Hume', 'Kant');
+  has('modern-philosophy', 'Hegel', 'Schopenhauer', 'Kierkegaard', 'Nietzsche');
+  has('twentieth-century-philosophy', 'Heidegger', 'Wittgenstein', 'Beauvoir', 'Rawls');
+  has('eastern-philosophy', 'Confucius', 'Laozi', 'Nagarjuna', 'Shankara');
 });
 
 test('lists credit the people who chose them', () => {

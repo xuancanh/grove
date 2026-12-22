@@ -129,7 +129,9 @@ the top of Discover on phones.
 **Discover** (`/discover`) holds the curated reading lists, by topic. See the [source index](docs/reading-lists.md) for
 their coverage and for who chose each one: a list either follows something its source published, or is credited to
 Grove. Readers can search by title, author or source, filter by topic and availability, and open a public list at
-`/c/:id`. Sharing copies a link to the full public list. The public-domain shelves are in `src/lib/curated/shelves.ts`.
+`/c/:id`. Sharing copies a link to the full public list. Grove’s own shelves are in
+`src/lib/curated/shelves.ts`. They mix free editions with books to buy, whose store links are in `ebooks.ts`. Check a new
+Gutenberg number against its catalogue title: a wrong one opens a different book.
 
 ### Reading
 
