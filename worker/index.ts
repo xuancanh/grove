@@ -22,13 +22,17 @@
  *                                      LIBRARY service binding only, see worker/library.ts. Article text is never
  *                                      cached, logged or stored here.
  *
- * It never fetches an address a visitor supplies: PDFs come from the bundled catalog and book files from
- * gutenberg.org's own cache paths for a numeric id, so it is not an open proxy. Gutenberg's texts are public domain
+ *   POST /api/import {url}             a book or paper from a link the reader pasted, streamed to their browser
+ *                                      (worker/import.ts, which lists what keeps it from being an open proxy).
+ *
+ * No other route fetches an address a visitor supplies: PDFs come from the bundled catalog and book files from
+ * gutenberg.org's own cache paths for a numeric id. Gutenberg's texts are public domain
  * in the US and may be redistributed; keeping them in R2 means each file is fetched from Gutenberg once, not once
  * per reader. Reading state and notes stay in the browser.
  */
 import { unzipSync, strFromU8 } from 'fflate';
 import catalog from '../src/assets/papers.json';
+import { importLink, type RateLimit } from './import';
 import { library, type LibraryEnv } from './library';
 
 interface R2Object { body: ReadableStream; uploaded: Date; httpMetadata?: { contentType?: string } }
@@ -38,7 +42,7 @@ interface R2Bucket {
 }
 interface D1Statement { bind(...values: unknown[]): D1Statement; all<T>(): Promise<{ results: T[] }>; first<T>(): Promise<T | null> }
 interface D1Database { prepare(sql: string): D1Statement }
-interface Env extends LibraryEnv { ASSETS: { fetch(request: Request): Promise<Response> }; FILES?: R2Bucket; CATALOG?: D1Database }
+interface Env extends LibraryEnv { ASSETS: { fetch(request: Request): Promise<Response> }; FILES?: R2Bucket; CATALOG?: D1Database; IMPORT_LIMIT?: RateLimit }
 interface Ctx { waitUntil(promise: Promise<unknown>): void }
 
 interface Doc { id: string; pdfSource?: string; pdfAlternates?: string[]; redistributable?: boolean; cover?: string }
@@ -54,6 +58,7 @@ export default {
   async fetch(request: Request, env: Env, ctx: Ctx): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname;
+    if (path === '/api/import') return importLink(request, env.IMPORT_LIMIT);
     if (path.startsWith('/api/') && request.method !== 'GET' && request.method !== 'HEAD') return text(405, 'Method not allowed');
     if (path.startsWith('/api/library/')) return library(request, url, env, ctx);
     let m = /^\/api\/papers\/([a-z0-9-]{1,80})\/pdf$/.exec(path);

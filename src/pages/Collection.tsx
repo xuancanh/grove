@@ -122,7 +122,7 @@ function MyCollection({ id }: { id: string }) {
   if (list === undefined) {
     return (
       <ListPage>
-        <ListHeader back={{ label: 'Your collections', to: '/discover?tab=yours' }} eyebrow="Your collection" title="…" />
+        <ListHeader back={{ label: 'Your reading', to: '/library' }} eyebrow="Your collection" title="…" />
         <ResultList label="Loading"><SkeletonRows count={3} /></ResultList>
       </ListPage>
     );
@@ -190,7 +190,7 @@ function MyCollection({ id }: { id: string }) {
 
   return (
     <ListPage>
-      <ListHeader back={{ label: 'Your collections', to: '/discover?tab=yours' }} eyebrow={`Your collection · ${count}`} title={list.name}
+      <ListHeader back={{ label: 'Your reading', to: '/library' }} eyebrow={`Your collection · ${count}`} title={list.name}
         sub={list.note || undefined}
         phoneAction={<IconButton label="Collection actions" onClick={() => setSheet('menu')} style={{ color: 'var(--accent)' }}><I.more size={20} /></IconButton>}
         right={
@@ -286,7 +286,7 @@ function MyCollection({ id }: { id: string }) {
           <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
             <button type="button" className="press" style={secondaryBtn} onClick={() => setSheet(null)}>Cancel</button>
             <button type="button" className="press" style={{ ...primaryBtn, background: 'var(--tag-beautiful)' }}
-              onClick={async () => { await deleteList(id); navigate('/discover?tab=yours', { replace: true }); }}>
+              onClick={async () => { await deleteList(id); navigate('/library', { replace: true }); }}>
               <I.trash size={15} />Delete
             </button>
           </div>

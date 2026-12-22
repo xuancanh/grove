@@ -275,14 +275,14 @@ export async function createList(name: string, note = '') {
 
 /** One editable copy per public list on this device. Saving again must never overwrite the reader's edits. */
 export async function saveCollectionCopy(source: {
-  id: string; title: string; source: string; series: string; picks: Omit<ListItem, 'addedAt'>[];
+  id: string; title: string; credit: string; series: string; picks: Omit<ListItem, 'addedAt'>[];
 }): Promise<ReadingList> {
   const list = await db.transaction('rw', db.lists, async () => {
     const saved = await db.lists.filter((row) => row.sourceId === source.id).first();
     if (saved) return saved;
     const stamp = now();
     const row: ReadingList = {
-      id: `list-${crypto.randomUUID()}`, sourceId: source.id, name: source.title, note: `${source.source} · ${source.series}`,
+      id: `list-${crypto.randomUUID()}`, sourceId: source.id, name: source.title, note: `${source.credit} · ${source.series}`,
       items: source.picks.map(({ ref, title, by, startAt }) => ({ ref, title, by, startAt, addedAt: stamp })),
       createdAt: stamp, updatedAt: stamp,
     };
@@ -424,6 +424,7 @@ export async function deleteMine(id: string) {
 // ── reading guides Claude wrote for you ──
 
 export const getOwnGuide = (paperId: string) => db.guides.get(paperId);
+export const allOwnGuides = () => db.guides.toArray();
 export const allOwnGuideIds = async () => new Set(await db.guides.toCollection().primaryKeys());
 export async function saveOwnGuide(row: OwnGuide) {
   await db.guides.put(row);

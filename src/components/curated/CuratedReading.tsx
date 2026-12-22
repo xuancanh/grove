@@ -1,4 +1,4 @@
-import { startTransition, useLayoutEffect, useOptimistic, useState } from 'react';
+import { startTransition, useLayoutEffect, useOptimistic, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { availabilityFilters, curated, featured, filters, findCollections, formats, sources, topics, type PublicCollection } from '../../lib/curated';
 import { saveCollectionCopy, type ReadingList } from '../../lib/papers/store';
@@ -22,7 +22,7 @@ function Spotlight() {
   return (
     <FeaturePanel collection={item} featured>
       <div aria-live="polite" aria-atomic="true">
-        <div className="cr-kicker"><I.star size={14} /> {item.source} <span>·</span> {item.series.split(' · ')[0]}</div>
+        <div className="cr-kicker"><I.star size={14} /> {item.credit} <span>·</span> {item.series.split(' · ')[0]}</div>
         <h2>{item.title}</h2>
         <p>{item.scope}</p>
       </div>
@@ -63,6 +63,17 @@ export function CuratedReading({ lists }: { lists: ReadingList[] | null }) {
   const source = sources.find((s) => s === params.get('source')) ?? '';
   const filter = filters.find((f) => f === params.get('filter')) ?? '';
   const limit = Math.min(curated.length, Math.max(PAGE, Math.floor(Number(params.get('limit'))) || PAGE));
+  // On a phone the topics scroll sideways: bring the chosen one into view, also when it came from a link.
+  const topicRow = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const row = topicRow.current;
+    const chosen = row?.querySelector<HTMLElement>('[aria-pressed=true]');
+    if (!row || !chosen) return;
+    // Observed rather than done once: the chips change width when the interface font arrives.
+    const sizes = new ResizeObserver(() => { row.scrollLeft = chosen.offsetLeft - row.offsetLeft - (row.clientWidth - chosen.offsetWidth) / 2; });
+    sizes.observe(chosen);
+    return () => sizes.disconnect();
+  }, [topic]);
   const [saved, setSaved] = useState<ReadingList | null>(null);
   const [error, setError] = useState('');
   const filtered = !!(query.trim() || topic || source || filter);
@@ -90,15 +101,16 @@ export function CuratedReading({ lists }: { lists: ReadingList[] | null }) {
               <option value="">{phone ? 'Source' : 'All sources'}</option>
               {sources.map((s) => <option key={s}>{s}</option>)}
             </SelectField>
-            <SelectField label="Topic" value={topic} onChange={(v) => set('topic', v)}>
-              <option value="">{phone ? 'Topic' : 'All topics'}</option>
-              {topics.map((t) => <option key={t}>{t}</option>)}
-            </SelectField>
             <SelectField label="Format or availability" value={filter} onChange={(v) => set('filter', v)}>
               <option value="">{phone ? 'Filter' : 'All formats'}</option>
               <optgroup label="Format">{formats.map((f) => <option key={f}>{f}</option>)}</optgroup>
               <optgroup label="Availability">{availabilityFilters.map((f) => <option key={f}>{f}</option>)}</optgroup>
             </SelectField>
+        </div>
+        <div ref={topicRow} className="cr-topics" role="group" aria-label="Topic">
+          {['', ...topics].map((t) => (
+            <button key={t} type="button" aria-pressed={topic === t} onClick={() => set('topic', t)}>{t || 'All topics'}</button>
+          ))}
         </div>
         {filter === openFiles && <p className="cr-filter-note">
           Includes free files and ebooks sold without DRM. Canadian editions are marked separately.
@@ -113,7 +125,7 @@ export function CuratedReading({ lists }: { lists: ReadingList[] | null }) {
         {error && <div role="alert" className="cr-error">{error}</div>}
         {matches.length === 0 ? (
           <ListMessage title="No collections found" sub="Try another title or author, or look in the full libraries."
-            action={<Link className="cr-text-link" to="/discover?tab=libraries">Browse all libraries <I.arrowRight size={15} /></Link>} />
+            action={<Link className="cr-text-link" to="/library?tab=libraries">See the free libraries <I.arrowRight size={15} /></Link>} />
         ) : (
           <div className="cr-grid">
             {matches.slice(0, limit).map((c) => {

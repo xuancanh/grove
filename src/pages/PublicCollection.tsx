@@ -210,7 +210,7 @@ export default function PublicCollectionPage({ collection }: { collection: Publi
           <I.back size={16} /> Discover
         </Link>
         <FeaturePanel collection={collection}>
-          <div className="cr-kicker">{collection.source} <span>·</span> {collection.excerpt ?? collection.count}</div>
+          <div className="cr-kicker">{collection.credit} <span>·</span> {collection.excerpt ?? collection.count}</div>
           <h1>{collection.title}</h1>
           <p>{collection.series}</p>
           <div className="cr-actions">
@@ -230,7 +230,7 @@ export default function PublicCollectionPage({ collection }: { collection: Publi
               <h2>About this list</h2>
               <p>{collection.scope}</p>
               <div className="cr-source-summary">
-                <a href={collection.url} target="_blank" rel="noreferrer">View original list <span aria-hidden>↗</span></a>
+                <a href={collection.url} target="_blank" rel="noreferrer">{collection.credit === collection.source ? 'View original list' : `Visit ${collection.source}`} <span aria-hidden>↗</span></a>
                 <span>{availabilityLabel(collection)}</span>
               </div>
               {collection.access['Buy ebook'] && <details>
@@ -243,7 +243,7 @@ export default function PublicCollectionPage({ collection }: { collection: Publi
             </div>
             <div className="cr-tags">
               <Link to={'/discover?topic=' + encodeURIComponent(collection.topic)}>{collection.topic}</Link>
-              <Link to={'/discover?source=' + encodeURIComponent(collection.source)}>{collection.source}</Link>
+              <Link to={'/discover?source=' + encodeURIComponent(collection.credit)}>{collection.credit}</Link>
             </div>
           </aside>
         </div>

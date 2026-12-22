@@ -32,7 +32,7 @@ export function MyPapers({ title = 'Your papers', onUpload, headingStyle }: { ti
       <div style={{ display: 'flex', alignItems: 'baseline', gap: '2px 10px', marginBottom: 10, flexWrap: 'wrap' }}>
         <h2 id="my-papers" style={{ fontFamily: 'var(--read)', fontWeight: 400, fontSize: 21, margin: 0, ...headingStyle }}>{title}</h2>
         <button type="button" className="press" onClick={onUpload} style={{ marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 5, height: 32, border: 'none', background: 'none', color: 'var(--accent)', fontSize: 13, fontWeight: 600, padding: 0 }}>
-          <I.upload size={15} /> Upload a paper
+          <I.upload size={15} /> Add a paper
         </button>
       </div>
       <div className="gk-ui">

@@ -57,7 +57,7 @@ export default function BookPage({ openAI }: { openAI: (init?: AiInit) => void }
   const addBook = async () => {
     await api.addToLibrary(bookId);
     await refreshLibrary();
-    flash('Added to your library');
+    flash('Added to your shelves');
   };
 
   /** Reading a book adds it to the library, so the place and highlights are kept. */
@@ -109,7 +109,7 @@ export default function BookPage({ openAI }: { openAI: (init?: AiInit) => void }
           sub={error}
           action={<span style={{ display: 'flex', gap: 10, flexWrap: 'wrap', justifyContent: 'center' }}>
             <button style={primaryBtn} onClick={() => { setError(''); setAttempt((n) => n + 1); }}><I.refresh size={15} /> Try again</button>
-            <button style={secondaryBtn} onClick={() => navigate('/library')}>Your library</button>
+            <button style={secondaryBtn} onClick={() => navigate('/library')}>Your reading</button>
           </span>}
         />
       </div>

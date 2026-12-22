@@ -5,15 +5,18 @@ import { australianEdition, ebookDetails, fadedPage } from './ebooks';
 import { accessFor, entryFilter, hasOpenFile, matchesAccess, openFiles, type Access } from './links';
 import { published } from './published';
 import { recommendations } from './recommendations';
+import { rolls, shelves } from './shelves';
 import { software } from './software';
 import { systems } from './systems';
-import { volumesFor, type ReadingPick, type Selection } from './types';
+import { topics, volumesFor, type ReadingPick, type Selection } from './types';
 
 export { topics, type Topic, type ReadingPick } from './types';
 
 export interface PublicCollection extends Selection {
   count: string;
   format: NonNullable<Selection['format']>;
+  /** Who chose the works: the publisher of the original list, or Grove. */
+  credit: string;
   inGrove: number;
   downloadable: number;
   access: Partial<Record<Access, number>>;
@@ -22,6 +25,25 @@ export interface PublicCollection extends Selection {
 export function isPaper({ ref }: ReadingPick) {
   return ref.startsWith('source:') || (ref.startsWith('paper:') && paperById(ref.slice(6))?.kind !== 'book');
 }
+
+/**
+ * Lists Grove put together itself. Their `source` is where the subject lives (a venue, a library, a course), not a
+ * list anyone there published, so the pages credit Grove and link to the source only as further reading.
+ */
+const groveMade = new Set([
+  'ai-ml-foundations', 'distributed-theory-consensus', 'open-math-cs', 'modern-drm-free-scifi',
+  'gothic-weird-fiction', 'classic-autobiographies', 'western-epic-poetry', 'political-economy-classics',
+  'classics-of-psychology', 'deep-learning-architectures', 'early-science-fiction', 'classic-detective-mystery',
+  'ancient-historians', 'landmarks-of-science', 'essential-poetry', 'classic-essays-criticism',
+  'classic-biographies', 'reinforcement-learning-planning', 'computer-vision-generative-ai', 'reliability-observability-verification',
+  'natural-history-exploration', 'large-language-models', 'networking-cloud-clusters', 'classic-drama',
+  'ml-systems-infrastructure', 'cloud-storage-distributed-sql', 'drm-free-software-classics', 'vector-search-retrieval',
+  'stream-batch-dataflow', 'classic-short-fiction', 'open-ai-ml-textbooks', 'caching-indexing-structures',
+  'classic-fantasy-folklore', 'hardboiled-noir-espionage', 'security-runtimes-p2p', 'cmu-15721-advanced-db',
+  'revolutions-modern-history', 'american-civic-thought', 'open-systems-engineering-books',
+  ...shelves.filter((l) => !rolls.has(l.id)).map((l) => l.id),
+]);
+export const groveCredit = 'Selected by Grove';
 
 function collection(list: Selection): PublicCollection {
   const { picks } = list;
@@ -33,32 +55,36 @@ function collection(list: Selection): PublicCollection {
   }
   return {
     ...list, access, format,
+    credit: groveMade.has(list.id) ? groveCredit : list.source,
     count: `${picks.length} ${format.toLowerCase()}`,
     inGrove: access['In Grove'] ?? 0,
     downloadable: picks.filter((p) => hasOpenFile(p.ref)).length,
   };
 }
 
-// Interleave all 13 standard topics across the Discover grid. Never change the sequence within a source.
-const all = [...published, ...canons, ...systems, ...ai, ...recommendations, software].map(collection);
+// Interleave the topics across the Discover grid. Never change the sequence within a source.
+const all = [...published, ...canons, ...systems, ...ai, ...recommendations, software, ...shelves].map(collection);
 const byId = new Map(all.map((list) => [list.id, list]));
 if (byId.size !== all.length) throw new Error('Duplicate reading list ID');
+for (const id of groveMade) if (!byId.has(id)) throw new Error(`Unknown reading list: ${id}`);
 export const curatedById = (id: string) => byId.get(id);
 const front = [
-  // First 13 cards: all 13 standard topics represented once
+  // The first cards show every topic once
   'ai-ml-foundations', 'distributed-theory-consensus', 'columbia-lit-hum',
   'st-johns-philosophy', 'loc-america', 'open-math-cs',
   'modern-drm-free-scifi', 'gothic-weird-fiction', 'classic-autobiographies',
   'western-epic-poetry', 'political-economy-classics', 'guardian-nonfiction',
-  'classics-of-psychology',
-  // Second wave across all 13 topics
+  'classics-of-psychology', 'childrens-classics', 'sacred-texts', 'voyages-of-exploration',
+  'writings-on-art', 'classic-cookery', 'writing-and-language',
+  // A second wave across the topics
   'deep-learning-architectures', 'red-book-databases', 'guardian-novels',
   'early-science-fiction', 'classic-detective-mystery', 'ancient-historians',
   'landmarks-of-science', 'yale-plsc-114', 'core-econ',
   'essential-poetry', 'classic-essays-criticism', 'five-books-behavioral-science',
-  'classic-biographies',
+  'classic-biographies', 'newbery-medal-1920s', 'pulitzer-novels-1920s', 'myths-legends', 'classic-travel-writing',
+  'design-and-architecture', 'history-of-medicine', 'education-classics',
   // Remaining collections
-  'reinforcement-learning-planning', 'mit-65840-spring-2026', 'penguin-classics',
+  'guardian-novels-2026', 'reinforcement-learning-planning', 'mit-65840-spring-2026', 'penguin-classics',
   'computer-vision-generative-ai', 'reliability-observability-verification', 'natural-history-exploration',
   'large-language-models', 'networking-cloud-clusters', 'classic-drama',
   'ml-systems-infrastructure', 'cloud-storage-distributed-sql', 'drm-free-software-classics',
@@ -74,11 +100,17 @@ function requireList(id: string) {
   if (!entry) throw new Error(`Unknown reading list: ${id}`);
   return entry;
 }
-export const curated = [...new Set([...front, ...byId.keys()])].map(requireList);
+/** One list per topic at a time, so the rest of the grid keeps its variety. */
+function interleave(lists: PublicCollection[]) {
+  const groups = topics.map((topic) => lists.filter((l) => l.topic === topic));
+  return lists.flatMap((_, i) => groups.flatMap((g) => g[i] ?? []));
+}
+export const curated = [...front.map(requireList), ...interleave(all.filter((l) => !front.includes(l.id)))];
 export const featured = [
-  'ai-ml-foundations', 'distributed-theory-consensus', 'deep-learning-architectures', 'columbia-lit-hum', 'modern-drm-free-scifi',
+  'guardian-novels-2026', 'distributed-theory-consensus', 'myths-legends', 'ai-ml-foundations', 'voyages-of-exploration',
 ].map(requireList);
-export const sources = [...new Set(curated.map((c) => c.source))].sort();
+/** Who made the lists: Grove first, then every publisher. */
+export const sources = [groveCredit, ...[...new Set(curated.map((c) => c.credit))].filter((c) => c !== groveCredit).sort()];
 export const formats = ['Books', 'Papers', 'Short stories'] as const;
 export const availabilityFilters = ['In Grove', openFiles, 'All free', 'Ebook stores'] as const;
 export const filters = [...formats, ...availabilityFilters];
@@ -137,7 +169,7 @@ export function findCollections(query: string, topic = '', source = '', filter =
   const availability = entryFilter(filter);
   return curated.filter((c) => {
     if (topic && c.topic !== topic) return false;
-    if (source && c.source !== source) return false;
+    if (source && c.source !== source && c.credit !== source) return false;
     if (filter === 'In Grove' && !c.inGrove) return false;
     if (filter === openFiles && !c.downloadable) return false;
     if (filter === 'All free' && c.inGrove + (c.access['Free online'] ?? 0) !== c.picks.length) return false;

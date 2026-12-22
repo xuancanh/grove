@@ -13,6 +13,7 @@ export interface WikiSummary { title: string; extract: string; url: string; thum
 
 export const termKey = (t: string) => t.toLowerCase().replace(/\([^)]*\)/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
 
+/** Every term of every shipped guide, for looking a word up. The Glossary page shows only the reader's own (my-glossary.ts). */
 let glossary: Promise<GlossaryTerm[]> | null = null;
 export const loadGlossary = (): Promise<GlossaryTerm[]> => (glossary ??= fetch('/glossary.json')
   .then((r) => (r.ok ? (r.json() as Promise<GlossaryTerm[]>) : []))

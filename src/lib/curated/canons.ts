@@ -8,8 +8,8 @@ export const canons: Selection[] = [
   {
     id: 'columbia-lit-hum', title: 'Literature Humanities', topic: 'Literature & fiction',
     source: 'Columbia University', series: 'Core Curriculum · Classics selection',
-    url: 'https://www.college.columbia.edu/core/classes/lit-hum',
-    scope: 'Fifteen foundational works from Columbia’s Literature Humanities sequence, moving chronologically from Homer to Virginia Woolf. All open directly in Grove.',
+    url: 'https://www.college.columbia.edu/core-curriculum/lit-hum-texts-1937-2020',
+    scope: 'Fifteen works Columbia has taught in Literature Humanities since 1937, moving chronologically from Homer to Virginia Woolf. All open directly in Grove.',
     picks: list(
       'iliad', 'odyssey', 'oresteia', 'oedipusTrilogy', 'medea', 'aeneid', 'ovid',
       'augustineConfessions', 'divine', 'donQuixote', 'kingLear', 'montaigneEssays',
@@ -52,7 +52,7 @@ export const canons: Selection[] = [
     id: 'classic-fantasy-folklore', title: 'Classic Fantasy & Fairy Tales', topic: 'Science fiction & fantasy',
     source: 'Standard Ebooks', series: 'Fantasy & folklore',
     url: 'https://standardebooks.org/subjects/fantasy',
-    scope: 'Ten enduring works of fantasy, folklore, and imaginative fiction. Nine open directly in Grove, and C. S. Lewis is available DRM-free and via Faded Page.',
+    scope: 'Ten enduring works of fantasy, folklore, and imaginative fiction. Nine open directly in Grove, and C. S. Lewis is in ebook stores and, in Canada, on Faded Page.',
     picks: list(
       'grimmsFairyTales', 'phantastes', 'alice', 'throughTheLookingGlass', 'oz',
       'peterPan', 'willows', 'garden', 'lolly', 'lion',
@@ -91,7 +91,7 @@ export const canons: Selection[] = [
   {
     id: 'western-epic-poetry', title: 'Great Epic Poetry', topic: 'Poetry & drama',
     source: 'Harvard Classics', series: 'Epic & narrative verse',
-    url: 'https://standardebooks.org/collections/the-harvard-classics',
+    url: 'https://en.wikipedia.org/wiki/Harvard_Classics',
     scope: 'Ten monumental narrative and epic poems from antiquity through the nineteenth century. All ten open directly in Grove.',
     picks: list(
       'iliad', 'odyssey', 'aeneid', 'ovid', 'beowulf',
@@ -183,11 +183,11 @@ export const canons: Selection[] = [
   {
     id: 'american-civic-thought', title: 'Foundations of American Civic Thought', topic: 'Politics & society',
     source: 'Columbia University', series: 'Contemporary Civilization · American texts',
-    url: 'https://www.college.columbia.edu/core/classes/cc',
-    scope: 'Nine defining texts of American political, constitutional, and social thought, from Thomas Paine and the Federalist Papers to James Baldwin.',
+    url: 'https://www.college.columbia.edu/core-curriculum/classes/contemporary-civilization',
+    scope: 'Eight defining texts of American political, constitutional, and social thought, from Thomas Paine and the Federalist Papers to James Baldwin.',
     picks: list(
       'commonSense', 'federalistPapers', 'democracy1', 'douglass', 'walden',
-      'domesticMannersOfTheAmericans', 'souls', 'notesOfANativeSon', 'openSocietyAndItsEnemies',
+      'domesticMannersOfTheAmericans', 'souls', 'notesOfANativeSon',
     ),
   },
   {
@@ -224,7 +224,7 @@ export const canons: Selection[] = [
     id: 'open-math-cs', title: 'Open Mathematics for CS & Data Science', topic: 'Science & math',
     source: 'Open Textbook Library', series: 'Free university textbooks',
     url: 'https://open.umn.edu/opentextbooks/subjects/mathematics',
-    scope: 'Twelve free university textbooks covering discrete math, proofs, linear algebra, probability, optimization, and information theory. Six open directly as PDFs in Grove.',
+    scope: 'Twelve free university textbooks covering discrete math, proofs, linear algebra, probability, optimization, and information theory. Seven open directly as PDFs in Grove.',
     picks: labelled([
       ['paper:book-mcs', 'Discrete Math & Proofs'],
       ['paper:book-book-of-proof', 'Mathematical Proofs'],

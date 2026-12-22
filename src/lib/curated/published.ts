@@ -9,6 +9,25 @@ const lecture = (number: string, item: ReadingPick): ReadingPick => ({ ...item, 
 
 export const published: Selection[] = [
   {
+    id: 'guardian-novels-2026', title: 'The 100 best novels of all time', topic: 'Literature & fiction',
+    source: 'The Guardian', series: 'Poll of authors & critics · 2026',
+    url: 'https://www.theguardian.com/books/ng-interactive/2026/may/12/the-100-best-novels-of-all-time',
+    scope: 'The full ranking from May 2026, with the paper’s later corrections: The Stranger (The Outsider) enters at 71 and My Ántonia moves up to 78.',
+    ranked: true,
+    picks: ordered(
+      'middlemarch', 'beloved', 'ulysses', 'toTheLighthouse', 'inSearchOfLostTime', 'anna', 'warAndPeace', 'eyre', 'pride', 'madameBovary',
+      'gatsby', 'bleakHouse', 'emma', 'dalloway', 'moby', 'book1984', 'oneHundredYearsOfSolitude', 'persuasion', 'tristram', 'heights',
+      'portraitOfALady', 'thingsFallApart', 'midnightsChildren', 'remainsOfTheDay', 'lolita', 'donQuixote', 'trial', 'karamazov', 'paleFire', 'frankenstein',
+      'primeOfMissJeanBrodie', 'godOfSmallThings', 'copperfield', 'wolfHall', 'greatExpectations', 'handmaidsTale', 'invisibleMan', 'innocence', 'theirEyesWereWatchingGod', 'songOfSolomon',
+      'darkness', 'magicMountain', 'housekeeping', 'giovannisRoom', 'goldenNotebook', 'leopard', 'vanity', 'metamorphosis', 'fineBalance', 'wideSargassoSea',
+      'myBrilliantFriend', 'golden', 'transitOfVenus', 'orlando', 'waves', 'mansfieldPark', 'fury', 'disgrace', 'neverLetMeGo', 'howardsEnd',
+      'ringsOfSaturn', 'halfOfAYellowSun', 'whiteTeeth', 'soldier', 'colorPurple', 'masterAndMargarita', 'manWithoutQualities', 'bloodMeridian', 'crime', 'jude',
+      'stranger', 'kindred', 'ourMutualFriend', 'austerlitz', 'nervousConditions', 'bluestEye', 'dracula', 'myAntonia', 'rainbow', 'houseForMrBiswas',
+      'goTellItOnTheMountain', 'rebecca', 'buddenbrooks', 'endOfTheAffair', 'farewellToArms', 'talentedMrRipley', 'vegetarian', 'turnOfTheScrew', 'lineOfBeauty', 'ragtime',
+      'leftHandOfDarkness', 'jacobsRoom', 'lifeAndFate', 'sentimentalEducation', 'invisibleCities', 'knownWorld', 'returnOfTheNative', 'pedroParamo', 'catch22', 'road',
+    ),
+  },
+  {
     id: 'guardian-novels', title: 'The 100 best novels written in English', topic: 'Literature & fiction',
     source: 'The Guardian', series: 'Robert McCrum · 2015',
     url: 'https://www.theguardian.com/books/2015/aug/17/the-100-best-novels-written-in-english-the-full-list',

@@ -54,7 +54,7 @@ export default function Classics() {
 
   return (
     <ListPage>
-      <ListHeader back={{ label: 'Libraries', to: '/discover?tab=libraries' }} eyebrow={`Collection · ${meta.count}`} title={meta.title}
+      <ListHeader back={{ label: 'Libraries', to: '/library?tab=libraries' }} eyebrow={`Collection · ${meta.count}`} title={meta.title}
         sub="Every book in Project Gutenberg. Public domain in the USA; check your country's rules before downloading."
         source={{ label: 'Support Project Gutenberg', url: 'https://www.gutenberg.org/donate/' }} />
 

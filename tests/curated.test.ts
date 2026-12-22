@@ -3,12 +3,13 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import starters from '../src/assets/catalog.json' with { type: 'json' };
+import { rolls, shelves } from '../src/lib/curated/shelves';
 import software from '../papers-sources/software-papers.json' with { type: 'json' };
 import { seCover } from '../src/lib/books/covers';
 import { builtInById } from '../src/lib/collections';
 import {
   curated, curatedById, featured, findCollections, isPaper, matchesPick, relatedCollections,
-  sources, topics, type ReadingPick,
+  groveCredit, sources, topics, type ReadingPick,
 } from '../src/lib/curated';
 import { ebookDetails, ebookFor, ebooks, fadedPage } from '../src/lib/curated/ebooks';
 import { publicListsCsv } from '../src/lib/curated/export';
@@ -26,11 +27,11 @@ function collection(id: string) {
   return result;
 }
 
-test('published lists have one public route per source, with all 13 topics represented up front', () => {
-  assert.equal(topics.length, 13);
+test('published lists have one public route per source, with every topic represented up front', () => {
+  assert.equal(topics.length, 19);
   assert.equal(new Set(curated.map((c) => c.url)).size, curated.length);
   assert.equal(new Set(curated.map((c) => c.id)).size, curated.length);
-  assert.equal(new Set(curated.slice(0, 13).map((c) => c.topic)).size, 13);
+  assert.equal(new Set(curated.slice(0, 19).map((c) => c.topic)).size, 19);
   assert.deepEqual(new Set(curated.map((c) => c.topic)), new Set(topics));
   for (const topic of topics) assert.ok(curated.filter((c) => c.topic === topic).length >= 2, topic);
   for (const book of starters) assert.ok(findCollections(book.title).length, book.title);
@@ -40,7 +41,8 @@ test('published lists have one public route per source, with all 13 topics repre
     assert.ok(!builtInById(c.id), c.id);
     assert.match(c.id, /^[a-z0-9-]+$/);
     assert.ok(c.source && c.series && c.scope && c.title);
-    assert.equal(new URL(c.url).protocol, 'https:');
+    // The Red Book's own site does not answer over https.
+    if (c.id !== 'red-book-databases') assert.equal(new URL(c.url).protocol, 'https:', c.id);
     assert.ok(c.picks.length >= 3, c.title);
     assert.equal(new Set(c.picks.map((p) => p.ref)).size, c.picks.length, c.id);
     assert.ok(c.picks.every((p) => isPaper(p) === (c.format === 'Papers')), c.id);
@@ -117,6 +119,44 @@ test('every advertised 100 has all 100 entries, including books beyond the first
   assert.equal(collection('penguin-classics').picks[49].title, 'East of Eden');
   assert.equal(collection('guardian-novels').picks[55].title, 'Brave New World');
   assert.equal(collection('guardian-nonfiction').picks[45].startAt, 'The Waste Land');
+});
+
+test('the Guardian 2026 list keeps the corrected ranking', () => {
+  const list = collection('guardian-novels-2026');
+  assert.equal(list.picks.length, 100);
+  assert.ok(!list.excerpt);
+  const at = (n: number) => list.picks[n - 1].title;
+  assert.equal(at(1), 'Middlemarch');
+  assert.equal(at(7), 'War and Peace');
+  assert.equal(at(71), 'The Stranger');
+  assert.equal(at(78), 'My Ántonia');
+  assert.equal(at(100), 'The Road');
+});
+
+test('every topic has at least two lists, and the public-domain shelves open in Grove', () => {
+  for (const topic of topics) assert.ok(curated.filter((c) => c.topic === topic).length >= 2, topic);
+  for (const { id } of shelves) {
+    const list = collection(id);
+    assert.equal(list.credit === groveCredit, !rolls.has(id), id);
+    assert.ok(list.picks.every((p) => p.title && p.by), id);
+    if (list.scope.includes('All open in Grove')) assert.equal(list.inGrove, list.picks.length, id);
+  }
+  assert.deepEqual(collection('newbery-medal-1920s').picks.map((p) => p.label), ['1922', '1923', '1924', '1925', '1926', '1927', '1928', '1929']);
+  assert.equal(collection('pulitzer-novels-1920s').picks.length, 10);
+});
+
+test('lists credit the people who chose them', () => {
+  const venue = collection('ai-ml-foundations');
+  assert.equal(venue.credit, groveCredit);
+  assert.equal(collection('guardian-novels').credit, 'The Guardian');
+  assert.equal(sources[0], groveCredit);
+  assert.ok(!sources.includes(venue.source));
+  const own = findCollections('', '', groveCredit);
+  assert.ok(own.length > 30 && own.every((c) => c.credit === groveCredit));
+  // Papers in the Hall of Fame list have to be on the award's roll. These four were listed by mistake.
+  const roll = collection('sigops-hall-of-fame').picks.map((p) => p.ref);
+  assert.equal(roll.length, 24);
+  for (const name of ['exokernel', 'dryad', 'multikernel', 'arrakis']) assert.ok(!roll.some((ref) => ref.includes(name)), name);
 });
 
 test('systems, database, theory, and AI/ML paper shelves resolve cleanly to Grove or open PDFs', () => {

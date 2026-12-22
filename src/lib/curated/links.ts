@@ -169,7 +169,7 @@ const linked = {
   // Classical ML, statistical learning, RL, computer vision & 3D/science open PDFs
   svm: {
     title: 'Support-Vector Networks',
-    by: 'Corinna Cortes and Vladimir Vapnik', url: 'https://www.cs.columbia.edu/~coms6998-10/papers/cortes-vapnik95.pdf',
+    by: 'Corinna Cortes and Vladimir Vapnik', url: 'https://link.springer.com/content/pdf/10.1007/BF00994018.pdf',
   },
   randomForests: {
     title: 'Random Forests',

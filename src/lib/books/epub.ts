@@ -185,7 +185,7 @@ function resolvePath(base: string, href: string): string {
 const dirOf = (path: string) => (path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '');
 const fragmentOf = (href: string) => (href.includes('#') ? href.slice(href.indexOf('#') + 1) : '');
 
-interface TocEntry { file: string; fragment: string; label: string; depth: number }
+export interface TocEntry { file: string; fragment: string; label: string; depth: number }
 
 /** Document types that are never reading matter. */
 const SKIP_TYPES = new Set([
@@ -317,12 +317,17 @@ export function parseEpub(bytes: Uint8Array): EpubBook {
   }
   if (spine.length === 0) throw new Error('This EPUB has no readable chapters in its spine.');
 
-  // Every document to blocks.
+  const documents = spine.flatMap((path) => { const src = read(path); return src == null ? [] : [{ path, src }]; });
+  return bookFromDocuments(documents, toc, { title, author, language, year, summary });
+}
+
+/** The reading documents of a book, in order, to chapters in the import format. Shared with MOBI files (mobi.ts). */
+export function bookFromDocuments(
+  documents: { path: string; src: string }[], toc: TocEntry[], meta: Pick<EpubBook, 'title' | 'author' | 'language' | 'year' | 'summary'>,
+): EpubBook {
   const blocks: Block[] = [];
   const docStart = new Map<string, number>();
-  for (const path of spine) {
-    const src = read(path);
-    if (src == null) continue;
+  for (const { path, src } of documents) {
     const found = extractBlocks(parseXml(src));
     // Documents with nothing to read (a cover, a title page) must not lend their contents label to the next one.
     if (found.length) docStart.set(path, blocks.length);
@@ -335,8 +340,8 @@ export function parseEpub(bytes: Uint8Array): EpubBook {
   const first = startIdx >= 0 ? startIdx + 1 : 0;
   const last = endIdx > first ? endIdx : blocks.length;
 
-  const chapters = buildChapters(blocks, first, last, toc, docStart, title);
-  if (chapters.length === 0) throw new Error('No readable text was found in this EPUB.');
+  const chapters = buildChapters(blocks, first, last, toc, docStart, meta.title);
+  if (chapters.length === 0) throw new Error('No readable text was found in this book.');
 
   const text = chapters
     .map((c) => `# ${c.title}\n\n${c.paragraphs.map(escapeBody).join('\n\n')}`)
@@ -344,7 +349,7 @@ export function parseEpub(bytes: Uint8Array): EpubBook {
   // Report what the importer will actually make of it.
   const parsed = importText(text);
   return {
-    title, author, language, year, summary, text,
+    ...meta, text,
     chapters: parsed.map((c) => ({ title: c.title, paragraphs: c.paragraphs.length, words: c.paragraphs.flat().join(' ').split(/\s+/).length })),
   };
 }

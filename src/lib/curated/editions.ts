@@ -4,6 +4,15 @@ const se = (slug: string, title: string, by: string, words: number) => ({ ref: `
 const pg = (id: number, title: string, by: string) => ({ ref: `pg:${id}`, title, by });
 
 export const editions = {
+  inSearchOfLostTime: se('marcel-proust/in-search-of-lost-time/c-k-scott-moncrieff', 'In Search of Lost Time', 'Marcel Proust', 1215694),
+  jacobsRoom: pg(5670, 'Jacob’s Room', 'Virginia Woolf'),
+  magicMountain: se('thomas-mann/the-magic-mountain/h-t-lowe-porter', 'The Magic Mountain', 'Thomas Mann', 326128),
+  mansfieldPark: se('jane-austen/mansfield-park', 'Mansfield Park', 'Jane Austen', 159867),
+  myAntonia: se('willa-cather/my-antonia', 'My Ántonia', 'Willa Cather', 81493),
+  ourMutualFriend: se('charles-dickens/our-mutual-friend', 'Our Mutual Friend', 'Charles Dickens', 326054),
+  portraitOfALady: se('henry-james/the-portrait-of-a-lady', 'The Portrait of a Lady', 'Henry James', 231896),
+  sentimentalEducation: se('gustave-flaubert/sentimental-education/m-walter-dunne', 'Sentimental Education', 'Gustave Flaubert', 172511),
+  trial: pg(7849, 'The Trial', 'Franz Kafka'),
   ackroyd: se('agatha-christie/the-murder-of-roger-ackroyd', 'The Murder of Roger Ackroyd', 'Agatha Christie', 70089),
   adventuresOfSherlockHolmes: se('arthur-conan-doyle/the-adventures-of-sherlock-holmes', 'The Adventures of Sherlock Holmes', 'Arthur Conan Doyle', 104582),
   aeneid: se('virgil/the-aeneid/john-dryden', 'The Aeneid', 'Virgil', 107548),

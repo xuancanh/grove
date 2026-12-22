@@ -26,7 +26,7 @@ export function CollectionCard({ collection, saved, onSave, query = '', availabi
       <Link to={`/c/${collection.id}`} state={from}>
         <ShelfArt topic={collection.topic} preview={preview} />
         <div className="cr-card-copy">
-          <div className="cr-meta"><span>{collection.source}</span><span>{collection.excerpt ?? collection.count}</span></div>
+          <div className="cr-meta"><span>{collection.credit}</span><span>{collection.excerpt ?? collection.count}</span></div>
           <h3>{collection.title}</h3>
           <p>{matched ? <>Includes <strong>{matched.startAt || matched.title}</strong> by {matched.by}</> : titles.join(' · ')}</p>
         </div>

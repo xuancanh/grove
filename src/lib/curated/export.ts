@@ -19,8 +19,8 @@ function edition(ref: string) {
 /** The export always uses public records, with one row per original position even for multi-volume sets. */
 export function publicListsCsv(lists: PublicCollection[]) {
   const rows = [
-    ['Source', 'List', 'Series', 'Coverage', 'Topic', 'Position', 'Section', 'Label', 'Title', 'Author',
-      'Access', 'Edition', 'Open EPUB/PDF', 'Reading links', 'Goodreads', 'Original list', 'Free EPUB/PDF in Canada (Faded Page)',
+    ['Selected by', 'Source', 'List', 'Series', 'Coverage', 'Topic', 'Position', 'Section', 'Label', 'Title', 'Author',
+      'Access', 'Edition', 'Open EPUB/PDF', 'Reading links', 'Goodreads', 'Source link', 'Free EPUB/PDF in Canada (Faded Page)',
       'Free edition in Australia (Project Gutenberg Australia)', 'Australian format'],
   ];
   for (const list of lists) {
@@ -30,7 +30,7 @@ export function publicListsCsv(lists: PublicCollection[]) {
       const canadian = parts.map((p) => fadedPage(p.ref)).filter(Boolean).join(' | ');
       const australian = parts.map((p) => australianEdition(p.ref)).filter((file) => file !== undefined);
       rows.push([
-        list.source, list.title, list.series, list.excerpt ?? list.count, list.topic, String(item.position ?? index + 1),
+        list.credit === list.source ? list.source : 'Grove', list.source, list.title, list.series, list.excerpt ?? list.count, list.topic, String(item.position ?? index + 1),
         item.section ?? '', item.label ?? '', item.startAt || item.title, item.by,
         [...new Set(entries.map((e) => e.action))].join(' | '),
         [...new Set(entries.map((e) => e.source))].join(' | '),

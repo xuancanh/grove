@@ -20,6 +20,12 @@ const palette: Record<Topic, [string, string, string]> = {
   Psychology: ['#563147', '#cda3b2', '#e7c796'],
   'Science & math': ['#183f51', '#9ec2d2', '#efdeba'],
   'Science fiction & fantasy': ['#3e3557', '#b8add0', '#e4c3a2'],
+  'Art & music': ['#5a2f45', '#d9b3bd', '#efc9a0'],
+  'Children & young adult': ['#2f5560', '#b9d3c6', '#f4d58c'],
+  'Food & health': ['#5b4a24', '#d3c79a', '#f0c987'],
+  'Language & education': ['#33424f', '#b4c0c6', '#e8cf9c'],
+  'Religion & mythology': ['#54321f', '#d6b896', '#f2cf87'],
+  'Travel & adventure': ['#1f4a44', '#9fc4b4', '#f0cd93'],
 };
 
 function colors(topic: Topic) {

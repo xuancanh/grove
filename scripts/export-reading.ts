@@ -1,5 +1,5 @@
 /** Run with node --import tsx scripts/export-reading.ts [--csv]. Writes to stdout. */
-import { curated, sources, topics } from '../src/lib/curated/index';
+import { curated, topics } from '../src/lib/curated/index';
 import { publicListsCsv } from '../src/lib/curated/export';
 
 function sourceIndex() {
@@ -9,16 +9,16 @@ function sourceIndex() {
   return [
     '# Grove reading lists',
     '',
-    `${lists.length} public lists across ${topics.length} topics from ${sources.length} sources, with ${total} entries in published order.`,
+    `${lists.length} public lists across ${topics.length} topics with ${total} entries. ${lists.filter((c) => c.credit === c.source).length} follow a list or syllabus someone published. Grove selected the other ${lists.filter((c) => c.credit !== c.source).length}.`,
     'A work can appear on more than one published list. A multi-volume work uses one position when the source lists it as a set.',
     '',
-    'Follow a title to the original publication. Use the path in the last column to open the list in Grove.',
+    'A title links to the original list, or for a Grove selection to the venue or library its subject comes from. Use the path in the last column to open the list in Grove.',
     'Editions outside Grove link directly to DRM-free or watermarked stores where available, alongside regional public-domain archives.',
     '',
-    '| Topic | Original publication | Source | Series | Coverage | In Grove | Grove path |',
-    '| --- | --- | --- | --- | --- | ---: | --- |',
+    '| Topic | List | Selected by | Source | Series | Coverage | In Grove | Grove path |',
+    '| --- | --- | --- | --- | --- | --- | ---: | --- |',
     ...lists.map((c) =>
-      `| ${c.topic} | [${c.title}](${c.url}) | ${c.source} | ${c.series} | ${c.excerpt ?? c.count} | ${c.inGrove} | \`/c/${c.id}\` |`),
+      `| ${c.topic} | [${c.title}](${c.url}) | ${c.credit === c.source ? c.source : 'Grove'} | ${c.source} | ${c.series} | ${c.excerpt ?? c.count} | ${c.inGrove} | \`/c/${c.id}\` |`),
     '',
     '## How to read the catalog',
     '',

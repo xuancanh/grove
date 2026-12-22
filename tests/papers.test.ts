@@ -4,9 +4,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import catalog from '../src/assets/papers.json' with { type: 'json' };
 import {
-  _resetPapersDb, addAnnotation, allStates, annotationsFor, createList, deleteAnnotation, getList, getNote, getState,
+  _resetPapersDb, addAnnotation, allStates, annotationsFor, createList, deleteAnnotation, deleteList, getList, getNote, getState,
   moveAliasedPapers, notesMarkdown, recordProgress, saveNote, setInList, setStatus, toPageRects, updateAnnotation,
+  type MinePaper,
 } from '../src/lib/papers/store';
+import { readingPapers } from '../src/lib/papers/reading';
 
 test('catalog: unique ids, known topics, PDF sources are web addresses (the worker fetches them server-side) and public facts only', () => {
   const ids = new Set(catalog.papers.map((p) => p.id));
@@ -145,4 +147,45 @@ test('ReadableStream async iteration works with the polyfill (Safari lacks it)',
     if (saved) Object.defineProperty(ReadableStream.prototype, Symbol.asyncIterator, saved);
     if (savedValues) Object.defineProperty(ReadableStream.prototype, 'values', savedValues);
   }
+});
+
+test('the glossary starts empty and follows the papers on the reading list and in collections', async () => {
+  const { followGlossary, loadMyGlossary } = await import('../src/lib/my-glossary');
+  const realFetch = globalThis.fetch;
+  let fetched = 0;
+  globalThis.fetch = (async () => { fetched++; return new Response(JSON.stringify([
+    { term: 'Lease', key: 'lease', uses: [{ id: 'gfs-2003', meaning: 'a' }, { id: 'chubby-2006', meaning: 'b' }] },
+    { term: 'Tablet', key: 'tablet', uses: [{ id: 'bigtable-2006', meaning: 'c' }] },
+  ])); }) as typeof fetch;
+  try {
+    await _resetPapersDb();
+    assert.deepEqual((await loadMyGlossary()).terms, []);
+    assert.equal(fetched, 0, 'an empty glossary downloads nothing');
+    await setStatus('gfs-2003', 'want');
+    assert.deepEqual((await loadMyGlossary()).terms.map((t) => [t.key, t.uses.length]), [['lease', 1]]);
+    const list = await createList('Storage');
+    await setInList(list.id, { ref: 'paper:bigtable-2006', title: 'Bigtable' }, true);
+    await setInList(list.id, { ref: 'pg:11', title: 'Alice' }, true);
+    const both = await loadMyGlossary();
+    assert.deepEqual(both.terms.map((t) => t.key), ['lease', 'tablet']);
+    assert.deepEqual([...both.lists[0].papers], ['bigtable-2006']);
+    await deleteList(list.id);
+    await setStatus('gfs-2003', null);
+    assert.deepEqual((await loadMyGlossary()).terms, []);
+  } finally { globalThis.fetch = realFetch; }
+  // A guide written for the reader replaces the shipped terms of that paper, and only for followed papers.
+  const own = [{ paperId: 'mine-1', guide: { terms: [{ term: 'Lease', meaning: 'mine' }] } }] as unknown as Parameters<typeof followGlossary>[2];
+  const all = [{ term: 'Lease', key: 'lease', uses: [{ id: 'mine-1', meaning: 'old' }] }];
+  assert.deepEqual(followGlossary(all, new Set(['mine-1']), own)[0].uses, [{ id: 'mine-1', meaning: 'mine' }]);
+  assert.deepEqual(followGlossary(all, new Set(), own), []);
+});
+
+test('the shelves show papers with a reading state, uploads included, and drop ones that are gone', () => {
+  const state = (paperId: string) => ({ paperId, status: 'reading' as const, page: 3, pages: 12, minutes: 4, addedAt: '', lastReadAt: '2026-01-01' });
+  const mine = [{ id: 'mine-1', title: 'My upload', authors: 'A. Reader' }] as MinePaper[];
+  const shown = readingPapers([state('mapreduce-2004'), state('mine-1'), state('mine-gone'), state('not-a-paper')], mine);
+  assert.deepEqual(shown.map((p) => p.id), ['mapreduce-2004', 'mine-1']);
+  assert.equal(shown[1].title, 'My upload');
+  assert.ok(shown[0].short && shown[0].by);
+  assert.equal(shown[0].page, 3);
 });

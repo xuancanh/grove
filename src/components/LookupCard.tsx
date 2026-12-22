@@ -11,6 +11,7 @@ import { DictionaryPicker } from './DictionaryPicker';
 import { paperById } from '../lib/papers/catalog';
 import { loadReaderGuide } from '../lib/papers/guide';
 import { dictSource, useDicts, type DictSource } from '../lib/dictionaries';
+import { loadMyGlossary } from '../lib/my-glossary';
 import { findInGlossary, lookupIn, termKey, type GlossaryTerm, type SourceResult } from '../lib/lookup';
 
 /** `lang`: the reading language (an ISO code such as "fr") when the book or paper says; its entries come first. */
@@ -20,6 +21,8 @@ export function LookupCard({ req, onClose, onAskAI, subject = 'paper' }: { req: 
   const term = req.term.replace(/\s+/g, ' ').replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '').slice(0, 80);
   const [own, setOwn] = useState<string | null | undefined>(req.paperId ? undefined : null);
   const [others, setOthers] = useState<GlossaryTerm[] | undefined>(undefined);
+  // The Glossary page holds only terms of papers the reader added: link to it when this one is there.
+  const [inMine, setInMine] = useState(false);
   const dicts = useDicts();
   // Each source's answer for this term: a result, or 'error' when the source could not be reached.
   const [found, setFound] = useState<{ term: string; by: Record<string, SourceResult | 'error'> }>({ term, by: {} });
@@ -41,7 +44,12 @@ export function LookupCard({ req, onClose, onAskAI, subject = 'paper' }: { req: 
         setOwn(hit?.meaning ?? null);
       });
     }
-    findInGlossary(term).then((r) => live && setOthers(r));
+    findInGlossary(term).then((r) => {
+      if (!live) return;
+      setOthers(r);
+      const keys = new Set(r.map((t) => t.key));
+      loadMyGlossary().then((g) => { if (live) setInMine(g.terms.some((t) => keys.has(t.key))); }).catch(() => undefined);
+    });
     return () => { live = false; };
   }, [term, req.paperId]);
 
@@ -143,7 +151,7 @@ export function LookupCard({ req, onClose, onAskAI, subject = 'paper' }: { req: 
                 </div>
               );
             })}
-            <Link to={`/glossary?q=${encodeURIComponent(term)}`} onClick={onClose} style={{ ...link, color: 'var(--ink-2)', fontWeight: 500 }}>All terms in the glossary ›</Link>
+            {inMine && <Link to={`/glossary?q=${encodeURIComponent(term)}`} onClick={onClose} style={{ ...link, color: 'var(--ink-2)', fontWeight: 500 }}>See it in your glossary ›</Link>}
           </Section>
         )}
 

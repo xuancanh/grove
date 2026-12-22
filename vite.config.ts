@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { VitePWA } from 'vite-plugin-pwa';
 import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
+import { importLink } from './worker/import';
 
 // The Grove API is served by the Knowledge Loom enterprise backend
 // (knowledge-loom-ee) under /api/grove. Point GROVE_API at it in dev.
@@ -36,8 +37,33 @@ function papersPdf(): Plugin {
   };
 }
 
+// Dev stand-in for POST /api/import: the Worker's own handler behind a Node request.
+function linkImport(): Plugin {
+  return {
+    name: 'grove-link-import',
+    configureServer(server) {
+      server.middlewares.use('/api/import', async (req, res) => {
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) chunks.push(chunk as Buffer);
+        const headers = new Headers();
+        for (const key of ['origin', 'content-type']) { const v = req.headers[key]; if (typeof v === 'string') headers.set(key, v); }
+        const request = new Request(`http://${req.headers.host}/api/import`, {
+          method: req.method, headers, ...(req.method === 'POST' ? { body: Buffer.concat(chunks) } : {}),
+        });
+        const answer = await importLink(request);
+        res.statusCode = answer.status;
+        answer.headers.forEach((value, key) => res.setHeader(key, value));
+        try {
+          if (answer.body) for await (const chunk of answer.body) res.write(chunk);
+          res.end();
+        } catch { res.destroy(); }
+      });
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react(), papersPdf(), VitePWA({
+  plugins: [react(), papersPdf(), linkImport(), VitePWA({
     // Installable, and readable offline: the app shell is precached; papers, books, guides and lookups are cached
     // as they are used. Updates wait for the reader to accept them (see src/components/UpdatePrompt.tsx).
     registerType: 'prompt',
@@ -59,8 +85,8 @@ export default defineConfig({
         { src: '/icons/maskable-512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' },
       ],
       shortcuts: [
+        { name: 'Your reading', url: '/library', icons: [{ src: '/icons/icon-192.png', sizes: '192x192' }] },
         { name: 'Discover', url: '/discover', icons: [{ src: '/icons/icon-192.png', sizes: '192x192' }] },
-        { name: 'Library', url: '/library', icons: [{ src: '/icons/icon-192.png', sizes: '192x192' }] },
         { name: 'Glossary', url: '/glossary', icons: [{ src: '/icons/icon-192.png', sizes: '192x192' }] },
       ],
     },

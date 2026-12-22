@@ -36,6 +36,7 @@ import { PageCitations, usePaperCitations } from '../components/papers/CitationC
 import type { Bibliography } from '../lib/papers/references';
 import { AddToList } from '../components/AddToList';
 import { builtInFor } from '../lib/collections';
+import { api, serverMode } from '../lib/data';
 import { goBack } from '../lib/nav';
 import {
   PAPER_TAGS, STATUS_LABEL, TAG_WASH, addAnnotation, addMinutes, annotationsFor, deleteAnnotation, deleteOwnGuide, fileBytes, getFile, getMine, getNote,
@@ -448,7 +449,11 @@ export default function PaperReader() {
     let active = Date.now();
     const mark = () => { active = Date.now(); };
     const tick = window.setInterval(() => {
-      if (document.visibilityState === 'visible' && Date.now() - active < 120_000) addMinutes(paper.id, 1);
+      if (document.visibilityState === 'visible' && Date.now() - active < 120_000) {
+        addMinutes(paper.id, 1);
+        // Offline builds count papers in the week's reading; the backend only takes sessions for its own books.
+        if (!serverMode) api.logSession(`paper:${paper.id}`, 1).catch(() => {});
+      }
     }, 60_000);
     window.addEventListener('pointermove', mark);
     window.addEventListener('keydown', mark);
@@ -681,7 +686,7 @@ export default function PaperReader() {
             : (
               isMineId(id) ? (
                 <StateCard title="This paper isn't on this device" body="Papers you upload stay on the device you uploaded them on, and this one may have been deleted. Upload it again to read it here.">
-                  <button style={primaryBtn} onClick={() => navigate('/library')}>Go to your library</button>
+                  <button style={primaryBtn} onClick={() => navigate('/library')}>Go to your reading</button>
                 </StateCard>
               ) : (
                 <StateCard title="This paper isn't in the catalogue" body="The link may be out of date, or the paper was renamed. Find it again in Discover.">

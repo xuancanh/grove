@@ -1,20 +1,26 @@
 /**
- * Glossary: every key term the reading guides define, with each paper's meaning side by side, plus a dictionary
- * lookup for any word (Open English WordNet on Grove's server) and Wikipedia.
+ * Glossary: the key terms of the papers the reader has added to a reading list or collection (lib/my-glossary.ts), with
+ * each paper's meaning side by side. Empty until then. Plus a dictionary lookup for any word (Open English WordNet on Grove's server) and Wikipedia.
  */
 import { useEffect, useMemo, useState } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { I } from '../components/icons';
-import { Chip, ChipRail, ErrorMessage, ListCount, ListHeader, ListMessage, ListPage, ResultList, SearchBar, SkeletonRows, Toolbar, rowPrimary, rowSecondary } from '../components/CollectionKit';
+import { Chip, ChipRail, ErrorMessage, ListCount, ListHeader, ListMessage, ListPage, ResultList, SearchBar, SelectField, SkeletonRows, Toolbar, rowPrimary, rowSecondary } from '../components/CollectionKit';
 import { LookupCard, type LookupRequest } from '../components/LookupCard';
 import { paperById } from '../lib/papers/catalog';
-import { loadGlossary, termKey, type GlossaryTerm } from '../lib/lookup';
+import { termKey, type GlossaryTerm } from '../lib/lookup';
+import { loadMyGlossary, type MyGlossary } from '../lib/my-glossary';
+import { allMine, onPapersChange } from '../lib/papers/store';
 
 const LETTERS = '#ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
 
 export default function Glossary() {
   const [params, setParams] = useSearchParams();
-  const [all, setAll] = useState<GlossaryTerm[] | null>(null);
+  const navigate = useNavigate();
+  const [glossary, setGlossary] = useState<MyGlossary | null>(null);
+  // Titles of uploaded papers, which the catalog does not know.
+  const [uploads, setUploads] = useState<Record<string, string>>({});
+  const [from, setFrom] = useState('');
   const [query, setQuery] = useState(params.get('q') ?? '');
   const [letter, setLetter] = useState('');
   const [lookup, setLookup] = useState<LookupRequest | null>(null);
@@ -22,9 +28,24 @@ export default function Glossary() {
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let live = true;
-    loadGlossary().then((g) => { if (live) setAll(g); }).catch(() => { if (live) setFailed(true); });
-    return () => { live = false; };
+    const read = () => Promise.all([loadMyGlossary(), allMine()]).then(([g, mine]) => {
+      if (!live) return;
+      setGlossary(g);
+      setUploads(Object.fromEntries(mine.map((m) => [m.id, m.title])));
+    }).catch(() => { if (live) setFailed(true); });
+    read();
+    const off = onPapersChange(read);
+    return () => { live = false; off(); };
   }, [attempt]);
+
+  const list = glossary?.lists.find((l) => l.id === from);
+  const all = useMemo(() => {
+    if (!glossary || !list) return glossary?.terms ?? null;
+    return glossary.terms.flatMap((t) => {
+      const uses = t.uses.filter((u) => list.papers.has(u.id));
+      return uses.length ? [{ ...t, uses }] : [];
+    });
+  }, [glossary, list]);
 
   const shown = useMemo(() => {
     if (!all) return [];
@@ -47,14 +68,32 @@ export default function Glossary() {
   const countLine = !all ? (failed ? '' : 'Loading terms…') : query ? `${shown.length}${shown.length === 80 ? '+' : ''} ${shown.length === 1 ? 'match' : 'matches'}`
     : letter ? `${shown.length} ${shown.length === 1 ? 'term' : 'terms'} under ${letter}` : `The ${shown.length} most used terms`;
 
+  if (glossary && glossary.terms.length === 0) {
+    return (
+      <ListPage>
+        <ListHeader title="Glossary" sub="Key terms from the papers you add." />
+        <ListMessage title={glossary.papers ? 'No terms yet' : 'Your glossary is empty'}
+          sub={glossary.papers ? 'The papers you added have no reading guide, so there are no terms to show. Papers with a guide bring theirs.'
+            : 'Add a paper to your reading list, or save a collection of papers, and its key terms appear here.'}
+          action={<button type="button" className="press" style={{ ...rowPrimary, height: 40, padding: '0 16px' }} onClick={() => navigate('/discover')}><I.compass size={16} />Find papers</button>} />
+      </ListPage>
+    );
+  }
+
   return (
     <ListPage>
       <ListHeader title="Glossary"
-        sub={`${all ? all.length.toLocaleString('en-GB') : 'The'} terms the reading guides define, with what each means in the papers that use it.`} />
+        sub={glossary ? `${glossary.terms.length.toLocaleString('en-GB')} key terms from the papers you added, with what each means in the papers that use it.` : 'Key terms from the papers you add.'} />
 
       <Toolbar>
         <SearchBar label="Search terms" value={query} placeholder="Search a term, e.g. quorum…"
           onChange={onSearch} onSubmit={(v) => { if (v.trim() && shown.length === 0) lookUp(v); }} />
+        {!!glossary?.lists.length && (
+          <SelectField label="Collection" value={list ? from : ''} onChange={(v) => { setFrom(v); setLetter(''); }}>
+            <option value="">All your papers</option>
+            {glossary.lists.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
+          </SelectField>
+        )}
         <button type="button" className="press gk-desk" disabled={!query.trim()} onClick={() => lookUp(query)}
           style={{ ...rowSecondary, height: 40, color: 'var(--ink)', opacity: query.trim() ? 1 : 0.5 }}>
           <I.book size={15} />Dictionary and Wikipedia
@@ -75,7 +114,7 @@ export default function Glossary() {
       <ResultList label="Terms">
         {!all && (failed ? <ErrorMessage message="The glossary did not load." onRetry={() => { setFailed(false); setAttempt((a) => a + 1); }} /> : <SkeletonRows count={6} thumb={false} />)}
         {all && shown.length === 0 && (
-          <ListMessage title="No reading guide defines that" sub="The dictionary and Wikipedia may still know it."
+          <ListMessage title={query ? 'None of your papers defines that' : 'No terms here'} sub={query ? 'The dictionary and Wikipedia may still know it.' : 'Try another letter or collection.'}
             action={query.trim() ? <button type="button" className="press" style={{ ...rowPrimary, height: 40, padding: '0 16px' }} onClick={() => lookUp(query)}><I.search size={15} />Look up “{query.trim()}”</button> : undefined} />
         )}
         {shown.map((t) => (
@@ -90,10 +129,10 @@ export default function Glossary() {
               </button>
             </div>
             {t.uses.slice(0, 4).map((u, j) => {
-              const p = paperById(u.id);
+              const title = paperById(u.id)?.short ?? uploads[u.id];
               return (
                 <div key={j} style={{ fontSize: 13.5, lineHeight: 1.5, color: 'var(--ink-2)', marginBottom: 4, maxWidth: 900, userSelect: 'text' }}>
-                  {p && <Link to={`/paper/${u.id}`} style={{ color: 'var(--ink)', fontWeight: 600, textDecoration: 'none', borderBottom: '1px solid var(--line-2)' }}>{p.short}</Link>}{p ? ': ' : ''}{u.meaning}
+                  {title && <Link to={`/paper/${u.id}`} style={{ color: 'var(--ink)', fontWeight: 600, textDecoration: 'none', borderBottom: '1px solid var(--line-2)' }}>{title}</Link>}{title ? ': ' : ''}{u.meaning}
                 </div>
               );
             })}

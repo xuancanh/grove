@@ -32,7 +32,7 @@ export default function OpenLibrary() {
 
   return (
     <ListPage>
-      <ListHeader back={{ label: 'Libraries', to: '/discover?tab=libraries' }} eyebrow={`Collection · ${meta.count}`} title={meta.title}
+      <ListHeader back={{ label: 'Libraries', to: '/library?tab=libraries' }} eyebrow={`Collection · ${meta.count}`} title={meta.title}
         sub="University textbooks from the Open Textbook Library and peer-reviewed books from the Directory of Open Access Books."
         source={meta.source} />
 

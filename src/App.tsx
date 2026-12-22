@@ -2,13 +2,15 @@
 import { useEffect, useState } from 'react';
 import { Navigate, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { useStore } from './lib/store';
-import { serverMode } from './lib/data';
+import { api, serverMode } from './lib/data';
+import { allLists, allMine, allStates } from './lib/papers/store';
+import { recentProgress } from './lib/library/store';
 import { aliases } from './lib/papers/catalog';
 import { Glyph, Logo } from './components/icons';
 import { AICompanion, type AiInit } from './components/AICompanion';
 import Login from './pages/Login';
 import Library from './pages/Library';
-import Browse from './pages/Browse';
+import { builtInById } from './lib/collections';
 import Discover from './pages/Discover';
 import BookPage from './pages/BookPage';
 import Reader from './pages/Reader';
@@ -29,28 +31,25 @@ const LibraryReader = lazy(() => import('./pages/LibraryReader'));
 // A build focused on papers (VITE_GROVE_HOME=papers) opens on the papers catalog; books stay one tab away.
 const papersHome = import.meta.env.VITE_GROVE_HOME === 'papers';
 
-// Papers and books live in Discover's collections; the papers build opens there.
-// [path, label, icon]. The phone tab bar shows at most five: Browse (the library organiser) is reached from Library
-// there, and Search from the sidebar only.
+// [path, label, icon]. The phone tab bar shows at most five: Search is in the sidebar only.
 const NAV: [string, string, string][] = [
-  ...(papersHome ? [['/discover', 'Discover', 'compass'] as [string, string, string]] : []),
-  [papersHome ? '/library' : '/', 'Library', 'library'],
-  ...(papersHome ? [] : [['/discover', 'Discover', 'compass'] as [string, string, string]]),
-  ['/browse', 'Browse', 'rows'],
+  ['/library', 'Your reading', 'library'],
+  ['/discover', 'Discover', 'compass'],
   ['/glossary', 'Glossary', 'tag'],
   ['/study', 'Study', 'layers'],
   // AI search over highlights is an account feature (backend only).
   ...(serverMode ? [['/search', 'Search', 'search'] as [string, string, string]] : []),
   ['/settings', 'Settings', 'settings'],
 ];
-const TABS = NAV.filter(([path]) => path !== '/browse' && path !== '/search');
-const libraryPath = papersHome ? '/library' : '/';
+const TABS = NAV.filter(([path]) => path !== '/search');
+const libraryPath = '/library';
 
-/** The nav entry a route belongs to: a book and the organiser sit under Library, collections under Discover. */
-function navOwner(pathname: string, phone: boolean): string {
-  if (pathname.startsWith('/book/') || pathname === '/library' || pathname === '/') return pathname === '/' && papersHome ? '/discover' : libraryPath;
-  if (pathname === '/browse') return phone ? libraryPath : '/browse';
-  if (pathname.startsWith('/c/') || pathname === '/papers' || pathname.startsWith('/lib/')) return '/discover';
+/** The nav entry a route belongs to: books, the reader's lists and the built-in libraries sit under Your reading, curated lists under Discover. */
+function navOwner(pathname: string): string {
+  if (pathname.startsWith('/book/') || pathname === '/library' || pathname === '/') return libraryPath;
+  if (pathname.startsWith('/c/list-')) return libraryPath;
+  if (pathname === '/papers' || pathname.startsWith('/lib/') || pathname.startsWith('/c/interview/')) return libraryPath;
+  if (pathname.startsWith('/c/')) return builtInById(pathname.slice(3)) ? libraryPath : '/discover';
   return pathname;
 }
 
@@ -128,13 +127,14 @@ export default function App() {
           <Sidebar />
           <main style={{ flex: 1, minWidth: 0, position: 'relative' }}>
             <Routes>
-              <Route path="/" element={papersHome ? <Navigate to="/discover" replace /> : <Library />} />
+              <Route path="/" element={<Home />} />
               <Route path="/library" element={<Library />} />
               <Route path="/papers" element={<OldPapersLink />} />
               <Route path="/c/:id" element={<CollectionRoute />} />
               <Route path="/c/interview/:groupId" element={<LibraryBook />} />
               <Route path="/glossary" element={<Glossary />} />
-              <Route path="/browse" element={<Browse />} />
+              <Route path="/collections" element={<OldCollectionsLink />} />
+              <Route path="/browse" element={<Navigate to="/library" replace />} />
               <Route path="/discover" element={<Discover />} />
               <Route path="/study" element={<Study />} />
               <Route path="/search" element={<SearchPage />} />
@@ -174,9 +174,7 @@ function PaperRoute() {
 function Sidebar() {
   const navigate = useNavigate();
   const location = useLocation();
-  const { library } = useStore();
-  const reading = library.books.filter((b) => b.status === 'reading').length;
-  const owner = navOwner(location.pathname, false);
+  const owner = navOwner(location.pathname);
 
   return (
     <aside
@@ -187,7 +185,7 @@ function Sidebar() {
         background: 'color-mix(in srgb, var(--surface) 50%, var(--bg))',
       }}
     >
-      <button onClick={() => navigate(papersHome ? '/discover' : '/')} aria-label="Grove home" className="grove-chrome"
+      <button onClick={() => navigate('/')} aria-label="Grove home" className="grove-chrome"
         style={{ display: 'flex', alignItems: 'center', gap: 11, padding: '0 10px', marginBottom: 38, border: 'none', background: 'none', color: 'inherit' }}>
         <Logo />
         <span style={{ fontFamily: 'var(--read)', fontSize: 22, fontWeight: 500, letterSpacing: '-0.01em' }}>Grove</span>
@@ -219,15 +217,6 @@ function Sidebar() {
       </nav>
       <div style={{ marginTop: 'auto', paddingTop: 20, display: 'flex', flexDirection: 'column', gap: 10 }}>
         <InstallButton style={{ justifyContent: 'center' }} />
-        {library.books.length > 0 && (
-          <button onClick={() => navigate(libraryPath)} className="row-hover"
-            style={{ textAlign: 'left', padding: '14px 14px', borderRadius: 14, background: 'var(--surface)', border: '1px solid var(--line)', color: 'inherit' }}>
-            <span className="eyebrow" style={{ display: 'block', marginBottom: 6 }}>Your library</span>
-            <span style={{ display: 'block', fontFamily: 'var(--read)', fontSize: 15, lineHeight: 1.35 }}>
-              {library.books.length} {library.books.length === 1 ? 'book' : 'books'}{reading ? ` · ${reading} reading` : ''}
-            </span>
-          </button>
-        )}
       </div>
     </aside>
   );
@@ -237,7 +226,7 @@ function Sidebar() {
 function BottomTabs() {
   const navigate = useNavigate();
   const location = useLocation();
-  const owner = navOwner(location.pathname, true);
+  const owner = navOwner(location.pathname);
   return (
     <nav
       aria-label="Main"
@@ -269,13 +258,35 @@ function BottomTabs() {
             <span style={{ display: 'grid', placeItems: 'center', width: 52, height: 28, borderRadius: 14, background: on ? 'color-mix(in srgb, var(--accent) 14%, transparent)' : 'transparent', transition: 'background 0.2s' }}>
               <Glyph name={icon} size={21} />
             </span>
-            <span style={{ fontSize: 11, fontWeight: on ? 600 : 500, color: on ? 'var(--ink)' : 'var(--ink-3)', whiteSpace: 'nowrap' }}>{label}</span>
+            <span style={{ fontSize: 11, fontWeight: on ? 600 : 500, color: on ? 'var(--ink)' : 'var(--ink-3)', whiteSpace: 'nowrap' }}>{path === libraryPath ? 'Reading' : label}</span>
           </button>
         );
       })}
     </nav>
   );
 }
+
+/**
+ * Home is "Your reading". On the papers build a first visit has nothing there yet, so it opens on Discover instead, and
+ * goes home once the reader has started, saved or added something.
+ */
+function Home() {
+  const [begun, setBegun] = useState(!papersHome);
+  const [checked, setChecked] = useState(!papersHome);
+  useEffect(() => {
+    if (!papersHome) return;
+    let live = true;
+    Promise.all([api.fetchLibrary(), allStates(), allLists(), allMine(), recentProgress(1)])
+      .then(([library, ...rest]) => { if (live) setBegun(library.books.length > 0 || library.collections.length > 0 || rest.some((rows) => rows.length > 0)); })
+      .catch(() => undefined)
+      .finally(() => { if (live) setChecked(true); });
+    return () => { live = false; };
+  }, []);
+  return checked ? <Navigate to={begun ? '/library' : '/discover'} replace /> : null;
+}
+
+/** /collections became part of Your reading; ?c= still opens the same collection. */
+const OldCollectionsLink = () => <Navigate to={{ pathname: '/library', search: useLocation().search }} replace />;
 
 /** /papers was the papers list before collections: send old links to the collection they meant. */
 function OldPapersLink() {

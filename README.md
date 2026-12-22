@@ -115,16 +115,27 @@ catalog's source for that id and caches it at the edge.
 
 Rebuild everything with `npm run papers:catalog` (needs the interview library checked out next to Grove).
 
-### Discover and collections
+### Your reading and Discover
 
-Discover (`/discover`, the home page of the papers build) opens on published reading lists. See the
-[source index](docs/reading-lists.md) for the original selections and their coverage. Readers can search by title,
-author or source, filter by topic and availability, and open a public list at `/c/:id`. Sharing copies a link to the
-full public list. The web app also exports its entries and reading links as CSV.
+**Your reading** (`/library`) is the home page: what to resume, the week's reading time, collections, and every book and
+paper on the shelves. `?c=<id>` opens one collection of books, and `?tab=libraries` the free libraries (systems papers,
+open books, Project Gutenberg, Faded Page and Project Gutenberg Australia). `/` goes there, except on a first visit to
+the papers build, which opens on Discover because nothing has been saved yet. Collections and copies of reading lists
+stay on this device in IndexedDB. Old `/collections`, `/browse` and `/papers` links still land in the right place.
 
-**Libraries** includes systems papers, open books, Project Gutenberg, Faded Page and Project Gutenberg Australia.
-**Your collections** holds editable copies and lists built one entry at a time. Those stay on this device in
-IndexedDB. Existing `/papers` links still land on the matching catalog.
+**Discover** (`/discover`) holds the curated reading lists, by topic. See the [source index](docs/reading-lists.md) for
+their coverage and for who chose each one: a list either follows something its source published, or is credited to
+Grove. Readers can search by title, author or source, filter by topic and availability, and open a public list at
+`/c/:id`. Sharing copies a link to the full public list. The public-domain shelves are in `src/lib/curated/shelves.ts`.
+
+### Adding a file or a link
+
+**File or link** takes a PDF, EPUB, MOBI, AZW, AZW3, PRC, HTML, text or Markdown file, or the address of one. Pages from
+arXiv, GitHub, Dropbox and Project Gutenberg are turned into the file's own address, and a page that names its PDF is
+followed once. `POST /api/import` (`worker/import.ts`, Vite middleware in dev) fetches the file because most sites do
+not allow a browser to. It accepts same-origin requests only, refuses private hosts at every redirect, stops at 80 MB,
+allows 20 requests a minute for each reader, and stores nothing. MOBI and AZW files are converted in the browser with
+foliate-js (`src/lib/books/mobi.ts`). DRM-protected files are refused.
 
 ### Faded Page and Project Gutenberg Australia
 
@@ -184,13 +195,14 @@ same languages (both fetched from the browser through the MediaWiki APIs, CC BY-
 explains words from any language in English; the other editions explain words in their own language. Defaults:
 WordNet, English Wiktionary, English Wikipedia. When a book's language is known (EPUB `dc:language`, Gutenberg's
 catalogue, or a guess from the text) its entries come first. `src/lib/wiktionary.ts` reads the entries as text.
-`/glossary` lists every term. In the text view, figures and tables are cut from the page and shown
-with their captions.
+`/glossary` starts empty and follows the reader: it lists the terms of papers on their reading list or in their
+collections, and of guides written for their own uploads (`src/lib/my-glossary.ts`). In the text view, figures and
+tables are cut from the page and shown with their captions.
 
 ### Deploy (Cloudflare Workers)
 
 ```bash
-VITE_GROVE_HOME=papers npm run build   # opens on /discover with curated reading first
+VITE_GROVE_HOME=papers npm run build   # first visits open on /discover
 npx wrangler deploy                    # wrangler.jsonc: static assets + the PDF route
 ```
 
@@ -214,12 +226,10 @@ VITE_GROVE_SERVER=1 GROVE_API=http://localhost:8787 npm run dev
 
 ## What's inside
 
-- **Library** — continue-reading hero, weekly rhythm chart with daily goal
-  ring, resurfaced highlights, shelf grid.
-- **Browse** — organizer with status / collection / topic filters and
-  user-defined collections.
-- **Discover** — published reading lists, book and paper catalogs, private collections,
-  and personal PDF, EPUB, plain text and Markdown uploads.
+- **Your reading** — continue reading, weekly rhythm with a daily goal, collections,
+  books and papers on one shelf, and a tab for the free libraries.
+- **Discover** — curated reading lists in 19 topics.
+- **Add a file or link** — PDF, EPUB, MOBI/AZW, HTML, plain text and Markdown.
 - **Reader** — tap a sentence to highlight (4 semantic tags), margin notes,
   recall-card creation, dictionary lookup, AI "ask about this passage",
   chapter map, five reading modes, typography controls, AI thread digest of
