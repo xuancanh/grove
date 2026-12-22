@@ -362,7 +362,9 @@ export function outlineFor(key: string, doc: DocLike, ops: OpsLike, guide: Promi
   };
   const job = (async (): Promise<Outline | null> => {
     const own = await pdfOutline(doc);
-    if (own.length >= 2) return located({ source: 'pdf', entries: own }, 300);
+    // Scanned reports can carry a couple of bookmarks for the cover pages alone; the guide's sections say more.
+    const stub = own.length < 6 && own.length * 3 < ((await guide.catch(() => null))?.sections.length ?? 0);
+    if (own.length >= 2 && !stub) return located({ source: 'pdf', entries: own }, 300);
     const g = await guide.catch(() => null);
     if (g?.sections.length) {
       const o = located({ source: 'guide', entries: guideOutline(g) });

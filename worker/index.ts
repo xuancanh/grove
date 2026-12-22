@@ -138,15 +138,16 @@ const pdfHeaders = (id: string, download: boolean) => ({
 });
 
 async function fetchPdf(source: string): Promise<ArrayBuffer | string> {
-  let upstream: Response;
+  let body: ArrayBuffer;
+  // A host can stall halfway through the file, so the limit and the catch cover the body too; the next copy is then tried.
   try {
-    upstream = await fetch(source, { redirect: 'follow', headers: { 'User-Agent': UA, Accept: 'application/pdf,*/*;q=0.8' } });
+    const upstream = await fetch(source, { redirect: 'follow', signal: AbortSignal.timeout(25_000), headers: { 'User-Agent': UA, Accept: 'application/pdf,*/*;q=0.8' } });
+    if (!upstream.ok) return `The host answered ${upstream.status}`;
+    if (Number(upstream.headers.get('content-length') ?? 0) > MAX_BYTES) return 'The PDF is too large';
+    body = await upstream.arrayBuffer();
   } catch {
-    return 'The host did not answer';
+    return 'The host did not answer in time';
   }
-  if (!upstream.ok) return `The host answered ${upstream.status}`;
-  if (Number(upstream.headers.get('content-length') ?? 0) > MAX_BYTES) return 'The PDF is too large';
-  const body = await upstream.arrayBuffer();
   const head = new TextDecoder().decode(new Uint8Array(body, 0, Math.min(1024, body.byteLength)));
   if (!head.includes('%PDF-')) return 'The host did not return a PDF';
   if (body.byteLength > MAX_BYTES) return 'The PDF is too large';

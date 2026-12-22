@@ -1,7 +1,7 @@
 /** Outlines: numbering, the clean-up of detected headings, matching guide sections, and the section being read. */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { confident, currentEntry, entryAt, guideSectionFor, numbering, pdfOutline, tidyDetected, type OutlineEntry } from '../src/lib/papers/outline';
+import { confident, currentEntry, entryAt, guideSectionFor, numbering, outlineFor, pdfOutline, tidyDetected, type OutlineEntry } from '../src/lib/papers/outline';
 import type { Guide } from '../src/lib/papers/guide';
 
 test('numbering: depth from arabic, roman, letter and appendix numbers', () => {
@@ -85,4 +85,18 @@ test('a PDF outline resolves named and explicit destinations to pages and height
     { title: 'Design', page: 3, depth: 0, y: 0.25 },
     { title: 'Details', page: 3, depth: 1, y: 0.75 },
   ]);
+});
+
+test('a couple of cover-page bookmarks do not replace the guide sections', async () => {
+  const open = (titles: string[]) => ({
+    numPages: 9,
+    getPage: async () => ({ view: [0, 0, 600, 800], getViewport: () => ({ width: 600, height: 800 }), getTextContent: async () => ({ items: [], styles: {} }) }),
+    getOutline: async () => titles.map((title, i) => ({ title, dest: [i, { name: 'Fit' }], items: [] })),
+    getDestination: async () => null,
+    getPageIndex: async () => 0,
+  });
+  const long = { ...guide, sections: Array.from({ length: 9 }, (_, i) => ({ title: `${i + 1} Part`, page: i + 1, summary: '', notes: [] })) } as unknown as Guide;
+  const source = async (key: string, titles: string[]) => (await outlineFor(key, open(titles), {} as never, Promise.resolve(long), () => true))?.source;
+  assert.equal(await source('stub', ['Copyright notice', 'ERL-85-95']), 'guide');
+  assert.equal(await source('real', ['Intro', 'Design', 'Results', 'Conclusion']), 'pdf');
 });
