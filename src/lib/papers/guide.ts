@@ -6,6 +6,7 @@
  */
 import { getOwnGuide, toPageRects, type Rect } from './store';
 import { fold } from './guideCheck';
+import { closeUp } from './space';
 
 export type GuideKind = 'key' | 'method' | 'result' | 'definition' | 'limitation' | 'context' | 'critique' | 'hindsight';
 
@@ -125,7 +126,6 @@ export function anchorMarks(layer: HTMLElement, page: HTMLElement, marks: { key:
       for (const ch of fold(v[i])) { flat += ch; nodes.push(n); offsets.push(i); }
     }
   }
-  const box = page.getBoundingClientRect();
   for (const m of marks) {
     const q = fold(m.quote);
     const at = q.length >= 8 ? flat.indexOf(q) : -1;
@@ -134,7 +134,8 @@ export function anchorMarks(layer: HTMLElement, page: HTMLElement, marks: { key:
     const range = document.createRange();
     range.setStart(nodes[at], offsets[at]);
     range.setEnd(nodes[end], offsets[end] + 1);
-    const rects = toPageRects([...range.getClientRects()], box);
+    const flatRects = closeUp(page, [...range.getClientRects()]);
+    const rects = toPageRects(flatRects.rects, flatRects.box);
     if (rects.length) out.set(m.key, rects);
   }
   return out;

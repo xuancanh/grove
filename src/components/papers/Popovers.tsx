@@ -71,25 +71,34 @@ export function Floating({ at, width, label, phone, modal = true, onClose, child
 export const Grabber = () => <div aria-hidden style={{ width: 36, height: 5, borderRadius: 3, background: 'var(--line-2)', margin: '2px auto 10px' }} />;
 
 /** The menu for a fresh selection: highlight with a tag, highlight and write a note, ask AI, look a short phrase up. */
-export function NewHighlight({ at, short, phone, onPick, onCancel, onAsk, onLookup }: {
+export function NewHighlight({ at, short, phone, onPick, onCancel, onAsk, onLookup, onTrace, onSpace, onListen }: {
   at: At; short: boolean; phone: boolean; onPick: (t: PaperTag, note?: boolean) => void; onCancel: () => void; onAsk: () => void; onLookup: () => void;
+  /** Papers: where the term is used, room to write under the passage, and reading aloud from it. */
+  onTrace?: () => void; onSpace?: () => void; onListen?: () => void;
 }) {
   const big = phone ? { minHeight: 44, fontSize: 14 } : {};
+  const more = !!(onTrace || onSpace || onListen);
+  const act: CSSProperties = { ...tagBtn, ...big, color: 'var(--accent)', whiteSpace: 'nowrap' };
+  const cancel = <button onClick={onCancel} aria-label="Cancel" title="Cancel (Esc)" style={{ ...tagBtn, ...big, marginLeft: 'auto', color: 'var(--ink-3)', width: phone ? 44 : 32, justifyContent: 'center', padding: 0 }}><I.close size={15} /></button>;
   return (
-    <Floating at={at} width={372} label="Highlight selection" phone={phone} modal={false} onClose={onCancel} keepSelection>
-      <div className="grove-chrome" style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 2 }}>
+    <Floating at={at} width={more ? 404 : 372} label="Highlight selection" phone={phone} modal={false} onClose={onCancel} keepSelection>
+      <div className="grove-chrome" style={{ display: 'grid', gridTemplateColumns: more ? 'repeat(4, 1fr) auto' : 'repeat(4, 1fr)', gap: 2 }}>
         {TAGS.map((t) => (
           <button key={t} onClick={() => onPick(t)} title={`Highlight as ${PAPER_TAGS[t].label.toLowerCase()}`}
             style={{ ...tagBtn, ...big, justifyContent: 'center', whiteSpace: 'nowrap', flexDirection: phone ? 'column' : 'row', gap: phone ? 4 : 6, padding: phone ? '8px 2px' : '7px 4px' }}>
             <span style={{ width: 12, height: 12, borderRadius: 6, background: PAPER_TAGS[t].color, flex: 'none' }} />{PAPER_TAGS[t].label}
           </button>
         ))}
+        {more && cancel}
       </div>
-      <div className="grove-chrome" style={{ display: 'flex', alignItems: 'center', gap: 2, borderTop: '1px solid var(--line)', marginTop: 4, paddingTop: 4 }}>
-        <button onClick={() => onPick('key', true)} style={{ ...tagBtn, ...big, color: 'var(--accent)' }}><I.note size={15} />Note</button>
-        <button onClick={onAsk} style={{ ...tagBtn, ...big, color: 'var(--accent)' }}><I.ask size={15} />Ask AI</button>
-        {short && <button onClick={onLookup} style={{ ...tagBtn, ...big, color: 'var(--accent)' }}><I.search size={15} />Look up</button>}
-        <button onClick={onCancel} aria-label="Cancel" title="Cancel (Esc)" style={{ ...tagBtn, ...big, marginLeft: 'auto', color: 'var(--ink-3)', width: phone ? 44 : 32, justifyContent: 'center', padding: 0 }}><I.close size={15} /></button>
+      <div className="grove-chrome" style={{ display: more ? 'grid' : 'flex', gridTemplateColumns: 'repeat(3, 1fr)', alignItems: 'center', gap: 2, borderTop: '1px solid var(--line)', marginTop: 4, paddingTop: 4 }}>
+        <button onClick={() => onPick('key', true)} style={act}><I.note size={15} />Note</button>
+        <button onClick={onAsk} style={act}><I.ask size={15} />Ask AI</button>
+        {short && <button onClick={onLookup} style={act}><I.search size={15} />Look up</button>}
+        {onTrace && <button onClick={onTrace} title="Where it is defined, and everywhere it is used" style={act}><I.trace size={15} />Where used</button>}
+        {onSpace && <button onClick={onSpace} title="Open blank space under this passage to work in" style={act}><I.space size={15} />Open space</button>}
+        {onListen && <button onClick={onListen} title="Read aloud from here" style={act}><I.headphones size={15} />Listen</button>}
+        {!more && cancel}
       </div>
     </Floating>
   );

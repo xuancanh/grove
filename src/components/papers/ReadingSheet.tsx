@@ -26,6 +26,9 @@ export interface SheetActions {
   collect: ReactNode;
   /** A table of contents (library articles). */
   onContents?: () => void;
+  /** Papers: draw on the printed page; read aloud from here. */
+  onDraw?: () => void;
+  onListen?: () => void;
   /** The same text elsewhere (library articles: the interview site). */
   original?: { label: string; href: string };
 }
@@ -64,6 +67,13 @@ export function ReadingSheet({ prefs, onPrefs, actions, onClose }: { prefs: Read
           </Row>
         )}
 
+        {(actions.onDraw || actions.onListen) && (
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 6, margin: '6px 0 8px' }}>
+            {actions.onDraw && <button style={tile} onClick={actions.onDraw}><I.pen size={16} />Draw on the page</button>}
+            {actions.onListen && <button style={tile} onClick={actions.onListen}><I.headphones size={16} />Listen from here</button>}
+          </div>
+        )}
+
         {actions.view !== 'page' ? (
           <ReadingOptions prefs={prefs} onPrefs={onPrefs} phone={phone} layouts={window.innerWidth < PAGED_MAX ? ['scroll', 'page'] : undefined} />
         ) : (
@@ -90,7 +100,7 @@ export function ReadingSheet({ prefs, onPrefs, actions, onClose }: { prefs: Read
           <div style={label}>Open</div>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 6 }}>
             {actions.onContents && <button style={tile} onClick={actions.onContents}><I.contents size={16} />Contents</button>}
-            <button style={tile} onClick={() => actions.onPanel('marks')}><I.highlight size={16} />Highlights{actions.highlights ? <span style={{ marginLeft: 'auto', color: 'var(--ink-3)', fontVariantNumeric: 'tabular-nums' }}>{actions.highlights}</span> : null}</button>
+            <button style={tile} onClick={() => actions.onPanel('marks')}><I.highlight size={16} />{actions.onDraw ? 'Marks' : 'Highlights'}{actions.highlights ? <span style={{ marginLeft: 'auto', color: 'var(--ink-3)', fontVariantNumeric: 'tabular-nums' }}>{actions.highlights}</span> : null}</button>
             <button style={tile} onClick={() => actions.onPanel('ask')}><I.ask size={16} />Ask AI</button>
             <button style={tile} onClick={() => actions.onPanel('paper')}><I.note size={16} />Notes</button>
             {actions.downloadHref && <a href={actions.downloadHref} download style={{ ...tile, textDecoration: 'none' }}><I.upload size={16} style={{ transform: 'rotate(180deg)' }} />Download PDF</a>}

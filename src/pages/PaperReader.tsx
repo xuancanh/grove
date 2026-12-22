@@ -10,18 +10,14 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import * as pdfjs from 'pdfjs-dist';
-import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist';
-import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import jbig2Wasm from 'pdfjs-dist/wasm/jbig2.wasm?url';
-import openjpegWasm from 'pdfjs-dist/wasm/openjpeg.wasm?url';
+import type { PDFDocumentProxy } from 'pdfjs-dist';
 import 'pdfjs-dist/web/pdf_viewer.css';
-import { DARK_PAGE, DARK_PHOTO, layPhotos } from '../lib/papers/photos';
 import { I } from '../components/icons';
-import { Skeleton, fieldStyle, linkBtn, primaryBtn, secondaryBtn, useIsPhone } from '../components/ui';
+import { Skeleton, Toast, fieldStyle, linkBtn, primaryBtn, secondaryBtn, useIsPhone } from '../components/ui';
 import { useStore } from '../lib/store';
-import { citeLine, downloadAddress, paperById, pdfAddress, topicLabel, type Paper } from '../lib/papers/catalog';
+import { citeLine, downloadAddress, paperById, topicLabel, type Paper } from '../lib/papers/catalog';
 import { isOpenId, openRowToPaper, type OpenRow } from '../lib/books/open';
-import { GUIDE_KINDS, anchorMarks, guideMarks, guideParts, loadGuide, loadReaderGuide, type Guide, type GuideMark } from '../lib/papers/guide';
+import { GUIDE_KINDS, guideMarks, guideParts, loadGuide, loadReaderGuide, type Guide, type GuideMark } from '../lib/papers/guide';
 import { documentText } from '../lib/papers/ai';
 import { Connections, GuideContents, GuideView, Refs, hasConnections } from '../components/papers/GuideView';
 import { GenerateGuide } from '../components/papers/GenerateGuide';
@@ -37,38 +33,35 @@ import { useKeepAwake, usePageColour, useReadingMinutes } from '../hooks/useRead
 import { usePinchZoom } from '../components/papers/usePinchZoom';
 import { LookupCard, type LookupRequest } from '../components/LookupCard';
 import { EditHighlight, Floating, Grabber, NewHighlight, type At } from '../components/papers/Popovers';
-import { PageCitations, usePaperCitations } from '../components/papers/CitationCard';
-import type { Bibliography } from '../lib/papers/references';
+import { usePaperCitations } from '../components/papers/CitationCard';
+import { PdfPage, type Anchors } from '../components/papers/PdfPage';
+import { MARGIN_CSS, SketchThumb, type Replay } from '../components/papers/PageMargin';
+import { InkBar, loadInk, saveInk } from '../components/papers/InkBar';
+import { newGap, useInk, type InkSettings } from '../components/papers/useInk';
+import { useMargin, type Margin } from '../components/papers/useMargin';
+import { TraceCard } from '../components/papers/TraceCard';
+import { BesidePane, type Cited } from '../components/papers/BesidePane';
+import { ListenBar } from '../components/papers/ListenBar';
+import { canSpeak, useListen } from '../components/papers/useListen';
+import { MARK_CSS, findTerm, findText, markRanges, pageText, textAround, textAtNode, wordAt } from '../lib/papers/domText';
+import { isSymbol, isUnnamed, showable, traceTerm, type Trace } from '../lib/papers/trace';
+import { sentenceAt } from '../lib/papers/sentences';
+import { splitPages } from '../lib/papers/guideCheck';
+import { bounds, type Sketch } from '../lib/papers/ink';
+import { boxFraction, closeUp, cutsOf, gapBox, pagePoint, shownHeight } from '../lib/papers/space';
+import { openPdf } from '../lib/papers/openPdf';
 import { AddToList } from '../components/AddToList';
 import { builtInFor } from '../lib/collections';
 import { api, serverMode } from '../lib/data';
 import { goBack } from '../lib/nav';
 import {
-  PAPER_TAGS, STATUS_LABEL, TAG_WASH, addAnnotation, addMinutes, annotationsFor, deleteAnnotation, deleteOwnGuide, fileBytes, getFile, getMine, getNote,
+  PAPER_TAGS, STATUS_LABEL, addAnnotation, addMinutes, annotationsFor, deleteAnnotation, deleteOwnGuide, getMine, getNote,
   getOwnGuide, getState, isMineId, notesMarkdown, onPapersChange, recordProgress, removeFile, saveFile, saveNote, setStatus, toPageRects,
-  updateAnnotation, type Annotation, type OwnGuide, type PaperState, type PaperStatus, type PaperTag, type Rect,
+  updateAnnotation, type Annotation, type Gap, type OwnGuide, type PaperState, type PaperStatus, type PaperTag, type Rect,
 } from '../lib/papers/store';
-
-pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
 
 /** The guide the contents fall back on: the reader's own, else the shipped one (when there is one). */
 const ownGuideFirst = (p: Paper) => (p.guide ? loadReaderGuide(p.id) : getOwnGuide(p.id).then((g) => g?.guide ?? null, () => null));
-
-/**
- * Scanned papers keep their page images as CCITT fax, JBIG2 or JPEG 2000, which pdf.js decodes with WebAssembly it
- * asks for by file name. Without them those pages (and their figures in the text view) come out blank. The files are
- * bundled with hashed names, so they are handed over by name here rather than from a folder.
- */
-const WASM: Record<string, string> = { 'jbig2.wasm': jbig2Wasm, 'openjpeg.wasm': openjpegWasm };
-class BinaryData {
-  async fetch({ kind, filename }: { kind: string; filename: string }): Promise<Uint8Array> {
-    const url = kind === 'wasmUrl' ? WASM[filename] : undefined;
-    if (!url) throw new Error(`No ${kind} data for ${filename}`);
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(`Unable to load ${url}`);
-    return new Uint8Array(await res.arrayBuffer());
-  }
-}
 
 const TAGS = Object.keys(PAPER_TAGS) as PaperTag[];
 const MAX_PAGE_WIDTH = 920;
@@ -78,7 +71,6 @@ type Editing = { id: string; focus?: boolean } & At;
 type PanelTab = 'contents' | 'marks' | 'ask' | 'paper';
 /** What fills the screen: the reading guide, the text view or the printed pages. */
 type Mode = 'guide' | 'text' | 'page';
-type Anchors = Map<string, { page: number; rects: Rect[] }>;
 const GUIDE_PREF = 'grove.papers.showGuide';
 const VIEW_PREF = 'grove.papers.view';
 /** 'guide' when the reader last read a guide: the next paper opens on its guide too. */
@@ -140,6 +132,14 @@ const READER_CSS = `
           mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M2 3h12v1.6H2zM2 7.2h12v1.6H2zM2 11.4h8v1.6H2z'/%3E%3C/svg%3E") center / contain no-repeat; }
 .paper-reader .pr-sheet { animation: groveSheetUp .26s cubic-bezier(.2,.8,.2,1) both; }
 .paper-reader .pr-pop { animation: groveScaleIn .14s both; }
+${MARGIN_CSS}${MARK_CSS}
+.paper-reader .pr-dock { position: absolute; left: 0; right: 0; bottom: calc(14px + env(safe-area-inset-bottom, 0px)); z-index: 46; display: flex; flex-direction: column; align-items: center; gap: 8px; pointer-events: none; padding: 0 8px; }
+.paper-reader .pr-float { pointer-events: auto; display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 4px; max-width: 100%; box-sizing: border-box; padding: 5px 6px; border-radius: 14px; background: var(--surface); border: 1px solid var(--line-2); box-shadow: 0 14px 36px -12px rgba(0,0,0,0.45); animation: groveFadeIn .16s both; }
+.paper-reader .pr-float-sep { width: 1px; height: 22px; background: var(--line-2); margin: 0 3px; flex: none; }
+.paper-reader .pr-trace { position: absolute; left: 14px; bottom: calc(14px + env(safe-area-inset-bottom, 0px)); width: 350px; z-index: 47; display: flex; flex-direction: column; background: var(--surface); border: 1px solid var(--line-2); border-radius: 14px; box-shadow: 0 18px 44px -16px rgba(0,0,0,0.5); animation: groveScaleIn .15s both; }
+.paper-reader .pr-beside { flex: 0 0 46%; min-width: 0; min-height: 0; overflow: hidden; display: flex; flex-direction: column; border-left: 1px solid var(--line-2); background: var(--surface); padding-top: var(--pr-bar-offset); transition: padding-top .22s cubic-bezier(.2,.8,.2,1); animation: groveFadeIn .2s both; }
+.paper-reader .pr-beside[data-below] { flex: 0 0 54%; padding-top: 0; border-left: none; border-top: 1px solid var(--line-2); box-shadow: 0 -14px 34px -20px rgba(0,0,0,0.5); }
+@media (max-width: 640px) { .paper-reader .pr-trace { left: 8px; right: 8px; width: auto; bottom: calc(8px + env(safe-area-inset-bottom, 0px)); } }
 @media (max-width: 1080px) { .paper-reader .pr-mid { display: none !important; } }
 @media ${NARROW_Q} {
   .paper-reader .pr-side { position: fixed; top: var(--pr-bar-offset); padding-top: 0; transition: top .22s cubic-bezier(.2,.8,.2,1); right: 0; bottom: 0; width: min(380px, 100vw); z-index: 60; box-shadow: -18px 0 40px -20px rgba(0,0,0,0.4); animation: groveDrawerIn .24s cubic-bezier(.2,.8,.2,1) both; }
@@ -153,7 +153,7 @@ const READER_CSS = `
   .paper-reader .pr-grab { display: block; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .paper-reader *, .paper-reader *::before { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+  .paper-reader *:not(path), .paper-reader *::before { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
 }
 `;
 
@@ -251,6 +251,9 @@ export default function PaperReader() {
   const [guidePct, setGuidePct] = useState(0);
 
   // Pinch to zoom: printed pages scale around the fingers; in the text view, pinch sets the text size.
+  const margin = useMargin(paper?.id);
+  const [inkOn, setInkOn] = useState(false);
+  const [ink, setInkState] = useState<InkSettings>(loadInk);
   usePinchZoom({
     scroller,
     enabled: load.kind === 'ready' && !guideOn,
@@ -258,7 +261,7 @@ export default function PaperReader() {
     zoom: view === 'text' ? textPrefs.size : zoom,
     min: view === 'text' ? 0.75 : 0.5,
     max: view === 'text' ? 2 : 3,
-    doubleTapZoom: view === 'page' ? 2 : undefined,
+    doubleTapZoom: view === 'page' && !inkOn ? 2 : undefined,
     onZoom: (next, at) => {
       // The re-layout and scroll restore that follow a zoom are not the reader scrolling: leave the toolbar alone.
       quietUntil.current = Date.now() + 900;
@@ -287,7 +290,7 @@ export default function PaperReader() {
     if (!el || !node) return;
     quietUntil.current = Date.now() + 600;
     const bar = BAR_H; // the toolbar overlays the top of the reading area
-    el.scrollTo({ top: node.offsetTop - 16 - bar + y * node.offsetHeight - (y ? el.clientHeight * 0.3 : 0), behavior: 'auto' });
+    el.scrollTo({ top: node.offsetTop - 16 - bar + boxFraction(node, y) * node.offsetHeight - (y ? el.clientHeight * 0.3 : 0), behavior: 'auto' });
   };
   // ── text view: the page's colours, and reading it a page at a time on phones and tablets ──
   const textView = view === 'text' && load.kind === 'ready';
@@ -310,7 +313,163 @@ export default function PaperReader() {
   });
   const reopen = () => { setLoad({ kind: 'loading' }); setReloadKey((k) => k + 1); setAnchors(new Map()); };
   // Citations: the bibliography (read in idle time), the card on hover or tap, and "Go to reference".
-  const citations = usePaperCitations({ doc: load.kind === 'ready' ? load.doc : null, paperId: paper?.id ?? '', root: scroller, phone, view, scrollToPage });
+  const citations = usePaperCitations({ doc: load.kind === 'ready' ? load.doc : null, paperId: paper?.id ?? '', root: scroller, phone, view, scrollToPage, onBeside: (p, el) => openBeside(p, el) });
+
+  // ── drawing and opened space (the printed page only) ──
+  const setInk = (next: InkSettings) => { setInkState(next); saveInk(next); };
+  const [inkShown, setInkShown] = useState(true);
+  const [replay, setReplay] = useState<Replay | null>(null);
+  const [gapFocus, setGapFocus] = useState<string | null>(null);
+  const [toast, setToast] = useState('');
+  const say = (message: string) => { setToast(message); window.setTimeout(() => setToast((t) => (t === message ? '' : t)), 5200); };
+  const drawing = inkOn && view === 'page' && !guideOn && load.kind === 'ready';
+  useInk({ scroller, on: drawing, paperId: paper?.id, margin, settings: ink, dark: darkPages, onPen: () => { if (ink.finger) setInk({ ...ink, finger: false }); } });
+  const startDrawing = () => {
+    if (drawing) { setInkOn(false); return; }
+    const at = page, turn = view !== 'page';
+    showGuidePage(false);
+    setPending(null); setEditing(null); setGuideOpen(null); setHeadingOpen(null); window.getSelection()?.removeAllRanges();
+    if (turn) { setView('page'); requestAnimationFrame(() => requestAnimationFrame(() => scrollToPage(at))); }
+    setInkOn(true); setInkShown(true);
+  };
+  const changeGap = (g: Gap, patch: Partial<Gap>, undo: 'new' | 'merge' | 'none') => {
+    const now = margin.live.current.gaps.find((x) => x.id === g.id);
+    if (now) margin.apply({ gaps: { [g.id]: { ...now, ...patch, updatedAt: new Date().toISOString() } } }, undo);
+  };
+  const removeGap = (g: Gap) => margin.apply({ gaps: { [g.id]: null }, ink: Object.fromEntries(margin.live.current.ink.filter((s) => s.gap === g.id).map((s) => [s.id, null])) });
+
+  // ── finding a passage on screen: in either view, once its page has been drawn ──
+  const findOn = (n: number, text: string): Range | null => {
+    const el = pageText(scroller.current, n);
+    return el?.childElementCount ? findText(el, text) : null;
+  };
+  /** The latest search wins: a new jump stops one that is still waiting for its page. */
+  const showing = useRef(0);
+  const showPassage = (n: number, text: string, flat = 0) => {
+    const mine = ++showing.current;
+    showGuidePage(false);
+    let tries = 0;
+    const go = () => {
+      const el = scroller.current;
+      if (mine !== showing.current || !el) return;
+      const r = findOn(n, text)?.getBoundingClientRect();
+      if (r?.height) { quietUntil.current = Date.now() + 600; el.scrollTop += r.top - el.getBoundingClientRect().top - el.clientHeight * 0.3; return; }
+      if (!tries) scrollToPage(n, flat);
+      if (++tries < 24) window.setTimeout(go, 140);
+    };
+    go();
+  };
+
+  // ── where a symbol or term is used ──
+  const [trace, setTrace] = useState<{ term: string; result: Trace | null; at: number } | null>(null);
+  const openTrace = (term: string) => {
+    window.getSelection()?.removeAllRanges();
+    setPending(null); setEditing(null); setHeadingOpen(null); setGuideOpen(null); setLookup(null);
+    if (phone) setPanel(false);
+    setTrace({ term, result: null, at: -1 });
+    paperText().then((text) => {
+      const result = traceTerm(splitPages(text), term, { until: citations.bib?.page });
+      setTrace((t) => (t?.term === term && !t.result ? { term, result, at: -1 } : t));
+    }, () => setTrace(null));
+  };
+  const goToUse = (i: number) => {
+    const u = trace?.result?.uses[i];
+    if (!u || !trace) return;
+    setTrace({ ...trace, at: i });
+    showPassage(u.page, u.text);
+  };
+  // Every use on the pages now on screen is tinted while the card is open.
+  const traced = trace?.result?.term;
+  useEffect(() => {
+    if (!traced) return;
+    const mark = () => {
+      const near = [...(scroller.current?.querySelectorAll<HTMLElement>('[data-page]') ?? [])].filter((n) => Math.abs(+n.dataset.page! - page) <= 2);
+      markRanges('grove-trace', near.flatMap((n) => findTerm(n.querySelector('.textLayer') ?? n, traced)));
+    };
+    const timers = [0, 500, 1500].map((ms) => window.setTimeout(mark, ms));
+    return () => { timers.forEach((t) => window.clearTimeout(t)); };
+  }, [traced, page, view, zoom, width, guideOn]);
+  useEffect(() => () => markRanges('grove-trace', []), [traced]);
+
+  // ── a cited paper beside this one ──
+  const [beside, setBeside] = useState<{ paper: Paper; cited: Cited } | null>(null);
+  const openBeside = (p: Paper, from: HTMLElement) => {
+    const node = from.closest<HTMLElement>('[data-page]');
+    if (!node) return;
+    // A link over the page has no words of its own: read the ones under it.
+    let el: Element = from;
+    const layer = node.querySelector<HTMLElement>('.textLayer');
+    if (layer && !layer.contains(from)) {
+      const r = from.getBoundingClientRect();
+      el = document.elementsFromPoint(r.left + r.width / 2, r.top + r.height / 2).find((x) => x !== layer && layer.contains(x)) ?? from;
+    }
+    const around = textAround(layer ?? node, el);
+    const cited: Cited = { page: +node.dataset.page!, sentence: around ? sentenceAt(around.text, around.at) : '' };
+    setPanel(false); setTrace(null);
+    setBeside({ paper: p, cited });
+    window.setTimeout(() => showPassage(cited.page, cited.sentence), 350);
+  };
+
+  // ── listening ──
+  const listen = useListen({ doc: load.kind === 'ready' ? load.doc : null, title: paper?.title ?? '', onError: say });
+  const [following, setFollowing] = useState(true);
+  /** From the passage given, else from the first sentence at the top of the screen. */
+  const startListening = async (at?: { page: number; text: string }) => {
+    showGuidePage(false);
+    setFollowing(true); setPending(null); window.getSelection()?.removeAllRanges();
+    if (at) { void listen.from(at.page, at.text); return; }
+    const el = scroller.current;
+    if (!el) return;
+    const top = el.getBoundingClientRect().top + BAR_H + 6, foot = el.getBoundingClientRect().bottom;
+    // Speech must begin close to the click that asked for it, so only the pages in view are searched.
+    for (const n of [page - 1, page, page + 1]) {
+      const node = el.querySelector(`[data-page="${n}"]`)?.getBoundingClientRect();
+      if (!node || node.bottom < top || node.top > foot) continue;
+      for (const l of (await listen.linesOf(n)).lines) {
+        const r = findOn(n, l.text)?.getBoundingClientRect();
+        if (r && r.top >= top && r.top < foot) { void listen.from(n, l.text); return; }
+      }
+    }
+    void listen.from(page);
+  };
+  const line = listen.line;
+  useEffect(() => {
+    if (!line) { markRanges('grove-voice', []); return; }
+    let t: number | undefined, tries = 0;
+    const mark = () => {
+      const el = scroller.current;
+      if (!el) return;
+      const range = findOn(line.page, line.text), rest = line.tail ? findOn(line.page + 1, line.tail) : null;
+      markRanges('grove-voice', [range, rest].filter((r): r is Range => !!r));
+      const box = el.getBoundingClientRect(), r = range?.getBoundingClientRect();
+      if (following && !guideOn) {
+        // Keep the sentence in the middle of the screen, moving only when it leaves it.
+        if (r?.height) { if (r.top < box.top + BAR_H + 10 || r.bottom > box.bottom - box.height * 0.22) { quietUntil.current = Date.now() + 900; el.scrollTo({ top: el.scrollTop + r.top - box.top - el.clientHeight * 0.25, behavior: 'smooth' }); } }
+        else if (!tries) scrollToPage(line.page);
+      }
+      if (!range && ++tries < 20) t = window.setTimeout(mark, 200);
+    };
+    mark();
+    return () => window.clearTimeout(t);
+  }, [line, following, view, zoom, width, guideOn]);
+  // Scrolling by hand lets go of the voice; "Follow" catches it up again.
+  useEffect(() => {
+    const el = scroller.current;
+    if (!el || !listen.on) return;
+    const letGo = () => setFollowing(false);
+    el.addEventListener('wheel', letGo, { passive: true });
+    el.addEventListener('touchmove', letGo, { passive: true });
+    return () => { el.removeEventListener('wheel', letGo); el.removeEventListener('touchmove', letGo); };
+  }, [listen.on]);
+  /** A highlight made from a sentence rather than a selection. */
+  const markSentence = async (n: number, text: string, tag: PaperTag, note: string) => {
+    if (!paper) return;
+    const node = scroller.current?.querySelector<HTMLElement>(`[data-page="${n}"]`), range = view === 'page' ? findOn(n, text) : null;
+    const flat = node && range ? closeUp(node, [...range.getClientRects()]) : null;
+    await addAnnotation({ paperId: paper.id, page: n, rects: flat ? toPageRects(flat.rects, flat.box) : [], text, tag, note });
+  };
+  const listenRef = useRef(listen);
+  useEffect(() => { listenRef.current = listen; });
 
   // ── reading guide ──
   useEffect(() => {
@@ -439,12 +598,9 @@ export default function PaperReader() {
     restored.current = false;
     (async () => {
       try {
-        const own = await getFile(paper.id);
-        if (!own && !paper.pdfSource) { setLoad({ kind: 'missing' }); return; }
-        const task = own
-          // fontExtraProperties keeps real font names (bold, italic) for the text view's reflow.
-          ? pdfjs.getDocument({ data: await fileBytes(own), fontExtraProperties: true, BinaryDataFactory: BinaryData })
-          : pdfjs.getDocument({ url: pdfAddress(paper), disableRange: true, disableStream: true, fontExtraProperties: true, BinaryDataFactory: BinaryData });
+        const opened = await openPdf(paper);
+        if (!opened) { setLoad({ kind: 'missing' }); return; }
+        const { task, own } = opened;
         // Show how much of the file has arrived (a few times a second at most).
         let shown = 0;
         task.onProgress = ({ loaded, total }: { loaded: number; total: number }) => {
@@ -460,7 +616,7 @@ export default function PaperReader() {
           sizes.push({ w: vp.width, h: vp.height });
         }
         if (cancelled) { doc.destroy(); return; }
-        setLoad({ kind: 'ready', doc, sizes, own: own?.name ?? null });
+        setLoad({ kind: 'ready', doc, sizes, own });
       } catch (e) {
         if (!cancelled) setLoad({ kind: 'error', message: e instanceof Error ? e.message : String(e) });
       }
@@ -632,28 +788,34 @@ export default function PaperReader() {
       ? `Summarise the section "${h.title}" (pages ${s.from}${s.to > s.from ? `–${s.to}` : ''}): its main points, how it fits the paper's argument, and anything a reader might miss.\n\nThe section's text:\n\n${s.text}`
       : `Summarise the section "${h.title}" on page ${h.page}: its main points, how it fits the paper's argument, and anything a reader might miss.`, 'low');
   };
-  // T opens and closes the contents, G switches between the guide and the paper (also + - 0 and Escape, below).
+  // T opens and closes the contents, D the drawing tools and L listening; G switches between the guide and the paper (also + - 0 and Escape, below).
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.key !== 't' && e.key !== 'g') || e.metaKey || e.ctrlKey || e.altKey || (e.target as HTMLElement)?.closest('input, textarea, select, [contenteditable="true"]')) return;
+      if (!'tgdl'.includes(e.key) || e.key.length !== 1 || e.metaKey || e.ctrlKey || e.altKey || (e.target as HTMLElement)?.closest('input, textarea, select, [contenteditable="true"]')) return;
       if (e.key === 't') toggleContents();
+      else if (e.key === 'd') { if (load.kind === 'ready') startDrawing(); }
+      else if (e.key === 'l') { if (load.kind === 'ready' && canSpeak()) { if (listen.on) listen.close(); else void startListening(); } }
       else if (hasGuide) showGuidePage(!guideOn);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   });
 
+  const { undo, redo } = margin;
   // ── keyboard ──
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const typing = (e.target as HTMLElement)?.closest('input, textarea, select');
       if (e.key === 'Escape') {
         setPending(null); setEditing(null); setGuideOpen(null); setLookup(null); setHeadingOpen(null);
+        setTrace(null); setBeside(null); setInkOn(false); listenRef.current.close();
         // The panel is an overlay on narrow screens: Escape closes it too (but not while typing in it).
         if (!typing && window.matchMedia(NARROW_Q).matches) setPanel(false);
         return;
       }
       if (typing) return;
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z' && viewRef.current === 'page') { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
+      if (e.metaKey || e.ctrlKey) return;
       // In the text view, + and - change the text size; on the printed page, the zoom.
       const sizeBy = (d: number) => setTextPrefsState((p) => { const n = { ...p, size: clampSize(p.size + d) }; savePrefs(n); return n; });
       const text = viewRef.current === 'text';
@@ -663,7 +825,7 @@ export default function PaperReader() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  }, [undo, redo]);
 
   // Touch screens select with a long press and drag handles, without a pointerup on the text: watch the selection.
   useEffect(() => {
@@ -680,7 +842,7 @@ export default function PaperReader() {
           // The text view has no PDF text layer: take the selected words and the page they sit on.
           const text = sel.toString().replace(/\s+/g, ' ').trim();
           const pageNo = +((sel.anchorNode?.parentElement?.closest('[data-page]') as HTMLElement | null)?.dataset.page ?? 1);
-          if (text.length > 2) setPending({ parts: [{ page: pageNo, rects: [], text }], x: box.left + box.width / 2, y: box.bottom + 24, top: box.top });
+          if (text.length > 0) setPending({ parts: [{ page: pageNo, rects: [], text }], x: box.left + box.width / 2, y: box.bottom + 24, top: box.top });
           return;
         }
         const parts = selectionParts(sel.getRangeAt(0), root);
@@ -693,7 +855,7 @@ export default function PaperReader() {
 
   // ── selection → highlight; click → edit ──
   const onPointerUp = (e: React.PointerEvent) => {
-    if ((e.target as HTMLElement).closest('[data-popover]') || turning.swiped()) return;
+    if (drawing || (e.target as HTMLElement).closest('[data-popover]') || turning.swiped()) return;
     // A click on a citation opens its card (see CitationCard); a selection that ends on one still highlights.
     // Checked before the heading paths below, so a citation inside a heading opens the citation card only.
     if ((e.target as HTMLElement).closest('[data-cite]') && window.getSelection()?.isCollapsed !== false) {
@@ -715,7 +877,7 @@ export default function PaperReader() {
           const text = sel.toString().replace(/\s+/g, ' ').trim();
           const pageNo = +((sel.anchorNode?.parentElement?.closest('[data-page]') as HTMLElement | null)?.dataset.page ?? page);
           const box = sel.getRangeAt(0).getBoundingClientRect();
-          if (text.length > 2) { setEditing(null); setPending({ parts: [{ page: pageNo, rects: [], text }], x: box.left + box.width / 2, y: box.bottom, top: box.top }); return; }
+          if (text.length > 0) { setEditing(null); setPending({ parts: [{ page: pageNo, rects: [], text }], x: box.left + box.width / 2, y: box.bottom, top: box.top }); return; }
         }
         setPending(null);
         setEditing(null);
@@ -724,6 +886,8 @@ export default function PaperReader() {
         const head = (e.target as HTMLElement).closest<HTMLElement>('.paper-textview h3, .paper-textview h4, .paper-textview h5');
         if (head) { openTextHeading(head); return; }
         setHeadingOpen(null);
+        const symbol = hadPopover ? '' : wordAt(at.x, at.y);
+        if (isSymbol(symbol)) { openTrace(symbol); return; }
         tapChrome();
         return;
       }
@@ -739,8 +903,10 @@ export default function PaperReader() {
       setPending(null);
       const node = (document.elementFromPoint(at.x, at.y) as HTMLElement | null)?.closest<HTMLElement>('[data-page]');
       if (!node) { setEditing(null); setGuideOpen(null); tapChrome(); return; }
-      const box = node.getBoundingClientRect();
-      const fx = (at.x - box.left) / box.width, fy = (at.y - box.top) / box.height;
+      const box = node.getBoundingClientRect(), { x: fx, y: fy, gap } = pagePoint(node, at.x, at.y);
+      if (gap) { setEditing(null); setGuideOpen(null); setHeadingOpen(null); return; }
+      /** A printed row's height on screen. */
+      const down = (y: number) => box.top + boxFraction(node, y, fx) * box.height;
       const inside = (rects: Rect[]) => rects.some(([x, y, w, h]) => fx >= x && fx <= x + w && fy >= y - 0.002 && fy <= y + h + 0.002);
       const hit = annsView.find((a) => a.page === +node.dataset.page! && inside(a.rects));
       setEditing(hit ? { id: hit.id, x: at.x, y: at.y + 10, top: at.y - 14 } : null);
@@ -749,8 +915,11 @@ export default function PaperReader() {
       // A section heading opens its card (the guide's summary of the section).
       const hi = !hit && !mark && outline ? entryAt(outline.entries, +node.dataset.page!, fx, fy) : -1;
       const he = hi >= 0 ? outline!.entries[hi] : undefined;
-      setHeadingOpen(he?.box ? { title: he.title, page: he.page, entry: hi, at: { x: box.left + (he.box[0] + Math.min(he.box[2], 0.4) / 2) * box.width, y: box.top + (he.box[1] + he.box[3]) * box.height + 4, top: box.top + he.box[1] * box.height } } : null);
-      if (!hit && !mark && !he) tapChrome();
+      setHeadingOpen(he?.box ? { title: he.title, page: he.page, entry: hi, at: { x: box.left + (he.box[0] + Math.min(he.box[2], 0.4) / 2) * box.width, y: down(he.box[1] + he.box[3]) + 4, top: down(he.box[1]) } } : null);
+      if (hit || mark || he) return;
+      // A symbol standing alone in the text opens where it is defined and used.
+      const symbol = hadPopover ? '' : wordAt(at.x, at.y);
+      if (isSymbol(symbol)) openTrace(symbol); else tapChrome();
     }, 0);
   };
 
@@ -765,6 +934,38 @@ export default function PaperReader() {
     const { x, y, top } = pending;
     setPending(null);
     if (withNote && first) setEditing({ id: first.id, x, y, top, focus: true });
+  };
+
+  /** Blank space under the selected passage, ready to type in. */
+  const openSpaceBelow = () => {
+    const part = pending?.parts[pending.parts.length - 1], rect = part?.rects[part.rects.length - 1];
+    const node = part && scroller.current?.querySelector<HTMLElement>(`[data-page="${part.page}"]`);
+    if (!paper || !rect || !node) return;
+    const g = newGap(node, paper.id, rect[0] + rect[2] / 2, Math.min(0.995, rect[1] + rect[3] + 0.003));
+    margin.apply({ gaps: { [g.id]: g } });
+    window.getSelection()?.removeAllRanges();
+    setPending(null);
+    setGapFocus(g.id);
+  };
+  /** From the list of marks to a drawing or a space on its page. */
+  const jumpToMargin = (row: Sketch | Gap) => {
+    const g = 'strokes' in row ? margin.gaps.find((x) => x.id === row.gap) : row;
+    showGuidePage(false);
+    if (view !== 'page') setView('page');
+    setInkShown(true);
+    if (g?.folded) changeGap(g, { folded: false }, 'none');
+    window.setTimeout(() => {
+      const el = scroller.current, node = el?.querySelector<HTMLElement>(`[data-page="${row.page}"]`);
+      if (!el || !node) return;
+      const cuts = cutsOf(node), H = node.offsetHeight / shownHeight(cuts);
+      const top = g ? gapBox(cuts, g.id).top * H : 0;
+      const b = 'strokes' in row ? bounds(row.strokes) : null;
+      quietUntil.current = Date.now() + 700;
+      el.scrollTo({ top: node.offsetTop + (g ? top : 0) + (b ? (g ? b.y * node.offsetWidth : boxFraction(node, (b.y * node.offsetWidth) / H, b.x + b.w / 2) * node.offsetHeight) : 0) - el.clientHeight * 0.3 });
+    }, view === 'page' && !guideOn ? 40 : 320);
+    setFlash(row.id);
+    window.setTimeout(() => setFlash((f) => (f === row.id ? null : f)), 2200);
+    if (window.innerWidth < 900) setPanel(false);
   };
 
   if (!paper) {
@@ -799,6 +1000,10 @@ export default function PaperReader() {
   }
 
   const editingAnn = editing ? anns.find((a) => a.id === editing.id) : undefined;
+  const gapsByPage = new Map<number, Gap[]>(), inkByPage = new Map<number, Sketch[]>();
+  for (const g of margin.gaps) gapsByPage.set(g.page, [...(gapsByPage.get(g.page) ?? []), g]);
+  for (const s of margin.ink) inkByPage.set(s.page, [...(inkByPage.get(s.page) ?? []), s]);
+  const markCount = anns.length + margin.ink.length + margin.gaps.length;
   const byPage = new Map<number, Annotation[]>();
   for (const a of annsView) byPage.set(a.page, [...(byPage.get(a.page) ?? []), a]);
   // Outline headings with a known box, by page: the printed view marks them as clickable (they open a summary card).
@@ -860,6 +1065,8 @@ export default function PaperReader() {
                 <I.layers size={16} /><span style={{ fontSize: 12.5, fontWeight: 600 }}>Notes</span>
               </button>
             )}
+            {ready && <button className="pr-icon pr-wide" aria-label="Draw on the page" title="Draw on the page (D)" aria-pressed={drawing} onClick={startDrawing} style={iconBtn}><I.pen size={17} /></button>}
+            {ready && canSpeak() && <button className="pr-icon pr-wide" aria-label="Listen" title="Read aloud from here (L)" aria-pressed={listen.on} onClick={() => (listen.on ? listen.close() : void startListening())} style={iconBtn}><I.headphones size={18} /></button>}
             {!guideOn && <button className="pr-icon pr-wide" aria-label="Dark pages" title="Dark pages" aria-pressed={darkPages} style={iconBtn} onClick={() => setDarkPages((d) => !d)}><I.moon size={17} /></button>}
             <button className="pr-icon" aria-label="Reading options" title="Reading options: text, theme, view and more" aria-expanded={sheet} onClick={() => setSheet((v) => !v)}
               style={{ ...iconBtn, fontFamily: 'var(--read)', fontSize: 17, fontWeight: 600 }}>Aa</button>
@@ -883,14 +1090,15 @@ export default function PaperReader() {
         <button className="pr-icon" aria-label="Side panel" title="Contents, highlights, Ask AI and notes" aria-pressed={panel} onClick={() => setPanel((p) => !p)}
           style={{ ...iconBtn, position: 'relative' }}>
           <PanelIcon />
-          {anns.length > 0 && <span aria-label={`${anns.length} highlights`} style={badge}>{anns.length}</span>}
+          {markCount > 0 && <span aria-label={`${markCount} marks`} style={badge}>{markCount}</span>}
         </button>
       </header>
 
       <div style={{ flex: 1, display: 'flex', minHeight: 0, position: 'relative' }}>
-        <div style={{ flex: 1, minWidth: 0, display: 'flex', position: 'relative' }}>
+        <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: narrow ? 'column' : 'row' }}>
+        <div style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex', position: 'relative' }}>
         {/* While the guide is read the paper stays laid out underneath, so it opens and scrolls in the background. */}
-        <div ref={scroller} className="grove-scroll pr-scroll paper-scroller" onPointerUp={onPointerUp} inert={guideOn}
+        <div ref={scroller} className="grove-scroll pr-scroll paper-scroller" data-ink={drawing ? ink.tool : undefined} onPointerUp={onPointerUp} inert={guideOn}
           style={{ flex: 1, visibility: guideOn ? 'hidden' : 'visible', overflow: 'auto', position: 'relative', touchAction: paged ? 'none' : 'pan-x pan-y', overflowX: paged ? 'hidden' : 'auto', background: textView ? 'var(--page)' : 'var(--surface-2)' }}>
           <div aria-hidden style={{ height: 'var(--pr-bar-h)' }} />
           {load.kind === 'loading' && (
@@ -918,6 +1126,7 @@ export default function PaperReader() {
                   headings={headingsByPage.get(i + 1)} headingOn={headingOpen?.entry ?? -1}
                   anns={byPage.get(i + 1) ?? []} flash={flash} active={editing?.id ?? guideOpen?.key ?? null}
                   marks={marksByPage.get(i + 1) ?? []} quoteAnns={quoteAnns.get(i + 1) ?? []} anchors={anchors} showGuide={showGuide} onAnchors={onAnchors}
+                  gaps={gapsByPage.get(i + 1)} sketches={inkByPage.get(i + 1)} inkShown={inkShown} replay={replay?.page === i + 1 ? replay : null} gapFocus={gapFocus} onGap={changeGap} onGapRemove={removeGap}
                   onMarker={(a, r) => { setPending(null); setGuideOpen(null); setEditing({ id: a.id, x: r.left + r.width / 2, y: r.bottom + 6, top: r.top }); }}
                   onGuideMarker={(m, r) => { setPending(null); setEditing(null); setGuideOpen({ key: m.key, x: r.right + 170, y: r.bottom + 6, top: r.top }); }} />
               ))}
@@ -946,6 +1155,24 @@ export default function PaperReader() {
           </div>
         )}
         {guideOn && guideTurning.covers('var(--page)')}
+        {trace && !guideOn && (
+          <TraceCard trace={trace.result ?? { term: trace.term, uses: [], definition: null }} term={trace.term} at={trace.at} phone={phone} loading={!trace.result} onGo={goToUse} onClose={() => setTrace(null)}
+            onAsk={() => { const d = trace.result?.definition ?? (isUnnamed(trace.term) ? trace.result?.uses[0] : undefined); askAI(`What does ${isUnnamed(trace.term) ? 'the symbol shown as ▯ in the sentence below' : `"${trace.term}"`} mean in this paper? Say where it is defined, what it stands for and how it is used, in a few sentences.${d ? `\n\nThis sentence on page ${d.page} seems to introduce it: "${showable(d.text)}"` : ''}`, 'low'); }}
+            onLookup={trace.term.length > 2 ? () => { const el = scroller.current?.getBoundingClientRect(); setLookup({ term: trace.term, x: (el?.left ?? 0) + 200, y: (el?.top ?? 0) + 120, paperId: guideWritten ? paper.id : undefined, hint: 'computing', lang: 'en' }); setTrace(null); } : undefined} />
+        )}
+        {(drawing || listen.on) && !(trace && phone) && (
+          <div className="pr-dock">
+            {listen.on && <ListenBar listen={listen} phone={phone} following={following} onFollow={() => setFollowing(true)} onNote={async (n, text, note) => { await markSentence(n, text, 'idea', note); say('Note added to that sentence'); }} />}
+            {drawing && <InkBar settings={ink} onSettings={setInk} dark={darkPages} phone={phone} canUndo={margin.can.undo} canRedo={margin.can.redo} onUndo={margin.undo} onRedo={margin.redo}
+              shown={inkShown} onShown={setInkShown} hasInk={!!inkByPage.get(page)?.length} onReplay={() => { setInkShown(true); setReplay({ id: Date.now(), page }); }} onDone={() => setInkOn(false)} />}
+          </div>
+        )}
+        </div>
+        {beside && !guideOn && (
+          <BesidePane key={`${beside.paper.id}:${beside.cited.page}:${beside.cited.sentence}`} paper={beside.paper} cited={beside.cited} main={scroller} dark={darkPages} below={narrow} onClose={() => setBeside(null)}
+            onBack={() => showPassage(beside.cited.page, beside.cited.sentence)}
+            onKeep={async (p) => { await markSentence(beside.cited.page, beside.cited.sentence, 'idea', `${beside.paper.short}, p. ${p.page}: "${p.text.length > 420 ? `${p.text.slice(0, 418).trimEnd()}…` : p.text}"`); }} />
+        )}
         </div>
 
         {panel && narrow && (
@@ -953,7 +1180,8 @@ export default function PaperReader() {
             style={{ position: 'fixed', left: 0, right: 0, bottom: 0, top: phone ? 0 : 'var(--pr-bar-offset)', zIndex: 59, background: phone ? 'rgba(0,0,0,0.32)' : 'rgba(0,0,0,0.14)', animation: 'groveFadeIn .2s both' }} />
         )}
         {panel && (
-          <SidePanel paper={paper} anns={anns} state={state} own={ready ? load.own : null} phone={phone}
+          <SidePanel paper={paper} anns={anns} margin={margin} dark={isDarkTheme(textView || guideOn ? textTheme : 'app', settings.theme)} onMargin={jumpToMargin}
+            onReplay={(s) => { jumpToMargin(s); window.setTimeout(() => setReplay({ id: Date.now(), page: s.page, sketch: s.id }), 500); }} state={state} own={ready ? load.own : null} phone={phone}
             tab={tab} onTab={setTab} mine={mine} connections={!hasGuide && hasConnections(paper)}
             contents={guideOn
               ? <GuideContents guide={guideData} paper={paper} current={guideAt} onGo={(at) => { goInGuide(at); if (window.innerWidth < 900) setPanel(false); }} />
@@ -969,7 +1197,7 @@ export default function PaperReader() {
       </div>
 
       {/* Toolbar hidden: a quiet page counter, like a reading app's footer. */}
-      {(guideOn ? guideReady : ready) && !barShown && !panel && (
+      {(guideOn ? guideReady : ready) && !barShown && !panel && !drawing && !listen.on && !trace && !beside && (
         <div aria-hidden className="grove-chrome" style={{ position: 'absolute', left: '50%', transform: 'translateX(-50%)', bottom: 'calc(10px + env(safe-area-inset-bottom, 0px))', zIndex: 40, pointerEvents: 'none',
           padding: '4px 10px', borderRadius: 20, background: 'color-mix(in srgb, var(--surface) 88%, transparent)', border: '1px solid var(--line)', whiteSpace: 'nowrap', fontFamily: guideOn ? 'var(--ui)' : 'var(--mono)', fontSize: 11, color: 'var(--ink-2)', animation: 'groveFadeIn .2s both' }}>
           {guideOn ? `${partTitle ? `${partTitle.length > 34 ? `${partTitle.slice(0, 33).trimEnd()}…` : partTitle} · ` : ''}${guidePct}%` : `${page} / ${pages}`}
@@ -984,14 +1212,27 @@ export default function PaperReader() {
             hasGuide: marks.length > 0 && !guideOn, showGuide, onShowGuide: toggleGuide,
             onPanel: (t) => { setTab(t); setPanel(true); setSheet(false); },
             onContents: () => { setTab('contents'); setPanel(true); setSheet(false); },
-            highlights: anns.length,
+            highlights: markCount,
+            onDraw: ready ? () => { setSheet(false); if (!drawing) startDrawing(); } : undefined,
+            onListen: ready && canSpeak() ? () => { setSheet(false); void startListening(); } : undefined,
             downloadHref,
             collect,
           }} />
       )}
+      {(toast || margin.error) && <Toast message={toast || margin.error} />}
       {lookup && <LookupCard req={lookup} onClose={() => setLookup(null)} onAskAI={(q) => askAI(q, 'low')} />}
       {citations.node}
-      {pending && <NewHighlight at={pending} short={pending.parts.map((p) => p.text).join(' ').split(/\s+/).length <= 6} phone={phone} onPick={create} onCancel={() => { window.getSelection()?.removeAllRanges(); setPending(null); }}
+      {pending && <NewHighlight at={pending} short={pending.parts.map((p) => p.text).join(' ').split(/\s+/).length <= 6} phone={phone} onPick={create}
+        onTrace={pending.parts.length === 1 && pending.parts[0].text.length <= 60 && pending.parts[0].text.split(/\s+/).length <= 5 ? () => openTrace(pending.parts[0].text) : undefined}
+        onSpace={view === 'page' ? openSpaceBelow : undefined}
+        onListen={canSpeak() ? () => {
+          // The sentence the selection starts in, not only the words selected.
+          const sel = window.getSelection(), n = pending.parts[0].page, root = pageText(scroller.current, n);
+          const r = sel?.rangeCount ? sel.getRangeAt(0) : null;
+          const spot = root && r ? textAtNode(root, r.startContainer, r.startOffset) : null;
+          void startListening({ page: n, text: (spot && sentenceAt(spot.text, spot.at)) || pending.parts[0].text });
+        } : undefined}
+        onCancel={() => { window.getSelection()?.removeAllRanges(); setPending(null); }}
         onLookup={() => {
           const text = pending.parts.map((p) => p.text).join(' ');
           window.getSelection()?.removeAllRanges();
@@ -1029,8 +1270,9 @@ function selectionParts(range: Range, root: HTMLElement) {
   for (const node of root.querySelectorAll<HTMLElement>('[data-page]')) {
     const layer = node.querySelector<HTMLElement>('.textLayer');
     if (!layer || !range.intersectsNode(layer)) continue;
-    const box = node.getBoundingClientRect();
-    const rects = toPageRects(clientRects, box);
+    // Only what is on this page, measured as if any opened space were closed.
+    const own = node.getBoundingClientRect(), flat = closeUp(node, clientRects.filter((r) => r.bottom > own.top && r.top < own.bottom));
+    const rects = toPageRects(flat.rects, flat.box);
     if (!rects.length) continue;
     const text = rangeText(range, layer);
     if (text) parts.push({ page: +node.dataset.page!, rects, text });
@@ -1063,138 +1305,6 @@ function rangeText(range: Range, layer: HTMLElement) {
     lastRun = run;
   }
   return out.replace(/\s+/g, ' ').trim();
-}
-
-function PdfPage({ doc, n, width, size, dark, bib, anns, flash, active, onMarker, marks, quoteAnns, anchors, showGuide, onAnchors, onGuideMarker, headings = [], headingOn = -1 }: {
-  doc: PDFDocumentProxy; n: number; width: number; size: { w: number; h: number }; dark: boolean; bib: Bibliography | null;
-  /** Section headings found on this page (their outline index and box): marked as clickable, the open one tinted. */
-  headings?: { i: number; box: [number, number, number, number] }[]; headingOn?: number;
-  anns: Annotation[]; flash: string | null; active: string | null; onMarker: (a: Annotation, r: DOMRect) => void;
-  marks: GuideMark[]; quoteAnns: { key: string; quote: string }[]; anchors: Anchors; showGuide: boolean; onAnchors: (page: number, found: Map<string, Rect[]>) => void;
-  onGuideMarker: (m: GuideMark, r: DOMRect) => void;
-}) {
-  const marksRef = useRef<{ key: string; quote: string }[]>([...marks, ...quoteAnns]);
-  const anchorsRef = useRef(onAnchors);
-  useEffect(() => { marksRef.current = [...marks, ...quoteAnns]; anchorsRef.current = onAnchors; });
-  const box = useRef<HTMLDivElement>(null);
-  const canvas = useRef<HTMLCanvasElement>(null);
-  const photos = useRef<HTMLCanvasElement>(null);
-  const text = useRef<HTMLDivElement>(null);
-  const [near, setNear] = useState(false);
-  /** The scale the page was last drawn at, once it is complete: photos are then looked for on a dark page. */
-  const [drawn, setDrawn] = useState(0);
-  const height = Math.round((width * size.h) / size.w);
-  // A guide that arrives after the page has rendered (one just generated) is pinned to the text layer already there.
-  const markSig = marks.map((m) => `${m.key}:${m.quote}`).join('|');
-  useEffect(() => {
-    const container = text.current;
-    if (!markSig || !container?.querySelector('.endOfContent') || !box.current) return;
-    anchorsRef.current(n, anchorMarks(container, box.current, marksRef.current));
-  }, [markSig, n]);
-
-  useEffect(() => {
-    const el = box.current;
-    if (!el) return;
-    const io = new IntersectionObserver(([entry]) => setNear(entry.isIntersecting), { rootMargin: '120% 0px' });
-    io.observe(el);
-    return () => io.disconnect();
-  }, []);
-
-  useEffect(() => {
-    if (!near) return;
-    let task: RenderTask | null = null;
-    let layer: pdfjs.TextLayer | null = null;
-    let cancelled = false;
-    const t = window.setTimeout(async () => {
-      const page = await doc.getPage(n);
-      if (cancelled || !canvas.current || !text.current) return;
-      const viewport = page.getViewport({ scale: width / size.w });
-      const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
-      const c = canvas.current;
-      setDrawn(0);
-      c.width = Math.floor(viewport.width * dpr);
-      c.height = Math.floor(viewport.height * dpr);
-      task = page.render({ canvas: c, viewport, transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined });
-      const container = text.current;
-      container.replaceChildren();
-      container.style.setProperty('--total-scale-factor', String(viewport.scale));
-      layer = new pdfjs.TextLayer({ textContentSource: page.streamTextContent(), container, viewport });
-      try {
-        await Promise.all([task.promise.then(() => { if (!cancelled) setDrawn(viewport.scale * dpr); }), layer.render()]);
-        // Lets a drag that leaves the text keep selecting (same trick as pdf.js's own viewer).
-        const end = document.createElement('div');
-        end.className = 'endOfContent';
-        container.append(end);
-        // Pin the reading guide's notes for this page to their passages in the text layer.
-        if (marksRef.current.length && box.current) anchorsRef.current(n, anchorMarks(container, box.current, marksRef.current));
-      } catch { /* cancelled */ }
-    }, 60);
-    return () => { cancelled = true; window.clearTimeout(t); task?.cancel(); layer?.cancel(); };
-  }, [near, doc, n, width, size.w]);
-
-  // On a dark page, photos keep their own colours (the page is shown inverted, which suits only text and diagrams).
-  useEffect(() => {
-    if (!dark || !drawn || !near) return;
-    let live = true;
-    doc.getPage(n).then((page) => {
-      if (live && canvas.current && photos.current) return layPhotos(photos.current, page, pdfjs.OPS, canvas.current, drawn);
-    }).catch(() => undefined);
-    return () => { live = false; };
-  }, [dark, drawn, near, doc, n]);
-
-  return (
-    <div ref={box} data-page={n} style={{ position: 'relative', width, height, flex: 'none', background: '#fff', boxShadow: '0 1px 3px rgba(0,0,0,0.12), 0 8px 24px -12px rgba(0,0,0,0.25)', borderRadius: 2 }}>
-      {near && <canvas ref={canvas} style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', filter: dark ? DARK_PAGE : undefined }} />}
-      {near && dark && drawn > 0 && <canvas ref={photos} aria-hidden width={1} height={1} style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', filter: DARK_PHOTO, pointerEvents: 'none' }} />}
-      {headings.map((h) => (
-        <div key={`h${h.i}`} aria-hidden className={`pr-head-mark${h.i === headingOn ? ' on' : ''}`}
-          style={{ left: `calc(${h.box[0] * 100}% - 3px)`, top: `calc(${h.box[1] * 100}% - 2px)`, width: `calc(${h.box[2] * 100}% + 6px)`, height: `calc(${h.box[3] * 100}% + 4px)` }}><i /></div>
-      ))}
-      <div aria-hidden style={{ position: 'absolute', inset: 0, pointerEvents: 'none', mixBlendMode: dark ? 'screen' : 'multiply' }}>
-        {showGuide && marks.flatMap((m) => (anchors.get(m.key)?.rects ?? []).map((r, i) => (
-          <div key={`g${m.key}-${i}`} data-guide={m.key} style={{
-            position: 'absolute', left: `${r[0] * 100}%`, top: `${r[1] * 100}%`, width: `${r[2] * 100}%`, height: `${r[3] * 100}%`,
-            background: GUIDE_KINDS[m.kind].wash, borderBottom: `2px solid ${GUIDE_KINDS[m.kind].color}`,
-            outline: flash === `g:${m.key}` || active === m.key ? '2px solid rgba(0,0,0,0.35)' : 'none', transition: 'outline .2s',
-          }} />
-        )))}
-        {anns.flatMap((a) => a.rects.map((r, i) => (
-          <div key={`${a.id}-${i}`} style={{
-            position: 'absolute', left: `${r[0] * 100}%`, top: `${r[1] * 100}%`, width: `${r[2] * 100}%`, height: `${r[3] * 100}%`,
-            background: TAG_WASH[a.tag], borderRadius: 2,
-            outline: flash === a.id || active === a.id ? '2px solid rgba(0,0,0,0.35)' : 'none',
-            transition: 'outline .2s',
-          }} />
-        )))}
-      </div>
-      {near && (
-        <div ref={text} className="textLayer" onPointerDown={(e) => e.currentTarget.classList.add('selecting')}
-          onPointerUp={(e) => e.currentTarget.classList.remove('selecting')} />
-      )}
-      {near && bib && <PageCitations doc={doc} n={n} bib={bib} box={box} />}
-      {anns.filter((a) => a.note.trim() && a.rects.length).map((a) => (
-        <button key={a.id} data-popover title={a.note} aria-label="Open note"
-          onClick={(e) => onMarker(a, e.currentTarget.getBoundingClientRect())}
-          style={{ position: 'absolute', left: 'calc(100% + 5px)', top: `calc(${a.rects[0][1] * 100}% - 3px)`, width: 26, height: 26, borderRadius: 7, border: 'none', display: 'grid', placeItems: 'center', background: 'var(--surface)', color: PAPER_TAGS[a.tag].color, boxShadow: '0 1px 4px rgba(0,0,0,0.18)', padding: 0 }}>
-          <I.note size={14} />
-        </button>
-      ))}
-      {showGuide && marks.map((m) => {
-        const r = anchors.get(m.key)?.rects[0];
-        if (!r) return null;
-        return (
-          <button key={`gm${m.key}`} data-popover title={`${GUIDE_KINDS[m.kind].label}: ${m.note}`} aria-label={`Guide note: ${GUIDE_KINDS[m.kind].label}`}
-            onClick={(e) => onGuideMarker(m, e.currentTarget.getBoundingClientRect())}
-            style={{ position: 'absolute', right: 'calc(100% + 3px)', top: `calc(${r[1] * 100}% - 4px)`, width: 28, height: 28, border: 'none', padding: 0, display: 'grid', placeItems: 'center', background: 'transparent' }}>
-            <span style={{ width: 18, height: 18, borderRadius: 9, display: 'grid', placeItems: 'center', background: 'var(--surface)', boxShadow: '0 1px 3px rgba(0,0,0,0.18)' }}>
-              <span style={{ width: 8, height: 8, borderRadius: 4, background: GUIDE_KINDS[m.kind].color }} />
-            </span>
-          </button>
-        );
-      })}
-      <div aria-hidden className="grove-chrome" style={{ position: 'absolute', right: 'calc(100% + 10px)', top: 4, fontSize: 10.5, color: 'var(--ink-3)', fontFamily: 'var(--mono)' }}>{n}</div>
-    </div>
-  );
 }
 
 function PageJump({ page, pages, onJump }: { page: number; pages: number; onJump: (n: number) => void }) {
@@ -1260,8 +1370,8 @@ function GuidePopover({ mark, at, phone, onClose, onKeep, onAsk }: { mark: Guide
   );
 }
 
-function SidePanel({ paper, anns, state, own, phone, onJump, onEdit, onClose, onRemoveOwn, onOwnFile, tab, onTab, askSeed, page, paperText, paperPdf, guideSummary, onSaveNote, ready, contents, connections, mine }: {
-  paper: Paper; anns: Annotation[]; state?: PaperState; own: string | null; phone: boolean;
+function SidePanel({ paper, anns, margin, dark, onMargin, onReplay, state, own, phone, onJump, onEdit, onClose, onRemoveOwn, onOwnFile, tab, onTab, askSeed, page, paperText, paperPdf, guideSummary, onSaveNote, ready, contents, connections, mine }: {
+  paper: Paper; anns: Annotation[]; margin: Margin; dark: boolean; onMargin: (row: Sketch | Gap) => void; onReplay: (s: Sketch) => void; state?: PaperState; own: string | null; phone: boolean;
   onJump: (a: Annotation) => void; onEdit: (a: Annotation, r: DOMRect) => void; onClose: () => void;
   onRemoveOwn: () => void; onOwnFile: (f: File) => void;
   tab: PanelTab; onTab: (t: PanelTab) => void;
@@ -1271,7 +1381,7 @@ function SidePanel({ paper, anns, state, own, phone, onJump, onEdit, onClose, on
   /** Books have no guide to list their links to other papers: show them with the notes. */
   connections: boolean;
 }) {
-  const tabs: [PanelTab, string, number?][] = [['contents', 'Contents'], ['marks', 'Highlights', anns.length], ['ask', 'Ask AI'], ['paper', 'Notes']];
+  const tabs: [PanelTab, string, number?][] = [['contents', 'Contents'], ['marks', 'Marks', anns.length + margin.ink.length + margin.gaps.length], ['ask', 'Ask AI'], ['paper', 'Notes']];
   return (
     <aside className="grove-scroll pr-side" role={phone ? 'dialog' : 'complementary'} aria-label="Side panel">
       <div className="grove-chrome" style={{ position: 'sticky', top: 0, background: 'var(--surface)', zIndex: 2, borderBottom: '1px solid var(--line)', padding: phone ? '6px 12px 10px' : '10px 10px 10px 12px' }}>
@@ -1291,63 +1401,114 @@ function SidePanel({ paper, anns, state, own, phone, onJump, onEdit, onClose, on
         </div>
       </div>
       {tab === 'contents' && contents}
-      {tab === 'marks' && <MarksTab anns={anns} onJump={onJump} onEdit={onEdit} />}
+      {tab === 'marks' && <MarksTab anns={anns} margin={margin} dark={dark} onJump={onJump} onEdit={onEdit} onMargin={onMargin} onReplay={onReplay} />}
       {tab === 'ask' && (ready
         ? <AskPanel paper={paper} page={page} seed={askSeed} paperText={paperText} paperPdf={paperPdf} guideSummary={guideSummary} onSaveNote={onSaveNote} />
         : <p style={{ fontSize: 13.5, color: 'var(--ink-2)', lineHeight: 1.55, margin: 16 }}>Ask AI is available once the paper has opened.</p>)}
-      {tab === 'paper' && <NotesTab paper={paper} anns={anns} state={state} own={own} onRemoveOwn={onRemoveOwn} onOwnFile={onOwnFile} mine={mine} />}
+      {tab === 'paper' && <NotesTab paper={paper} anns={anns} margin={margin} state={state} own={own} onRemoveOwn={onRemoveOwn} onOwnFile={onOwnFile} mine={mine} />}
       {tab === 'paper' && connections && <div style={{ padding: '0 16px 24px' }}><Connections paper={paper} guide={null} /></div>}
     </aside>
   );
 }
 
-function MarksTab({ anns, onJump, onEdit }: { anns: Annotation[]; onJump: (a: Annotation) => void; onEdit: (a: Annotation, r: DOMRect) => void }) {
-  const [filter, setFilter] = useState<PaperTag | ''>('');
-  const shown = (filter ? anns.filter((a) => a.tag === filter) : anns).slice().sort((a, b) => a.page - b.page);
+/** Highlights, drawings and opened spaces in the order of the paper, with a search over their words. */
+function MarksTab({ anns, margin, dark, onJump, onEdit, onMargin, onReplay }: {
+  anns: Annotation[]; margin: Margin; dark: boolean; onJump: (a: Annotation) => void; onEdit: (a: Annotation, r: DOMRect) => void; onMargin: (row: Sketch | Gap) => void; onReplay: (s: Sketch) => void;
+}) {
+  const [filter, setFilter] = useState<PaperTag | 'margin' | ''>('');
+  const [query, setQuery] = useState('');
+  const { ink, gaps } = margin;
+  const total = anns.length + ink.length + gaps.length;
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  const has = (...t: string[]) => { const hay = t.join(' ').toLowerCase(); return words.every((w) => hay.includes(w)); };
+  const rows = [
+    ...anns.filter((a) => (!filter || a.tag === filter) && has(a.text, a.note, PAPER_TAGS[a.tag].label)).map((a) => ({ page: a.page, y: a.rects[0]?.[1] ?? 0, id: a.id, ann: a, sketch: undefined, gap: undefined })),
+    ...(filter && filter !== 'margin' ? [] : [
+      ...ink.filter((s) => has(s.near, s.label, 'drawing')).map((s) => ({ page: s.page, y: s.gap ? gaps.find((g) => g.id === s.gap)?.y ?? 0 : bounds(s.strokes).y / 1.3, id: s.id, ann: undefined, sketch: s, gap: undefined })),
+      ...gaps.filter((g) => has(g.near, g.note, 'space')).map((g) => ({ page: g.page, y: g.y, id: g.id, ann: undefined, sketch: undefined, gap: g })),
+    ]),
+  ].sort((a, b) => a.page - b.page || a.y - b.y);
   const used = TAGS.filter((t) => anns.some((a) => a.tag === t));
   const pill = (on: boolean): CSSProperties => ({ ...tagBtn, height: 30, padding: '0 10px', borderRadius: 15, border: `1px solid ${on ? 'var(--ink-3)' : 'var(--line)'}`, background: on ? 'var(--surface-2)' : 'transparent', fontWeight: on ? 600 : 500 });
-  if (!anns.length) {
+  if (!total) {
     return (
       <div style={{ padding: '28px 22px', textAlign: 'center', color: 'var(--ink-2)' }}>
         <div style={{ display: 'flex', justifyContent: 'center', color: 'var(--ink-3)', marginBottom: 10 }}><I.highlight size={26} /></div>
-        <div style={{ fontFamily: 'var(--read)', fontSize: 18, color: 'var(--ink)' }}>No highlights yet</div>
+        <div style={{ fontFamily: 'var(--read)', fontSize: 18, color: 'var(--ink)' }}>Nothing marked yet</div>
         <p style={{ fontSize: 13.5, lineHeight: 1.55, margin: '8px 0 0' }}>
-          Select text to mark it as a key point, a question, an idea or a doubt, and add a note. You can also keep any of the guide's notes.
+          Select text to highlight it, add a note, or open blank space under it to work in. Press D to draw on the page. You can also keep any of the guide's notes.
         </p>
       </div>
     );
   }
+  const meta: CSSProperties = { display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: 'var(--ink-3)', marginBottom: 4 };
+  const small: CSSProperties = { ...linkBtn, fontSize: 12, padding: '4px 6px', margin: '-4px 0' };
+  const card: CSSProperties = { padding: '10px 10px', borderRadius: 10, cursor: 'pointer', marginBottom: 2 };
   return (
     <div style={{ padding: '10px 10px 24px' }}>
-      {used.length > 1 && (
+      {total > 3 && <input type="search" aria-label="Search your marks" placeholder="Search your marks" value={query} onChange={(e) => setQuery(e.target.value)} style={{ ...fieldStyle, fontSize: 13.5, padding: '8px 11px', marginBottom: 8 }} />}
+      {(used.length > 1 || (used.length > 0 && ink.length + gaps.length > 0)) && (
         <div className="grove-chrome" style={{ display: 'flex', gap: 5, flexWrap: 'wrap', margin: '0 2px 8px' }}>
-          <button aria-pressed={!filter} style={pill(!filter)} onClick={() => setFilter('')}>All {anns.length}</button>
+          <button aria-pressed={!filter} style={pill(!filter)} onClick={() => setFilter('')}>All {total}</button>
           {used.map((t) => (
             <button key={t} aria-pressed={filter === t} style={pill(filter === t)} onClick={() => setFilter(filter === t ? '' : t)}>
               <span style={{ width: 9, height: 9, borderRadius: 5, background: PAPER_TAGS[t].color }} />{PAPER_TAGS[t].label} <span style={{ color: 'var(--ink-3)' }}>{anns.filter((a) => a.tag === t).length}</span>
             </button>
           ))}
+          {ink.length + gaps.length > 0 && <button aria-pressed={filter === 'margin'} style={pill(filter === 'margin')} onClick={() => setFilter(filter === 'margin' ? '' : 'margin')}><I.pen size={13} />Drawn <span style={{ color: 'var(--ink-3)' }}>{ink.length + gaps.length}</span></button>}
         </div>
       )}
-      {shown.map((a) => (
-        <div key={a.id} className="pr-row" style={{ padding: '10px 10px', borderRadius: 10, cursor: 'pointer', marginBottom: 2 }} onClick={() => onJump(a)}>
-          <div className="grove-chrome" style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: 'var(--ink-3)', marginBottom: 4 }}>
-            <span style={{ width: 9, height: 9, borderRadius: 5, background: PAPER_TAGS[a.tag].color }} />
-            {PAPER_TAGS[a.tag].label} · p. {a.page}
-            <button aria-label="Edit highlight" style={{ ...linkBtn, marginLeft: 'auto', fontSize: 12, padding: '4px 6px', margin: '-4px -6px -4px auto' }}
-              onClick={(e) => { e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); onJump(a); onEdit(a, r); }}>Edit</button>
+      {!rows.length && <p style={{ fontSize: 13.5, color: 'var(--ink-2)', lineHeight: 1.55, margin: '14px 8px' }}>Nothing matches. Drawings are found by the words beside them and by the name you give them; handwriting itself is not read.</p>}
+      {rows.map(({ id, ann: a, sketch: s, gap: g }) => {
+        if (a) {
+          return (
+            <div key={id} className="pr-row" style={card} onClick={() => onJump(a)}>
+              <div className="grove-chrome" style={meta}>
+                <span style={{ width: 9, height: 9, borderRadius: 5, background: PAPER_TAGS[a.tag].color }} />
+                {PAPER_TAGS[a.tag].label} · p. {a.page}
+                <button aria-label="Edit highlight" style={{ ...small, marginLeft: 'auto' }}
+                  onClick={(e) => { e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); onJump(a); onEdit(a, r); }}>Edit</button>
+              </div>
+              <div role="button" tabIndex={0} aria-label={`Show on page ${a.page}: ${a.text.slice(0, 80)}`} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onJump(a); } }}
+                style={{ fontFamily: 'var(--read)', fontSize: 14.5, lineHeight: 1.42, color: 'var(--ink)', display: '-webkit-box', WebkitLineClamp: 4, WebkitBoxOrient: 'vertical', overflow: 'hidden', borderRadius: 4 }}>{a.text}</div>
+              {a.note.trim() && <div style={{ fontSize: 13, color: 'var(--ink-2)', marginTop: 5, lineHeight: 1.45, whiteSpace: 'pre-wrap' }}>{a.note}</div>}
+            </div>
+          );
+        }
+        const row = (s ?? g)!;
+        return (
+          <div key={id} className="pr-row" style={{ ...card, display: 'flex', gap: 10 }} onClick={() => onMargin(row)}>
+            {s ? <SketchThumb sketch={s} dark={dark} /> : null}
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div className="grove-chrome" style={meta}>
+                {s ? <I.pen size={12} /> : <I.space size={12} />}{s ? 'Drawing' : g!.folded ? 'Space, folded' : 'Space'} · p. {row.page}
+                {s && <button style={{ ...small, marginLeft: 'auto' }} onClick={(e) => { e.stopPropagation(); onReplay(s); }}>Replay</button>}
+              </div>
+              {s && <SketchName key={s.label} sketch={s} onName={(label) => margin.apply({ ink: { [s.id]: { ...s, label } } }, 'none')} />}
+              {g?.note.trim() && <div style={{ fontSize: 13.5, color: 'var(--ink)', lineHeight: 1.45, whiteSpace: 'pre-wrap', display: '-webkit-box', WebkitLineClamp: 5, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{g.note.trim()}</div>}
+              <div role="button" tabIndex={0} aria-label={`Show on page ${row.page}`} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onMargin(row); } }}
+                style={{ fontFamily: 'var(--read)', fontSize: 13.5, lineHeight: 1.4, color: 'var(--ink-2)', marginTop: 3, display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden', borderRadius: 4 }}>{row.near ? `Beside “${row.near}”` : 'On the page'}</div>
+            </div>
           </div>
-          <div role="button" tabIndex={0} aria-label={`Show on page ${a.page}: ${a.text.slice(0, 80)}`} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onJump(a); } }}
-            style={{ fontFamily: 'var(--read)', fontSize: 14.5, lineHeight: 1.42, color: 'var(--ink)', display: '-webkit-box', WebkitLineClamp: 4, WebkitBoxOrient: 'vertical', overflow: 'hidden', borderRadius: 4 }}>{a.text}</div>
-          {a.note.trim() && <div style={{ fontSize: 13, color: 'var(--ink-2)', marginTop: 5, lineHeight: 1.45, whiteSpace: 'pre-wrap' }}>{a.note}</div>}
-        </div>
-      ))}
+        );
+      })}
     </div>
   );
 }
 
-function NotesTab({ paper, anns, state, own, onRemoveOwn, onOwnFile, mine }: {
-  paper: Paper; anns: Annotation[]; state?: PaperState; own: string | null; onRemoveOwn: () => void; onOwnFile: (f: File) => void; mine: boolean;
+/** A drawing's name, so it can be found by more than the words beside it. */
+function SketchName({ sketch, onName }: { sketch: Sketch; onName: (label: string) => void }) {
+  const [label, setLabel] = useState(sketch.label);
+  const save = () => { if (label.trim() !== sketch.label) onName(label.trim()); };
+  return (
+    <input aria-label="Name this drawing" placeholder="Name it, to find it later" value={label} onClick={(e) => e.stopPropagation()} onChange={(e) => setLabel(e.target.value)} onBlur={save}
+      onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur(); }}
+      style={{ width: '100%', border: 'none', borderBottom: '1px dashed var(--line-2)', background: 'transparent', color: 'var(--ink)', fontSize: 13.5, fontWeight: 600, padding: '2px 0', borderRadius: 0 }} />
+  );
+}
+
+function NotesTab({ paper, anns, margin, state, own, onRemoveOwn, onOwnFile, mine }: {
+  paper: Paper; anns: Annotation[]; margin: Margin; state?: PaperState; own: string | null; onRemoveOwn: () => void; onOwnFile: (f: File) => void; mine: boolean;
 }) {
   const [note, setNote] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
@@ -1357,7 +1518,7 @@ function NotesTab({ paper, anns, state, own, onRemoveOwn, onOwnFile, mine }: {
     const t = window.setTimeout(() => saveNote(paper.id, note), 600);
     return () => window.clearTimeout(t);
   }, [note, paper.id]);
-  const md = useMemo(() => notesMarkdown(paper, note ?? '', anns), [paper, note, anns]);
+  const md = useMemo(() => notesMarkdown(paper, note ?? '', anns, { gaps: margin.gaps, ink: margin.ink }), [paper, note, anns, margin.gaps, margin.ink]);
 
   const copy = async () => {
     try { await navigator.clipboard.writeText(md); setCopied(true); window.setTimeout(() => setCopied(false), 1600); } catch { /* clipboard blocked */ }

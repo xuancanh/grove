@@ -8,6 +8,7 @@
 import Dexie, { type Table } from 'dexie';
 import type { Guide } from './guide';
 import { aliases } from './catalog';
+import type { Sketch } from './ink';
 
 export type PaperStatus = 'want' | 'reading' | 'read';
 export type PaperTag = 'key' | 'question' | 'idea' | 'doubt';
@@ -48,6 +49,26 @@ export interface Annotation {
   text: string;
   tag: PaperTag;
   note: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Blank space the reader opened between two lines of a printed page, to write in (see space.ts). */
+export interface Gap {
+  id: string;
+  paperId: string;
+  page: number;
+  /** The row the page is cut at, for its left half and (when it differs) its right half, in page fractions. */
+  y: number;
+  y2?: number;
+  /** How much space, in page heights. */
+  h: number;
+  /** Folded away: the page closes up and only a marker shows. */
+  folded: boolean;
+  /** Typed notes; handwriting in the space is a sketch that names it. */
+  note: string;
+  /** The words above it. */
+  near: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -117,6 +138,8 @@ class PapersDb extends Dexie {
   lists!: Table<ReadingList, string>;
   mine!: Table<MinePaper, string>;
   guides!: Table<OwnGuide, string>;
+  ink!: Table<Sketch, string>;
+  gaps!: Table<Gap, string>;
   constructor() {
     super('grove-papers');
     this.version(1).stores({
@@ -127,6 +150,7 @@ class PapersDb extends Dexie {
     });
     this.version(2).stores({ lists: 'id, updatedAt' });
     this.version(3).stores({ mine: 'id, addedAt', guides: 'paperId' });
+    this.version(4).stores({ ink: 'id, paperId', gaps: 'id, paperId' });
   }
 }
 
@@ -170,7 +194,8 @@ export async function addMinutes(paperId: string, minutes: number) {
 // ── annotations ──────────────────────────────────────────────────────────────
 export const annotationsFor = async (paperId: string) =>
   (await db.annotations.where('paperId').equals(paperId).toArray())
-    .sort((a, b) => a.page - b.page || a.rects[0][1] - b.rects[0][1] || a.rects[0][0] - b.rects[0][0]);
+    // Highlights made in the text view have no rectangles.
+    .sort((a, b) => a.page - b.page || (a.rects[0]?.[1] ?? 0) - (b.rects[0]?.[1] ?? 0) || (a.rects[0]?.[0] ?? 0) - (b.rects[0]?.[0] ?? 0));
 export const allAnnotations = () => db.annotations.toArray();
 
 export async function addAnnotation(a: Pick<Annotation, 'paperId' | 'page' | 'rects' | 'text' | 'tag'> & { note?: string }) {
@@ -190,6 +215,22 @@ export async function updateAnnotation(id: string, patch: Partial<Pick<Annotatio
 
 export async function deleteAnnotation(id: string) {
   await db.annotations.delete(id);
+  changed();
+}
+
+// ── ink and opened space ─────────────────────────────────────────────────────
+export const inkFor = async (paperId: string) => (await db.ink.where('paperId').equals(paperId).toArray()).sort((a, b) => a.page - b.page || a.createdAt.localeCompare(b.createdAt));
+export const gapsFor = async (paperId: string) => (await db.gaps.where('paperId').equals(paperId).toArray()).sort((a, b) => a.page - b.page || a.y - b.y);
+
+/** Writes sketches and spaces as they now are (null removes one), in one step so an undo is all or nothing. */
+export async function saveMargin(rows: { ink?: Record<string, Sketch | null>; gaps?: Record<string, Gap | null> }) {
+  const ink = Object.entries(rows.ink ?? {}), gaps = Object.entries(rows.gaps ?? {});
+  await db.transaction('rw', [db.ink, db.gaps, db.states], async () => {
+    for (const [id, row] of ink) if (row) await db.ink.put(row); else await db.ink.delete(id);
+    for (const [id, row] of gaps) if (row) await db.gaps.put(row); else await db.gaps.delete(id);
+    const paperId = [...ink, ...gaps].find(([, row]) => row)?.[1]?.paperId;
+    if (paperId && !(await db.states.get(paperId))) await db.states.put({ ...blank(paperId), status: 'reading', lastReadAt: now() });
+  });
   changed();
 }
 
@@ -215,13 +256,18 @@ export async function removeFile(paperId: string) {
 
 // ── export ───────────────────────────────────────────────────────────────────
 /** A paper's notes and highlights as Markdown, for pasting into notes apps or Knowledge Loom. */
-export function notesMarkdown(p: { title: string; authors: string; venue: string; year: number | null }, note: string, anns: Annotation[]) {
+export function notesMarkdown(p: { title: string; authors: string; venue: string; year: number | null }, note: string, anns: Annotation[], margin: { gaps: Gap[]; ink: Sketch[] } = { gaps: [], ink: [] }) {
   const head = `# ${p.title}\n\n${[p.authors, [p.venue, p.year].filter(Boolean).join(' ')].filter(Boolean).join(', ')}\n`;
   const body = note.trim() ? `\n## My notes\n\n${note.trim()}\n` : '';
   const marks = anns.length
     ? `\n## Highlights\n\n${anns.map((a) => `- p. ${a.page} · ${PAPER_TAGS[a.tag].label}: "${a.text.replace(/\s+/g, ' ').trim()}"${a.note.trim() ? `\n  - ${a.note.trim().replace(/\n+/g, ' ')}` : ''}`).join('\n')}\n`
     : '';
-  return head + body + marks;
+  const quote = (t: string) => (t ? `beside "${t.replace(/\s+/g, ' ').trim()}"` : '');
+  const written = margin.gaps.filter((g) => g.note.trim()).map((g) => `- p. ${g.page} ${quote(g.near)}\n  - ${g.note.trim().replace(/\n+/g, '\n    ')}`);
+  // Drawings cannot be pasted as text; the ones with a name are listed so they can be found again.
+  const drawn = margin.ink.filter((s) => s.label.trim()).map((s) => `- p. ${s.page} · Drawing: ${s.label.trim()} ${quote(s.near)}`.trimEnd());
+  const inMargin = written.length + drawn.length ? `\n## In the margin\n\n${[...written, ...drawn].join('\n')}\n` : '';
+  return head + body + marks + inMargin;
 }
 
 /** Merge the client rectangles of a selection into line boxes, as page fractions. Exported for tests. */
@@ -258,7 +304,7 @@ export function toPageRects(
 
 /** Reset everything (tests only). */
 export async function _resetPapersDb() {
-  await Promise.all([db.states.clear(), db.annotations.clear(), db.notes.clear(), db.files.clear(), db.lists.clear(), db.mine.clear(), db.guides.clear()]);
+  await Promise.all([db.states.clear(), db.annotations.clear(), db.notes.clear(), db.files.clear(), db.lists.clear(), db.mine.clear(), db.guides.clear(), db.ink.clear(), db.gaps.clear()]);
 }
 
 // ── your collections ──
@@ -340,7 +386,7 @@ export async function moveAliasedPapers(map: Record<string, string> = aliases) {
   const pairs = Object.entries(map);
   if (!pairs.length) return;
   let moved = false;
-  await db.transaction('rw', [db.states, db.annotations, db.notes, db.files, db.lists], async () => {
+  await db.transaction('rw', [db.states, db.annotations, db.notes, db.files, db.lists, db.ink, db.gaps], async () => {
     for (const [from, to] of pairs) {
       const state = await db.states.get(from);
       if (state) {
@@ -355,6 +401,8 @@ export async function moveAliasedPapers(map: Record<string, string> = aliases) {
         moved = true;
       }
       if (await db.annotations.where('paperId').equals(from).modify({ paperId: to })) moved = true;
+      if (await db.ink.where('paperId').equals(from).modify({ paperId: to })) moved = true;
+      if (await db.gaps.where('paperId').equals(from).modify({ paperId: to })) moved = true;
       const note = await db.notes.get(from);
       if (note) {
         const cur = await db.notes.get(to);
@@ -407,8 +455,10 @@ export async function updateMine(id: string, patch: Partial<Pick<MinePaper, 'tit
 
 /** Removes an uploaded paper and everything kept for it: the PDF, the guide, highlights, notes and its place in collections. */
 export async function deleteMine(id: string) {
-  await db.transaction('rw', [db.mine, db.files, db.guides, db.states, db.annotations, db.notes, db.lists], async () => {
+  await db.transaction('rw', [db.mine, db.files, db.guides, db.states, db.annotations, db.notes, db.lists, db.ink, db.gaps], async () => {
     await db.mine.delete(id);
+    await db.ink.where('paperId').equals(id).delete();
+    await db.gaps.where('paperId').equals(id).delete();
     await db.files.delete(id);
     await db.guides.delete(id);
     await db.states.delete(id);

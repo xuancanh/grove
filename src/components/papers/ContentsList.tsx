@@ -6,6 +6,7 @@ import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { I } from '../icons';
 import { Floating, type At } from './Popovers';
 import { bare, currentEntry, entryAt, fold, guideSectionFor, type Outline, type OutlineEntry } from '../../lib/papers/outline';
+import { pagePoint } from '../../lib/papers/space';
 import type { Guide } from '../../lib/papers/guide';
 
 /** The guide section each entry stands for, listed under the first entry that matches it. */
@@ -151,7 +152,7 @@ export function useCurrentEntry(scroller: React.RefObject<HTMLElement | null>, e
         return;
       }
       // A jump puts a heading a little below the reading line (scrollToPage leaves room above it): count it as reached.
-      setCurrent(currentEntry(entries, page, (mid + 48 - r.top) / Math.max(1, r.height)));
+      setCurrent(currentEntry(entries, page, pagePoint(node, r.left + r.width / 4, mid + 48).y));
     };
     const onScroll = () => { if (!frame) frame = requestAnimationFrame(update); };
     frame = requestAnimationFrame(update);
@@ -177,8 +178,8 @@ export function useHeadingHover(scroller: React.RefObject<HTMLElement | null>, e
       const node = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-page]');
       let hit = false;
       if (node) {
-        const r = node.getBoundingClientRect();
-        hit = entryAt(entries, +node.dataset.page!, (e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height) >= 0;
+        const at = pagePoint(node, e.clientX, e.clientY);
+        hit = !at.gap && entryAt(entries, +node.dataset.page!, at.x, at.y) >= 0;
       }
       if (hit !== over) { over = hit; if (hit) el.dataset.overHeading = ''; else delete el.dataset.overHeading; }
     };

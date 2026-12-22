@@ -16,6 +16,8 @@ import type { PDFDocumentProxy } from 'pdfjs-dist';
 import {
   bibliographyFor, catalogMatch, decorateTextLayer, entriesFor, entryLabel, pageCiteLinks, referenceLink, type Bibliography, type RefEntry,
 } from '../../lib/papers/citations';
+import { boxFraction, closeUp } from '../../lib/papers/space';
+import type { Paper } from '../../lib/papers/catalog';
 import { compact } from '../../lib/papers/references';
 
 export { citeProps, citeRanges } from '../../lib/papers/citations';
@@ -41,6 +43,9 @@ export const CITE_CSS = `
 .cite-card .cite-act:hover { background: var(--line) !important; }
 `;
 
+/** Opens a cited paper beside this one, for the citation it was asked from. */
+type Beside = (paper: Paper, from: HTMLElement) => void;
+
 type Open = { keys: string; at: At; pinned: boolean; from: HTMLElement; kb: boolean };
 
 const atOf = (el: Element): At => {
@@ -52,8 +57,8 @@ const atOf = (el: Element): At => {
  * Wires citations under `root` to the card. Returns what to render (the styles, and the card when one is open).
  * `onGoTo` scrolls to an entry in the reference list; the card closes first.
  */
-export function useCitationCards({ root, bib, phone, paperId, onGoTo }: {
-  root: RefObject<HTMLElement | null>; bib: Bibliography | null; phone: boolean; paperId: string; onGoTo: (e: RefEntry) => void;
+export function useCitationCards({ root, bib, phone, paperId, onGoTo, onBeside }: {
+  root: RefObject<HTMLElement | null>; bib: Bibliography | null; phone: boolean; paperId: string; onGoTo: (e: RefEntry) => void; onBeside?: Beside;
 }): ReactNode {
   const [open, setOpen] = useState<Open | null>(null);
   const openRef = useRef(open);
@@ -162,23 +167,24 @@ export function useCitationCards({ root, bib, phone, paperId, onGoTo }: {
           onClose={() => close(open.kb)}
           onKeep={() => { clear('hide'); }}
           onLeave={() => { if (!openRef.current?.pinned) { clear('hide'); timers.current.hide = window.setTimeout(() => closeRef.current(), HIDE_MS); } }}
-          onGoTo={(e) => { close(); onGoTo(e); }} />
+          onGoTo={(e) => { close(); onGoTo(e); }}
+          onBeside={onBeside && ((p) => { const from = open.from; close(); onBeside(p, from); })} />
       )}
     </>
   );
 }
 
 /** The card for one citation: one block per cited entry (a range like [12–15] cites several). */
-export function CitationCard({ bib, entries, at, phone, paperId, onClose, onGoTo, onKeep, onLeave }: {
+export function CitationCard({ bib, entries, at, phone, paperId, onClose, onGoTo, onKeep, onLeave, onBeside }: {
   bib: Bibliography; entries: RefEntry[]; at: At; phone: boolean; paperId: string;
-  onClose: () => void; onGoTo: (e: RefEntry) => void; onKeep?: () => void; onLeave?: () => void;
+  onClose: () => void; onGoTo: (e: RefEntry) => void; onKeep?: () => void; onLeave?: () => void; onBeside?: (p: Paper) => void;
 }) {
   return (
     <Floating at={at} width={392} label={entries.length > 1 ? 'References' : 'Reference'} phone={phone} modal={phone} onClose={onClose}
       onPointerEnter={phone ? undefined : onKeep} onPointerLeave={phone ? undefined : onLeave}>
       <div className="cite-card" style={{ maxHeight: phone ? undefined : 380, overflowY: 'auto' }}>
         {entries.map((e, i) => (
-          <EntryBlock key={e.key} bib={bib} entry={e} phone={phone} paperId={paperId} first={i === 0} onClose={onClose} onGoTo={onGoTo} />
+          <EntryBlock key={e.key} bib={bib} entry={e} phone={phone} paperId={paperId} first={i === 0} onClose={onClose} onGoTo={onGoTo} onBeside={onBeside} />
         ))}
       </div>
     </Floating>
@@ -193,8 +199,8 @@ function authorsLine(s: string | undefined): string {
   return /\b(?:\p{Lu}|et al)$/u.test(t) ? `${t}.` : t;
 }
 
-function EntryBlock({ bib, entry, phone, paperId, first, onClose, onGoTo }: {
-  bib: Bibliography; entry: RefEntry; phone: boolean; paperId: string; first: boolean; onClose: () => void; onGoTo: (e: RefEntry) => void;
+function EntryBlock({ bib, entry, phone, paperId, first, onClose, onGoTo, onBeside }: {
+  bib: Bibliography; entry: RefEntry; phone: boolean; paperId: string; first: boolean; onClose: () => void; onGoTo: (e: RefEntry) => void; onBeside?: (p: Paper) => void;
 }) {
   const match = catalogMatch(entry, paperId);
   const link = referenceLink(entry);
@@ -221,9 +227,14 @@ function EntryBlock({ bib, entry, phone, paperId, first, onClose, onGoTo }: {
       {entry.title && entry.authors && <div style={{ fontSize: 12.5, color: 'var(--ink-2)', marginTop: 4, lineHeight: 1.4 }}>{authorsLine(entry.authors)}</div>}
       {entry.title && meta && <div style={{ fontSize: 12, color: 'var(--ink-3)', marginTop: 2, lineHeight: 1.4 }}>{meta}</div>}
       <div className="grove-chrome" style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 9 }}>
+        {match && onBeside && match.pdfSource && (
+          <button className="cite-act" style={{ ...act, background: 'var(--accent)', color: 'var(--accent-ink)' }} title="Open it next to this paper, at the passage closest to this sentence" onClick={() => onBeside(match)}>
+            <I.beside size={14} />{phone ? 'Open below' : 'Open beside'}
+          </button>
+        )}
         {match && (
           <Link to={`/paper/${match.id}`} onClick={onClose} className="cite-act" title={match.title}
-            style={{ ...act, background: 'var(--accent)', color: 'var(--accent-ink)' }}>
+            style={onBeside && match.pdfSource ? act : { ...act, background: 'var(--accent)', color: 'var(--accent-ink)' }}>
             <I.book size={14} />Open in Grove
           </Link>
         )}
@@ -243,9 +254,9 @@ function EntryBlock({ bib, entry, phone, paperId, first, onClose, onGoTo }: {
  * the card, and "Go to reference" for either view. Returns the bibliography (for the pages and the text view) and
  * the node to render.
  */
-export function usePaperCitations({ doc, paperId, root, phone, view, scrollToPage }: {
+export function usePaperCitations({ doc, paperId, root, phone, view, scrollToPage, onBeside }: {
   doc: PDFDocumentProxy | null; paperId: string; root: RefObject<HTMLElement | null>; phone: boolean; view: 'page' | 'text';
-  scrollToPage: (n: number, y?: number) => void;
+  scrollToPage: (n: number, y?: number) => void; onBeside?: Beside;
 }): { bib: Bibliography | null; node: ReactNode } {
   const [state, setState] = useState<{ doc: PDFDocumentProxy; bib: Bibliography | null } | null>(null);
   useEffect(() => {
@@ -268,7 +279,7 @@ export function usePaperCitations({ doc, paperId, root, phone, view, scrollToPag
         const mark = document.createElement('div');
         mark.className = 'pr-ref-flash';
         const x = e.x ?? 0.1;
-        Object.assign(mark.style, { left: `${(x - 0.008) * 100}%`, top: `${(e.y! - 0.004) * 100}%`, width: `${Math.min(0.44, 0.97 - x) * 100}%`, height: '3.4%' });
+        Object.assign(mark.style, { left: `${(x - 0.008) * 100}%`, top: `${boxFraction(node, e.y! - 0.004, x) * 100}%`, width: `${Math.min(0.44, 0.97 - x) * 100}%`, height: '3.4%' });
         node.append(mark);
         window.setTimeout(() => mark.remove(), 2400);
       });
@@ -298,7 +309,7 @@ export function usePaperCitations({ doc, paperId, root, phone, view, scrollToPag
       window.setTimeout(again, 150);
     }
   };
-  const node = useCitationCards({ root, bib, phone, paperId, onGoTo: goTo });
+  const node = useCitationCards({ root, bib, phone, paperId, onGoTo: goTo, onBeside });
   return { bib, node };
 }
 
@@ -306,24 +317,25 @@ export function usePaperCitations({ doc, paperId, root, phone, view, scrollToPag
  * A printed page's citations: marks them in the page's text layer once pdf.js has drawn it, and lays clickable
  * targets over the PDF's own citation links that the text did not already give. Renders inside the page box.
  */
-export function PageCitations({ doc, n, bib, box }: { doc: PDFDocumentProxy; n: number; bib: Bibliography; box: RefObject<HTMLElement | null> }) {
+export function PageCitations({ doc, n, bib, box, put }: { doc: PDFDocumentProxy; n: number; bib: Bibliography; box: RefObject<HTMLElement | null>; put: (r: [number, number, number, number]) => CSSProperties }) {
   const [links, setLinks] = useState<{ rect: [number, number, number, number]; keys: string }[]>([]);
   useEffect(() => {
     const page = box.current;
     if (!page) return;
     let live = true;
-    let done: HTMLElement | null = null;
+    let done: Element | null = null;
     const run = () => {
       const layer = page.querySelector<HTMLElement>('.textLayer');
       // pdf.js has finished the layer once its end marker is in.
-      if (!layer || layer === done || !layer.querySelector('.endOfContent')) return;
-      done = layer;
+      // (A redraw at another size keeps the layer and brings a new marker.)
+      const end = layer?.querySelector('.endOfContent');
+      if (!layer || !end || end === done) return;
+      done = end;
       decorateTextLayer(layer, bib, n);
       pageCiteLinks(doc, n, bib).then((found) => {
         if (!live) return;
-        const pb = page.getBoundingClientRect();
-        const marked = [...layer.querySelectorAll('.pr-cite')].map((el) => {
-          const r = el.getBoundingClientRect();
+        const { box: pb, rects } = closeUp(page, [...layer.querySelectorAll('.pr-cite')].map((el) => el.getBoundingClientRect()));
+        const marked = rects.map((r) => {
           return [(r.left - pb.left) / pb.width, (r.top - pb.top) / pb.height, r.width / pb.width, r.height / pb.height];
         });
         const overlaps = (a: number[], b: number[]) => {
@@ -343,7 +355,7 @@ export function PageCitations({ doc, n, bib, box }: { doc: PDFDocumentProxy; n: 
     <>
       {links.map((l, i) => (
         <span key={i} className="pr-cite-link" data-cite={l.keys} tabIndex={0} role="button" aria-label={`Reference ${entriesFor(bib, l.keys).map((e) => entryLabel(bib, e)).join(', ')}`}
-          style={{ left: `${l.rect[0] * 100}%`, top: `${l.rect[1] * 100}%`, width: `${l.rect[2] * 100}%`, height: `${l.rect[3] * 100}%` }} />
+          style={put(l.rect)} />
       ))}
     </>
   );
