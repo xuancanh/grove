@@ -22,6 +22,9 @@ window.addEventListener('vite:preloadError', (e) => {
   window.location.reload();
 });
 
+// The app's files loaded: public/recover.js can start counting afresh.
+try { sessionStorage.removeItem('grove:recover'); } catch { /* storage blocked */ }
+
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <BrowserRouter>

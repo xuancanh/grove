@@ -75,9 +75,20 @@ export default {
     m = /^\/api\/cover\/(pg|se|open|doc)\/([a-z0-9_-]{1,200})$/.exec(path);
     if (m) return cover(m[1] as CoverKind, m[2], env, ctx);
     if (path.startsWith('/api/')) return text(404, 'Not found');
-    return withScriptNonce(await env.ASSETS.fetch(request));
+    return withScriptNonce(await page(request, path, env));
   },
 };
+
+/** Built files. A name that is not in this version belongs to another one: during a deploy, edges serve both for a while. */
+const FILES = /^\/(?:assets|guides|icons|covers)\/|^\/(?:sw|sw-heal|recover|workbox-[\w-]+)\.js$|^\/(?:glossary\.json|manifest\.webmanifest)$/;
+
+/** A built file, or the app's page for every other address (the app routes it). */
+async function page(request: Request, path: string, env: Env): Promise<Response> {
+  const res = await env.ASSETS.fetch(request);
+  if (res.status !== 404) return res;
+  if (FILES.test(path)) return new Response('Not found', { status: 404, headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' } });
+  return env.ASSETS.fetch(new Request(new URL('/', request.url), request));
+}
 
 /**
  * Cloudflare's bot checks (JavaScript Detections) inject an inline script into every HTML page. Its text carries the

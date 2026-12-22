@@ -95,7 +95,9 @@ export default defineConfig({
       maximumFileSizeToCacheInBytes: 8 * 1024 * 1024,
       globPatterns: ['**/*.{js,mjs,css,html,svg,png,woff2}'],
       // Guides and the glossary are many files: cache them on use instead of on install.
-      globIgnores: ['guides/**', 'glossary.json'],
+      globIgnores: ['guides/**', 'glossary.json', 'sw-heal.js'],
+      // Takes over at once from a service worker whose stored copy of the app is broken.
+      importScripts: ['/sw-heal.js'],
       navigateFallback: '/index.html',
       navigateFallbackDenylist: [/^\/api\//],
       cleanupOutdatedCaches: true,
